@@ -1,0 +1,1120 @@
+# Enterprise Git Platform — Target Architecture Proposal
+
+**Status:** Architecture offer for review
+**Scope:** Turns the principles in `README.md` into a concrete target architecture: system structure, technology selections, and a phased delivery plan.
+
+---
+
+## 1. Framing
+
+The request is not "a Git server with plugins" — it's an enterprise developer platform where Git is one domain among several (identity, policy, CI/CD, artifacts, search, audit, clustering). The README already states the right instinct: **decouple Git storage from everything else, and enforce that decoupling at the trait/crate boundary, not by convention.**
+
+This document proposes:
+
+- A **target architecture** expressed at four C4 levels (Context → Container → Component → Code).
+- Concrete **Rust crates** for each component, chosen for enterprise fit (LTS-quality, active maintenance, license compatibility).
+- The **cross-cutting mechanisms** that make the "everything is a service" idea actually hold together in production: the event bus, the cluster/locking model, the metadata schema, and the plugin system.
+- A **phased roadmap** so this ships as a working single-node product before it becomes a distributed one.
+
+---
+
+## 2. Guiding Principles
+
+These sharpen the six principles already in the README into architectural rules that are checked by the compiler, not by code review discipline.
+
+1. **The Git engine is a leaf, not a hub.** `git-service` implements `GitBackend` only. Its `Cargo.toml` must not depend on `auth`, `metadata`, `ci`, or `registry`. This is enforced by the workspace dependency graph (§4.1), not documentation.
+2. **Storage is a trait — but the *right* trait for each access pattern.** No component touches `std::fs` or an S3 SDK directly. Two traits, because git's hot path and large-blob storage are physical opposites (§4.9): **`RepositoryStorage`** (POSIX-filesystem semantics — mmap, range reads — for packfiles/loose objects the git engine reads on every operation) and **`BlobStore`** (streaming, latency-tolerant, object-store-backed — for LFS blobs, CI artifacts, caches). Serving git objects from S3 fights the grain of git and is a design mistake many hosting projects make; this platform doesn't.
+3. **AuthN and AuthZ are separate concerns, and AuthN is mostly delegated.** Identity federation (LDAP/SAML/Kerberos/OIDC) happens upstream at the enterprise auth gateway (Keycloak, fronted by nginx + OpenResty); the platform's own job is narrow — verify a JWT's signature, or validate the git-native credentials (SSH keys, PATs) that browser-oriented SSO doesn't cover — then hand Authorization a set of claims. Authorization never needs to know how a claim was produced.
+4. **State changes are events, not function calls.** A push doesn't call the pipeline engine. It publishes `RepositoryUpdated`. Whatever chooses to care — an internal service, or an external system like Jenkins or ArgoCD reacting to a webhook — is equally a consumer, not a peer. At launch, nothing internal to the platform consumes CI/CD events at all: that job is delegated entirely to external tooling (§4.2a).
+5. **The metadata database is metadata only.** Git blobs, trees, commits, and packfiles never enter PostgreSQL. Rows describe repositories; they don't contain them.
+6. **Everything optional is a plugin.** Issue tracking, wiki, a second CI DSL adapter, a custom notifier — these are extensions loaded at a boundary, not `if` branches in core services.
+7. **Single binary first, distributed system later — and the container diagrams are logical, not physical.** The platform ships as **one binary, one image, scaled as N identical stateless replicas** (§4.3). The "containers" in the C4 Container View below are *logical modules within that one deployable*, enforced by crate boundaries (§4.1), **not** separately-deployed microservices. This is a deliberate modular monolith: the event bus and trait boundaries make a later split into independent services mechanical if a specific component's scaling profile ever demands it, but nothing is split on day one. Where the text says "service," read "module" until that split actually happens.
+8. **The platform is a first-class participant for *machines*, not only humans.** AI agents are principals with scoped, audited, revocable capabilities — not scripts wearing a human's PAT (§4.13). The platform's knowledge (structure, symbols, rationale, change outcomes) is *queryable* by machines through a stable typed interface (MCP + API), not scraped from HTML. And every AI capability is built as an **event-bus-fed read-model behind the API/plugin boundary** — the same pattern as search (§3) and the commit indexer (§4.8) — so `git-service` stays a leaf that knows nothing about embeddings, agents, or inference. AI is a *consumer* of the platform, exactly as CI/CD is (§2.4), never coupled into its core.
+
+---
+
+## 3. C4 Model
+
+### 3.1 Level 1 — System Context
+
+```mermaid
+C4Context
+  title System Context — Enterprise Git Platform
+
+  Person(dev, "Developer", "Pushes code, opens merge requests, reviews, triggers pipelines")
+  Person(admin, "Platform Administrator", "Manages orgs, policies, runners, quotas")
+  Person(auditor, "Compliance / Auditor", "Reviews audit trail, access history")
+
+  System_Ext(authgw, "Enterprise Auth Gateway", "nginx + OpenResty + Keycloak — existing infra, terminates TLS + OIDC login, federates LDAP/SAML/Kerberos upstream of the platform")
+
+  System(platform, "Enterprise Git Platform", "Git hosting, code review, artifact registry, search")
+
+  System_Ext(compute, "Kubernetes Cluster", "Runs every platform service as pods")
+  System_Ext(objstore, "Object Storage", "S3 / MinIO / Azure Blob / GCS / NFS")
+  System_Ext(chatops, "Notification Channels", "Slack, MS Teams, SMTP, generic webhooks")
+  System_Ext(pkgclients, "Package / Container Clients", "docker pull/push, npm, cargo, Maven, etc.")
+  System_Ext(cicd, "External CI/CD", "Jenkins, ArgoCD, or other — builds, tests, deploys. Not embedded in the platform (§4.2a)")
+
+  Rel(dev, authgw, "browser / API login", "HTTPS + OIDC")
+  Rel(authgw, platform, "forwards a verified JWT", "HTTPS")
+  Rel(dev, platform, "clone / push (SSH key or PAT) / review", "SSH, HTTPS, gRPC, GraphQL")
+  Rel(admin, platform, "administers", "REST / GraphQL")
+  Rel(auditor, platform, "reads audit log", "REST / GraphQL")
+  Rel(platform, compute, "runs as pods", "Kubernetes API")
+  Rel(platform, objstore, "reads/writes git objects, LFS, artifacts", "S3 API / NFS")
+  Rel(platform, chatops, "sends notifications", "Webhooks / SMTP")
+  Rel(pkgclients, platform, "pull/push packages", "OCI / npm / Maven / Cargo protocols")
+  Rel(platform, cicd, "delivers signed webhooks on RepositoryUpdated / MergeRequestOpened", "HTTPS")
+  Rel(cicd, platform, "clones/fetches via git protocol; posts build/deploy status back", "SSH/HTTPS + REST")
+```
+
+> Identity federation (LDAP/SAML/Kerberos/OIDC) is treated as **out of scope for platform code** — it's Keycloak's job, and Keycloak is already the enterprise standard for this. The platform only ever handles a JWT and, for git-native clients that can't do a browser redirect, an SSH key or a personal access token (§4.4a covers exactly how these converge).
+>
+> Likewise, CI/CD execution is treated as **out of scope for the initial build.** The platform never embeds Jenkins, ArgoCD, or any pipeline engine — it exposes exactly two integration points (an outbound webhook and an inbound generic commit-status API, §4.2a) and lets an external tool own the rest. Git and CI/CD stay as decoupled operationally as they already are structurally (§2, principle 4).
+
+### 3.2 Level 2 — Container View
+
+```mermaid
+C4Container
+  title Container View — Enterprise Git Platform
+
+  Person(dev, "Developer")
+  System_Ext(edge, "Enterprise Auth Gateway", "nginx + OpenResty + Keycloak")
+  System_Ext(cicd, "External CI/CD", "Jenkins / ArgoCD / other — not part of this system (§4.2a)")
+
+  System_Boundary(platform, "Enterprise Git Platform — ONE binary/image, N identical replicas; the 'containers' below are logical modules, not separate deployables (§2.7, §4.3)") {
+    Container(gw, "API Gateway", "Rust, axum + tower", "Verifies JWTs (jsonwebtoken + Keycloak JWKS) forwarded by the edge gateway; routes REST/GraphQL/gRPC/Git-HTTP/SSH; rate limiting")
+    Container(webui, "Web UI", "TypeScript SPA", "Browse, review, admin console — talks to the gateway only")
+    Container(gitsvc, "Git Service", "Rust: git-binary transport + gitoxide plumbing", "Smart HTTP, SSH, LFS, pack negotiation, hooks — knows nothing else; transport via git binary, reads/diffs via gitoxide (§6)")
+    Container(identity, "Identity Service", "Rust, jsonwebtoken", "Verifies Keycloak-issued JWTs via JWKS; validates SSH keys and PATs for git-protocol clients and self-issues JWT claims for them")
+    Container(authz, "Authorization Service", "Rust, casbin-rs", "RBAC/ABAC, hierarchical org inheritance, repo & branch policy evaluation")
+    Container(registry, "Artifact & Registry Service", "Rust", "OCI images, generic artifacts, language packages")
+    Container(search, "Search Service", "Rust, tantivy", "Code, issue, and commit search index")
+    Container(audit, "Audit Service", "Rust", "Append-only audit trail")
+    Container(notify, "Notification Service", "Rust", "Signed outbound webhooks (incl. CI/CD triggers), email, chat integrations")
+    Container(cluster, "Cluster/Coordination Service", "Rust", "Node membership & observability only — no sticky routing, no bespoke lock subsystem; coordination is Postgres advisory-lock leases (§4.3)")
+    Container(plugin, "Plugin Host", "Rust, wasmtime", "Loads sandboxed extensions")
+    Container(review, "Review & Collaboration Service", "Rust", "Merge requests, diffs, reviews, comments, merge execution; commit/branch metadata index and external task linking (§4.8); generic commit-status API for external CI/CD")
+    Container(mirror, "Mirror Service", "Rust, tokio-cron-scheduler", "Scheduled push/pull mirrors to and from external Git remotes")
+
+    ContainerDb(pg, "Metadata Store", "PostgreSQL (SQLite for dev/single-node)", "Repos, org hierarchy, permissions, MR/review state, encrypted secret ciphertext (§4.10)")
+    ContainerDb(repostor, "Repository Storage", "POSIX FS — local NVMe / CephFS / NFS", "Git packfiles & loose objects — the hot path, filesystem-backed, NOT S3 (§4.9)")
+    ContainerDb(blob, "Blob Store", "OpenDAL — S3 / MinIO / Azure / GCS", "LFS blobs, CI artifacts, caches — large, write-once, latency-tolerant (§4.9)")
+    ContainerDb(secrets, "Secret Backend", "Vault / KMS-envelope", "Secret values — plaintext never in Postgres (§4.10)")
+    ContainerQueue(bus, "Event Bus", "Kafka protocol (rdkafka) — Redpanda by default", "Domain events")
+    ContainerDb(cache, "Cache", "Redis", "Rate limits, JWT revocation cache only — not used for coordination (§4.3)")
+  }
+
+  Rel(dev, edge, "browser / API login", "HTTPS + OIDC")
+  Rel(edge, gw, "forwards verified JWT")
+  Rel(dev, gw, "git protocol (SSH key / PAT)", "SSH / HTTPS")
+  Rel(gw, webui, "serves")
+  Rel(gw, gitsvc, "routes git operations")
+  Rel(gw, identity, "authenticates")
+  Rel(gw, authz, "authorizes")
+  Rel(gw, review, "MR / review API")
+  Rel(gw, registry, "package/registry API")
+  Rel(gw, search, "search API")
+  Rel(gw, audit, "audit query API")
+
+  Rel(gitsvc, repostor, "reads/writes packfiles & loose objects (hot path)")
+  Rel(gitsvc, blob, "LFS blobs via BlobStore")
+  Rel(gitsvc, pg, "repo metadata, ref CAS — no lock needed (§4.3)")
+  Rel(gitsvc, bus, "publishes RepositoryUpdated")
+
+  Rel(search, bus, "reindexes on events")
+  Rel(audit, bus, "subscribes to all events")
+  Rel(notify, bus, "subscribes to notification-worthy events")
+  Rel(identity, pg, "user/session store")
+  Rel(authz, pg, "policy store")
+  Rel(cluster, pg, "advisory-lock leases for maintenance & scheduled-job dedup (§4.3)")
+  Rel(plugin, bus, "publishes/subscribes as any other service")
+  Rel(review, gitsvc, "diff, merge-base, merge, create_commit, update_ref")
+  Rel(review, pg, "MR/review/comment/commit-index/task-link state")
+  Rel(mirror, gitsvc, "fetch_from_remote / push_to_remote")
+  Rel(mirror, pg, "mirror config + last-sync status")
+  Rel(mirror, secrets, "resolves remote credentials by secret_id (§4.10)")
+  Rel(registry, blob, "stores OCI layers & artifacts")
+
+  Rel(notify, cicd, "delivers signed webhook on RepositoryUpdated / MergeRequestOpened", "HTTPS, HMAC-signed")
+  Rel(cicd, gw, "clones/fetches via git protocol (PAT or deploy key)", "SSH / HTTPS")
+  Rel(cicd, review, "posts build/deploy status", "REST — Commit Status API")
+  Rel(cicd, registry, "pushes/pulls build artifacts", "OCI / REST")
+```
+
+### 3.3 Level 3 — Component Views
+
+#### Git Service
+
+```mermaid
+C4Component
+  title Component View — Git Service
+
+  Container_Boundary(gitsvc, "Git Service") {
+    Component(proto, "Protocol Handlers", "axum + russh", "Smart HTTP (upload-pack/receive-pack), SSH transport")
+    Component(lfs, "LFS Handler", "Rust", "Git LFS batch API, pointer file rewriting")
+    Component(transport, "Transport engine", "git binary (subprocess)", "upload-pack / receive-pack / protocol v2 — primary at launch (§6)")
+    Component(plumbing, "Plumbing engine", "gitoxide (gix)", "reads, graph walk, diff, blame, merge-base — in-process (§6)")
+    Component(maintlock, "Maintenance Lease", "Postgres advisory-lock claim + lease row", "Held only during gc/repack for this repo — never on the push hot path (§4.3)")
+    Component(repoAdapter, "RepositoryStorage adapter", "POSIX FS", "gitoxide opens repo dirs & mmaps packs directly — hot path (§4.9)")
+    Component(lfsAdapter, "BlobStore adapter", "OpenDAL", "LFS blob get/put, streaming + presigned URLs (§4.9)")
+    Component(hooks, "Hook Dispatcher", "Rust", "pre-receive / post-receive → domain events")
+  }
+
+  ContainerDb(repostor, "Repository Storage", "POSIX FS (NVMe/CephFS/NFS)", "")
+  ContainerDb(blob, "Blob Store", "OpenDAL (S3/…)", "")
+  ContainerDb(pg, "Metadata Store", "Postgres", "ref pointers, repo config, maintenance leases")
+  ContainerQueue(bus, "Event Bus", "Kafka protocol", "")
+
+  Rel(proto, transport, "delegates clone/fetch/push (wire protocol)")
+  Rel(proto, plumbing, "delegates reads/diffs/graph queries")
+  Rel(proto, lfs, "routes LFS requests")
+  Rel(transport, repoAdapter, "reads/writes packfiles & loose objects")
+  Rel(plumbing, repoAdapter, "mmaps packs, reads objects")
+  Rel(lfs, lfsAdapter, "stores/serves LFS blobs")
+  Rel(transport, pg, "atomic ref compare-and-swap on every push — no lock needed (§4.3)")
+  Rel(transport, maintlock, "acquired only for gc/repack, on any node")
+  Rel(repoAdapter, repostor, "")
+  Rel(lfsAdapter, blob, "")
+  Rel(hooks, bus, "publishes RepositoryUpdated, RefUpdated")
+```
+
+> **Ref storage is the one exception to "objects live in object storage."** Refs need atomic compare-and-swap, which blob stores (S3, plain NFS) don't reliably guarantee across nodes. Refs are stored as rows in PostgreSQL with a `(repo_id, ref_name) UNIQUE` constraint and `UPDATE ... WHERE old_oid = $1` as the CAS primitive; packfiles and loose objects go to `RepositoryStorage` (§4.9). This mirrors how JGit's `RefDatabase` is deliberately separate from its object database, and avoids inventing distributed-lock machinery for something a relational `UPDATE` already does correctly. It's also *why* no per-repo lock is needed on the push path at all (§4.3) — the CAS was always the real correctness boundary, not a routing decision.
+
+#### Identity & Authorization
+
+```mermaid
+C4Component
+  title Component View — Identity & Authorization
+
+  System_Ext(keycloak, "Keycloak", "Federates LDAP/SAML/Kerberos/OIDC upstream; issues JWTs for browser & API clients")
+
+  Container_Boundary(idsvc, "Identity + Authorization") {
+    Component(idfacade, "IdentityProvider facade", "Rust trait", "authenticate() / refresh() / user()")
+    Component(jwtverify, "JWT Verifier", "jsonwebtoken crate", "Verifies Keycloak-issued JWT signature + claims against cached JWKS")
+    Component(jwks, "JWKS Cache", "Rust, reqwest", "Periodically refreshes Keycloak's public signing keys")
+    Component(patauth, "PAT Validator", "argon2 crate (hash-at-rest) + jsonwebtoken", "Validates personal access tokens for git-over-HTTPS/API clients, self-issues a JWT")
+    Component(sshauth, "SSH Key Validator", "russh + jsonwebtoken", "Matches SSH public keys for git-over-SSH, self-issues a JWT")
+    Component(authzengine, "Authorization Engine", "casbin-rs", "RBAC + ABAC policy evaluation, walks org hierarchy for inherited grants")
+    Component(policystore, "Policy Store", "Postgres-backed casbin adapter")
+  }
+
+  Rel(keycloak, jwks, "publishes")
+  Rel(idfacade, jwtverify, "impl — enterprise path")
+  Rel(idfacade, patauth, "impl — git protocol path")
+  Rel(idfacade, sshauth, "impl — git protocol path")
+  Rel(jwtverify, jwks, "verifies signature against")
+  Rel(idfacade, authzengine, "passes verified claims (one JWT format, three issuers)")
+  Rel(authzengine, policystore, "loads RBAC/ABAC rules")
+```
+
+> **One claims format, three ways to get there.** Browser and API clients get a JWT from Keycloak, verified against its JWKS — the platform never implements LDAP, OIDC, SAML, or Kerberos itself; that protocol surface belongs entirely to Keycloak. Git-native clients that can't do a browser OIDC redirect (`git push` over SSH, or over HTTPS with a personal access token) authenticate directly against the platform, which then self-issues a short-lived JWT with the same claim shape so Authorization never has to branch on how the caller got in. `argon2` is retained only as a hashing utility for PATs (and an optional local username/password path for standalone/dev installs that have no Keycloak in front) — it is not a competing auth protocol.
+
+#### (Optional, Deferred) In-House Pipeline Engine & CI Controller
+
+**Not part of the initial build.** The default path for CI/CD is external — Jenkins, ArgoCD, or whatever the organization already runs — integrated through exactly two seams: an outbound signed webhook and an inbound generic commit-status API (§4.2a). Git Service, Review Service, and every other core container ship without this component existing at all.
+
+This design is kept — not deleted — because "build our own pipeline engine" is a real future option, not a maybe-someday idea: teams sometimes outgrow external CI/CD (wanting pipeline state inside the platform's own UI, or native ephemeral per-job Kubernetes runners without a JVM dependency for Jenkins). If that day comes, it plugs into the exact same `MR_STATUS_CHECK` rows the Merge Gate already reads (§4.4), so nothing else in the platform needs to change. See Phase 6, §8.
+
+```mermaid
+C4Component
+  title Component View — Pipeline Engine & CI Controller (Optional, Phase 6)
+
+  Container_Boundary(pe, "Pipeline Engine") {
+    Component(trigger, "Trigger Listener", "Rust", "Subscribes to RepositoryUpdated / schedule / webhook / manual events")
+    Component(dsl, "Pipeline DSL Parser", "Rust, serde_yaml + custom validation", "Parses definition into a typed DAG")
+    Component(sched, "DAG Scheduler", "Rust", "Resolves stage/job dependencies, fan-out/fan-in")
+    Component(topic, "Job Trigger Topic", "Kafka protocol (rdkafka)", "At-least-once JobQueued events")
+    Component(claim, "Job Claim Table", "Postgres, FOR UPDATE SKIP LOCKED", "Transactional claim — dedupes Kafka's at-least-once redelivery")
+    Component(state, "Pipeline State Store", "Postgres")
+  }
+
+  Container_Boundary(rn, "CI Controller") {
+    Component(ctrl, "Controller", "Rust, kube-rs", "Consumer-group member; claims a job row, then creates the Pod for it")
+    Component(execK8s, "Kubernetes Job Executor", "kube-rs — Job/Pod spec per pipeline job", "The only execution path: every job runs as an ephemeral, namespaced Kubernetes Job")
+    Component(watcher, "Pod Watcher", "kube-rs watch API", "Streams logs, observes completion/failure, applies timeouts")
+    Component(artifacts, "Artifact Uploader", "Rust")
+  }
+
+  Rel(trigger, dsl, "")
+  Rel(dsl, sched, "")
+  Rel(sched, topic, "publishes JobQueued")
+  Rel(sched, state, "persists pipeline/job state")
+  Rel(ctrl, topic, "consumer group, at-least-once delivery")
+  Rel(ctrl, claim, "claims job row before acting (idempotency boundary)")
+  Rel(ctrl, execK8s, "creates Job/Pod (user-supplied container image)")
+  Rel(execK8s, watcher, "")
+  Rel(watcher, artifacts, "uploads on completion")
+  Rel(watcher, state, "reports status back")
+```
+
+> **Why Kubernetes-only, no Docker socket:** every platform service already runs in Kubernetes, so giving the CI Controller a Docker/Podman socket would mean either mounting the host daemon into a pod (a well-known container-escape risk) or running Docker-in-Docker. Neither is necessary — a Kubernetes `Job` *is* "run this container image, once, to completion," which is exactly what a CI step needs, with the cluster's own scheduler, resource quotas, and network policies applied for free. Operationally this plays the role Jenkins agents play (a controller dispatches work to ephemeral executors) — which is exactly why, until this component is actually needed, Jenkins itself is a perfectly good stand-in rather than something to rebuild prematurely. Untrusted workloads (e.g., pipelines triggered from public forks) would get stronger isolation later via a `runtimeClassName` backed by **Kata Containers** — still an ordinary Kubernetes Job from the controller's point of view, no bespoke VM-executor code required (see Phase 4, §8).
+
+#### Storage Abstraction
+
+```mermaid
+C4Component
+  title Component View — Storage Abstraction (two access patterns, two traits — §4.9)
+
+  Container_Boundary(sa, "Storage Abstraction") {
+    Component(repostorage, "RepositoryStorage trait", "Rust", "Git HOT PATH: repo_dir / open_pack (mmap) / range reads — POSIX semantics")
+    Component(blobtrait, "BlobStore trait", "Rust", "COLD/LARGE: streaming get/put + presigned URLs — LFS, artifacts, caches")
+    Component(opendalop, "OpenDAL Operator", "apache/opendal crate", "Backs BlobStore only — one driver, ~30 backends, no bespoke connector code")
+  }
+
+  System_Ext(posix, "POSIX Filesystem\n(local NVMe or CephFS/NFS)")
+  System_Ext(s3, "S3 / MinIO / Ceph RGW")
+  System_Ext(azure, "Azure Blob")
+  System_Ext(gcs, "Google Cloud Storage")
+
+  Rel(repostorage, posix, "opens repo dirs, mmaps packs — NEVER an object store")
+  Rel(blobtrait, opendalop, "delegates")
+  Rel(opendalop, s3, "")
+  Rel(opendalop, azure, "")
+  Rel(opendalop, gcs, "")
+```
+
+> **The hot git path and blob storage need opposite things — so they get separate traits (§4.9).** Git object access is thousands of small random reads plus mmap'd packfiles during graph traversal and pack generation; object-store per-object latency makes that unusably slow, which is exactly why GitHub (DGit/Spokes), GitLab (Gitaly), and Bitbucket all serve git from a POSIX filesystem, not S3. So **`RepositoryStorage` is filesystem-backed** (local NVMe, or CephFS/NFS for shared cluster access). **`BlobStore` is where OpenDAL earns its keep** — LFS blobs, CI artifacts, and caches are large, write-once, and latency-tolerant, the pattern object stores are built for. **[OpenDAL](https://github.com/apache/opendal)** abstracts ~30 backends behind one operator API (Apache-governed, production-proven), so `BlobStore` stays backend-agnostic without hand-writing an S3/Azure/GCS client — it's just applied to the right layer.
+
+#### Review & Collaboration Service
+
+Pull/merge requests, review, and merge execution are core product surface — not a plugin, and not something bolted onto Git Service. It's its own container, and it treats `GitBackend` exactly the way Pipeline Engine does: as a leaf it calls into, never a peer it embeds logic inside.
+
+```mermaid
+C4Component
+  title Component View — Review & Collaboration Service
+
+  Container_Boundary(review, "Review & Collaboration Service") {
+    Component(mr, "Merge Request Lifecycle", "Rust", "open / update / close / merge, draft state, linked issues")
+    Component(diff, "Diff Engine", "gix::diff + similar crate", "Tree diff via GitBackend; line/word-level rendering for the UI")
+    Component(mergeexec, "Merge Executor", "git binary at launch → gitoxide", "merge-base, three-way merge, squash/rebase, commit creation — via GitBackend (§6)")
+    Component(reviewers, "Reviewer & Approval Tracking", "Rust", "required approvals, CODEOWNERS-style routing")
+    Component(statusapi, "Check Run API", "Rust, axum", "Inbound: POST/PATCH /repos/{id}/commits/{sha}/check-runs {context, status, conclusion, details_json, annotations[]} — the sole integration point external CI/CD posts to")
+    Component(checks, "Check Run Store", "Rust", "context/status/conclusion + structured details_json + file/line annotations — source-agnostic, keyed by commit SHA")
+    Component(autocomment, "Failure Summary Poster", "Rust", "On conclusion=failure, drafts a PR/commit comment from details_json via Discussion Threads")
+    Component(comments, "Discussion Threads", "Rust", "inline (file + line + commit anchor) and general comments")
+    Component(gate, "Merge Gate", "Rust", "evaluates branch protection — approvals + checks (for the MR's head commit) + no conflicts — before allowing merge")
+  }
+
+  ContainerDb(pg, "Metadata Store", "Postgres", "MERGE_REQUEST, MR_REVIEW, MR_COMMENT, MR_STATUS_CHECK, CHECK_ANNOTATION")
+  Container(gitsvc, "Git Service", "Rust, gitoxide", "")
+  System_Ext(cicd, "External CI/CD", "Jenkins / ArgoCD / other")
+  Container(authz, "Authorization Service", "casbin-rs", "")
+
+  Rel(mr, pg, "persists MR state")
+  Rel(diff, gitsvc, "reads trees/commits")
+  Rel(mergeexec, gitsvc, "merge-base, merge, create_commit, update_ref")
+  Rel(cicd, statusapi, "POSTs/PATCHes check runs incl. structured details + annotations", "REST")
+  Rel(statusapi, checks, "writes, keyed by commit SHA")
+  Rel(checks, autocomment, "conclusion=failure triggers")
+  Rel(autocomment, comments, "posts summary comment")
+  Rel(gate, reviewers, "reads approval state")
+  Rel(gate, checks, "reads required checks for the MR's head commit")
+  Rel(gate, authz, "confirms merge permission + branch protection policy")
+  Rel(gate, mergeexec, "authorizes merge execution")
+  Rel(comments, pg, "persists threads")
+```
+
+> **Merge execution follows the same two-layer rule as transport (§6).** Diffing is well covered by gitoxide's diff machinery and runs in-process from day one. Three-way merge — conflict detection, merge-base resolution across criss-cross histories — is a newer path in `gitoxide`, so **launch merge on the `git` binary** (complete and correct, invoked via `GitBackend`) and migrate to gitoxide's merge machinery once P2-T1a confirms it's ready. No libgit2, and no betting a headline feature on gitoxide's least-proven surface — the `git`-binary baseline makes merge a schedule question, not an architecture risk.
+>
+> **Check runs are keyed by commit SHA, not by MR, and carry more than pass/fail.** A SHA can be the head of several MRs, or none — statuses belong to the commit, and Merge Gate simply looks them up for whatever the MR's current head commit is. `details_json` (a free-form structured blob: test report summary, coverage delta, a log URL) and per-file/line `annotations` (GitHub-Checks-style) mean a failed Jenkins build can push back *why* it failed, not just that it did; `Failure Summary Poster` turns that into a comment automatically so a developer sees the failure reason on the PR without following a link out to Jenkins. This closes the "external CI/CD is an uncoordinated system of record" gap (§9) by design rather than leaving it as a known limitation — Jenkins/ArgoCD stay the system of record for *how* a build ran, but the platform now always has enough to explain *what happened* inline. Source-agnosticism is preserved: `checks` still never assumed an internal pipeline engine, so this is exactly as cheap for Jenkins/ArgoCD as it would be for an in-house engine (Phase 6). Commit/branch metadata indexing, commit comments, and external task-tracker linking are a related but separate concern, covered in §4.8.
+
+### 3.4 Level 4 — Code (key traits)
+
+These are the traits that the compiler uses to enforce §2's decoupling rules — a `git` crate that only sees `GitBackend`, `RepositoryStorage`, and `BlobStore` structurally cannot reach into `auth` or `metadata`.
+
+```rust
+// crates/git/src/lib.rs — knows: refs, packs, protocol, object graph. Nothing else.
+#[async_trait]
+pub trait GitBackend: Send + Sync {
+    async fn create_repo(&self, id: RepoId) -> Result<()>;
+    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>;
+    async fn list_refs(&self, id: RepoId) -> Result<Vec<Ref>>;
+    // Idempotent: if `name` is already at `new`, returns Ok(()) rather than a CAS-conflict
+    // error — absorbs duplicate delivery from stateless, non-sticky routing (§4.3) without
+    // requiring any per-repo lock.
+    async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+    async fn upload_pack(&self, id: RepoId, wants: &[Oid], haves: &[Oid]) -> Result<PackStream>;
+    async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>;
+
+    // Review & merge primitives — still pure git plumbing, no policy, used by review-service.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>;
+    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>;
+    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>;
+
+    // Client-side operations (fork-sync + mirror-service). gitoxide's client fetch is mature
+    // (cargo ships it); client push may ride the git binary until gitoxide's is proven (§6).
+    // The same two methods serve both fork-sync and mirror-service; the caller decides the remote.
+    async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport>;
+    async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport>;
+}
+
+// crates/storage/src/lib.rs — TWO traits, because git's hot path and blob storage are
+// physical opposites (§4.9). Neither knows anything about git semantics or auth.
+
+// (a) RepositoryStorage — the git HOT PATH. POSIX-filesystem semantics: gitoxide needs to
+// open a repo directory, mmap packfiles, and issue small range reads during graph walks.
+// Backed by local NVMe (single node) or CephFS/NFS (shared cluster). NEVER S3 — object-store
+// per-object latency makes commit-graph traversal and pack generation unusably slow.
+#[async_trait]
+pub trait RepositoryStorage: Send + Sync {
+    fn repo_dir(&self, id: RepoId) -> PathBuf;                     // gitoxide opens this directly
+    async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap>;          // mmap, not owned Bytes
+    async fn read_object_range(&self, id: RepoId, key: &str, r: Range<u64>) -> Result<Bytes>;
+    async fn write_object(&self, id: RepoId, key: &str, data: &[u8]) -> Result<()>;
+    async fn list_objects(&self, id: RepoId, prefix: &str) -> Result<Vec<String>>;
+}
+
+// (b) BlobStore — COLD, LARGE, write-once: LFS blobs, CI artifacts, caches. THIS is where
+// OpenDAL/S3/Azure/GCS fits. Streaming (never load a multi-GB object into memory) + presigned
+// URLs so clients pull large blobs straight from the object store, not proxied through our pods.
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    async fn get_stream(&self, key: &str) -> Result<ByteStream>;
+    async fn put_stream(&self, key: &str, body: ByteStream) -> Result<()>;
+    async fn delete(&self, key: &str) -> Result<()>;
+    async fn stat(&self, key: &str) -> Result<ObjectMeta>;
+    async fn presign_get(&self, key: &str, ttl: Duration) -> Result<Url>;
+    async fn presign_put(&self, key: &str, ttl: Duration) -> Result<Url>;
+}
+
+// crates/storage/src/lib.rs — forks need no new trait; a decorator over RepositoryStorage,
+// mirroring git's own objects/info/alternates: read misses fall through to the network root.
+pub struct ForkAwareRepositoryStorage<S> { local: S, network_root: Option<S> }
+
+#[async_trait]
+impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
+    async fn read_object_range(&self, id: RepoId, key: &str, r: Range<u64>) -> Result<Bytes> {
+        match self.local.read_object_range(id, key, r.clone()).await {
+            Ok(bytes) => Ok(bytes),
+            Err(_) if self.network_root.is_some() => {
+                self.network_root.as_ref().unwrap().read_object_range(id, key, r).await // like git alternates
+            }
+            Err(e) => Err(e),
+        }
+    }
+    // write_object always targets `local` — a fork never writes into the network root's store.
+}
+
+// crates/auth/src/lib.rs — knows: credentials, claims. Nothing about git or storage.
+#[async_trait]
+pub trait IdentityProvider: Send + Sync {
+    async fn authenticate(&self, creds: Credentials) -> Result<Claims>;
+    async fn refresh(&self, token: &RefreshToken) -> Result<Claims>;
+    async fn user(&self, claims: &Claims) -> Result<UserProfile>;
+}
+
+// crates/metadata/src/lib.rs — knows: rows. Never git blobs.
+#[async_trait]
+pub trait MetadataRepository: Send + Sync {
+    async fn get_repository(&self, id: RepoId) -> Result<Repository>;
+    async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>>;
+    async fn cas_update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+}
+
+// crates/ci/src/lib.rs — OPTIONAL, Phase 6 only (§3.3, §8). Not part of the default workspace.
+// Kept as a ready design: depends on git + metadata, never the reverse, and never required
+// for Review Service's Merge Gate to function — that's the whole point of §4.2a.
+#[async_trait]
+pub trait PipelineExecutor: Send + Sync {
+    async fn schedule(&self, def: PipelineDefinition, trigger: TriggerEvent) -> Result<RunId>;
+    async fn job_status(&self, run: RunId, job: JobId) -> Result<JobStatus>;
+}
+
+// crates/plugin/src/lib.rs — knows: a load/unload lifecycle. Nothing about internals.
+pub trait Plugin: Send + Sync {
+    fn name(&self) -> &str;
+    fn load(&mut self, ctx: &PluginContext) -> Result<()>;
+    fn unload(&mut self) -> Result<()>;
+}
+```
+
+---
+
+## 4. Cross-Cutting Concerns
+
+### 4.1 Crate Dependency Direction (the actual enforcement mechanism)
+
+The README's core worry — "this makes enterprise features extremely difficult to implement later" — is solved here structurally: a crate simply cannot `use` what it doesn't depend on in `Cargo.toml`. `cargo-deny`'s ban-list (or a small custom `xtask` lint) can fail CI if `git` ever gains an edge toward `auth`, `metadata`, or `ci`.
+
+```mermaid
+flowchart LR
+  common["common (errors, ids, tracing)"]
+  storage["storage (RepositoryStorage FS + BlobStore/OpenDAL)"]
+  secrets["secrets (SecretStore: Vault / KMS-envelope)"]
+  metadata["metadata (MetadataRepository trait + sqlx)"]
+  git["git (GitBackend, gitoxide)"]
+  auth["auth (IdentityProvider, casbin)"]
+  registry["registry"]
+  cluster["cluster"]
+  api["apps/server"]
+
+  storage --> common
+  secrets --> common
+  metadata --> common
+  git --> storage
+  git --> common
+  auth --> common
+  auth --> metadata
+  registry --> storage
+  registry --> metadata
+  cluster --> common
+  review --> common
+  review --> git
+  review --> metadata
+  mirror --> common
+  mirror --> git
+  mirror --> metadata
+  mirror --> secrets
+  api --> git
+  api --> auth
+  api --> registry
+  api --> cluster
+  api --> metadata
+  api --> storage
+  api --> secrets
+  api --> review
+  api --> mirror
+```
+
+**Forbidden edges, enforced in CI:** `git → auth`, `git → metadata`, `storage → *` and `secrets → *` beyond `common` (neither depends on anything domain-specific). Note that `review` — which owns the generic commit-status API external CI/CD posts to — depends only on `git` and `metadata`; it has **no dependency on any CI/CD-specific crate at all**, internal or external, because none needs to exist for Merge Gate to work (§3.3, §4.2a). The optional `ci`/`runner` crates from the deferred Pipeline Engine design (§3.3, Phase 6) are intentionally omitted from this default graph — they exist only if Phase 6 is ever built, and even then `ci → git` would be the only new edge, never the reverse. The Phase 7 `intelligence`/`agentgw` crates (§4.13) are likewise omitted here — when built, `intelligence → metadata` (+ event bus) is the only new dependency, and crucially there is **no `git → intelligence`** edge in either direction: the intelligence layer is a pure downstream consumer, so deleting it leaves the git platform unchanged. Only `apps/server` (the composition root) is allowed to depend on everything shown here.
+
+### 4.2 Event-Driven Backbone
+
+```mermaid
+sequenceDiagram
+  actor Dev
+  participant GW as API Gateway
+  participant Git as Git Service
+  participant Bus as Event Bus (Kafka protocol)
+  participant Search as Search Service
+  participant Audit as Audit Service
+  participant Notif as Notification Service
+
+  Dev->>GW: git push (SSH / Smart HTTP)
+  GW->>Git: receive-pack
+  Git->>Git: unpack objects, CAS ref update
+  Git-->>Bus: publish RepositoryUpdated{repo, ref, commit}
+  Git-->>Dev: push accepted
+  Bus-->>Search: RepositoryUpdated (reindex)
+  Bus-->>Audit: RepositoryUpdated (append-only log)
+  Bus-->>Notif: RepositoryUpdated (deliver any configured webhook — see §4.2a for CI/CD)
+```
+
+**Broker: Kafka protocol, not NATS.** The original NATS JetStream pick bundled a durable log, a work queue, and a KV store into one lightweight system — attractive for a v1, but it locks the deployment to one broker family. Standardizing on the **Kafka wire protocol** instead (client: `rdkafka`, bindings to `librdkafka` — the same client used by every major Kafka ecosystem tool) means the initial deployment can run **Redpanda** (Kafka-protocol-compatible, no ZooKeeper/JVM, much lighter to operate than Apache Kafka) and later move to Kafka itself, WarpStream, or another compatible broker without touching platform code — exactly the flexibility asked for.
+
+Kafka doesn't give per-message ack/nack the way NATS did — any consumer that *acts* on a message (not just re-displays state, like Search does) needs its own idempotency boundary, because a crashed or rebalancing consumer can see the same message twice. §4.2a shows this pattern applied to webhook delivery (the actual default path to CI/CD); the optional Pipeline Engine design (§3.3, Phase 6) shows the same pattern applied to job dispatch, for if that component is ever built.
+
+**Poison-message handling is mandatory for every bus consumer, not just webhooks.** A single malformed or unprocessable event must never wedge a consumer group — without a dead-letter path, one bad `RepositoryUpdated` halts the search indexer, the commit indexer, and audit indefinitely, since the offset can't advance past it. Every consumer therefore follows the same rule: attempt-with-bounded-retry, then route the failing message to a dead-letter topic (`<topic>.dlq`) with the failure reason and original offset, commit the offset, and continue. The DLQ is drained by an admin-triggered replay once the bug is fixed — the same operational shape as the webhook dead-letter path (§4.2a), applied uniformly. This is a first-class requirement in the Phase 1 audit/eventing work (P1-T8), not later hardening.
+
+### 4.2a External CI/CD Integration (Jenkins, ArgoCD, or other)
+
+The default answer to "how does CI/CD work" is: **it doesn't live here.** The platform exposes exactly two seams, and anything on the other end of them — Jenkins, ArgoCD, CircleCI, a bash script in cron — is equally valid. Nothing platform-side knows or cares which one is in use.
+
+1. **Outbound:** Notification Service delivers an HMAC-signed HTTP POST (`hmac` + `sha2` crates, same shape as a GitHub/GitLab webhook) to any URL registered against a repository, whenever a relevant domain event crosses the bus (`RepositoryUpdated`, `MergeRequestOpened`, `MergeRequestUpdated`, tag creation, ...).
+2. **Inbound:** Review Service's **Check Run API** (§3.3) accepts `POST`/`PATCH /repos/{id}/commits/{sha}/check-runs {context, status, conclusion, details_json, annotations[]}` from any caller holding valid repo credentials — not just a bare pass/fail, but a structured payload a failed build can use to explain itself. Merge Gate reads these rows generically — it has no idea, and doesn't need one, whether Jenkins or ArgoCD sent them.
+
+```mermaid
+sequenceDiagram
+  actor Dev
+  participant Git as Git Service
+  participant Bus as Event Bus
+  participant Notif as Notification Service
+  participant Jenkins as Jenkins
+  participant Review as Review Service (Check Run API)
+
+  Dev->>Git: git push
+  Git-->>Bus: publish RepositoryUpdated
+  Bus-->>Notif: RepositoryUpdated
+  Notif->>Jenkins: signed webhook POST (Generic Webhook Trigger plugin)
+  Jenkins->>Git: git fetch (PAT or deploy key, HTTPS/SSH)
+  Jenkins->>Jenkins: run build/test job — fails
+  Jenkins->>Review: POST .../check-runs {context: "jenkins/build", status: "completed", conclusion: "failure", details_json: {summary, failed_tests, log_url}, annotations: [{file, line, message}]}
+  Review->>Review: conclusion=failure -> auto-draft PR/commit comment from details_json
+  Review-->>Dev: MR shows a red check from Jenkins, plus a comment explaining what failed and where
+```
+
+```mermaid
+sequenceDiagram
+  actor Dev
+  participant Git as Git Service
+  participant Bus as Event Bus
+  participant Notif as Notification Service
+  participant Argo as ArgoCD
+  participant Review as Review Service (Check Run API)
+
+  Dev->>Git: git push (Helm/Kustomize manifests)
+  Git-->>Bus: publish RepositoryUpdated
+  Bus-->>Notif: RepositoryUpdated
+  Notif->>Argo: webhook POST (ArgoCD's native webhook endpoint)
+  Argo->>Git: git fetch (read-only deploy key)
+  Argo->>Argo: diff desired vs. live cluster state, sync
+  Argo->>Review: POST .../check-runs {context: "argocd/deploy", status: "completed", conclusion: "success", details_json: {app, revision}, target_url}
+```
+
+A few things fall out of this that are worth being explicit about:
+
+- **Access for CI/CD is just another identity-path credential** — a machine-scoped PAT or SSH deploy key (§3.3, Identity & Authorization), read-only unless the job needs to push (a tag, a generated changelog commit). No special "CI user" concept exists.
+- **`MR_STATUS_CHECK` never assumed an internal pipeline** (§4.4) — its only foreign key to `PIPELINE_RUN` is optional, populated only if Phase 6 is ever built. Merge Gate's logic doesn't change either way, and neither does the Check Run API's contract.
+- **Webhook delivery is now load-bearing, not a nicety.** With no fallback polling, a dropped webhook means a CI/CD run silently never starts. Notification Service needs retry-with-backoff, a dead-letter path for deliveries that exhaust retries, and an admin-visible delivery log (mirroring how GitHub/GitLab expose webhook delivery history) so a misconfigured Jenkins URL is diagnosable rather than a silent gap.
+- **This is the bidirectional connection, made concrete.** Push triggers Jenkins (outbound); Jenkins reports back — including *why* it failed, via `details_json` and `annotations`, not just a state flag — through the same Check Run API regardless of whether the news is good or bad (inbound). Nothing about this loop requires the platform to embed Jenkins or know its internals.
+- **Building the optional in-house Pipeline Engine (Phase 6, §3.3) only makes sense if this stops being enough** — e.g., wanting pipeline state inside the platform's own UI, or native ephemeral Kubernetes runners without Jenkins' JVM footprint. Until then, this two-seam integration is the whole CI/CD story.
+
+### 4.3 Concurrency Model: Fully Stateless Nodes, No Sticky Sessions
+
+Every platform pod is interchangeable — any node can serve any request, including two concurrent `git push` calls to the same repository landing on two different nodes. This isn't a relaxation of a stronger guarantee; the correctness boundary was never routing, it was always the Postgres ref CAS (§3.3):
+
+- **Auth needs no session lookup, so there's nothing to pin a client to a node for.** JWT verification (§3.3, Identity & Authorization) is self-contained — the signature and claims carry everything needed, on every request, on any node.
+- **Ref updates are correct regardless of which node handles them**, because `update_ref` is a CAS against Postgres, not a node-local operation. Two nodes racing to update the *same* ref: the first CAS wins, the second sees a mismatch. Real contention — two different pushes to the same branch — is rejected exactly the way single-node git already rejects it (`non-fast-forward, fetch first`), not a new failure mode clustering introduces.
+- **`update_ref` is idempotent on exact retries**, which closes the one case sticky routing used to paper over: if a client's push is retried (a network blip) and lands on a second node after the first already applied it, `update_ref` first checks whether the ref is *already* at the requested `new` oid — if so, it's a no-op success, not a conflict (§3.4). The accepted cost is duplicate unpacking work in that rare double-delivery case — wasted CPU, never a correctness risk — in exchange for zero session affinity and zero per-repo lock on the hot path.
+- **Object writes need no coordination at all.** Packfiles and loose objects are content-addressed; two nodes writing the same object twice is a harmless duplicate write, not a conflict.
+
+This removes both mechanisms the earlier draft leaned on — sticky routing at the edge, and a Redis Redlock per repo — neither is needed for the push hot path:
+
+```mermaid
+flowchart TB
+  subgraph Edge["Edge (Kubernetes Ingress)"]
+    LB["Enterprise Auth Gateway<br/>nginx + OpenResty + Keycloak<br/>plain round-robin / least-connections — no session affinity"]
+  end
+  subgraph "Platform Pods (N identical replicas, Deployment)"
+    N1["Pod 1: gateway + git-service + review-service"]
+    N2["Pod 2"]
+    N3["Pod 3"]
+  end
+  subgraph "Stateful Backing Services"
+    PG[("PostgreSQL HA<br/>Patroni + PgBouncer — ref CAS, advisory-lock leases")]
+    REDIS[("Redis Cluster<br/>rate limits, JWT revocation cache only")]
+    KAFKA[("Kafka-protocol Cluster<br/>Redpanda by default")]
+    OBJ[("Object Storage<br/>S3 / MinIO / Ceph / NFS")]
+  end
+  LB --> N1
+  LB --> N2
+  LB --> N3
+  N1 --> PG
+  N2 --> PG
+  N3 --> PG
+  N1 --> REDIS
+  N2 --> REDIS
+  N3 --> REDIS
+  N1 --> KAFKA
+  N2 --> KAFKA
+  N3 --> KAFKA
+  N1 --> OBJ
+  N2 --> OBJ
+  N3 --> OBJ
+```
+
+*(If Phase 6's optional CI Controller is ever built, it deploys the same way — stateless replicas claiming work from a Postgres table, per §3.3 — with no change to this picture.)*
+
+One narrower case still needs mutual exclusion: **repository maintenance** (`gc`/repack) must not run concurrently with an active push to the same repo, or a prune could remove an object mid-write. The pattern: a short Postgres transaction attempts `pg_try_advisory_xact_lock(hash(repo_id))` — safe under PgBouncer's transaction-mode pooling, since the lock's scope is exactly that one transaction, unlike a session-scoped `pg_advisory_lock` — and, if acquired, writes a `JOB_LEASE(job_key, holder_node, expires_at)` row. The **lease**, not a held lock, spans the job's actual multi-minute duration; any node whose own attempt finds a live, unexpired lease simply skips. Any node can attempt this — Postgres arbitrates, no affinity needed, and it's a rare background operation, not a hot-path concern.
+
+The same claim-and-lease pattern is reused for the Mirror Service's cron-style scheduling (§4.7): if all N replicas run `tokio-cron-scheduler` independently, each would fire the same scheduled job simultaneously with no coordination. Rather than electing a leader, whichever replica's timer fires first claims the `JOB_LEASE` row for that `mirror_config_id`; every other replica's timer sees a live lease and skips that tick. No persistent leader, no membership protocol — the same primitive as the ref CAS and the optional CI job-claim table (§3.3, Phase 6), reused a third time instead of introducing a new coordination subsystem.
+
+### 4.4 Metadata Schema (overview)
+
+```mermaid
+erDiagram
+  ORGANIZATION ||--o{ ORGANIZATION : "has subgroup"
+  ORGANIZATION ||--o{ REPOSITORY : owns
+  ORGANIZATION ||--o{ USER : has_member
+  ORGANIZATION ||--o{ ORG_ROLE_BINDING : "grants role at this node"
+  USER ||--o{ ORG_ROLE_BINDING : holds
+  USER ||--o{ REPOSITORY_PERMISSION : granted
+  REPOSITORY ||--o{ REPOSITORY_PERMISSION : has
+  REPOSITORY ||--o{ REF : tracks
+  REF ||--o| BRANCH_METADATA : "describes (when a branch ref)"
+  REPOSITORY ||--o{ COMMIT : contains
+  COMMIT ||--o{ COMMIT_COMMENT : has
+  COMMIT ||--o{ TASK_REFERENCE : mentions
+  COMMIT ||--o| MERGE_EVENT : "is the merge commit for"
+  REPOSITORY ||--o{ BRANCH_PROTECTION : has
+  REPOSITORY ||--o{ WEBHOOK : has
+  REPOSITORY ||--o{ PIPELINE_DEFINITION : "has (optional, Phase 6 only)"
+  PIPELINE_DEFINITION ||--o{ PIPELINE_RUN : triggers
+  PIPELINE_RUN ||--o{ JOB : contains
+  JOB ||--o{ JOB_LOG : produces
+  JOB }o--|| RUNNER : executed_by
+  REPOSITORY ||--o{ LFS_OBJECT_META : tracks
+  REPOSITORY ||--o{ AUDIT_EVENT : generates
+  USER ||--o{ AUDIT_EVENT : performs
+  ORGANIZATION ||--o{ SECRET : stores
+  REPOSITORY ||--o{ SECRET : scoped_to
+  REPOSITORY ||--o{ REPOSITORY : "forked as"
+  REPOSITORY ||--o{ MERGE_REQUEST : "opened against (target)"
+  MERGE_REQUEST }o--|| REPOSITORY : "sourced from"
+  MERGE_REQUEST ||--o{ MR_REVIEW : has
+  MERGE_REQUEST ||--o{ MR_COMMENT : has
+  MERGE_REQUEST ||--o| MERGE_EVENT : "produces on merge"
+  MERGE_REQUEST ||--o{ TASK_REFERENCE : mentions
+  COMMIT ||--o{ MR_STATUS_CHECK : "has (keyed by SHA, not by MR)"
+  MR_STATUS_CHECK ||--o{ CHECK_ANNOTATION : has
+  MR_STATUS_CHECK }o..o| PIPELINE_RUN : "optionally reports (Phase 6 only — any external system can populate this table)"
+  USER ||--o{ MR_REVIEW : submits
+  REPOSITORY ||--o{ MIRROR_CONFIG : has
+```
+
+`REF` is deliberately a first-class table (see §3.3 callout), not an artifact of the storage layer. `PIPELINE_DEFINITION`/`PIPELINE_RUN`/`JOB`/`JOB_LOG`/`RUNNER` are the optional in-house Pipeline Engine's tables (§3.3, Phase 6) — they exist in the schema as a ready design, but nothing populates them by default; `MR_STATUS_CHECK` is populated by the generic Check Run API (§3.3, §4.2a) regardless of whether Phase 6 is ever built, and is keyed by **commit SHA** — a Merge Request just resolves the checks for its current head commit, since the same SHA can be the head of several MRs or none. `MR_STATUS_CHECK` carries `conclusion` and a `details_json` blob (structured build/deploy metadata — not just pass/fail); `CHECK_ANNOTATION` holds optional file/line-level annotations (GitHub-Checks-style). `COMMIT`, `BRANCH_METADATA`, `COMMIT_COMMENT`, `TASK_REFERENCE`, and `MERGE_EVENT` are covered in §4.8.
+
+#### 4.4a Hierarchical Organizations
+
+`ORGANIZATION` is a tree, not a flat table — organizations contain subgroups, subgroups contain further subgroups and repositories, matching how enterprises actually model divisions/teams (GitLab's group/subgroup model is the closest reference point). Concretely:
+
+- **Storage:** `organization(id, parent_id, name, ...)` plus a Postgres **`ltree`** column (`path`, e.g. `acme.platform.backend`) maintained on insert/move. `ltree` gives indexed ancestor/descendant queries (`path <@ 'acme.platform'`) directly in SQL — no recursive CTEs, no separate closure table to keep in sync. A trigger keeps `path` consistent with `parent_id` on move/rename.
+- **Permission inheritance:** `ORG_ROLE_BINDING` grants a role (`Owner`, `Maintainer`, `Developer`, ...) *at a node* in the tree. The Authorization Engine (`casbin-rs`) resolves effective permissions for a repository by walking from the repository's owning org up to the root via `ltree`, applying the **most specific binding wins** rule — a binding at a subgroup overrides one inherited from a parent group, matching the override semantics enterprises expect (e.g., a contractor's team gets read-only at the division level, but write access explicitly granted on one subgroup).
+- **Repository-level ACLs, branch protection, and merge policies** (already in the schema) layer on top of this as the most specific level of all — org hierarchy answers "what can this user do in this org," repository/branch policy answers "what can they do to this ref."
+
+This keeps `MetadataRepository` (§3.4) unchanged — `get_repository` and `list_permissions` simply resolve through the hierarchy internally; callers don't need to know it's a tree.
+
+**Caching, so this isn't a Postgres round-trip per request.** Authorization is on the hot path of every git operation and API call, so walking the org tree from the Postgres-backed casbin adapter on every check would make Postgres the latency bottleneck. Two cache layers: (1) the **compiled policy model** is held in memory per node and reloaded only on a `PolicyChanged` event (published when any `ORG_ROLE_BINDING`, ACL, or branch-protection rule changes) — casbin's own in-memory enforcer, kept warm; (2) **per-(subject, resource, action) decisions** are memoized with a short TTL, invalidated by the same `PolicyChanged` event scoped to the affected org subtree (via the `ltree` path). A role change thus propagates to every node within one event-bus hop, and steady-state permission checks are in-memory, not SQL. The decision-cache hit rate and the permission-check latency SLO (P1-T3) are the metrics that confirm this is working.
+
+### 4.5 Plugin System
+
+Two tiers, not one:
+
+- **In-process trait plugins** for first-party, trusted extensions the core team ships (e.g., an alternate pipeline DSL adapter). Compiled in, implements `Plugin` directly.
+- **WASM plugins** (via `wasmtime`) for third-party or untrusted extensions — a custom webhook transformer, a repo-naming policy. Sandboxed, resource-limited, safe to load from an untrusted marketplace without risking the host process. This is the enterprise-safe answer to "everything optional is a plugin" — `dlopen`-style native plugins are a supply-chain and stability risk that most enterprises will reject outright.
+
+### 4.6 Forks & Repository Networks
+
+A fork is a repository that shares an object-storage lineage with its parent, not a full byte-for-byte copy repeated on every fork — otherwise forking a large monorepo a hundred times means a hundred full copies of history. The trait boundary already solves the hard part:
+
+```mermaid
+flowchart LR
+  subgraph Network["Fork Network — network_id = root repository id"]
+    U[("Upstream Repository<br/>RepositoryStorage: full pack/loose store")]
+    FA[("Fork: alice/repo<br/>RepositoryStorage: only objects unique to the fork")]
+    FB[("Fork: bob/repo<br/>RepositoryStorage: only objects unique to the fork")]
+  end
+  FA -.->|"read miss falls back to (ForkAwareRepositoryStorage)"| U
+  FB -.->|"read miss falls back to (ForkAwareRepositoryStorage)"| U
+  FA -->|"sync: internal fetch via GitBackend"| U
+  FB -->|"cross-fork MR: bob/repo:feature to upstream:main"| U
+```
+
+- **Metadata:** `REPOSITORY.fork_parent_id` (immediate parent) and `REPOSITORY.fork_network_id` (the root of the tree) — the latter so "all forks in this network" is one indexed query instead of a recursive walk.
+- **Storage:** `ForkAwareRepositoryStorage` (§3.4) wraps the fork's own `RepositoryStorage` plus the network root's, checking local first and falling back on a miss. A push to the fork only ever writes new objects into the fork's own store — this is literally git's `objects/info/alternates` idea, and because `RepositoryStorage` is filesystem-backed (§4.9), it can be exactly that in the common case (an `alternates` file) or a decorator over a shared CephFS/NFS mount. No component outside `storage` needs to know forks exist.
+- **Syncing a fork from upstream:** the same `GitBackend::fetch_from_remote` used for mirroring (§4.7), just pointed at the network root instead of an external URL.
+- **Cross-fork merge requests:** `MERGE_REQUEST` already carries independent `source_repo_id`/`source_ref` and `target_repo_id`/`target_ref` — a PR from a fork into its upstream isn't a special case in `review-service`, it's the general case with `source_repo_id != target_repo_id`.
+- **Permissions:** forking is a grant evaluated on the network root ("can fork this repository"); merging into upstream is evaluated separately on the target repo/branch. Creating a fork never implicitly grants write access back to upstream.
+
+### 4.7 Mirroring & Replication
+
+"Replication" covers three genuinely different problems — worth separating so each gets the right owner:
+
+1. **Object durability** (surviving a disk/node/AZ failure) is **not the platform's job** — but it now has two backends to reason about. For **`RepositoryStorage`** (git hot path), durability is a property of the filesystem underneath: CephFS/Gluster replication, NFS-level RAID/DRBD, or block-level replication. For **`BlobStore`** (LFS/artifacts), it's S3 cross-region replication or Ceph RGW pool replication. Baking either into platform code would duplicate what the storage layer already does better. The one thing the platform *does* own is keeping these two — plus the Postgres ref DB — mutually consistent across a restore; that's §4.11.
+2. **Repository mirroring** (keeping a repo in sync with an *external* remote — GitHub, GitLab, another instance of this platform) **is** an application feature, owned by the new `mirror-service`:
+
+```mermaid
+sequenceDiagram
+  participant Sched as Mirror Scheduler (tokio-cron-scheduler)
+  participant Mirror as Mirror Service
+  participant Git as Git Service (GitBackend, client-side)
+  participant Ext as External Remote
+  participant Bus as Event Bus
+
+  Sched->>Mirror: due: pull-mirror repo X
+  Mirror->>Git: fetch_from_remote(repo X, remote_url, creds)
+  Git->>Ext: git fetch
+  Ext-->>Git: pack data
+  Git->>Git: update refs (CAS)
+  Git-->>Bus: publish RepositoryUpdated
+  Note over Mirror,Bus: push-mirrors instead react to RepositoryUpdated directly<br/>and call push_to_remote near-real-time, no polling needed
+```
+
+   `MIRROR_CONFIG(repo_id, direction[push|pull], remote_url, credentials_secret_id, schedule, last_sync_status)` is the only new metadata this needs — the fetch/push machinery is the exact pair of `GitBackend` methods already added for fork sync. Since every Mirror Service replica runs its own `tokio-cron-scheduler` independently (no sticky routing, §4.3), each scheduled tick claims a `JOB_LEASE` row before running — the same claim-and-lease pattern used for repo maintenance — so N replicas never fire the same pull-mirror job N times.
+
+3. **Geo-replication** (a second region serving reads with low latency, or full multi-region DR) is a materially larger effort than either of the above, and is deliberately scoped as a **forward-looking sketch, not a committed design**:
+
+```mermaid
+flowchart TB
+  subgraph "Region A (primary — accepts all writes)"
+    PA["Platform pods"]
+    PGPRI[("Postgres primary")]
+    OBJA[("Object Storage — region A")]
+  end
+  subgraph "Region B (regional reads)"
+    PB["Platform pods — read-only git ops"]
+    PGREP[("Postgres logical replica")]
+    OBJB[("Object Storage — region B, replicated")]
+  end
+  PA --> PGPRI
+  PA --> OBJA
+  PGPRI -- "logical replication" --> PGREP
+  OBJA -- "async replication" --> OBJB
+  PB --> PGREP
+  PB --> OBJB
+  PB -. "writes forwarded to" .-> PA
+```
+
+   A single write-region with regional read replicas captures most of the latency win for clone/fetch-heavy traffic without taking on active-active conflict resolution. Full multi-writer geo-replication — every region accepting pushes — needs either a consensus layer under the ref CAS (§3.3) or a CRDT-style resolution policy for concurrent ref updates from different regions, and is intentionally left for its own future design pass (see Phase 5, §8) rather than folded into §4.3's single-region cluster model.
+
+### 4.8 Commit & Branch Metadata, Comments, and Task Linking
+
+Git itself has no concept of "a comment on this commit" or "this commit closes ticket ACME-123" — that's presentation and integration layered on top, and it belongs in Review & Collaboration Service, not Git Service. The one new idea this needs is a **read-model index**: a Postgres shadow of commit/branch data, rebuildable by replaying `RepositoryUpdated`, so nothing outside `git` ever has to walk the object graph to answer "what commits are on this branch" or "who commented on this SHA."
+
+```mermaid
+C4Component
+  title Component View — Commit/Branch Metadata, Comments & Task Linking
+
+  Container_Boundary(idx, "Review & Collaboration Service (extended)") {
+    Component(indexer, "Commit/Branch Indexer", "Rust", "Subscribes to RepositoryUpdated; walks new commits via GitBackend; writes COMMIT and BRANCH_METADATA rows")
+    Component(ccomments, "Commit Comments", "Rust", "General or inline (file + line) comments anchored to a commit SHA, independent of any MR")
+    Component(extractor, "Task Reference Extractor", "Rust, regex (org-configurable patterns)", "Scans commit messages and MR descriptions for external task references")
+    Component(connector, "TaskTrackerConnector impls", "Rust trait + Jira/Azure Boards/ServiceNow/webhook clients", "Optionally resolves a reference's title and/or transitions its status on merge")
+  }
+
+  ContainerQueue(bus, "Event Bus", "Kafka protocol", "")
+  ContainerDb(pg, "Metadata Store", "Postgres", "COMMIT, BRANCH_METADATA, COMMIT_COMMENT, TASK_REFERENCE, MERGE_EVENT")
+  System_Ext(tracker, "External Task Tracker", "Jira / Azure Boards / ServiceNow / other")
+
+  Rel(bus, indexer, "RepositoryUpdated{repo, ref, new commits}")
+  Rel(indexer, pg, "writes COMMIT / BRANCH_METADATA")
+  Rel(indexer, extractor, "new commit messages")
+  Rel(extractor, pg, "writes TASK_REFERENCE")
+  Rel(extractor, connector, "resolves / transitions, best-effort async")
+  Rel(connector, tracker, "REST API")
+  Rel(ccomments, pg, "writes COMMIT_COMMENT")
+```
+
+- **`COMMIT` is a read-model, not a second source of truth.** The git object database remains authoritative; `COMMIT` rows (sha, author, committer, message, parents, authored/committed timestamps) exist purely so search, comments, and task links have something to join against without opening packfiles on every request. If the index and the object store ever disagree, replaying `RepositoryUpdated` from the beginning rebuilds it — the same property `search-service` already relies on.
+- **`BRANCH_METADATA`** carries the descriptive layer `REF` (§3.3) intentionally doesn't: description, default-branch flag, and (via `MERGE_EVENT`) which merge requests have landed on it. `REF` stays the CAS-correctness table; `BRANCH_METADATA` is a one-to-one enrichment, not a competing model.
+- **`MERGE_EVENT`** records every merge commit's provenance — source/target branch, strategy, and (if one exists) the `MERGE_REQUEST` it came from — regardless of whether the merge happened through Review Service or as a raw pushed merge commit. This is what lets an auditor answer "was this merged through review, or did someone push directly past branch protection" (§9 risk list already flags branch-protection enforcement; this is the record that makes it checkable after the fact).
+- **Task linking is pattern-based and pluggable.** Each org configures the reference patterns it cares about (a Jira project-key regex, `Fixes #123` for the platform's own issues if the issue-tracker plugin from the README is enabled, etc.). `TaskTrackerConnector` is a small trait — `resolve()` to fetch a human-readable title for display, `transition()` to optionally close/move a ticket when the referencing commit lands on the default branch — with first-party implementations for common trackers and a WASM path (§4.5) for anything custom. Both calls are best-effort and async: a Jira outage delays a status transition, it never blocks a push or a merge.
+- **Where this plugs into what's already designed:** the indexer is just another Kafka consumer with the same idempotency concern as everything else on the bus (§4.2) — indexing the same commit twice is a harmless upsert on `(repo_id, sha)`, so no claim table is needed here the way CI job dispatch would need one.
+
+### 4.9 Storage Physics: Why Two Traits, Not One
+
+This is the correction that matters most for the platform actually performing in production. The tempting design — one `ObjectStorage` trait, S3 underneath, everything uniform — is the single most common mistake git-hosting projects make, and it fails on contact with how git actually reads data.
+
+```mermaid
+flowchart LR
+  subgraph Hot["Git HOT PATH — RepositoryStorage"]
+    direction TB
+    H1["clone / fetch → pack generation:\nthousands of small random object reads"]
+    H2["merge-base / graph walk:\nchase parent pointers, object by object"]
+    H3["delta resolution:\nmmap packfiles, seek within them"]
+  end
+  subgraph Cold["COLD / LARGE — BlobStore"]
+    direction TB
+    C1["LFS blob: one big file, whole"]
+    C2["CI artifact / cache: write once, read rarely"]
+  end
+  Hot --> FS["POSIX filesystem\nlocal NVMe / CephFS / NFS\n(µs latency, mmap, seek)"]
+  Cold --> OS["Object store via OpenDAL\nS3 / MinIO / Azure / GCS\n(10–50ms/object, streaming, presign)"]
+```
+
+| | Git hot path | LFS / artifacts / caches |
+|---|---|---|
+| Access shape | Many small random reads; mmap; seek within packs | Few large sequential objects |
+| Latency tolerance | Microseconds — a clone touches thousands of objects | Tens of ms is fine — one object per operation |
+| Right substrate | **POSIX filesystem** (`RepositoryStorage`) | **Object store** (`BlobStore` via OpenDAL) |
+| Why | gitoxide mmaps packs and walks the graph object-by-object; S3 per-object latency × thousands = unusable | Large, write-once, latency-tolerant — exactly S3's sweet spot |
+| Precedent | GitHub DGit/Spokes, GitLab Gitaly, Bitbucket — all filesystem | Every platform puts LFS/artifacts on object storage |
+
+**Consequences already threaded through the doc:**
+- `RepositoryStorage::open_pack` returns an `Mmap`, and reads are range-based — never "load the whole object into owned `Bytes`," which would blow up on multi-GB packfiles.
+- **Clustering uses shared *filesystem* for git** (CephFS or NFS), not shared S3 — so §4.3's stateless nodes attach the same `RepositoryStorage` mount, while `BlobStore` stays S3. Node-local NVMe is the single-node / dev case.
+- `BlobStore::presign_get`/`presign_put` let large LFS and artifact transfers go **client ↔ object store directly**, instead of proxying gigabytes through the platform pods.
+- This is a real cost the plan must price: it makes `RepositoryStorage` + gitoxide's storage bridge a larger task than "call OpenDAL" (see re-scoped P0-T3, `DELIVERY_PLAN.md`).
+
+### 4.10 Secrets Handling
+
+The schema models secret *metadata*; this section covers where the *values* live — because "store the byte" is a security-review blocker if left implicit. The platform holds real secrets: mirror-remote passwords, deploy keys, webhook signing keys, PAT hashes (already argon2, §3.3), and — if Phase 6 is ever built — CI variables.
+
+```mermaid
+flowchart LR
+  caller["Mirror / Notification / (Phase 6) CI"] -->|"secret_id"| ss["SecretStore trait"]
+  ss --> vault["Vault impl\n(dynamic + static secrets)"]
+  ss --> env["KMS-envelope impl"]
+  env -->|"decrypt DEK"| kms["Cloud KMS / Vault Transit\n(holds the KEK)"]
+  env -->|"ciphertext + dek_id only"| pg[("Postgres SECRET table\n— never plaintext")]
+```
+
+- **`SecretStore` is a trait, two implementations.** A **Vault** impl (the enterprise default — Vault already owns rotation, dynamic secrets, and audit) and a **KMS-envelope** impl for installs without Vault: a KMS-held key-encryption-key wraps per-secret data-encryption-keys; Postgres stores only `{ciphertext, dek_id, nonce}`, never plaintext.
+- **`credentials_secret_id`** (used by `MIRROR_CONFIG` §4.7, and CI configs in Phase 6) is an opaque handle resolved through `SecretStore` at use time — the resolving service holds the plaintext only in memory, for the duration of the operation.
+- **Blast-radius control:** secret decryption is a distinct, audited capability (every resolve emits an `AUDIT_EVENT`); a compromised service that can *read* `SECRET` rows still only has ciphertext without the KMS/Vault grant.
+- **Scope:** the `SecretStore` trait and KMS-envelope impl land in Phase 1 (needed the moment mirroring stores remote credentials, P1 webhook/mirror work); the Vault impl can follow as a drop-in.
+
+### 4.11 Backup, Restore & Cross-Store Consistency
+
+Refs live in Postgres; objects live in `RepositoryStorage`; LFS/artifacts in `BlobStore`. Three systems with independent backup schedules means a naive restore can land them at different points in time — and **a ref pointing at an object that wasn't in the object backup is repository corruption.** This is a real operational hazard that most "we use S3, it's durable" designs never confront.
+
+**The ordering rule (write path makes this safe):** git objects are content-addressed and write-once — an object is durable *before* any ref is updated to point at it (a push writes objects, *then* CAS-updates the ref, §4.2). Backups exploit that same ordering:
+
+```mermaid
+flowchart TB
+  subgraph Backup["Backup order (objects lead, refs follow)"]
+    B1["1. Snapshot RepositoryStorage + BlobStore\n(objects — write-once, safe to capture anytime)"]
+    B2["2. THEN snapshot Postgres\n(refs point only at already-captured objects)"]
+    B1 --> B2
+  end
+  subgraph Restore["Restore & reconcile"]
+    R1["Restore objects to snapshot S_obj"]
+    R2["Restore Postgres to a point ≤ S_obj"]
+    R3["fsck-on-restore: quarantine any ref\nwhose target object is missing"]
+    R1 --> R2 --> R3
+  end
+```
+
+- **Invariant:** the Postgres restore point must be **≤** the object-store snapshot time. Refs may then be slightly *behind* the objects (a few just-pushed commits become unreferenced, and are reclaimed by the next `gc`) — harmless. The reverse (refs ahead of objects) is the corruption case, and the ordering rule forbids it.
+- **`fsck`-on-restore** is a required, tested step (not prose): after any restore, every ref's target is verified to exist in `RepositoryStorage`; danglers are quarantined into a `recovered/` namespace and reported, never served as if valid.
+- **This is a testable DoD**, added to the Scale-Out phase (P3): a restore-consistency chaos test that backs up under active push load, restores, and asserts zero refs pointing at missing objects.
+
+### 4.12 Postgres as the Write Ceiling — Shardable by Construction
+
+Postgres now carries refs (CAS on every push), metadata, the casbin policy store, user/session data, advisory leases, and job claims — all on one write primary. That concentration is deliberate and operationally cheap *now*, but it's also the platform's single write-throughput ceiling, so the schema is designed so it can be sharded later **without a rewrite**, even though sharding isn't built on day one.
+
+- **Every hot table is keyed by a shard-friendly column** — `repo_id` (or its owning `org_id`) is the leading component of the primary key on `REF`, `COMMIT`, `MR_STATUS_CHECK`, `JOB_LEASE`, and friends. Nothing hot is keyed only by a global surrogate that would force cross-shard scatter.
+- **No cross-repo transaction is required on the hot path** — a push touches exactly one repo's refs and objects, so a repo (or org) is a clean shard boundary. The event bus, not a distributed transaction, is what fans a change out to search/audit/etc.
+- **The stated ceiling:** a single primary caps total sustained push/ref-update throughput; that number is measured in P3-T1 and turned into a regression-guarded SLO. When it's approached, the migration is "route by `repo_id` range/hash to one of N Postgres clusters" — mechanical, because the key is already there — not "retrofit a shard key into a live schema," which is the painful version this avoids.
+- Read scaling is separate and easier: hot read paths (blame, history, permission checks) are cache-fronted (§4.4a) or served from the `COMMIT` read-model (§4.8), and regional read replicas are the Phase 5 story (§4.7).
+
+### 4.13 Code Intelligence & Agent Substrate
+
+This is the layer that makes the platform a first-class place for AI agents (and, not incidentally, humans onboarding onto a codebase) to *work*, not just a place code is stored. It is designed entirely as **event-bus-fed read-models behind the API/plugin boundary** (Principle 8) — `git-service` gains nothing and knows nothing; every capability here subscribes to the same `RepositoryUpdated` / `MergeRequestMerged` events that already drive search and the commit indexer (§4.8), and every one is rebuildable by replay.
+
+```mermaid
+flowchart TB
+  bus["Event Bus (Kafka protocol)"]
+  subgraph RM["Intelligence read-models (event-fed, replay-rebuildable)"]
+    ci["Code Intelligence Graph\n(SCIP: defs / refs / call graph / ownership)"]
+    emb["Semantic Index\n(embeddings over code, docs, MRs, ADRs)"]
+    rat["Rationale Graph\n(commit → MR → review → task → ADR)"]
+    prov["Provenance & Outcome Ledger\n(who/what authored; merged/reverted/incident)"]
+  end
+  subgraph GW["Agent Gateway"]
+    mcp["MCP server\n(platform capabilities as typed tools)"]
+    authzf["AuthZ filter\n(every result permission-checked, §4.4a)"]
+    ws["Ephemeral Agent Workspace\n(k8s Job + Kata, reuses CI infra)"]
+  end
+  agent["AI Agent (scoped principal)"]
+  human["Human (same APIs)"]
+
+  bus --> ci
+  bus --> emb
+  bus --> rat
+  bus --> prov
+  ci --> authzf
+  emb --> authzf
+  rat --> authzf
+  prov --> authzf
+  authzf --> mcp
+  mcp --> agent
+  authzf --> human
+  agent -->|"propose-not-merge, audited"| ws
+  ws -->|"opens MR like any client"| bus
+```
+
+**The six capabilities, each mapped to a pain it removes and a pattern it reuses:**
+
+1. **Agent Gateway (MCP) + Agent Identity.** The platform exposes a **Model Context Protocol** server so any agent consumes platform capabilities (repo tree, precise diff, blame, references, review state, ownership) as typed tools — no HTML scraping, no reverse-engineered REST. Agents are **first-class principals** in the existing auth model (§3.3, §4.4a): a distinct principal *kind*, with **capability-scoped, short-lived tokens** (the JWT machinery already exists), defaulting to **propose-not-merge** — an agent can open an MR, comment, and post checks, but cannot push to a protected branch or self-merge unless explicitly granted. Every agent action is audited (§4.4) and rate-limited, with an admin kill-switch. *Removes: "how do I even talk to the platform, safely."*
+2. **Code Intelligence Graph (SCIP).** A precise, language-aware symbol index — definitions, references, call graph, import/dependency edges, CODEOWNERS ownership — computed per push by standard **[SCIP](https://github.com/sourcegraph/scip)/LSIF** indexers and stored as a read-model. Turns "grep and hope" into "find all references to this symbol / who calls this / who owns this path" as exact queries. *Removes: textual-search misses.*
+3. **Semantic Index (embeddings).** A vector index over code, docs, commit messages, MR discussions, and ADRs, kept fresh incrementally (only changed files re-embedded) by the event bus. Enables natural-language and similarity retrieval — the RAG substrate an agent needs for "where is auth-token validation" or "find code like this." Extends the `search-service` beyond lexical `tantivy`. *Removes: cold-start context hunting.*
+4. **Rationale Graph.** Connects entities the platform *already* has — `COMMIT → MERGE_EVENT → MR_REVIEW → MR_COMMENT → TASK_REFERENCE` — plus a new first-class **`DECISION_RECORD`** (ADR) entity, into a traversable "why" graph. Answer "why does this line exist?" by tracing code → the MR that introduced it → the review discussion → the linked ticket → the architectural decision. *Removes: lost "why," re-proposing rejected ideas.* (Cheap — mostly joins over existing data.)
+5. **Provenance & Outcome Ledger.** First-class, immutable record of **who/what authored each change** (`author_kind = human | agent`, `model_id`, `session_id`, `prompt_hash`) — a governance requirement enterprises will demand ("show every AI-authored change that touched billing") — *and* the **outcome** of each change (merged-as-is / revised-how-much / reverted / linked-to-incident / broke-CI). The outcome half is the learning signal that lets agents and teams actually improve. Fed by `MERGE_EVENT`, `CHECK_RUN`, and a new revert/incident linkage. *Removes: no feedback loop; adds AI-governance.*
+6. **Ephemeral Agent Workspace.** On-demand, isolated checkout + build + test environment — **reusing the exact Kubernetes Job + Kata isolation designed for CI** (§3.3 Phase 6, §4 Phase 4). An agent gets a sandbox to validate a proposed change (run the tests, see it compile) before opening an MR, and it touches nothing shared. *Removes: nowhere to safely act — turns read-only assistance into real, verified work.*
+
+**Model- and vendor-agnostic, exactly like storage and the broker.** Nothing here hardcodes one AI provider:
+
+```rust
+// crates/intelligence/src/lib.rs — swap the model without touching callers, like ObjectStorage/BlobStore.
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    async fn embed(&self, chunks: &[TextChunk]) -> Result<Vec<Embedding>>;
+    fn model_id(&self) -> &str;   // recorded alongside every vector for reproducible re-indexing
+}
+#[async_trait]
+pub trait InferenceProvider: Send + Sync {           // for summaries, NL→query, review assist
+    async fn complete(&self, req: InferenceRequest) -> Result<InferenceResponse>;
+}
+#[async_trait]
+pub trait VectorIndex: Send + Sync {                  // pgvector by default; Qdrant/etc. swappable
+    async fn upsert(&self, ns: RepoId, items: &[VectorItem]) -> Result<()>;
+    async fn query(&self, ns: RepoId, v: &Embedding, k: usize, filter: AclFilter) -> Result<Vec<Hit>>;
+}
+```
+
+Default to the **latest Claude models** (e.g. Claude Sonnet 5 for indexing-scale summarization, Opus 4.8 for deep reasoning) behind `InferenceProvider`; **pgvector** as the default `VectorIndex` (reuse Postgres — on-brand with §4.12, with a dedicated store like Qdrant a config swap when embedding volume warrants it).
+
+**Two non-negotiable guardrails (both are §9 risks):**
+- **Retrieval is permission-filtered, always.** Every semantic/graph/provenance query passes through the same casbin decision (§4.4a) as a direct read — an embedding index that ignores ACLs is a cross-repo *data-leak*, not a feature. The `AclFilter` on `VectorIndex::query` is not optional.
+- **AI-inferred content is labeled and never silently authoritative.** An AI-written summary, an inferred rationale, or an agent-proposed decision record is distinguishable in the data model from human-authored ground truth — the platform records *provenance of assertions*, not just of code.
+
+**Schema additions (small, mostly linking existing entities):**
+
+```mermaid
+erDiagram
+  USER ||--o| AGENT_PRINCIPAL : "may own/operate"
+  AGENT_PRINCIPAL ||--o{ AUDIT_EVENT : "every action audited"
+  AGENT_PRINCIPAL ||--o{ CAPABILITY_GRANT : "scoped, revocable"
+  COMMIT ||--o{ CHANGE_PROVENANCE : "authored by (human|agent)"
+  CHANGE_PROVENANCE ||--o| CHANGE_OUTCOME : "resolves to"
+  MERGE_REQUEST ||--o{ DECISION_RECORD : "may capture"
+  DECISION_RECORD ||--o{ COMMIT : "explains"
+  REPOSITORY ||--o{ CODE_SYMBOL : "indexed (SCIP)"
+  CODE_SYMBOL ||--o{ SYMBOL_REF : "defined/referenced at"
+  REPOSITORY ||--o{ EMBEDDING_CHUNK : "vector-indexed (ACL-scoped)"
+```
+
+**Why this is safe to add without disturbing anything:** it introduces no new dependency edge *into* `git`, `storage`, or `auth` — the `intelligence` crate depends on `metadata` + the event bus + the (optional) inference traits, and is consumed only through the API gateway and MCP. If the whole layer were deleted, the git platform underneath is unchanged. It is the cleanest possible expression of Principle 8.
+
+---
+
+## 5. Technology Stack Matrix
+
+| Domain | Crate / Tool | Why |
+|---|---|---|
+| Async runtime | `tokio` | De facto standard; everything below is built assuming it |
+| HTTP / REST / middleware | `axum` + `tower` | Shares middleware (auth, tracing, rate-limit) with `tonic` via `tower` |
+| gRPC | `tonic` | Internal service-to-service calls once split out of the monolith |
+| GraphQL | `async-graphql` | Mature, works natively with `axum` |
+| Git — server transport | **`git` binary (subprocess)** — primary at launch | Neither gitoxide nor libgit2 ships a production git server; the `git` binary is what every shipping host uses for `upload-pack`/`receive-pack` (§6) |
+| Git — in-process plumbing | **`gitoxide` (`gix`)** — reads, graph, diff, blame, merge-base | Fast pure-Rust plumbing with no subprocess per call; the long-term migration target for transport too, adopted incrementally behind `GitBackend` (§6) |
+| Git hot-path storage | **`RepositoryStorage`** — POSIX filesystem (local NVMe / CephFS / NFS) | gitoxide mmaps packs and does small random reads; object stores are the wrong latency profile for this (§4.9) |
+| Blob storage (LFS/artifacts/cache) | **`BlobStore`** over `opendal` | ~30 backends behind one operator; the large/write-once/latency-tolerant pattern object stores are built for (§4.9) |
+| SSH transport | `russh` | Pure Rust SSH server implementation |
+| Secrets | `SecretStore` trait — Vault impl + KMS-envelope impl | Secret values never in Postgres plaintext; envelope encryption with a KMS-held KEK (§4.10) |
+| Metadata / SQL (runtime queries) | `sqlx` | Compile-time checked queries; one trait implementation targets both Postgres and SQLite |
+| DB migrations | **Liquibase** (native-image CLI — no JVM needed at deploy time) | Changelog-based (SQL format), with checksum validation, preconditions, and rollback tags that `sqlx migrate`/`refinery` don't provide; decouples schema governance from the app's release cadence, which also suits DBA-owned change review |
+| AuthN — enterprise path | `jsonwebtoken` + JWKS cache (`reqwest`) | Verifies Keycloak-issued JWTs; LDAP/OIDC/SAML/Kerberos federation is entirely Keycloak's responsibility, not platform code |
+| AuthN — git protocol path | `jsonwebtoken` (self-issue) + `argon2` (PAT hashing) + `russh` (SSH pubkey match) | Covers clients that can't do a browser OIDC redirect; converges on the same JWT claim shape as the enterprise path |
+| Authorization | `casbin-rs` | Off-the-shelf RBAC + ABAC policy engine with hierarchical role resolution (§4.4a), avoids hand-rolled permission logic |
+| Event bus | `rdkafka` (Kafka protocol) — Redpanda by default, swappable to Kafka/WarpStream | Durable, replayable domain-event log feeding search/audit/notification/commit-indexing; wire-protocol portability across brokers (§4.2) |
+| Cache | `redis` / `fred` | Rate-limiting counters, JWT revocation cache — deliberately **not** used for coordination (§4.3) |
+| Distributed coordination | Postgres advisory locks (`pg_try_advisory_xact_lock`) + a `JOB_LEASE` table | Repo-maintenance mutual exclusion and leader-less scheduled-job dedup (Mirror Service) — reuses Postgres rather than adding Redis/etcd as a second coordination subsystem; xact-scoped locks are safe under PgBouncer transaction pooling, unlike session-scoped `pg_advisory_lock` (§4.3, §9) |
+| Full-text search | `tantivy` | Pure Rust, Lucene-equivalent; fits `search-service` directly |
+| Outbound webhook signing | `hmac` + `sha2` | HMAC-SHA256 signed payloads (GitHub/GitLab-style `X-Hub-Signature`) — the sole default trigger path to external CI/CD, so integrity matters (§4.2a) |
+| External CI/CD integration | None — plain HTTPS | Jenkins (Generic Webhook Trigger / Git plugin) and ArgoCD (native webhook + Application manifests) both consume a signed webhook and the generic Commit Status API directly; no platform-side Jenkins/ArgoCD crate exists (§4.2a) |
+| CI executor *(optional, Phase 6 only)* | `kube` (Kubernetes Jobs only) | Not part of the default build — see §3.3. If built: every service already runs in k8s, and a Job *is* "run this container to completion," no Docker socket needed |
+| Plugin sandbox | `wasmtime` | Safe, cross-platform WASM plugin execution |
+| MR diff rendering | `gix::diff` (tree diff) + `similar` crate (line/word-level) | Tree diff comes from the git engine already in use; `similar` is the standard pure-Rust text-diff crate for turning that into a readable side-by-side/inline view |
+| Merge execution | `git` binary at launch → `gitoxide` once proven (P2-T1a) | Same two-layer rule as transport (§6) — complete/correct at launch, migrate in-process later; not a launch risk |
+| Mirror scheduling | `tokio-cron-scheduler` | Cron-style scheduling for pull-mirrors, in-process, no extra service |
+| Task reference extraction | `regex` (org-configurable patterns) | Commit-message/MR-description scanning for external task references (§4.8) |
+| Agent protocol | MCP server (Model Context Protocol) | Exposes platform capabilities as typed tools so any AI agent consumes them without HTML scraping (§4.13) |
+| Code intelligence | SCIP/LSIF indexers (per language) | Precise defs/refs/call-graph/ownership as a read-model — standards-based, not bespoke (§4.13) |
+| Embeddings / vectors | `Embedder` + `VectorIndex` traits; `pgvector` default | Semantic retrieval; model- and store-agnostic like storage/broker, pgvector reuses Postgres (§4.12, §4.13) |
+| LLM inference | `InferenceProvider` trait; default latest Claude (Sonnet 5 / Opus 4.8) | Summaries, NL→query, review assist — vendor-agnostic behind a trait, swappable (§4.13) |
+| Config | `figment` | Layered config (file + env + defaults), typed |
+| Observability | `tracing` + `tracing-subscriber` + OpenTelemetry (`opentelemetry-otlp`) | Structured tracing across service boundaries |
+| Metrics | `metrics` + Prometheus exporter | Standard scrape-based metrics |
+| CLI | `clap` | `apps/cli` and `apps/migration` entry points |
+| Integration testing | `testcontainers-rs` | Real Postgres/MinIO/NATS in CI, not mocks |
+
+---
+
+## 6. Git Engine Decision
+
+**"Git engine" is not one decision — it's two, at two different layers, and the right answer differs per layer.** Conflating them is the mistake most git-hosting write-ups (including earlier drafts of this one) make. Separate them:
+
+| Layer | What it does | Who is good at it |
+|---|---|---|
+| **Server transport** | serve `upload-pack`/`receive-pack`, protocol v2 negotiation, sideband, ref advertisement, over Smart-HTTP/SSH | **The canonical `git` binary.** *Neither* gitoxide *nor* libgit2 ships a production git **server** — server transport is not in either library's mandate. Every shipping host (Gitea/Forgejo, GitLab Gitaly) gets it from the `git` binary. |
+| **In-process plumbing** | read objects, walk the commit graph, diff, refs, blame, merge-base, commit indexing | **gitoxide.** This is its home turf — fast, pure-Rust, no subprocess per call; `cargo` ships it in production. |
+
+**The decision, therefore:**
+
+- **`git` binary = the primary server-transport engine at launch.** One subprocess *per clone/fetch/push* (coarse-grained, battle-tested at massive scale — not a hack, it's the universal pattern). This retires the single biggest schedule risk in the program: serving pushes and clones correctly on day one.
+- **gitoxide = the in-process plumbing engine** for everything read-shaped — graph walks, diffs, ref inspection, blame, the §4.8 commit indexer — where a pure-Rust library genuinely wins over spawning a process per operation.
+- **`GitBackend` is the seam** (§3.4). As gitoxide's server surface matures, transport methods (`upload_pack`/`receive_pack`) migrate in-process **one at a time, behind the trait, with no redesign** — the long-term direction is more gitoxide, adopted incrementally as it earns each promotion.
+
+**Why this is *not* the "two competing engines" antipattern.** That antipattern is two libraries doing the *same* in-process object I/O and diverging on edge cases. This is two tools at *different layers* — transport (subprocess) vs. plumbing (in-process) — which is exactly how every production git host is actually built. They never touch the same operation, so there is nothing to diverge.
+
+| Option | Role | Rust-native | Verdict |
+|---|---|---|---|
+| **`git` binary (subprocess)** | Server transport (upload-pack/receive-pack), and operational tasks (gc/fsck/integrity) | No (orchestrated *by* Rust) | **Chosen — primary transport engine at launch.** Proven, complete, zero research risk. Still a "Rust-first" platform in the sense Gitea is a "Go project." |
+| **gitoxide (gix)** | In-process plumbing: reads, graph, diff, blame, merge-base, indexing | Yes | **Chosen — plumbing engine, and the long-term migration target for transport too.** |
+| **libgit2 (git2-rs)** | — | Bindings only | **Rejected.** C FFI against the pure-Rust goal, and it *also* has no git server — so it solves nothing the `git` binary doesn't, while adding the two-in-process-libraries trap. |
+| **GitBundle as foundation** | — | Depends | **Rejected as the cornerstone.** `GitBackend` isolates the choice enough to borrow ideas later. |
+
+**Merge (§3.3) is its own layered call.** Three-way merge starts on the `git` binary too (complete, correct), and migrates to gitoxide's merge machinery once P2-T1a confirms it's ready — same seam, same incremental-promotion pattern as transport.
+
+**P0-T2 is a decision gate, but a lower-stakes one now.** Because launch transport rides the `git` binary, the spike is no longer "can we ship at all on gitoxide" — it's "how much can gitoxide take over in-process, and how fast." It measures gitoxide against the `git`-binary baseline on: large-monorepo graph walks/diffs, the storage bridge onto `RepositoryStorage` (§4.9), and server-transport readiness. Outcomes, decided in writing:
+
+1. **gitoxide plumbing bridges onto `RepositoryStorage` cleanly** → adopt it for all read-shaped operations immediately (the expected case — this is its strength).
+2. **gitoxide's server transport is already good enough** → adopt it in-process ahead of schedule; the `git` binary stays as the operational escape hatch.
+3. **gitoxide can't bridge onto `RepositoryStorage` acceptably even for reads** → escalate; a foundational finding, far cheaper to learn in P0 than later. Transport is unaffected regardless (it's on the `git` binary).
+
+The point of the layered split is that **no single spike outcome can stall the program** — launch capability never depended on gitoxide's least-mature surface in the first place.
+
+---
+
+## 7. Workspace Layout
+
+```
+workspace/
+    crates/
+        common/          # errors, ids, tracing setup — depended on by everyone
+        storage/          # RepositoryStorage (POSIX FS) + BlobStore (OpenDAL) traits — two access patterns (§4.9)
+        secrets/          # SecretStore trait — Vault + KMS-envelope impls (§4.10)
+        metadata/          # MetadataRepository trait + sqlx (Postgres/SQLite)
+        git/               # GitBackend: git-binary transport engine + gitoxide plumbing engine (§6); depends only on storage + common
+        auth/              # IdentityProvider impls + casbin authorization
+        ci/                # OPTIONAL, Phase 6 only — PipelineExecutor, DSL parser, DAG scheduler; not in the default build
+        runner/            # OPTIONAL, Phase 6 only — Kubernetes Job executor; not in the default build
+        registry/          # OCI + generic artifact/package registry
+        search/            # tantivy-backed indexing and query
+        audit/             # append-only audit event sink
+        notification/      # webhook/email/chatops delivery
+        cluster/           # node membership/observability only — coordination is Postgres advisory-lock leases (§4.3), no bespoke lock service
+        plugin/            # Plugin trait + wasmtime host
+        review/            # merge requests, diffs, reviews, comments, merge execution, status checks
+        mirror/            # scheduled push/pull mirrors to/from external git remotes
+        intelligence/      # Phase 7 — code-intel graph, embeddings, rationale/provenance read-models; Embedder/InferenceProvider/VectorIndex traits (§4.13)
+        agentgw/           # Phase 7 — MCP server, agent principals & capability tokens, ACL-filtered retrieval (§4.13)
+    apps/
+        server/            # composition root: wires all crates into the running platform
+        ci-controller/      # OPTIONAL, Phase 6 only — not built unless external CI/CD proves insufficient (§4.2a)
+        cli/               # admin/dev CLI
+    integrations/
+        keycloak/          # JWKS fetch/cache + optional admin-API sync — no LDAP/OIDC/SAML/Kerberos code here
+        s3/ nfs/ azure-blob/ gcs/      # thin OpenDAL config presets, not bespoke clients
+        postgres/ sqlite/
+    db/
+        changelogs/        # Liquibase SQL changelogs — versioned schema, applied by the CI/deploy pipeline, not by app code
+```
+
+This matches the README's original layout, with `common`, `search`, `cluster`, and `plugin` promoted to first-class crates since §4 depends on them directly. Schema migration is deliberately **not** a Rust crate — Liquibase changelogs live in their own directory and run as a deploy-pipeline step, independent of the application binary's release cadence.
+
+---
+
+## 8. Delivery Roadmap
+
+| Phase | Scope | Key Deliverables |
+|---|---|---|
+| **0 — Foundation** | Single-node, **git only** | **P0-T2 decision gate first** (§6): measure how much gitoxide plumbing can take over vs. the `git`-binary baseline. Then: workspace scaffolding; `GitBackend` with **git-binary transport + gitoxide plumbing**; Smart HTTP; `RepositoryStorage` on local filesystem (the hot-path bridge, §4.9); Postgres/SQLite metadata + Liquibase changelogs; JWT + local-password dev path (no Keycloak yet); REST API; **UI workstream begins** (browse/auth shell — not a one-liner). No CI/CD, no review workflow yet |
+| **1 — Enterprise Core** | AuthN/Z, storage breadth, org structure, forks, secrets | Keycloak JWT verification; PAT + SSH key auth; hierarchical orgs (`ltree`) with `casbin-rs` inheritance + decision caching (§4.4a); forks via `ForkAwareRepositoryStorage` (§4.6); `BlobStore` on S3/MinIO + CephFS/NFS for shared `RepositoryStorage` (§4.9); `SecretStore` + KMS-envelope for mirror/webhook creds (§4.10); branch protection & repo ACLs; audit service with per-consumer dead-letter (§4.2); signed outbound webhook delivery with retry/dead-letter (§4.2a) |
+| **2 — Review & External CI/CD** | Merge requests, CI/CD integration (no in-house engine) | `review-service` — diffs, comments, approvals, merge execution (git-binary at launch, gitoxide once P2-T1a proves it, §3.3/§6); commit/branch indexing, commit comments, and task-tracker linking (§4.8); generic Commit Status API; Jenkins integration (webhook trigger + PAT clone + status POST); ArgoCD integration (webhook + deploy-key clone + status POST); Merge Gate wired to generic status checks (§4.2a) |
+| **3 — Scale-Out** | Clustering, mirroring | `cluster-service` (membership/observability — no sticky routing, no repo-routing responsibility, §4.3); `tantivy` search; SSH transport via `russh`; `mirror-service` for push/pull mirrors to external remotes, using the Postgres `JOB_LEASE` claim pattern for leader-less scheduling (§4.7) |
+| **4 — Advanced Enterprise** | Depth | WASM plugin marketplace; partial clone/promisor remote; Kata Containers `runtimeClass`, ready for Phase 6 CI jobs if that phase is ever built |
+| **5 — Geo-Replication** | Multi-region | Single write-region + regional Postgres read replicas and replicated object storage (§4.7); explicitly out of scope until Phases 0–4 are stable — this is a distinct design effort, not an extension of §4.3's single-region cluster |
+| **6 — In-House Pipeline Engine** *(optional — build only if Jenkins/ArgoCD prove insufficient)* | Native CI/CD | Pipeline DSL + DAG scheduler; CI Controller with the Kubernetes Job executor and Postgres job-claim dedup (§3.3, deferred design); plugs into the same `MR_STATUS_CHECK` table Phase 2's Merge Gate already reads — no changes needed there |
+| **7 — Code Intelligence & Agent Substrate** | Make the platform first-class for AI agents & code onboarding (§4.13) | Agent Gateway (MCP) + agent principals with capability-scoped tokens; SCIP code-intelligence graph; semantic/embeddings index (`pgvector`, model-agnostic); rationale graph over existing review/task data + `DECISION_RECORD`; provenance & outcome ledger; ephemeral agent workspaces (reusing Phase 4/6 k8s Job + Kata). All event-fed read-models behind the API/plugin boundary — zero coupling into git. Cheap early wins (MCP over existing REST, provenance tags) can land opportunistically from Phase 2 |
+
+Each phase is shippable on its own — Phase 0 is already a usable single-node Git host; later phases add enterprise breadth without revisiting the trait boundaries established on day one. Phase 6 is a ready design, not a commitment — the goal is for it to stay unbuilt for as long as external CI/CD keeps meeting the need.
+
+---
+
+## 9. Risks & Open Questions
+
+- **[#1] Serving git objects at acceptable latency — the storage-physics risk (§4.9).** Bigger than merge. Git's hot path is thousands of small random reads plus mmap'd packs, which is why `RepositoryStorage` is filesystem-backed, not S3. The residual risks: (a) bridging gitoxide's object database onto the `RepositoryStorage` trait cleanly, and (b) shared-filesystem (CephFS/NFS) performance and correctness under the concurrent, multi-node access §4.3 assumes. Both are load-bearing and must be exercised in the P0 spike with realistic repo sizes — not discovered when a customer clones a 10GB monorepo. If shared-FS latency disappoints, the fallback is repo-affinity-to-node with local NVMe (reintroducing a routing constraint the stateless model avoided) — a known, costed retreat, but one to decide deliberately.
+- **[#2] gitoxide server-side / merge maturity — de-risked by the two-layer split (§6).** The former "sole engine on its least-mature surface" risk is gone: launch transport and merge ride the `git` binary (complete, correct), and gitoxide is adopted in-process incrementally behind `GitBackend` as P0-T2/P2-T1a prove each surface ready. The residual risk is now *upside timing* — how fast gitoxide can be promoted — not "can we ship." No single spike outcome can stall the launch, because launch never depended on gitoxide's weakest area.
+- **No built-in identity provider for standalone/dev installs** — delegating all enterprise AuthN to Keycloak (point 4) is correct for the target deployment, but a install with no Keycloak in front (evaluation, small team, CI sandbox) needs *some* login path. Phase 0's local-password dev path covers this; it must stay clearly labeled non-enterprise so it doesn't quietly become a second supported auth mode.
+- **Ref CAS under cluster load** — with sticky routing and the Redis repo-lock both removed (§4.3), the Postgres `UPDATE ... WHERE old_oid = $1` pattern is now the *only* correctness mechanism for concurrent pushes, not one of two layers. It needs load testing under high-concurrency push scenarios (monorepo-scale traffic, many stateless nodes) before Phase 3 — more load-bearing now than in the original two-mechanism design.
+- **Advisory-lock scope vs. connection pooling** — `pg_try_advisory_xact_lock` (§4.3) is the right choice specifically *because* it's safe under PgBouncer transaction-mode pooling; a naive session-scoped `pg_advisory_lock` would silently misbehave under that same pooling (the lock's session can be handed to a different client mid-hold). Worth a explicit integration test in Phase 1 that exercises the claim-and-lease pattern against the actual pooled connection setup, not just against a direct Postgres connection in dev.
+- **Kafka at-least-once delivery** — any consumer that *acts* on an event, not just re-displays state, needs its own idempotency boundary (§4.2); the commit/branch indexer (§4.8) gets this for free via upsert-by-SHA, but this needs deliberate attention wherever a future consumer's action isn't naturally idempotent.
+- **`ltree` at scale** — indexed ancestor/descendant queries are fast, but deep reorganizations (moving a subgroup with thousands of descendants to a new parent) rewrite every descendant's path; worth a load test against the largest anticipated org tree before Phase 1 ships.
+- **Webhook delivery is the sole CI/CD trigger path (§4.2a)** — there is no fallback polling by default, so a dropped or unretried webhook means a build silently never starts. Notification Service's retry/backoff, dead-letter handling, and an admin-visible delivery log are Phase 2 requirements, not later hardening.
+- **External CI/CD still owns its own job/deployment state — the Check Run API (§3.3, §4.2a) narrows this gap but doesn't eliminate it.** Jenkins/ArgoCD remain the system of record for *how* a build ran; the platform now reliably captures *why* it failed via `details_json`/annotations, but a Jenkins job that crashes without reporting any final status still leaves an MR stuck on "pending" indefinitely. Merge Gate still needs an explicit staleness policy (a configurable timeout after which a stuck "pending" check is surfaced as stale/failed) — richer metadata on the happy path doesn't remove the need to handle the no-report-at-all path.
+- **gitoxide merge-algorithm maturity** — no longer a launch blocker (merge runs on the `git` binary at launch, §6), but still the gate for *migrating* merge in-process. P2-T1a decides whether gitoxide's merge machinery is ready; until it is, the `git`-binary path ships. This is a "when do we get the pure-Rust win," not "can we merge at all," question.
+- **Fork network storage growth** — `ForkAwareRepositoryStorage` keeps forks cheap to *create*, but a long-lived, actively-diverging fork accumulates its own objects indefinitely; there's no automatic "fold back into the network root" compaction in the initial design. Worth a retention/GC policy once real fork usage patterns are observed, not before.
+- **Geo-replication consistency** — explicitly deferred to Phase 5 (§4.7); flagged here so it isn't quietly assumed to be "mostly done" once regional read replicas exist. Multi-writer support is a different, harder problem than what Phases 0–4 build.
+- **Cross-store restore consistency (§4.11)** — refs (Postgres), git objects (`RepositoryStorage`), and blobs (`BlobStore`) have independent backup schedules; restoring them to mismatched points can produce refs pointing at absent objects (corruption). Mitigated by the objects-lead-refs ordering rule and a mandatory `fsck`-on-restore, but this must be a *tested* DoD (P3), not documentation — untested DR is un-DR.
+- **Secret-value handling (§4.10)** — the `SecretStore`/KMS-envelope design keeps plaintext out of Postgres, but it's only as strong as the KMS/Vault grant model and the audit on every decrypt. Security review of the secrets path is a Phase 1 gate the moment mirroring stores its first remote credential.
+- **Postgres single-primary write ceiling (§4.12)** — refs + metadata + policy + leases + claims all land on one write primary. Shardability-by-`repo_id` is designed in so the eventual split is mechanical, but the ceiling is real; measure it in P3-T1 and treat approaching it as a planned-work trigger, not a surprise outage.
+- **Web UI is a workstream, not a feature (plan risk).** A credible GitHub/GitLab-class UI — code browse, blame, syntax highlighting, diff/review UI, admin console — is realistically 30–40% of total product effort. The plan now carries it as its own workstream (see `DELIVERY_PLAN.md`); under-scoping it back into "a minimal UI" is the most likely way this schedule silently slips.
+- **Plugin API stability** — a WASM host ABI is a long-term compatibility commitment once third parties build against it; version it explicitly from the first release.
+- **[Phase 7] Permission-leaking retrieval is the sharpest risk in the agent substrate (§4.13).** A semantic/graph index that answers queries without re-applying casbin ACLs will happily surface code across permission boundaries — a data breach wearing a "search result." The `AclFilter` on every retrieval path is a correctness requirement, and needs its own adversarial test suite (a low-privilege principal must never retrieve a snippet it couldn't `git show`), not just a feature flag.
+- **[Phase 7] AI-content trust & provenance** — inferred summaries/rationale must be labeled and never silently promoted to ground truth (§4.13); and agent-authored changes need immutable provenance from day one, because retrofitting "who wrote this" onto history is impossible. Both are governance gates enterprises will audit.
+- **[Phase 7] Embedding/inference cost & freshness at scale** — full re-embedding of a large monorepo per push is cost-prohibitive; the index must be incremental (changed-chunks only) and cost-bounded, and its freshness lag is an SLO like search (§4.8). Keep the whole layer model-agnostic (`Embedder`/`InferenceProvider`/`VectorIndex` traits) so a provider or price change is a config swap, not a rewrite.
