@@ -1,0 +1,59 @@
+//! Layered configuration (P0-1): env vars, with sane defaults for local dev.
+//! Grows with later phases (file-based config, secrets, etc.) — see
+//! `ARCHITECTURE.md` §5 (figment is the chosen config crate workspace-wide).
+
+use figment::{
+    providers::{Env, Serialized},
+    Figment,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppConfig {
+    /// Address the HTTP server binds to, e.g. "0.0.0.0:8080".
+    pub bind_addr: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "0.0.0.0:8080".to_string(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads config from environment variables prefixed `APP_` (e.g.
+    /// `APP_BIND_ADDR`), layered over defaults.
+    pub fn load() -> Result<Self, figment::Error> {
+        Figment::from(Serialized::defaults(AppConfig::default()))
+            .merge(Env::prefixed("APP_"))
+            .extract()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_when_no_env_set() {
+        // Deliberately does not touch process env — verifies the Default
+        // impl directly, since mutating env vars in parallel tests is racy.
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn env_override_wins_over_default() {
+        // figment::Jail gives each test an isolated, temp-dir-scoped
+        // process-env sandbox, so this is safe to run in parallel with
+        // other tests despite mutating env vars.
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
+            let cfg = AppConfig::load().expect("config should load");
+            assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
+            Ok(())
+        });
+    }
+}

@@ -45,9 +45,25 @@ Task table lives in [`phase-0-spike.md`](./phase-0-spike.md). See `IMPLEMENTATIO
   - Two containers (`keycloak`, `minio`) were created and left in "Up ... (starting)" state from the failed attempt. Asked the user to `podman compose down` first, then retry `up -d` clean, rather than layering a second `up` on top of a partial one.
   - **Still pending:** user re-running the retry commands below and reporting `podman compose ps` output.
 
+- **2026-07-27 — P0-0 DONE.** User authorized the AI to run the retry commands directly (turns out `podman` — unlike `docker` — *is* available in this Bash environment; only checked/found missing earlier for `docker` specifically). Ran `podman compose down` (clean slate) → `podman compose up -d` → `podman compose ps`: **all four services (postgres, redpanda, keycloak, minio) reported `healthy`** on the first try post-fix, including the two healthchecks flagged as unverified (Keycloak's `/dev/tcp` trick, MinIO's curl check) — both worked without further changes.
+  - Committed on branch `phase-0` (commit `786d12b`), staging only the P0-0-relevant paths (`.gitignore`, `Cargo.toml`/`Cargo.lock`, `apps/`, `crates/`, `docker-compose.yml`, `IMPLEMENTATION_PRINCIPLES.md`, both phase-0 task files) — deliberately excluded the pre-existing unrelated `README.md`/`.claude/settings.local.json` changes, which are still sitting uncommitted on this branch, unresolved (see the open question below).
+  - **The dev stack is left running** (`podman compose down` was NOT run after verifying) — P0-1 onward can assume Postgres/Redpanda/Keycloak/MinIO are up unless something has restarted the machine.
+  - **Environment correction for future sessions:** `podman` (and `podman-compose`) ARE available to the AI's own Bash tool on this machine — only `docker` itself is absent. Don't assume "no container engine available to the AI" going forward; re-verify with `which podman` if in doubt.
+  - **Next:** P0-1 — minimal axum server (`/healthz`, figment config, tracing). Now started (status: DOING).
+
+- **2026-07-27 — P0-1 implemented and verified end-to-end (status: TESTED).**
+  - **Structure choice:** `build_app() -> Router` kept separate from binding/serving in `main()`, specifically so tests exercise the route table via `tower::ServiceExt::oneshot` without opening a real socket. Cheap to do now; worth keeping as the pattern once more routes (git Smart HTTP in P0-2/P0-3) land — avoids port-conflict flakiness in tests.
+  - **`config.rs`:** `AppConfig` via `figment`, env-prefixed `APP_` (e.g. `APP_BIND_ADDR`), defaults to `0.0.0.0:8080`. Two tests: one checks the `Default` impl directly (deliberately doesn't touch process env — mutating env vars is racy across parallel tests); the other uses `figment::Jail` (needs the `test` feature) for an isolated env-var sandbox to verify override behavior safely.
+  - **Dependency gotchas hit and fixed (worth remembering):**
+    - `tracing_subscriber::fmt().json()` needs the `json` feature explicitly — not in the default feature set. Build failed with "method not found" until added.
+    - `figment::Jail` needs `features = ["test"]`, and only made sense as a **dev-dependency** (test-only). `cargo add figment --dev --features test` correctly produced a *second* `figment` entry under `[dev-dependencies]` alongside the existing regular `env`-featured one — Cargo unions features across dependency kinds when building test targets, so this is correct, not a duplicate-dependency mistake, despite looking odd in the manifest.
+    - `tower::ServiceExt` (for `.oneshot()` in tests) needed `tower` added directly as a dev-dependency with the `util` feature — it's pulled transitively via axum, but transitive presence doesn't put its traits in scope for our own test code.
+  - **Verified live, not just via `cargo test`:** ran the binary with `APP_BIND_ADDR=127.0.0.1:18080 cargo run`, `curl`'d `/healthz` → `200 ok`, confirmed log lines are real JSON objects (`{"timestamp":...,"level":"INFO","fields":{"message":...},"target":"server"}`), and confirmed the env override actually took effect (bound to `18080`, not the `8080` default) — then killed the background process. `cargo test --workspace`: 4/4 passing (1 in `common`, 3 in `server`).
+  - **Not yet committed** — will commit once this entry is written, moving P0-1 to `DONE`.
+
 ## Open questions / to-resolve
 
-- _(running list of things we deferred and must come back to)_
+- **`README.md` has stray pasted chat text** (from a session prior to Phase 0 work), and `.claude/settings.local.json` has a small, unrelated permissions diff — both still sitting uncommitted on `phase-0`, deliberately excluded from the P0-0 commit. Neither blocks anything; ask the user whether to clean up `README.md` (probably wants real project-intro content, or to just reset it empty) and whether the settings diff should be committed or dropped.
 
 ## P0-7 gitoxide feasibility note
 
