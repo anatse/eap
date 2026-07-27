@@ -33,7 +33,7 @@
 
 - A git client clones and pushes over HTTP against our Rust server, authenticated by a Keycloak JWT, with a repo row in Postgres and a `RepositoryUpdated` event on Redpanda — all on the real stack, all covered by integration tests driving the real `git` CLI.
 - The gitoxide read spike (P0-7) has a written feasibility note in `phase-0-context.md`.
-- `docker compose up` (or `podman compose up`) + `./scripts/migrate.sh` + `cargo test` reproduces the whole thing from a clean checkout. **Verification status:** the migration step was undocumented/manual until this was checked — now scripted (`scripts/migrate.sh`) and confirmed idempotent. A *genuinely* clean run (fresh volumes, not just an already-migrated stack) is still unverified as of this writing — see the open question below before treating this criterion as fully closed.
+- `docker compose up` (or `podman compose up`) + `./scripts/migrate.sh` + `cargo test` reproduces the whole thing from a clean checkout. **Verified from genuinely fresh volumes** (`podman compose down -v`, driver-jar cache cleared, rebuilt from scratch) — found and fixed one real bug in the process (Kafka topic auto-creation race on a cold broker; see the context log), then re-verified clean twice more, including against a deliberately re-deleted topic. Criterion fully closed.
 
 ---
 

@@ -36,6 +36,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
 
     let event_producer = EventProducer::new(&cfg.kafka_brokers)
+        .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
     let jwt_verifier = JwtVerifier::fetch(&cfg.keycloak_jwks_url)
@@ -183,6 +184,7 @@ mod tests {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: lazy_db_pool(), // this test never touches Postgres
             event_producer: EventProducer::new("127.0.0.1:9092")
+                .await
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
             jwt_verifier: real_test_jwt_verifier().await,
@@ -234,6 +236,7 @@ mod tests {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: lazy_db_pool(), // this test never touches Postgres
             event_producer: EventProducer::new("127.0.0.1:9092")
+                .await
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: hook not installed here
             jwt_verifier: real_test_jwt_verifier().await,
@@ -369,6 +372,7 @@ mod tests {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: db_pool.clone(),
             event_producer: EventProducer::new("127.0.0.1:9092")
+                .await
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push happens here
             jwt_verifier: real_test_jwt_verifier().await,
@@ -454,6 +458,7 @@ mod tests {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: lazy_db_pool(), // this test never touches Postgres
             event_producer: EventProducer::new("127.0.0.1:9092")
+                .await
                 .expect("failed to construct event producer"),
             callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
             jwt_verifier: real_test_jwt_verifier().await,
@@ -516,6 +521,7 @@ mod tests {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: lazy_db_pool(), // this test never touches Postgres
             event_producer: EventProducer::new("127.0.0.1:9092")
+                .await
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
             jwt_verifier: real_test_jwt_verifier().await,
@@ -605,7 +611,7 @@ mod tests {
         AppState {
             repo_root: repo_root.to_path_buf(),
             db_pool: lazy_db_pool(),
-            event_producer: EventProducer::new("127.0.0.1:9092")
+            event_producer: EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
             jwt_verifier: crate::auth::JwtVerifier::empty_for_test(),
