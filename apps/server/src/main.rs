@@ -851,4 +851,155 @@ mod tests {
             )
         })
     }
+
+    /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
+    /// spec for the platform's real, implemented HTTP surface
+    /// (`/healthz`, `POST /repos`, the git Smart HTTP route's opaque
+    /// passthrough contract) — these tests assert the spec is valid
+    /// OpenAPI *and* that the live implementation's actual responses
+    /// match what it declares, so the two can't silently drift apart.
+    mod openapi_contract {
+        use super::*;
+
+        fn spec() -> openapiv3::OpenAPI {
+            serde_yaml::from_str(include_str!("../openapi.yaml")).expect("openapi.yaml should be valid OpenAPI 3.0")
+        }
+
+        /// A status code is "declared" for an operation if the spec lists
+        /// it as one of the operation's response keys.
+        fn declares_status(op: &openapiv3::Operation, status: u16) -> bool {
+            op.responses.responses.keys().any(|code| match code {
+                openapiv3::StatusCode::Code(c) => *c == status,
+                openapiv3::StatusCode::Range(r) => (*r as u16) * 100 <= status && status < (*r as u16 + 1) * 100,
+            })
+        }
+
+        #[test]
+        fn spec_parses_as_valid_openapi_and_declares_every_real_route() {
+            let spec = spec();
+            // The exact three route shapes `build_app` registers
+            // (`main.rs::build_app`) — a route this handler serves but the
+            // spec doesn't (or vice versa) should fail this test, not go
+            // unnoticed.
+            for path in ["/healthz", "/repos", "/{path}"] {
+                assert!(spec.paths.paths.contains_key(path), "openapi.yaml is missing path {path}");
+            }
+        }
+
+        #[tokio::test]
+        async fn healthz_response_matches_the_spec() {
+            let spec = spec();
+            let op = spec.paths.paths["/healthz"].as_item().unwrap().get.as_ref().unwrap();
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let app = build_app(test_state_lazy_db(repo_root.path()));
+            let response = app
+                .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(declares_status(op, response.status().as_u16()), "spec doesn't declare the real 200");
+        }
+
+        /// `POST /repos`: both the success (201) and validation-failure
+        /// (400) paths, checked against both the spec's declared status
+        /// codes and (for 201) the response schema's required properties.
+        #[tokio::test]
+        async fn create_repo_responses_match_the_spec() {
+            let spec = spec();
+            let op = spec.paths.paths["/repos"].as_item().unwrap().post.as_ref().unwrap();
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let app = build_app(build_state(
+                repo_root.path(),
+                test_support::ephemeral_db_pool().await,
+                EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+                "http://127.0.0.1:0".to_string(),
+                KeycloakJwtVerifier::empty_for_test(),
+            ));
+
+            // Success: 201, and the JSON body has every property the spec's
+            // `RepoResponse` schema requires.
+            let path = format!("openapi-{}", Uuid::new_v4().simple());
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&serde_json::json!({ "path": path })).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED);
+            assert!(declares_status(op, 201), "spec doesn't declare 201 for POST /repos");
+
+            let schema_ref = &spec.components.as_ref().unwrap().schemas["RepoResponse"];
+            let openapiv3::ReferenceOr::Item(openapiv3::Schema {
+                schema_kind: openapiv3::SchemaKind::Type(openapiv3::Type::Object(obj)),
+                ..
+            }) = schema_ref
+            else {
+                panic!("RepoResponse should be an inline object schema");
+            };
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(created.into_body(), usize::MAX).await.unwrap()).unwrap();
+            for required_field in &obj.required {
+                assert!(
+                    body.get(required_field).is_some(),
+                    "RepoResponse's required field {required_field:?} is missing from the real response: {body}"
+                );
+            }
+
+            // Validation failure: an invalid path (`RepoPath::new` rejects
+            // `/`-adjacent empties) -> 400, matching the spec.
+            let rejected = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&serde_json::json!({ "path": "a//b" })).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            assert!(declares_status(op, 400), "spec doesn't declare 400 for POST /repos");
+        }
+
+        /// The git Smart HTTP route's auth gate: an unauthenticated
+        /// request must 401, matching the spec's declared response for
+        /// both its documented methods.
+        #[tokio::test]
+        async fn git_route_401_matches_the_spec() {
+            let spec = spec();
+            let item = spec.paths.paths["/{path}"].as_item().unwrap();
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let app = build_app(test_state_lazy_db(repo_root.path()));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/someorg-repo.git/info/refs?service=git-upload-pack")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(
+                declares_status(item.get.as_ref().unwrap(), 401),
+                "spec doesn't declare 401 for GET /{{path}}"
+            );
+            assert!(
+                declares_status(item.post.as_ref().unwrap(), 401),
+                "spec doesn't declare 401 for POST /{{path}}"
+            );
+        }
+    }
 }

@@ -1,0 +1,135 @@
+openapi: 3.0.3
+info:
+  title: Enterprise Git Platform — Phase 0/1 API
+  description: >
+    Covers the platform's real, implemented HTTP surface only (P0-T8 /
+    PFIX-6, tasks/phase-fix-architecture-alignment.md) — not the target
+    architecture's eventual REST API (ARCHITECTURE.md). Grows one endpoint
+    at a time, in lockstep with what's actually built; contract-tested
+    against the real implementation by the `openapi_contract` test module
+    in apps/server/src/main.rs so this file cannot silently drift from
+    the code.
+  version: "0.1.0"
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Liveness check.
+      responses:
+        "200":
+          description: The server is up.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
+  /repos:
+    post:
+      operationId: createRepo
+      summary: Create a bare repository on disk and its metadata row.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRepoRequest"
+      responses:
+        "201":
+          description: Repository created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoResponse"
+        "400":
+          description: The requested path is not a valid RepoPath.
+        "500":
+          description: >
+            Repo creation or the metadata insert failed (e.g. the path is
+            already taken in this org's scope).
+  /{path}:
+    get:
+      operationId: gitSmartHttpDownload
+      summary: >
+        Git Smart HTTP download surface — `{path}.git/info/refs`,
+        `{path}.git/git-upload-pack`. Opaque binary passthrough to `git
+        http-backend` (crates/git::smart_http); not modeled field-by-field
+        here, git's own protocol is the actual contract.
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Git protocol response (pkt-line / packfile), passed through as-is.
+          content:
+            application/octet-stream: {}
+        "401":
+          description: Missing or invalid Bearer token.
+        "404":
+          description: No repository is registered at this path.
+    post:
+      operationId: gitSmartHttpUpload
+      summary: >
+        Git Smart HTTP upload surface — `{path}.git/git-upload-pack`,
+        `{path}.git/git-receive-pack`. Same opaque-passthrough contract as
+        the GET form.
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Git protocol response, passed through as-is.
+          content:
+            application/octet-stream: {}
+        "401":
+          description: Missing or invalid Bearer token.
+        "404":
+          description: No repository is registered at this path.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    CreateRepoRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          description: >
+            Validated, `/`-separated human-facing path
+            (common::RepoPath) — non-empty `[A-Za-z0-9_-]` segments.
+        org_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            Accepted and stored, not yet validated against anything — no
+            `organization` table exists before P1-4. `null` means the one
+            global, org-less path space.
+    RepoResponse:
+      type: object
+      required: [id, path, disk_path]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The stable RepoId (common::RepoId) — the Postgres PK.
+        path:
+          type: string
+        disk_path:
+          type: string
+          description: Hashed-fanout on-disk bare-repo directory (PFIX-2).
