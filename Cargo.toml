@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/server",
     "crates/common",
+    "crates/test-support",
 ]
 
 # Shared metadata for every workspace crate. Individual crates inherit with
@@ -17,3 +18,4 @@ rust-version = "1.97"
 # `foo = { workspace = true }` and versions stay consistent across the workspace.
 [workspace.dependencies]
 common = { path = "crates/common" }
+test-support = { path = "crates/test-support" }

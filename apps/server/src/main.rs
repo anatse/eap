@@ -354,23 +354,26 @@ mod tests {
     /// disk *and* the Postgres row, and the result is immediately
     /// cloneable by slug. This is the one Phase 0 test that needs the
     /// real dev stack (`podman compose up -d` / `docker compose up -d`)
-    /// actually running — see `live_test_db_pool()` below for why the
-    /// panic message says so explicitly if it isn't.
+    /// actually running.
+    ///
+    /// Retrofitted for P1-0: uses `test_support::ephemeral_db_pool()`
+    /// instead of the persistent dev `platform` database, so this no
+    /// longer needs a manual `DELETE` at the end to avoid accumulating
+    /// rows across runs — the whole database this test wrote to is
+    /// specific to this test binary's run and never touched by `cargo
+    /// run` or any other test binary.
     #[tokio::test]
     async fn create_repo_via_api_then_clone_by_slug() {
         let repo_root = tempfile::tempdir().unwrap();
-        let db_pool = live_test_db_pool().await;
-        // Unique per run so repeated `cargo test` invocations against the
-        // same persistent dev Postgres don't collide on the UNIQUE slug
-        // constraint (unlike the other Phase 0 tests, this one's Postgres
-        // row outlives the test's tempdirs — see the context log for the
-        // open question this raises about DB test isolation going
-        // forward).
+        // Still unique, even though the database itself is now ephemeral:
+        // other DB-touching tests in *this* binary share the same
+        // ephemeral database (one per process, not one per test), so a
+        // fixed slug would still collide with a sibling test.
         let slug = format!("p04-{}", Uuid::new_v4().simple());
         let token = fetch_test_keycloak_token().await;
         let app = build_app(AppState {
             repo_root: repo_root.path().to_path_buf(),
-            db_pool: db_pool.clone(),
+            db_pool: test_support::ephemeral_db_pool().await,
             event_producer: EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
@@ -420,15 +423,53 @@ mod tests {
             .await
             .expect("failed to spawn git clone");
         assert!(status.success(), "clone of an API-created repo should succeed");
+    }
 
-        // Cleanup: this test writes to the real, persistent dev Postgres
-        // (unlike the tempdir-backed repo on disk, which cleans itself
-        // up) — delete the row so repeated runs don't accumulate cruft.
-        sqlx::query("DELETE FROM repository WHERE slug = $1")
-            .bind(&slug)
-            .execute(&db_pool)
-            .await
-            .expect("test cleanup: failed to delete test repository row");
+    /// P1-0's other proof point (the "pure DB-unit test" isolation
+    /// mechanism, as opposed to the ephemeral-database-per-run mechanism
+    /// the test above exercises): a transaction that is dropped without
+    /// `.commit()` never becomes visible outside itself. This holds
+    /// independent of exactly *when* sqlx's queued rollback (see
+    /// `sqlx::Transaction`'s `Drop` impl) actually reaches Postgres,
+    /// because Postgres never lets an uncommitted transaction's writes be
+    /// seen by another session in the first place — so the second query
+    /// below (via the plain pool, a different logical connection use)
+    /// would read zero rows even if the rollback hadn't run yet.
+    #[tokio::test]
+    async fn db_transaction_rolls_back_when_dropped_without_commit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let slug = format!("p10-rollback-{}", Uuid::new_v4().simple());
+
+        {
+            let mut tx = pool.begin().await.expect("failed to begin transaction");
+            sqlx::query("INSERT INTO repository (slug, disk_path) VALUES ($1, $2)")
+                .bind(&slug)
+                .bind("/dev/null")
+                .execute(&mut *tx)
+                .await
+                .expect("insert inside transaction should succeed");
+
+            let visible_inside_tx: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM repository WHERE slug = $1")
+                    .bind(&slug)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("count query inside the transaction should succeed");
+            assert_eq!(visible_inside_tx, 1, "insert should be visible within its own transaction");
+
+            // `tx` drops here without `.commit()` — never persisted.
+        }
+
+        let visible_after_drop: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM repository WHERE slug = $1")
+                .bind(&slug)
+                .fetch_one(&pool)
+                .await
+                .expect("count query via the pool should succeed");
+        assert_eq!(
+            visible_after_drop, 0,
+            "an uncommitted transaction's insert must not survive past its drop"
+        );
     }
 
     /// P0-5's proof point: a push into a repo with the `post-receive`
@@ -622,23 +663,6 @@ mod tests {
         sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://platform:platform@127.0.0.1:5432/platform")
             .expect("lazy pool construction only validates the URL, it shouldn't fail")
-    }
-
-    /// Builds a `PgPool` with a real, eager connection — for tests that
-    /// actually query Postgres. Panics with an explicit pointer to
-    /// `IMPLEMENTATION_PRINCIPLES.md` §1 if the dev stack isn't up, rather
-    /// than a bare connection-refused error a cold-start session would
-    /// have to puzzle out.
-    async fn live_test_db_pool() -> sqlx::PgPool {
-        let url = std::env::var("TEST_DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:5432/platform".to_string());
-        sqlx::PgPool::connect(&url).await.unwrap_or_else(|e| {
-            panic!(
-                "failed to connect to Postgres at {url}: {e}\n\
-                 This test needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
-                 Run: podman compose up -d   (or: docker compose up -d)"
-            )
-        })
     }
 
     /// Fetches a real `JwtVerifier` from the live Keycloak JWKS endpoint —

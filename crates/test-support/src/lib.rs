@@ -1,0 +1,201 @@
+//! DB test isolation (P1-0). Every test **binary** (one `#[cfg(test)] mod
+//! tests` block, or one file under `tests/`) that touches Postgres gets its
+//! own fresh, migrated database — created once per process and memoized,
+//! not shared with the persistent dev-stack `platform` database that
+//! `cargo run` uses. This is the fix for the Phase-0 gap recorded in
+//! `tasks/phase-1-context.md`: P0-4's test used to write into the same
+//! `platform` database `cargo run` does and clean up with a manual
+//! `DELETE`, which doesn't scale as more DB-touching tests land.
+//!
+//! Two isolation mechanisms, matching the two shapes of test this
+//! workspace has:
+//!
+//! - **Pure DB-unit tests** (no real bound socket, just Postgres): call
+//!   [`ephemeral_db_pool`], then `pool.begin().await` and never
+//!   `.commit()` it — sqlx rolls an unfinished `Transaction` back when it
+//!   drops, so nothing survives the test even within the shared ephemeral
+//!   database.
+//! - **Server-integration tests** (real bound socket, real `AppState`
+//!   holding a real `PgPool`): a single transaction can't be threaded
+//!   through a pool used from another task/connection, so these use the
+//!   pool directly. Isolation here comes from the database being fresh
+//!   for this run, not from per-test rollback — keep row keys unique
+//!   within a run (e.g. a random slug) the same way P0-4's test already
+//!   did, that part didn't change.
+//!
+//! Migrations are applied by literally executing `db/changelogs/*.sql`
+//! against the fresh database — the same files `scripts/migrate.sh` feeds
+//! to Liquibase, not a parallel migration path. This works because
+//! Liquibase's `--changeset`/`--rollback` directives are plain SQL line
+//! comments (`--`); a bare SQL client just sees the changeset's actual
+//! DDL. Spinning the real Liquibase container for every `cargo test`
+//! process would work too, but is much slower for no isolation benefit —
+//! only worth it if the changelogs ever grow non-standard-SQL Liquibase
+//! directives that aren't valid `--` comments.
+//!
+//! Only the database's **URL** is memoized process-wide, not a `PgPool`.
+//! A real gotcha found while building this: `#[tokio::test]` gives each
+//! test its own single-threaded runtime that's torn down the instant the
+//! test's future resolves. `sqlx::Pool` spawns a background maintenance
+//! task (idle/lifetime reaping) on whichever runtime is current when it's
+//! created (`sqlx-core`'s `spawn_maintenance_tasks`); a `Pool` built in
+//! one test's runtime and then reused from a *different* test's runtime
+//! silently stops being able to acquire connections (observed: pool size
+//! stuck at 0, every acquire hangs for the full `acquire_timeout` and
+//! fails with `PoolTimedOut`) once its creating runtime is gone. Handing
+//! out a fresh `PgPool::connect` per call, every call within its own
+//! caller's runtime, avoids ever letting a pool outlive the runtime it
+//! was born on.
+
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::OnceCell;
+
+/// Every ephemeral test database is named `platform_test_<unix_secs>_<uuid>`.
+/// The timestamp lets [`sweep_stale`] reclaim databases a crashed prior run
+/// left behind, without racing a *concurrently running* test binary's still
+/// -live database — each binary memoizes its own, so two databases can be
+/// live at once under normal operation.
+const DB_PREFIX: &str = "platform_test_";
+const STALE_AFTER_SECS: u64 = 3600;
+
+static DB_URL: OnceCell<String> = OnceCell::const_new();
+
+/// Maintenance connection target: the `postgres` admin database on the same
+/// server the dev stack's `platform` database lives on
+/// (`docker-compose.yml`'s Postgres service, `127.0.0.1:5432` by default).
+/// Overridable via `TEST_PG_MAINTENANCE_URL` for CI or an alternately
+/// addressed dev stack.
+fn maintenance_url() -> String {
+    std::env::var("TEST_PG_MAINTENANCE_URL")
+        .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:5432/postgres".to_string())
+}
+
+fn with_database(url: &str, db_name: &str) -> String {
+    let base = url.rsplit_once('/').map(|(base, _)| base).unwrap_or(url);
+    format!("{base}/{db_name}")
+}
+
+/// Returns a fresh `PgPool` connected to this test binary's ephemeral,
+/// migrated Postgres database — the *database* is created and migrated
+/// once per process (memoized), but every call builds its own `PgPool` in
+/// the caller's own runtime (see the module doc for why that matters).
+/// Panics with a pointer to the dev-stack bring-up command if the
+/// maintenance Postgres isn't reachable, matching the existing Phase-0
+/// test style (`apps/server/src/main.rs`'s old `live_test_db_pool`, which
+/// this replaces).
+pub async fn ephemeral_db_pool() -> PgPool {
+    let db_url = DB_URL.get_or_init(create_and_migrate).await;
+    PgPoolOptions::new()
+        .max_connections(5)
+        .connect(db_url)
+        .await
+        .unwrap_or_else(|e| panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}"))
+}
+
+async fn create_and_migrate() -> String {
+    let admin_url = maintenance_url();
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "test-support: failed to connect to maintenance Postgres at {admin_url}: {e}\n\
+                 This needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                 Run: podman compose up -d   (or: docker compose up -d)"
+            )
+        });
+
+    sweep_stale(&admin_pool).await;
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after the Unix epoch")
+        .as_secs();
+    let db_name = format!("{DB_PREFIX}{now_secs}_{}", uuid::Uuid::new_v4().simple());
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#)))
+        .execute(&admin_pool)
+        .await
+        .unwrap_or_else(|e| panic!("test-support: failed to create ephemeral database {db_name}: {e}"));
+    drop(admin_pool);
+
+    let db_url = with_database(&admin_url, &db_name);
+    // A throwaway pool, used only to apply migrations and dropped at the
+    // end of this function — never handed to a caller, so it never
+    // outlives the runtime it was created on.
+    let migration_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db_url)
+        .await
+        .unwrap_or_else(|e| panic!("test-support: failed to connect to freshly created {db_name}: {e}"));
+    apply_changelogs(&migration_pool).await;
+    drop(migration_pool);
+
+    db_url
+}
+
+/// Drops ephemeral test databases older than [`STALE_AFTER_SECS`], left
+/// behind by a prior run that crashed or was killed before it could clean
+/// up. There is no async `Drop`-time teardown for the database this run
+/// creates: `#[tokio::test]` gives each test its own runtime, torn down
+/// as soon as the test future resolves, so a cleanup task spawned from a
+/// synchronous `Drop` impl would frequently lose the race against its own
+/// runtime shutting down. Sweeping stale databases at the *start* of the
+/// next run is the same pattern sqlx's and diesel's own test suites use,
+/// for the same reason.
+async fn sweep_stale(admin_pool: &PgPool) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after the Unix epoch")
+        .as_secs();
+
+    let stale_names: Vec<(String,)> = sqlx::query_as("SELECT datname FROM pg_database WHERE datname LIKE $1")
+        .bind(format!("{DB_PREFIX}%"))
+        .fetch_all(admin_pool)
+        .await
+        .unwrap_or_default();
+
+    for (datname,) in stale_names {
+        let created_secs = datname
+            .strip_prefix(DB_PREFIX)
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|ts| ts.parse::<u64>().ok());
+        let Some(created_secs) = created_secs else { continue };
+        if now_secs.saturating_sub(created_secs) < STALE_AFTER_SECS {
+            continue; // could still be a live sibling test binary's database
+        }
+        // Best-effort: another process may already be dropping this one,
+        // or (rarely) it's still live despite the age check — either way,
+        // a failure here shouldn't fail this run's own setup.
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"DROP DATABASE IF EXISTS "{datname}" WITH (FORCE)"#
+        )))
+        .execute(admin_pool)
+        .await;
+    }
+}
+
+/// Applies every `db/changelogs/*.sql` file, in filename order, to `pool`
+/// — see the module doc for why running the raw files directly (instead of
+/// invoking Liquibase) reproduces the same schema.
+async fn apply_changelogs(pool: &PgPool) {
+    let changelog_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../db/changelogs");
+    let mut entries: Vec<_> = std::fs::read_dir(&changelog_dir)
+        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir.display()))
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sql"))
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let sql = std::fs::read_to_string(entry.path())
+            .unwrap_or_else(|e| panic!("test-support: failed to read {}: {e}", entry.path().display()));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("test-support: failed to apply changelog {}: {e}", entry.path().display()));
+    }
+}

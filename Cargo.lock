@@ -3048,6 +3048,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "test-support",
  "tokio",
  "tower",
  "tower-http 0.7.0",
@@ -3474,6 +3475,15 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "test-support"
+version = "0.0.0"
+dependencies = [
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
