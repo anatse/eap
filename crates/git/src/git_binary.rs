@@ -225,19 +225,19 @@ mod tests {
         assert!(status.success(), "git {args:?} in {} failed", cwd.display());
     }
 
-    fn repo_id(s: &str) -> RepoId {
-        RepoId::new(s).unwrap()
+    fn repo_id() -> RepoId {
+        RepoId::generate()
     }
 
     #[tokio::test]
     async fn create_repo_makes_a_bare_repo_with_the_hook_installed() {
         let root = tempfile::tempdir().unwrap();
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id("created");
+        let id = repo_id();
 
-        backend.create_repo(id.clone()).await.unwrap();
+        backend.create_repo(id).await.unwrap();
 
-        let dir = root.path().join("created.git");
+        let dir = root.path().join(format!("{id}.git"));
         assert!(dir.join("HEAD").exists(), "git init --bare should have created a bare repo");
         let hook = dir.join("hooks").join("post-receive");
         assert!(hook.exists(), "post-receive hook should be installed");
@@ -253,9 +253,9 @@ mod tests {
     async fn list_refs_matches_a_real_push_made_via_the_git_cli() {
         let root = tempfile::tempdir().unwrap();
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id("listable");
-        backend.create_repo(id.clone()).await.unwrap();
-        let bare_path = root.path().join("listable.git");
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = root.path().join(format!("{id}.git"));
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;
@@ -284,9 +284,9 @@ mod tests {
     async fn update_ref_cas_rejects_a_stale_old_value() {
         let root = tempfile::tempdir().unwrap();
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id("cas");
-        backend.create_repo(id.clone()).await.unwrap();
-        let bare_path = root.path().join("cas.git");
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = root.path().join(format!("{id}.git"));
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;
@@ -317,9 +317,9 @@ mod tests {
     async fn update_ref_is_idempotent_when_already_at_new() {
         let root = tempfile::tempdir().unwrap();
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id("idempotent");
-        backend.create_repo(id.clone()).await.unwrap();
-        let bare_path = root.path().join("idempotent.git");
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = root.path().join(format!("{id}.git"));
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;

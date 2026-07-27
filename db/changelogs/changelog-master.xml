@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Liquibase entrypoint (Phase FIX, PFIX-1): needed once db/changelogs grew a
+  second file. Liquibase's raw-formatted-SQL mode takes one file as the
+  changelog-file argument, with no built-in multi-file "run these in
+  order" for plain SQL, so this thin XML root just includes each SQL
+  changelog in filename order. Add new changesets here, not by re-pointing
+  scripts/migrate.sh at a different file.
+-->
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+    <include file="0001-create-repository-table.sql" relativeToChangelogFile="true"/>
+    <include file="0002-repoid-uuid-and-org-scoping.sql" relativeToChangelogFile="true"/>
+</databaseChangeLog>

@@ -34,8 +34,9 @@ pub trait RepositoryStorage: Send + Sync {
 
 /// Local NVMe implementation — the only one that exists before P1-10 adds
 /// CephFS/NFS parity. `root` is `GIT_PROJECT_ROOT`: every repo lives at
-/// `root/<slug>.git`, the same convention Phase 0's `repos.rs`/`config.rs`
-/// used directly.
+/// `root/<id>.git`, keyed by the repo's stable `RepoId` (a UUID as of
+/// PFIX-1), not any human-facing name — flat today, hashed-fanout as of
+/// PFIX-2.
 pub struct LocalFilesystemRepositoryStorage {
     root: PathBuf,
 }
@@ -103,24 +104,22 @@ impl RepositoryStorage for LocalFilesystemRepositoryStorage {
 mod tests {
     use super::*;
 
-    fn repo_id(s: &str) -> RepoId {
-        RepoId::new(s).unwrap()
+    fn repo_id() -> RepoId {
+        RepoId::generate()
     }
 
     #[test]
-    fn repo_dir_resolves_slug_to_bare_repo_convention() {
+    fn repo_dir_resolves_id_to_bare_repo_convention() {
         let storage = LocalFilesystemRepositoryStorage::new("/data/repos");
-        assert_eq!(
-            storage.repo_dir(repo_id("my-repo")),
-            PathBuf::from("/data/repos/my-repo.git")
-        );
+        let id = repo_id();
+        assert_eq!(storage.repo_dir(id), PathBuf::from(format!("/data/repos/{id}.git")));
     }
 
     #[tokio::test]
     async fn write_then_read_object_round_trips() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let id = repo_id("roundtrip");
+        let id = repo_id();
 
         storage.write_object(id.clone(), "info/marker", b"hello storage").await.unwrap();
         let bytes = storage.read_object_range(id, "info/marker", 0..13).await.unwrap();
@@ -131,7 +130,7 @@ mod tests {
     async fn read_object_range_reads_only_the_requested_slice() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let id = repo_id("sliced");
+        let id = repo_id();
 
         storage.write_object(id.clone(), "blob", b"0123456789").await.unwrap();
         let bytes = storage.read_object_range(id, "blob", 3..6).await.unwrap();
@@ -142,7 +141,7 @@ mod tests {
     async fn list_objects_lists_directory_entries_under_prefix() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let id = repo_id("listing");
+        let id = repo_id();
 
         storage.write_object(id.clone(), "objects/pack/pack-a.pack", b"a").await.unwrap();
         storage.write_object(id.clone(), "objects/pack/pack-b.pack", b"b").await.unwrap();
@@ -156,7 +155,7 @@ mod tests {
     async fn list_objects_on_missing_prefix_returns_empty_not_error() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let names = storage.list_objects(repo_id("nonexistent"), "objects/pack").await.unwrap();
+        let names = storage.list_objects(repo_id(), "objects/pack").await.unwrap();
         assert!(names.is_empty());
     }
 
@@ -164,7 +163,7 @@ mod tests {
     async fn open_pack_mmaps_a_real_pack_file() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let id = repo_id("packtest");
+        let id = repo_id();
 
         storage
             .write_object(id.clone(), "objects/pack/pack-x.pack", b"PACK-fake-contents")

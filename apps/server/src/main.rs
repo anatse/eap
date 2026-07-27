@@ -383,10 +383,9 @@ mod tests {
     }
 
     /// P0-4's proof point: `POST /repos` creates both the bare repo on
-    /// disk *and* the Postgres row, and the result is immediately
-    /// cloneable by slug. This is the one Phase 0 test that needs the
-    /// real dev stack (`podman compose up -d` / `docker compose up -d`)
-    /// actually running.
+    /// disk *and* the Postgres row. This is the one Phase 0 test that
+    /// needs the real dev stack (`podman compose up -d` / `docker compose
+    /// up -d`) actually running.
     ///
     /// Retrofitted for P1-0: uses `test_support::ephemeral_db_pool()`
     /// instead of the persistent dev `platform` database, so this no
@@ -394,8 +393,17 @@ mod tests {
     /// rows across runs — the whole database this test wrote to is
     /// specific to this test binary's run and never touched by `cargo
     /// run` or any other test binary.
+    ///
+    /// **PFIX-1:** the API response's human-facing `path` and the on-disk
+    /// directory name are no longer the same string — `repo_dir()` now
+    /// derives the dir name from the generated `RepoId` (a UUID), not the
+    /// path the client asked for. Cloning "by path" over raw HTTP against
+    /// the still-flat `GIT_PROJECT_ROOT` (pre-PFIX-2's git-HTTP route
+    /// doesn't resolve path->id yet) means addressing the repo by its
+    /// actual on-disk name, read back from `disk_path` in the response —
+    /// exactly the gap PFIX-2 exists to close.
     #[tokio::test]
-    async fn create_repo_via_api_then_clone_by_slug() {
+    async fn create_repo_via_api_then_clone_by_its_disk_path() {
         let repo_root = tempfile::tempdir().unwrap();
         // Still unique, even though the database itself is now ephemeral:
         // other DB-touching tests in *this* binary share the same
@@ -415,7 +423,7 @@ mod tests {
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
         //    for a plain JSON API call.
-        let create_body = serde_json::to_vec(&serde_json::json!({ "slug": slug })).unwrap();
+        let create_body = serde_json::to_vec(&serde_json::json!({ "path": slug })).unwrap();
         let response = app
             .clone()
             .oneshot(
@@ -433,10 +441,17 @@ mod tests {
             .await
             .unwrap();
         let created: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
-        assert_eq!(created["slug"], slug);
+        assert_eq!(created["path"], slug);
+        let disk_path = created["disk_path"].as_str().expect("disk_path should be a string");
+        let repo_dir_name = std::path::Path::new(disk_path)
+            .file_name()
+            .expect("disk_path should have a file name")
+            .to_str()
+            .unwrap()
+            .to_string();
 
         // 2. Now bind a real listener and drive the real `git` CLI against
-        //    the slug the API just created — the same Router, reused.
+        //    the repo's actual on-disk name — the same Router, reused.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -449,7 +464,7 @@ mod tests {
             .arg("-c")
             .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .arg("clone")
-            .arg(format!("http://{addr}/{slug}.git"))
+            .arg(format!("http://{addr}/{repo_dir_name}"))
             .arg(&target)
             .status()
             .await
@@ -474,7 +489,7 @@ mod tests {
 
         {
             let mut tx = pool.begin().await.expect("failed to begin transaction");
-            sqlx::query("INSERT INTO repository (slug, disk_path) VALUES ($1, $2)")
+            sqlx::query("INSERT INTO repository (path, disk_path) VALUES ($1, $2)")
                 .bind(&slug)
                 .bind("/dev/null")
                 .execute(&mut *tx)
@@ -482,7 +497,7 @@ mod tests {
                 .expect("insert inside transaction should succeed");
 
             let visible_inside_tx: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM repository WHERE slug = $1")
+                sqlx::query_scalar("SELECT count(*) FROM repository WHERE path = $1")
                     .bind(&slug)
                     .fetch_one(&mut *tx)
                     .await
@@ -493,7 +508,7 @@ mod tests {
         }
 
         let visible_after_drop: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM repository WHERE slug = $1")
+            sqlx::query_scalar("SELECT count(*) FROM repository WHERE path = $1")
                 .bind(&slug)
                 .fetch_one(&pool)
                 .await
@@ -511,16 +526,17 @@ mod tests {
     #[tokio::test]
     async fn git_push_publishes_repository_updated_event() {
         let repo_root = tempfile::tempdir().unwrap();
-        let repo_name = "eventtest.git";
 
         // Create the repo (bare + hook installed) via the real `GitBackend`
         // directly — not the `/repos` API — to keep this test's dependency
-        // surface to "Kafka must be up" only, not Postgres too.
+        // surface to "Kafka must be up" only, not Postgres too. Post-PFIX-1,
+        // `RepoId` is an opaque UUID, so the on-disk dir name (what the
+        // still-flat, pre-PFIX-2 git-HTTP route addresses) is derived from
+        // the generated id, not a literal slug.
         let fixture_backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root.path()));
-        fixture_backend
-            .create_repo(RepoId::new("eventtest").unwrap())
-            .await
-            .expect("failed to create repo fixture");
+        let repo_id = RepoId::generate();
+        fixture_backend.create_repo(repo_id).await.expect("failed to create repo fixture");
+        let repo_name = format!("{repo_id}.git");
 
         let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -566,7 +582,13 @@ mod tests {
         let payload = msg.payload().expect("event message should have a payload");
         let event: RepositoryUpdated =
             serde_json::from_slice(payload).expect("event payload should be valid JSON");
-        assert_eq!(event.repo, "eventtest");
+        // The hook derives `repo_slug` from the bare repo dir's basename
+        // (`git_binary.rs`'s `basename "$(pwd)" .git` trick) — post-PFIX-1
+        // that's the generated RepoId's UUID string, not a human slug.
+        // PFIX-2 is where this becomes an explicit `X-Repo-Id`/stable-id
+        // contract; for now it's still whatever the dir happens to be
+        // named, which this asserts against directly rather than assuming.
+        assert_eq!(event.repo, repo_id.to_string());
         assert_eq!(event.r#ref, "refs/heads/main");
 
         // ...and not a second one, for this single-branch push.

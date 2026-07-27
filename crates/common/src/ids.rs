@@ -1,33 +1,75 @@
 //! Shared identifier newtypes (`ARCHITECTURE.md` §7). Kept in `common`
 //! because `RepoId` crosses every trait crate boundary (`GitBackend`,
 //! `RepositoryStorage`, `MetadataRepository` all key on it) — a plain
-//! `String` at each of those boundaries would let any caller pass an
-//! unvalidated one through.
+//! `String`/`Uuid` at each of those boundaries would let any caller pass
+//! an unvalidated one through.
 
 use crate::error::{Error, Result};
 use std::fmt;
 
-/// A validated, URL-safe repository identifier — what Phase 0 called
-/// `slug` (`apps/server/src/repos.rs`'s `is_valid_slug`, moved here since
-/// every trait crate now shares the same invariant): non-empty,
-/// `[A-Za-z0-9_-]` only.
+/// The opaque, stable repository identifier (`ARCHITECTURE.md` §4.12's
+/// shard key) — the Postgres primary key (`repository.id`), never derived
+/// from anything human-typed. `Copy` because it's a plain `Uuid` wrapper,
+/// same shape as [`SecretId`].
 ///
-/// This is **not** the Postgres primary key (`Repository::id`, an opaque
-/// `Uuid` assigned at creation) — it's the human-facing identifier
-/// `GitBackend`/`RepositoryStorage` resolve directly into an on-disk path,
-/// and the one git clients address over HTTP today.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RepoId(String);
+/// **PFIX-1 (Phase FIX, Finding 2):** originally a validated slug — that
+/// broke the moment two orgs needed to each own a repo named `platform`
+/// (P1-4), and it was never actually the same thing as `Repository::id`
+/// (a real Postgres UUID) despite both claiming to identify a repo. Now
+/// `RepoId` *is* that UUID — renaming or moving a repo (changing its
+/// [`RepoPath`]) is a metadata-only operation that never touches this
+/// value or the on-disk path derived from it (`RepositoryStorage::repo_dir`,
+/// hashed by UUID as of PFIX-2). See `tasks/phase-fix-context.md`, Finding 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RepoId(uuid::Uuid);
 
 impl RepoId {
-    pub fn new(slug: impl Into<String>) -> Result<Self> {
-        let slug = slug.into();
-        if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    pub fn new(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    /// Mints a fresh id for a newly created repository.
+    pub fn generate() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+
+    pub fn as_uuid(&self) -> uuid::Uuid {
+        self.0
+    }
+}
+
+impl fmt::Display for RepoId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A validated, slash-separated, human-facing repository path — what
+/// `RepoId` used to be before PFIX-1 split "stable identity" from
+/// "human-typed address." Each `/`-separated segment must be non-empty and
+/// `[A-Za-z0-9_-]` only (same character class the old `RepoId` enforced) —
+/// so today's single-segment slugs (`"my-repo"`) are still valid paths
+/// unchanged, and a future org-scoped path (`"acme/platform/backend"`,
+/// P1-4) is expressible without a second validation pass. Resolved to a
+/// [`RepoId`] via `MetadataRepository::resolve_path` — nothing outside
+/// `metadata` ever needs to look one up by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RepoPath(String);
+
+impl RepoPath {
+    pub fn new(path: impl Into<String>) -> Result<Self> {
+        let path = path.into();
+        let valid = !path.is_empty()
+            && path.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+        if !valid {
             return Err(Error::InvalidInput(format!(
-                "repo id must be non-empty and contain only [A-Za-z0-9_-], got {slug:?}"
+                "repo path must be non-empty, `/`-separated segments of [A-Za-z0-9_-], got {path:?}"
             )));
         }
-        Ok(Self(slug))
+        Ok(Self(path))
     }
 
     pub fn as_str(&self) -> &str {
@@ -35,7 +77,7 @@ impl RepoId {
     }
 }
 
-impl fmt::Display for RepoId {
+impl fmt::Display for RepoPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -94,19 +136,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_id_accepts_alphanumeric_dash_underscore() {
-        assert!(RepoId::new("my-repo_1").is_ok());
+    fn repo_id_round_trips_through_display() {
+        let uuid = uuid::Uuid::new_v4();
+        let id = RepoId::new(uuid);
+        assert_eq!(id.as_uuid(), uuid);
+        assert_eq!(id.to_string(), uuid.to_string());
     }
 
     #[test]
-    fn repo_id_rejects_empty() {
-        assert!(RepoId::new("").is_err());
+    fn repo_id_generate_produces_distinct_ids() {
+        assert_ne!(RepoId::generate(), RepoId::generate());
     }
 
     #[test]
-    fn repo_id_rejects_path_traversal_characters() {
-        assert!(RepoId::new("../etc/passwd").is_err());
-        assert!(RepoId::new("a/b").is_err());
+    fn repo_path_accepts_alphanumeric_dash_underscore() {
+        assert!(RepoPath::new("my-repo_1").is_ok());
+    }
+
+    #[test]
+    fn repo_path_accepts_multi_segment_paths() {
+        assert!(RepoPath::new("acme/platform/backend").is_ok());
+    }
+
+    #[test]
+    fn repo_path_rejects_empty() {
+        assert!(RepoPath::new("").is_err());
+    }
+
+    #[test]
+    fn repo_path_rejects_path_traversal_characters() {
+        assert!(RepoPath::new("../etc/passwd").is_err());
+        assert!(RepoPath::new("a//b").is_err());
     }
 
     #[test]

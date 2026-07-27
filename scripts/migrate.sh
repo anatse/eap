@@ -38,7 +38,7 @@ fi
   -v "$SCRIPT_DIR/db/changelogs:/liquibase/changelog:Z" \
   -v "$DRIVER_DIR:/liquibase/lib:Z" \
   docker.io/liquibase/liquibase:latest \
-  --changelog-file=0001-create-repository-table.sql \
+  --changelog-file=changelog-master.xml \
   --url=jdbc:postgresql://127.0.0.1:5432/platform \
   --username=platform --password=platform \
   update
