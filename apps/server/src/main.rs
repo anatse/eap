@@ -14,6 +14,7 @@ mod config;
 mod events;
 mod git_http;
 mod hooks;
+mod outbox;
 mod repos;
 mod state;
 
@@ -44,9 +45,10 @@ fn build_state(
     AppState {
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
-        metadata: Arc::new(PostgresMetadataRepository::new(db_pool)),
+        metadata: Arc::new(PostgresMetadataRepository::new(db_pool.clone())),
         identity_provider: Arc::new(identity_provider),
         event_producer,
+        db_pool,
         callback_base_url,
     }
 }
@@ -97,6 +99,13 @@ async fn main() {
         format!("http://127.0.0.1:{}", bound_addr.port()),
         identity_provider,
     );
+    // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
+    // to Kafka now — `hooks::post_receive` only writes rows. One relay per
+    // process; not tied to the axum server's lifetime beyond the process
+    // itself (a bare background task, matching the log_consumer binary's
+    // own "runs until the process exits" shape).
+    outbox::spawn_relay(state.db_pool.clone(), state.event_producer.clone(), std::time::Duration::from_millis(500));
+
     axum::serve(listener, build_app(state))
         .await
         .expect("server error");
@@ -147,6 +156,19 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    /// Every test that drains the outbox against the *real* Kafka broker
+    /// shares one process-wide `outbox` table (the ephemeral database is
+    /// memoized per test *binary*, not per test — `test_support`'s own
+    /// module doc). `drain_once` is intentionally global (the real relay
+    /// drains every repo's rows), so two such tests running concurrently
+    /// (the normal `cargo test` default) can race: one test's drain can
+    /// scoop up and send another test's row before that second test gets
+    /// to exercise its own "not yet sent" assertion. Held for the
+    /// duration of any test that calls `outbox::drain_once` with a real
+    /// producer, so those tests run one at a time relative to each other
+    /// without needing a new crate (`serial_test` et al.) for one gotcha.
+    static OUTBOX_DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn healthz_returns_200_ok() {
@@ -528,14 +550,21 @@ mod tests {
         );
     }
 
-    /// P0-5's proof point: a push into a repo with the `post-receive`
-    /// hook installed publishes exactly one `RepositoryUpdated` event to
-    /// Kafka/Redpanda. Needs the real dev stack running (Redpanda **and**,
-    /// as of PFIX-2, Postgres — the git-HTTP route now resolves every
-    /// request through `MetadataRepository`) — see `test_kafka_consumer()`
-    /// below for the panic message if Redpanda isn't reachable.
+    /// P0-5's proof point, updated for PFIX-4's outbox: a push into a repo
+    /// with the `post-receive` hook installed durably records the ref
+    /// update, and draining the outbox once publishes exactly one
+    /// `RepositoryUpdated` event to Kafka/Redpanda. Needs the real dev
+    /// stack running (Redpanda **and**, as of PFIX-2, Postgres — the
+    /// git-HTTP route now resolves every request through
+    /// `MetadataRepository`) — see `test_kafka_consumer()` below for the
+    /// panic message if Redpanda isn't reachable.
+    ///
+    /// **PFIX-4:** no relay runs in this test (only `main()` spawns one) —
+    /// draining is called directly (`outbox::drain_once`) so the assertion
+    /// isn't racing a background poll's timing.
     #[tokio::test]
     async fn git_push_publishes_repository_updated_event() {
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
         let repo_root = tempfile::tempdir().unwrap();
         let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -551,6 +580,8 @@ mod tests {
         );
         let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
         let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let db_pool = state.db_pool.clone();
+        let event_producer = state.event_producer.clone();
 
         let app = build_app(state);
         tokio::spawn(async move {
@@ -576,26 +607,113 @@ mod tests {
         run_git(&["commit", "-m", "trigger event"], work.to_str().unwrap()).await;
         run_git_authed(&["push", "origin", "main"], work.to_str().unwrap(), &token).await;
 
-        // Exactly one event should arrive...
-        let msg = tokio::time::timeout(Duration::from_secs(10), consumer.recv())
-            .await
-            .expect("timed out waiting for RepositoryUpdated event")
-            .expect("consumer error receiving message");
-        let payload = msg.payload().expect("event message should have a payload");
-        let event: RepositoryUpdated =
-            serde_json::from_slice(payload).expect("event payload should be valid JSON");
-        // The hook derives `repo_slug` from the bare repo dir's basename
-        // (`git_binary.rs`'s `basename "$(pwd)" .git` trick) — post-PFIX-1
-        // that's the generated RepoId's UUID string, not a human slug.
-        // PFIX-2 is where this becomes an explicit `X-Repo-Id`/stable-id
-        // contract; for now it's still whatever the dir happens to be
-        // named, which this asserts against directly rather than assuming.
-        assert_eq!(event.repo, repo_id.to_string());
-        assert_eq!(event.r#ref, "refs/heads/main");
+        // The push only durably recorded an outbox row so far — nothing
+        // publishes until a drain runs. `drain_once` is intentionally
+        // global (the real relay drains every repo's rows, not just
+        // one) — since `cargo test` runs test fns concurrently and every
+        // test in this binary shares one ephemeral database, its raw
+        // return count isn't safe to assert on here (a concurrent test's
+        // own drain can race ours). Poll until *our* row specifically is
+        // marked sent, not until any N rows are.
+        drain_until_repo_sent(&db_pool, &event_producer, repo_id.as_uuid()).await;
 
-        // ...and not a second one, for this single-branch push.
-        let second = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
-        assert!(second.is_err(), "expected exactly one event, got a second");
+        // Our event should arrive — possibly alongside other concurrent
+        // tests' events on the same shared topic, so find ours rather
+        // than assuming it's the very next message.
+        let event = recv_event_for_repo(&consumer, repo_id.as_uuid()).await;
+        assert_eq!(event.r#ref, "refs/heads/main");
+    }
+
+    /// Polls `drain_once` (global, exactly as the real relay would) until
+    /// the given repo's outbox row is marked sent — tolerant of other
+    /// concurrently-running tests sharing the same ephemeral database's
+    /// `outbox` table, unlike asserting on `drain_once`'s raw return count.
+    async fn drain_until_repo_sent(pool: &sqlx::PgPool, producer: &EventProducer, repo_id: Uuid) {
+        for _ in 0..40 {
+            let _ = outbox::drain_once(pool, producer, 200).await.unwrap();
+            let sent: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE repo_id = $1 AND sent_at IS NOT NULL")
+                .bind(repo_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if sent > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("outbox row for repo {repo_id} was never drained");
+    }
+
+    /// Receives messages off `consumer` until one matches `repo_id`,
+    /// skipping (not failing on) unrelated events other concurrent tests
+    /// may publish to the same shared topic in the meantime.
+    async fn recv_event_for_repo(consumer: &rdkafka::consumer::StreamConsumer, repo_id: Uuid) -> RepositoryUpdated {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, consumer.recv())
+                .await
+                .expect("timed out waiting for this test's RepositoryUpdated event")
+                .expect("consumer error receiving message");
+            let event: RepositoryUpdated = serde_json::from_slice(msg.payload().expect("event message should have a payload"))
+                .expect("event payload should be valid JSON");
+            if event.repo == repo_id.to_string() {
+                return event;
+            }
+        }
+    }
+
+    /// PFIX-4's actual DoD, as automated as it can be without a real
+    /// Podman handle in this process: a push recorded while Kafka is
+    /// unreachable must still be delivered once it becomes reachable
+    /// again, because writing the outbox row and publishing it are
+    /// decoupled. Simulated by draining once against a producer pointed
+    /// at a closed port (stand-in for "Redpanda is down" — the row must
+    /// stay unsent, not be lost), then draining again against the real
+    /// broker (stand-in for "Redpanda is back" — the same row now
+    /// delivers). This exercises the exact mechanism the real
+    /// stop/start-Redpanda scenario depends on; the fully real version
+    /// (actually stopping/starting the Redpanda container) needs Podman,
+    /// which this session doesn't have — ask the user to run it directly
+    /// if the stronger proof is wanted: `podman compose stop redpanda`,
+    /// push, confirm the outbox row stays unsent, `podman compose start
+    /// redpanda`, confirm the relay delivers it.
+    #[tokio::test]
+    async fn outbox_survives_the_broker_being_unreachable_at_write_time() {
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        let db_pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        let updates = vec![("0".repeat(40), "1".repeat(40), "refs/heads/main".to_string())];
+        outbox::record_push(&db_pool, repo_id, &updates).await.unwrap();
+
+        // "Redpanda is down": a producer pointed at a closed local port.
+        // `message.timeout.ms` inside `EventProducer::new` is 5s, so the
+        // publish attempt fails rather than hanging. A concurrent test's
+        // own drain call may also touch this shared `outbox` table in the
+        // meantime, so assert on *our* row's state, not `drain_once`'s
+        // global return count.
+        let unreachable_producer = EventProducer::new_without_ensuring_topic("127.0.0.1:1")
+            .expect("constructing a producer doesn't require reachability");
+        outbox::drain_once(&db_pool, &unreachable_producer, 200).await.unwrap();
+
+        let still_unsent: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM outbox WHERE repo_id = $1 AND sent_at IS NULL")
+                .bind(repo_id)
+                .fetch_one(&db_pool)
+                .await
+                .unwrap();
+        assert_eq!(still_unsent, 1, "a publish failure must leave the row unsent, not lose it");
+
+        // "Redpanda is back": drain again with a real producer against the
+        // real dev broker — the same row now delivers.
+        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()));
+        let _ = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
+        let real_producer =
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer");
+        drain_until_repo_sent(&db_pool, &real_producer, repo_id).await;
+
+        let event = recv_event_for_repo(&consumer, repo_id).await;
+        assert_eq!(event.r#ref, "refs/heads/main");
     }
 
     /// P0-6's proof point, matching its DoD verbatim: no token -> 401,

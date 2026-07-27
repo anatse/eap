@@ -18,8 +18,16 @@ pub struct AppState {
     pub metadata: Arc<dyn MetadataRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
-    /// Publishes domain events (`ARCHITECTURE.md` §4.2).
+    /// Publishes domain events (`ARCHITECTURE.md` §4.2) — used by the
+    /// outbox relay (`outbox::spawn_relay`, PFIX-4), not by request
+    /// handlers directly any more (`hooks::post_receive` only writes
+    /// `outbox` rows now).
     pub event_producer: EventProducer,
+    /// Raw pool, kept alongside `metadata` because the transactional
+    /// outbox (PFIX-4) needs a single Postgres transaction spanning
+    /// several `INSERT`s — a shape `MetadataRepository`'s per-call methods
+    /// don't (and shouldn't) expose.
+    pub db_pool: sqlx::PgPool,
     /// Our own real bound loopback address, e.g. "http://127.0.0.1:54321"
     /// — used as the target for the `post-receive` hook's callback (P0-5).
     /// Deliberately *not* derived from the configured `bind_addr` (which

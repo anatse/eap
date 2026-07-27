@@ -14,4 +14,5 @@
         http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
     <include file="0001-create-repository-table.sql" relativeToChangelogFile="true"/>
     <include file="0002-repoid-uuid-and-org-scoping.sql" relativeToChangelogFile="true"/>
+    <include file="0003-outbox.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
