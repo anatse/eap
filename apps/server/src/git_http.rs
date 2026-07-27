@@ -41,8 +41,7 @@ pub async fn handler(
     cmd.env("GIT_HTTP_EXPORT_ALL", "1");
     // `git http-backend` refuses git-receive-pack (push) over HTTP unless
     // the repo's own config sets `http.receivepack = true` — a sensible
-    // git default, but we have no per-repo config / repo-creation API yet
-    // (that's P0-4). Override it centrally via GIT_CONFIG_* env vars
+    // git default. Overridden centrally via GIT_CONFIG_* env vars
     // (propagates to the receive-pack subprocess http-backend spawns)
     // rather than requiring every repo on disk to carry that config —
     // *who* is allowed to push is our own auth layer's job (Phase 1,
@@ -52,6 +51,13 @@ pub async fn handler(
     cmd.env("GIT_CONFIG_COUNT", "1");
     cmd.env("GIT_CONFIG_KEY_0", "http.receivepack");
     cmd.env("GIT_CONFIG_VALUE_0", "true");
+    // P0-5: the per-repo `post-receive` hook (installed by repos.rs) reads
+    // this to know where to POST ref-update info back to us. Inherited
+    // down through receive-pack to the hook subprocess automatically.
+    cmd.env(
+        "APP_INTERNAL_CALLBACK_URL",
+        format!("{}/internal/hooks/post-receive", state.callback_base_url),
+    );
     cmd.env("PATH_INFO", format!("/{path}"));
     cmd.env("REQUEST_METHOD", method.as_str());
     cmd.env("QUERY_STRING", uri.query().unwrap_or(""));

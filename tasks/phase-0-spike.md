@@ -18,8 +18,8 @@
 | P0-1 | Minimal `axum` server: `/healthz`, `figment` config from env, `tracing` structured logs | DONE | `GET /healthz` → 200; logs are structured; config read from env; a test hits `/healthz` |
 | P0-2 | Serve **`git clone`** over Smart HTTP by shelling to `git http-backend` behind an axum route | DONE | `git clone http://localhost:PORT/<repo>.git` succeeds against a bare repo on local FS; integration test drives the real `git` CLI |
 | P0-3 | Serve **`git push`** over the same path; ref update lands on disk | TESTED | clone → commit → push → fresh clone sees the commit; `git fsck` clean; integration test |
-| P0-4 | Repo creation API + Postgres `repository` row (id, slug, disk path) | TESTED | `POST /repos` creates a bare repo + a Postgres row; clone works addressing it by slug; test |
-| P0-5 | Publish `RepositoryUpdated` to Redpanda on push (post-receive hook → producer) + tiny logging consumer | TODO | one push → exactly one event on the topic; consumer logs it; test asserts single delivery |
+| P0-4 | Repo creation API + Postgres `repository` row (id, slug, disk path) | DONE | `POST /repos` creates a bare repo + a Postgres row; clone works addressing it by slug; test |
+| P0-5 | Publish `RepositoryUpdated` to Redpanda on push (post-receive hook → producer) + tiny logging consumer | TESTED | one push → exactly one event on the topic; consumer logs it; test asserts single delivery |
 | P0-6 | Auth gate: verify a **Keycloak-issued JWT** on the git HTTP route | TODO | no/invalid token → 401; valid token → clone/push works; test covers both |
 | P0-7 | **gitoxide read spike** (seeds the P0-T2 decision gate, `ARCHITECTURE.md` §6): open the same bare repo with `gix`, list refs + read a commit in-process | TODO | `gix` output matches `git` on a test repo; a short feasibility note appended to the context log below |
 

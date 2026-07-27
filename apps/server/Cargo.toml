@@ -13,6 +13,7 @@ path = "src/main.rs"
 axum = "0.8.9"
 common = { workspace = true }
 figment = { version = "0.10.19", features = ["env"] }
+rdkafka = { version = "0.39.0", features = ["tokio"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid"] }

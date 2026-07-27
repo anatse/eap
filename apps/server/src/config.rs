@@ -19,6 +19,9 @@ pub struct AppConfig {
     /// Postgres connection string. Defaults match `docker-compose.yml`'s
     /// dev credentials.
     pub database_url: String,
+    /// Kafka-protocol broker address (Redpanda by default, ARCHITECTURE.md
+    /// §4.2/§5 — "Kafka protocol, not NATS").
+    pub kafka_brokers: String,
 }
 
 impl Default for AppConfig {
@@ -27,6 +30,7 @@ impl Default for AppConfig {
             bind_addr: "0.0.0.0:8080".to_string(),
             repo_root: "./data/repos".to_string(),
             database_url: "postgres://platform:platform@127.0.0.1:5432/platform".to_string(),
+            kafka_brokers: "127.0.0.1:9092".to_string(),
         }
     }
 }
@@ -53,6 +57,7 @@ mod tests {
         assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
         assert_eq!(cfg.repo_root, "./data/repos");
         assert_eq!(cfg.database_url, "postgres://platform:platform@127.0.0.1:5432/platform");
+        assert_eq!(cfg.kafka_brokers, "127.0.0.1:9092");
     }
 
     #[test]

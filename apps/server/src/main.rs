@@ -1,9 +1,12 @@
 //! Phase 0: minimal axum server — `/healthz`, layered config, structured
 //! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
-//! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4).
+//! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
+//! `RepositoryUpdated` events published to Kafka/Redpanda on push (P0-5).
 
 mod config;
+mod events;
 mod git_http;
+mod hooks;
 mod repos;
 mod state;
 
@@ -12,6 +15,7 @@ use axum::{
     Router,
 };
 use config::AppConfig;
+use events::EventProducer;
 use state::AppState;
 use std::path::PathBuf;
 
@@ -28,20 +32,32 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
 
+    let event_producer = EventProducer::new(&cfg.kafka_brokers)
+        .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
+
     tracing::info!(
         bind_addr = %cfg.bind_addr,
         repo_root = %repo_root.display(),
+        kafka_brokers = %cfg.kafka_brokers,
         "{} starting",
         common::platform_name()
     );
 
+    // Bind *before* building state: the post-receive hook callback URL
+    // (state.rs) needs our real bound loopback address/port, which we
+    // only know once the socket is actually bound.
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {}: {e}", cfg.bind_addr));
+    let bound_addr = listener.local_addr().unwrap();
+    tracing::info!(addr = %bound_addr, "listening");
 
-    tracing::info!(addr = %listener.local_addr().unwrap(), "listening");
-
-    let state = AppState { repo_root, db_pool };
+    let state = AppState {
+        repo_root,
+        db_pool,
+        event_producer,
+        callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
+    };
     axum::serve(listener, build_app(state))
         .await
         .expect("server error");
@@ -55,6 +71,7 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
+        .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -77,8 +94,11 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::RepositoryUpdated;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use rdkafka::Message;
+    use std::time::Duration;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -275,6 +295,9 @@ mod tests {
         let app = build_app(AppState {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: db_pool.clone(),
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push happens here
         });
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
@@ -328,19 +351,124 @@ mod tests {
             .expect("test cleanup: failed to delete test repository row");
     }
 
+    /// P0-5's proof point: a push into a repo with the `post-receive`
+    /// hook installed publishes exactly one `RepositoryUpdated` event to
+    /// Kafka/Redpanda. Needs the real dev stack running (Redpanda) — see
+    /// `test_kafka_consumer()` below for the panic message if it isn't.
+    #[tokio::test]
+    async fn git_push_publishes_repository_updated_event() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let repo_name = "eventtest.git";
+        let bare_repo_path = repo_root.path().join(repo_name);
+        run_git(
+            &["init", "--bare", "--initial-branch=main", repo_name],
+            repo_root.path().to_str().unwrap(),
+        )
+        .await;
+        // Install the hook directly (this fixture is built via `git init`,
+        // not the `/repos` API, to keep this test's dependency surface to
+        // "Kafka must be up" only — not Postgres too).
+        crate::repos::install_post_receive_hook(&bare_repo_path)
+            .expect("failed to install post-receive hook for test fixture");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let state = AppState {
+            repo_root: repo_root.path().to_path_buf(),
+            db_pool: lazy_db_pool(), // this test never touches Postgres
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
+        };
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://127.0.0.1:{}/{repo_name}", bound_addr.port());
+
+        // Subscribe *before* pushing, then do one throwaway poll so the
+        // consumer group actually completes its join/rebalance before we
+        // publish — otherwise the real message can race that setup.
+        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()));
+        let _ = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
+
+        // clone -> commit -> push (same shape as the P0-3 push test).
+        let clone_root = tempfile::tempdir().unwrap();
+        let work = clone_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], ".").await;
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], work.to_str().unwrap()).await;
+        std::fs::write(work.join("f.txt"), b"event test\n").unwrap();
+        run_git(&["add", "f.txt"], work.to_str().unwrap()).await;
+        run_git(&["commit", "-m", "trigger event"], work.to_str().unwrap()).await;
+        let push_status = tokio::process::Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .await
+            .expect("failed to spawn git push");
+        assert!(push_status.success(), "push should succeed");
+
+        // Exactly one event should arrive...
+        let msg = tokio::time::timeout(Duration::from_secs(10), consumer.recv())
+            .await
+            .expect("timed out waiting for RepositoryUpdated event")
+            .expect("consumer error receiving message");
+        let payload = msg.payload().expect("event message should have a payload");
+        let event: RepositoryUpdated =
+            serde_json::from_slice(payload).expect("event payload should be valid JSON");
+        assert_eq!(event.repo, "eventtest");
+        assert_eq!(event.r#ref, "refs/heads/main");
+
+        // ...and not a second one, for this single-branch push.
+        let second = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
+        assert!(second.is_err(), "expected exactly one event, got a second");
+    }
+
+    /// Builds a Kafka consumer subscribed to the `RepositoryUpdated`
+    /// topic, panicking with an explicit pointer to
+    /// `IMPLEMENTATION_PRINCIPLES.md` §1 if Redpanda isn't reachable.
+    fn test_kafka_consumer(group_id: &str) -> rdkafka::consumer::StreamConsumer {
+        use rdkafka::consumer::Consumer;
+        let consumer: rdkafka::consumer::StreamConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", "127.0.0.1:9092")
+            .set("group.id", group_id)
+            .set("auto.offset.reset", "earliest")
+            .set("enable.auto.commit", "false")
+            .create()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to create Kafka consumer: {e}\n\
+                     This test needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                     Run: podman compose up -d   (or: docker compose up -d)"
+                )
+            });
+        consumer
+            .subscribe(&[crate::events::REPOSITORY_UPDATED_TOPIC])
+            .expect("failed to subscribe to repository-updated topic");
+        consumer
+    }
+
     /// Builds an `AppState` for tests that need the type but never
-    /// actually touch the database (healthz, clone, push). Uses
-    /// `connect_lazy`, which only validates the URL — it does not open a
-    /// real connection, so these tests don't require Postgres to be
-    /// running at all.
+    /// actually touch the database or Kafka (healthz, clone, push).
+    /// `db_pool` uses `connect_lazy` (validates the URL, no real
+    /// connection); `event_producer` is real but never asked to publish
+    /// in these tests, so it's harmless if Kafka isn't reachable.
     fn test_state_lazy_db(repo_root: &std::path::Path) -> AppState {
-        let db_pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://platform:platform@127.0.0.1:5432/platform")
-            .expect("lazy pool construction only validates the URL, it shouldn't fail");
         AppState {
             repo_root: repo_root.to_path_buf(),
-            db_pool,
+            db_pool: lazy_db_pool(),
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in these tests
         }
+    }
+
+    fn lazy_db_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://platform:platform@127.0.0.1:5432/platform")
+            .expect("lazy pool construction only validates the URL, it shouldn't fail")
     }
 
     /// Builds a `PgPool` with a real, eager connection — for the one test
