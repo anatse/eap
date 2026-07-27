@@ -12,12 +12,17 @@ use serde::{Deserialize, Serialize};
 pub struct AppConfig {
     /// Address the HTTP server binds to, e.g. "0.0.0.0:8080".
     pub bind_addr: String,
+    /// Directory containing bare git repositories (`GIT_PROJECT_ROOT` for
+    /// `git http-backend`, ARCHITECTURE.md §4.9 — this is the
+    /// `RepositoryStorage` hot path, local filesystem for now).
+    pub repo_root: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:8080".to_string(),
+            repo_root: "./data/repos".to_string(),
         }
     }
 }
@@ -42,6 +47,7 @@ mod tests {
         // impl directly, since mutating env vars in parallel tests is racy.
         let cfg = AppConfig::default();
         assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
+        assert_eq!(cfg.repo_root, "./data/repos");
     }
 
     #[test]

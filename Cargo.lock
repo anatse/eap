@@ -669,6 +669,7 @@ dependencies = [
  "common",
  "figment",
  "serde",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",

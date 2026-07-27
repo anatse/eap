@@ -1,0 +1,164 @@
+//! Serves git Smart HTTP (clone/fetch/push) by shelling out to `git
+//! http-backend` as a CGI subprocess — one process per request, the
+//! launch-time transport engine chosen in `ARCHITECTURE.md` §6 ("git
+//! binary primary, gitoxide plumbing adopted incrementally"). This module
+//! is a faithful CGI bridge: it does not interpret the git protocol
+//! itself, it only translates HTTP <-> CGI env vars / stdio.
+//!
+//! Repo-level access control (who can reach this route at all) is a
+//! Phase 1 concern (`ARCHITECTURE.md` §3.3, Identity & Authorization) —
+//! this module only guards against obvious path traversal.
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path, State},
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+#[derive(Clone)]
+pub struct GitHttpState {
+    /// `GIT_PROJECT_ROOT` — directory containing bare repositories.
+    pub repo_root: PathBuf,
+}
+
+/// Handles both GET (`/repo.git/info/refs?service=...`) and POST
+/// (`/repo.git/git-upload-pack`, `/repo.git/git-receive-pack`) Smart HTTP
+/// requests.
+pub async fn handler(
+    State(state): State<GitHttpState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+    body: Bytes,
+) -> Response {
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, "invalid repository path").into_response();
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.arg("http-backend");
+    cmd.env("GIT_PROJECT_ROOT", &state.repo_root);
+    cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    cmd.env("PATH_INFO", format!("/{path}"));
+    cmd.env("REQUEST_METHOD", method.as_str());
+    cmd.env("QUERY_STRING", uri.query().unwrap_or(""));
+    cmd.env("CONTENT_LENGTH", body.len().to_string());
+    if let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        cmd.env("CONTENT_TYPE", ct);
+    }
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn git http-backend");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to start git http-backend")
+                .into_response();
+        }
+    };
+
+    // Write the request body, then let `stdin` drop out of scope to close
+    // the pipe — http-backend reads until EOF (or CONTENT_LENGTH bytes).
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(&body).await {
+            tracing::error!(error = %e, "failed to write request body to git http-backend");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to write request body")
+                .into_response();
+        }
+    }
+
+    let output = match child.wait_with_output().await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(error = %e, "git http-backend process failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "git http-backend process failed")
+                .into_response();
+        }
+    };
+
+    if !output.status.success() {
+        // Not necessarily fatal — http-backend can exit non-zero on a
+        // well-formed 4xx (e.g. unknown repo) while still writing a valid
+        // CGI response to stdout. Log it; let parse_cgi_response decide.
+        tracing::warn!(
+            status = ?output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "git http-backend exited non-zero"
+        );
+    }
+
+    parse_cgi_response(&output.stdout)
+}
+
+/// Parses a CGI-style response (headers, blank line, body) into an axum
+/// `Response`. `git http-backend` emits a `Status:` header for non-200
+/// responses; its absence means 200 OK, per the CGI convention.
+fn parse_cgi_response(raw: &[u8]) -> Response {
+    let separator = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+
+    let Some((split_at, sep_len)) = separator else {
+        tracing::error!(
+            output_len = raw.len(),
+            "git http-backend output had no header/body separator"
+        );
+        return (StatusCode::INTERNAL_SERVER_ERROR, "malformed CGI response from git http-backend")
+            .into_response();
+    };
+
+    let header_bytes = &raw[..split_at];
+    let body_bytes = raw[split_at + sep_len..].to_vec();
+
+    let mut status = StatusCode::OK;
+    let mut header_map = HeaderMap::new();
+
+    for line in header_bytes.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&line[..colon]).trim().to_string();
+        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
+
+        if name.eq_ignore_ascii_case("status") {
+            // "200 OK" / "404 Not Found" — take the leading numeric code.
+            if let Some(code) = value
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .and_then(|c| StatusCode::from_u16(c).ok())
+            {
+                status = code;
+            }
+            continue; // "Status" is a CGI-ism, not a real HTTP header.
+        }
+
+        if let (Ok(header_name), Ok(header_value)) =
+            (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value))
+        {
+            header_map.append(header_name, header_value);
+        }
+    }
+
+    let mut builder = Response::builder().status(status);
+    for (name, value) in header_map.iter() {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from(body_bytes))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "failed to build response").into_response())
+}
