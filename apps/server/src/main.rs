@@ -154,6 +154,82 @@ mod tests {
         assert_eq!(content, "hello phase 0\n");
     }
 
+    /// P0-3's proof point: clone -> commit -> push over Smart HTTP ->
+    /// a completely independent *second* clone sees it. Checking the
+    /// second clone (not the pusher's own working copy) is what actually
+    /// proves the ref update landed in the bare repo on disk, not just in
+    /// the pushing client's local view.
+    #[tokio::test]
+    async fn git_push_over_smart_http_is_visible_to_a_fresh_clone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let repo_name = "pushtest.git";
+        run_git(
+            &["init", "--bare", "--initial-branch=main", repo_name],
+            repo_root.path().to_str().unwrap(),
+        )
+        .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(repo_root.path().to_path_buf());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_name}");
+
+        // 1. Clone the (empty) repo. Its HEAD is "unborn" (no commits yet),
+        //    and which branch name that unborn HEAD points at depends on
+        //    the ambient `init.defaultBranch` config, which we don't
+        //    control here — force it explicitly rather than assume "main".
+        let first_clone_root = tempfile::tempdir().unwrap();
+        let first_clone = first_clone_root.path().join("first");
+        run_git(&["clone", &remote_url, first_clone.to_str().unwrap()], ".").await;
+        run_git(
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+            first_clone.to_str().unwrap(),
+        )
+        .await;
+
+        // 2. Commit locally.
+        run_git(&["config", "user.email", "test@example.com"], first_clone.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], first_clone.to_str().unwrap()).await;
+        std::fs::write(first_clone.join("pushed.txt"), b"pushed over smart http\n").unwrap();
+        run_git(&["add", "pushed.txt"], first_clone.to_str().unwrap()).await;
+        run_git(&["commit", "-m", "push test commit"], first_clone.to_str().unwrap()).await;
+
+        // 3. Push over Smart HTTP — this is the actual P0-3 code path
+        //    under test (git-receive-pack via our CGI bridge).
+        let push_status = tokio::process::Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&first_clone)
+            .status()
+            .await
+            .expect("failed to spawn git push");
+        assert!(push_status.success(), "git push over Smart HTTP should succeed");
+
+        // 4. A completely independent fresh clone must see the pushed commit.
+        let second_clone_root = tempfile::tempdir().unwrap();
+        let second_clone = second_clone_root.path().join("second");
+        run_git(&["clone", &remote_url, second_clone.to_str().unwrap()], ".").await;
+        let content = std::fs::read_to_string(second_clone.join("pushed.txt"))
+            .expect("fresh clone should contain the pushed file");
+        assert_eq!(content, "pushed over smart http\n");
+
+        // 5. The DoD explicitly calls for an fsck-clean result.
+        let fsck = tokio::process::Command::new("git")
+            .args(["fsck", "--full"])
+            .current_dir(&second_clone)
+            .output()
+            .await
+            .expect("failed to spawn git fsck");
+        assert!(
+            fsck.status.success() && fsck.stdout.is_empty() && fsck.stderr.is_empty(),
+            "git fsck --full should report no issues, got stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&fsck.stdout),
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
     async fn run_git(args: &[&str], cwd: &str) {
         let output = tokio::process::Command::new("git")
             .args(args)

@@ -45,6 +45,19 @@ pub async fn handler(
     cmd.arg("http-backend");
     cmd.env("GIT_PROJECT_ROOT", &state.repo_root);
     cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    // `git http-backend` refuses git-receive-pack (push) over HTTP unless
+    // the repo's own config sets `http.receivepack = true` — a sensible
+    // git default, but we have no per-repo config / repo-creation API yet
+    // (that's P0-4). Override it centrally via GIT_CONFIG_* env vars
+    // (propagates to the receive-pack subprocess http-backend spawns)
+    // rather than requiring every repo on disk to carry that config —
+    // *who* is allowed to push is our own auth layer's job (Phase 1,
+    // ARCHITECTURE.md §3.3), not git's. Phase 0 has no auth yet, so
+    // anyone reaching this route can push — expected and fine for a
+    // local dev spike, tightened once identity exists.
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "http.receivepack");
+    cmd.env("GIT_CONFIG_VALUE_0", "true");
     cmd.env("PATH_INFO", format!("/{path}"));
     cmd.env("REQUEST_METHOD", method.as_str());
     cmd.env("QUERY_STRING", uri.query().unwrap_or(""));
