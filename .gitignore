@@ -1,0 +1,14 @@
+# Rust
+/target
+**/target
+Cargo.lock.bak
+
+# Local env / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor / OS cruft
+.DS_Store
+*.swp

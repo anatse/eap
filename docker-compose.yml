@@ -1,0 +1,115 @@
+# Phase 0 (P0-0) dev stack — the real target infra, per
+# IMPLEMENTATION_PRINCIPLES.md §1 ("target stack from day 0, not a
+# throwaway substitute"). Compose-spec file, works with either engine:
+#
+#   docker compose up -d      # if using Docker
+#   podman compose up -d      # if using Podman (this project's dev machine: Podman 5.x)
+#
+# Then check health with `docker compose ps` / `podman compose ps` — wait
+# for all four to report healthy.
+#
+# NOTE (see tasks/phase-0-context.md): these healthchecks were authored
+# without a local container engine to verify against. Keycloak's in
+# particular may need a first-run tweak (its image may not ship bash/curl).
+# If a healthcheck misbehaves, check logs first (`docker compose logs
+# <service>` / `podman compose logs <service>`), then tell me what you
+# see — this file gets corrected from real results.
+#
+# All image references below are FULLY QUALIFIED (explicit registry host,
+# e.g. docker.io/library/postgres, not just postgres). This isn't just
+# Podman hygiene: an unqualified name's resolution depends on the local
+# machine's registry search order (/etc/containers/registries.conf on
+# Podman), which varies per machine — e.g. Fedora tries
+# registry.fedoraproject.org first, which doesn't mirror Docker Hub, so
+# `postgres:17` and `redpandadata/redpanda:latest` failed with "manifest
+# unknown" on this dev machine until qualified. Fully qualifying removes
+# the ambiguity everywhere, for everyone, regardless of engine or distro.
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+      POSTGRES_DB: platform
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redpanda:
+    image: docker.io/redpandadata/redpanda:v26.1.2
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://localhost:9092
+      - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
+      - --advertise-pandaproxy-addr=PLAINTEXT://localhost:8082
+    ports:
+      - "9092:9092"   # Kafka protocol
+      - "9644:9644"   # rpk / admin API
+      - "8082:8082"   # Pandaproxy (HTTP)
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: start-dev
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8081:8080" # 8080 is used by our own API gateway later; keep Keycloak off it
+      - "9010:9000" # management interface (health/metrics) — 9000 is MinIO's API port, so remapped host-side
+    healthcheck:
+      # Keycloak's image may lack curl/wget; this uses bash's /dev/tcp as a
+      # dependency-free fallback. UNVERIFIED locally — see the note above.
+      # Checks the container's own port 9000 (unaffected by the host remap above).
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200' <&3",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  minio:
+    image: docker.io/minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: platform
+      MINIO_ROOT_PASSWORD: platform123
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # MinIO console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
+  redpanda_data:
+  minio_data:

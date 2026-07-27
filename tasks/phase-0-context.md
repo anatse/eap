@@ -8,7 +8,42 @@ Task table lives in [`phase-0-spike.md`](./phase-0-spike.md). See `IMPLEMENTATIO
 
 ## Entries
 
-- _(empty — first entry goes here when P0-0 starts, e.g. "2026-07-26 — P0-0: chose Redpanda image X, Keycloak realm bootstrapped via …")_
+- **2026-07-26 — P0-0 started (status: DOING), then handed off Opus→Sonnet mid-task.**
+  - **Environment facts (verified):** `cargo` 1.97.1 / `rustc` 1.97.1 present. **`docker` is NOT installed in the AI sandbox** → the AI authors `docker-compose.yml`, but the *"all healthy"* verification must be run by the **user** (`docker compose up -d`), who has Docker. Git is on branch **`master`** (only "Initial commit") → **branch before committing** (e.g. a `phase-0` branch).
+  - **Done so far:** root `Cargo.toml` created — workspace, `resolver = "2"`, members `apps/server` + `crates/common`, `[workspace.package]` edition 2021 / version 0.0.0 / rust-version 1.97, `[workspace.dependencies] common = { path = "crates/common" }`.
+  - **⚠ Immediate next step:** the workspace members **do not exist yet**, so `cargo build` will currently fail. Create them next:
+    - `crates/common/` — minimal lib (e.g. `pub fn platform_name() -> &'static str`).
+    - `apps/server/` — minimal bin depending on `common` (plain `fn main()` printing a banner; **tokio/axum come in P0-1, not here**).
+    - `.gitignore` (`/target`, `.env`).
+    - `docker-compose.yml` — postgres 17, redpanda, keycloak 26 (`start-dev`), minio, each with a healthcheck + named volumes.
+  - **Then:** run `cargo build` (offline-clean — no crates.io deps yet) to hit the "green" part of DoD; ask the user to run `docker compose up -d` for the "healthy" part; then commit on a `phase-0` branch and set P0-0 → DONE.
+  - **Known risk to flag on first real run:** compose **healthchecks are unverified by the AI** (no Docker locally). Keycloak (management port 9000, `KC_HEALTH_ENABLED`) and MinIO images are minimal and may lack `curl`/`bash` — expect the healthcheck `test:` commands to need a first-run tweak. Not a blocker, just don't trust them until `docker compose ps` shows healthy.
+
+- **2026-07-26 — P0-0 continued (Sonnet 5 session), status: DOING → TESTING.**
+  - **Created:** `crates/common/` (lib, `platform_name()` + one unit test), `apps/server/` (plain `fn main()` banner, deliberately no tokio/axum — that's P0-1), `.gitignore` (`/target`, `.env*`, key/pem files; `Cargo.lock` is *not* ignored — this is a binary workspace, so the lockfile should be committed for reproducible builds), `docker-compose.yml` (postgres:17, redpanda `redpandadata/redpanda:latest`, keycloak:26.0 `start-dev`, minio:latest), all with healthchecks and named volumes.
+  - **Bug caught and fixed before it ever ran:** initial compose draft mapped both Keycloak's management port and MinIO's S3 API port to host `9000` — a real collision. Fixed by remapping Keycloak's management port to host `9010` (container-side still 9000, so its own healthcheck target is unaffected). Worth a general lesson: **re-read the full port list for collisions every time a new service is added to compose**, don't just check the new service in isolation.
+  - **Verified myself (no Docker available in this sandbox):**
+    - `cargo build --workspace` → green.
+    - `cargo run --bin server` → prints the expected banner.
+    - `cargo test --workspace` → 1 test passes (`common::tests::platform_name_is_stable`).
+    - `Cargo.lock` generated (227 bytes, 2 workspace members, no external deps yet — expected, we haven't added tokio/axum/etc. yet).
+  - **NOT verified (needs the user, who has Docker):** `docker compose up -d` then `docker compose ps` — need to confirm all four services report healthy. **The Keycloak healthcheck (bash `/dev/tcp` trick) is the one most likely to need a fix** — flagged in the compose file's own comments. If it fails, `docker compose logs keycloak` first.
+  - **Git state:** created branch `phase-0` off `master` (was on `master` with only "Initial commit"). **Not committed yet** — per the DoD, P0-0 isn't done until Docker health is confirmed by the user. Pre-existing unrelated uncommitted changes on `master` (`README.md` has stray pasted chat text, `.claude/settings.local.json` has minor permission additions) were left untouched — not in scope for this task, flagged to the user separately rather than silently folded into this commit.
+  - **Next action:** ask the user to run `docker compose up -d && docker compose ps`, report the output. On confirmed healthy → `git add` the P0-0 files specifically (not `-A`, to avoid sweeping in the unrelated README/.claude changes) → commit → set P0-0 to `DONE` → move to P0-1.
+
+- **2026-07-26 — Environment correction: dev machine has Podman, not Docker.**
+  - Confirmed: `podman 5.8.4`, with `podman compose` delegating to `podman-compose 1.6.0` (a recent-enough version with real healthcheck support). Command shape is identical to Docker: `podman compose up -d`, `podman compose ps`, `podman compose logs <service>`.
+  - **No architecture impact** — Podman is OCI/compose-spec compatible; this is a local-tooling fact, not a stack decision. Slight positive: Podman's `podman play kube` leans toward the Kubernetes target this whole platform is built for anyway.
+  - Corrected wording in `docker-compose.yml`'s header comment and `IMPLEMENTATION_PRINCIPLES.md` §1 from Docker-specific to engine-agnostic phrasing, since both previously said "docker compose" as if that were the only option — a small factual correction, not a design change (§6: keep the compass current applies to environment facts too, not just architecture).
+  - **Still pending:** the user running `podman compose up -d` + `podman compose ps` and reporting whether all four services come up healthy. Named volumes are used everywhere (no bind mounts), which should sidestep the SELinux-labeling issues Podman bind-mounts often need (`:Z`/`:z`) — worth remembering if a *bind mount* is ever introduced later on a machine with SELinux enforcing (this dev machine is Fedora).
+
+- **2026-07-27 — First `podman compose up -d` attempt: 2 of 4 images failed to pull.**
+  - **Root cause (confirmed, not a guess):** `postgres:17` and `redpandadata/redpanda:latest` are *unqualified* image references (no registry host). On this Fedora machine, Podman's configured unqualified-search-registries tries `registry.fedoraproject.org` — which doesn't mirror Docker Hub — and errors with "manifest unknown" instead of falling through to `docker.io`. `quay.io/keycloak/keycloak:26.0` worked because it was already fully qualified; `minio/minio:latest` happened to resolve through to `docker.io` successfully (inconsistent — don't rely on that).
+  - **Fix applied (general, not Podman-specific):** fully qualified every image reference with its registry host (`docker.io/library/postgres:17`, `docker.io/redpandadata/redpanda:v26.1.2`, `docker.io/minio/minio:latest`; Keycloak unchanged, already qualified). This removes the ambiguity regardless of which machine/engine runs the compose file — a real portability fix, not a workaround for this one machine.
+  - **Also pinned Redpanda to an explicit version** (`v26.1.2`, confirmed current via a Docker Hub lookup — the `latest` tag does point to it) instead of floating `latest`, for reproducibility. `latest`/`postgres:17` themselves were never the problem; registry resolution was.
+  - **Lesson for future compose edits:** always fully-qualify image references from the start — don't rely on the host's default registry search order, since it's genuinely different across distros (this bit us on Fedora specifically) and across Docker vs. Podman defaults.
+  - Two containers (`keycloak`, `minio`) were created and left in "Up ... (starting)" state from the failed attempt. Asked the user to `podman compose down` first, then retry `up -d` clean, rather than layering a second `up` on top of a partial one.
+  - **Still pending:** user re-running the retry commands below and reporting `podman compose ps` output.
 
 ## Open questions / to-resolve
 

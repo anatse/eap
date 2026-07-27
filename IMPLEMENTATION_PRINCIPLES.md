@@ -11,7 +11,7 @@ This document is short on purpose. It is the rulebook, not the plan.
 
 We build **the real thing**, not a throwaway MVP that we later delete.
 
-- **Real dependencies are up from the first commit**, via a single `docker compose up`: **PostgreSQL, Redpanda (Kafka protocol), Keycloak, MinIO** (object storage), and later others. Standing these up is minutes of work; building temporary substitutes (a local table instead of the broker, SQLite instead of Postgres) costs *more* over the life of the project than just running the real component — because the substitute has to be built, worked around, and then removed.
+- **Real dependencies are up from the first commit**, via a single compose command (`docker compose up` or `podman compose up` — this project's dev machine runs **Podman**, and the compose file is engine-agnostic): **PostgreSQL, Redpanda (Kafka protocol), Keycloak, MinIO** (object storage), and later others. Standing these up is minutes of work; building temporary substitutes (a local table instead of the broker, SQLite instead of Postgres) costs *more* over the life of the project than just running the real component — because the substitute has to be built, worked around, and then removed.
 - **The trait boundaries in `ARCHITECTURE.md` are the compass.** We keep them even before a second implementation exists — they record where we are going, not just where we are. We do not collapse `RepositoryStorage`/`BlobStore`/`GitBackend`/etc. into concrete types "for now."
 - **What is incremental is the *feature set*, not the *stack*.** We do not implement all services at once. We grow the product one **vertical slice** at a time — but every slice talks to the real target components, never a fake.
 

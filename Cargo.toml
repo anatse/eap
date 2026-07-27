@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/server",
+    "crates/common",
+]
+
+# Shared metadata for every workspace crate. Individual crates inherit with
+# `edition.workspace = true`, etc. Kept minimal; grows as phases need it.
+[workspace.package]
+edition = "2021"
+version = "0.0.0"
+license = "Apache-2.0"
+rust-version = "1.97"
+
+# Shared dependency versions live here so crates reference them with
+# `foo = { workspace = true }` and versions stay consistent across the workspace.
+[workspace.dependencies]
+common = { path = "crates/common" }

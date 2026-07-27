@@ -14,7 +14,7 @@
 
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
-| P0-0 | Repo + Cargo workspace skeleton + `docker-compose.yml` (Postgres, Redpanda, Keycloak, MinIO) | TODO | `docker compose up` → all healthy; `cargo build` green; committed |
+| P0-0 | Repo + Cargo workspace skeleton + `docker-compose.yml` (Postgres, Redpanda, Keycloak, MinIO) | TESTED | `docker compose up` → all healthy; `cargo build` green; committed |
 | P0-1 | Minimal `axum` server: `/healthz`, `figment` config from env, `tracing` structured logs | TODO | `GET /healthz` → 200; logs are structured; config read from env; a test hits `/healthz` |
 | P0-2 | Serve **`git clone`** over Smart HTTP by shelling to `git http-backend` behind an axum route | TODO | `git clone http://localhost:PORT/<repo>.git` succeeds against a bare repo on local FS; integration test drives the real `git` CLI |
 | P0-3 | Serve **`git push`** over the same path; ref update lands on disk | TODO | clone → commit → push → fresh clone sees the commit; `git fsck` clean; integration test |
