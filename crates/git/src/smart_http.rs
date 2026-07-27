@@ -15,6 +15,19 @@
 //! axum-Request/Response <-> [`CgiRequest`]/[`CgiResponse`] translation,
 //! and does its own auth-gate check (via `auth`) *before* calling this,
 //! since `git` must never depend on `auth` (forbidden edge, §4.1).
+//!
+//! **PFIX-2 (Phase FIX, Finding 4):** this used to take a flat
+//! `GIT_PROJECT_ROOT` plus the raw wildcard URL path and let `git
+//! http-backend` resolve the repo directory itself, entirely inside the
+//! `git` subprocess — meaning `RepositoryStorage`'s hashed-fanout layout
+//! (`crates/storage`) was invisible to the actual serving path, and a
+//! `ForkAwareRepositoryStorage` decorator (P1-8) could never be consulted
+//! here. Now the **caller** resolves the repo directory (via
+//! `RepositoryStorage::repo_dir`) before calling in — this module only
+//! translates that already-resolved directory into the
+//! `GIT_PROJECT_ROOT`/`PATH_INFO` pair `http-backend` expects (its
+//! project-name-then-suffix resolution rule, unchanged — we just point it
+//! at the resolved directory's parent instead of a flat root).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -23,8 +36,11 @@ use tokio::process::Command;
 
 pub struct CgiRequest<'a> {
     pub method: &'a str,
-    /// URL path *without* the leading slash, e.g. `"myrepo.git/info/refs"`.
-    pub path: &'a str,
+    /// The URL path *after* the repo identifier — e.g. `"info/refs"`,
+    /// `"git-upload-pack"` — no leading slash. The caller has already
+    /// resolved which repo this request targets (that's what `repo_dir`
+    /// is) and stripped that part off.
+    pub remainder: &'a str,
     pub query: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub body: &'a [u8],
@@ -42,17 +58,31 @@ impl CgiResponse {
     }
 }
 
-/// `repo_root` is `GIT_PROJECT_ROOT`; `callback_url` is where the
+/// `repo_dir` is the already-resolved bare-repo directory (`RepositoryStorage::repo_dir`'s
+/// output — hashed-fanout as of PFIX-2); `callback_url` is where the
 /// `post-receive` hook (`git_binary`'s `install_post_receive_hook`) POSTs
 /// ref-update info back to on a successful push (P0-5).
-pub async fn serve_smart_http(repo_root: &Path, callback_url: &str, req: CgiRequest<'_>) -> CgiResponse {
-    if req.path.contains("..") {
+pub async fn serve_smart_http(repo_dir: &Path, callback_url: &str, req: CgiRequest<'_>) -> CgiResponse {
+    if req.remainder.contains("..") {
         return CgiResponse::error(400, "invalid repository path");
     }
 
+    // `http-backend` resolves `GIT_PROJECT_ROOT + <project-name-prefix of
+    // PATH_INFO>` to a repo directory itself — we already know the exact
+    // directory (the caller resolved it via `RepositoryStorage`), so we
+    // hand back exactly the parent/leaf split that makes http-backend's
+    // own resolution land on that same directory, rather than relying on
+    // a flat root + human-typed path the way Phase 0 did.
+    let Some(project_root) = repo_dir.parent() else {
+        return CgiResponse::error(500, "repo directory has no parent");
+    };
+    let Some(repo_name) = repo_dir.file_name().and_then(|n| n.to_str()) else {
+        return CgiResponse::error(500, "repo directory has no valid name");
+    };
+
     let mut cmd = Command::new("git");
     cmd.arg("http-backend");
-    cmd.env("GIT_PROJECT_ROOT", repo_root);
+    cmd.env("GIT_PROJECT_ROOT", project_root);
     cmd.env("GIT_HTTP_EXPORT_ALL", "1");
     // `git http-backend` refuses git-receive-pack (push) over HTTP unless
     // the repo's own config sets `http.receivepack = true` — a sensible
@@ -65,7 +95,7 @@ pub async fn serve_smart_http(repo_root: &Path, callback_url: &str, req: CgiRequ
     cmd.env("GIT_CONFIG_KEY_0", "http.receivepack");
     cmd.env("GIT_CONFIG_VALUE_0", "true");
     cmd.env("APP_INTERNAL_CALLBACK_URL", callback_url);
-    cmd.env("PATH_INFO", format!("/{}", req.path));
+    cmd.env("PATH_INFO", format!("/{repo_name}/{}", req.remainder));
     cmd.env("REQUEST_METHOD", req.method);
     cmd.env("QUERY_STRING", req.query.unwrap_or(""));
     cmd.env("CONTENT_LENGTH", req.body.len().to_string());
@@ -181,11 +211,11 @@ mod tests {
         assert!(status.success());
 
         let response = serve_smart_http(
-            root.path(),
+            &root.path().join("smarttest.git"),
             "http://127.0.0.1:0/unused",
             CgiRequest {
                 method: "GET",
-                path: "smarttest.git/info/refs",
+                remainder: "info/refs",
                 query: Some("service=git-upload-pack"),
                 content_type: None,
                 body: &[],
@@ -204,11 +234,11 @@ mod tests {
     #[tokio::test]
     async fn path_traversal_is_rejected_before_spawning_git() {
         let response = serve_smart_http(
-            Path::new("/tmp"),
+            Path::new("/tmp/whatever.git"),
             "http://127.0.0.1:0/unused",
             CgiRequest {
                 method: "GET",
-                path: "../../etc/passwd",
+                remainder: "../../../../etc/passwd",
                 query: None,
                 content_type: None,
                 body: &[],

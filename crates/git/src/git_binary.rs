@@ -26,18 +26,24 @@ use storage::RepositoryStorage;
 /// http-backend` chdir()s into the repo and invokes `receive-pack .`, so
 /// `GIT_DIR` is often the literal relative string "." here, not a real
 /// path (confirmed by a real Phase-0 test failure: `basename "." .git"`
-/// => "." instead of the real slug). `pwd` is reliably the actual bare
+/// => "." instead of the real id). `pwd` is reliably the actual bare
 /// repo directory during hook execution, so it's the only value trusted
 /// here.
+///
+/// **PFIX-2:** the bare-repo dir's basename is now the repo's `RepoId`
+/// (a UUID, hashed-fanout as of this task) rather than a human slug — the
+/// `basename "$(pwd)" .git` trick still works mechanically (it just
+/// yields the id now), so the header is renamed `X-Repo-Id` to say what
+/// it actually carries, matching `hooks.rs`'s receiving side.
 const POST_RECEIVE_HOOK: &str = r#"#!/bin/sh
 # Installed by the platform at repo-creation time (Phase 0, P0-5).
 # Forwards ref-update info to our own server, which publishes
 # RepositoryUpdated to the event bus (ARCHITECTURE.md §3.3, Hook Dispatcher).
 # $APP_INTERNAL_CALLBACK_URL is set by the smart-HTTP bridge on the
 # http-backend subprocess and inherited down through receive-pack to this hook.
-repo_slug=$(basename "$(pwd)" .git)
+repo_id=$(basename "$(pwd)" .git)
 if [ -n "$APP_INTERNAL_CALLBACK_URL" ]; then
-  curl -s -X POST "$APP_INTERNAL_CALLBACK_URL" -H "X-Repo-Slug: $repo_slug" --data-binary @-
+  curl -s -X POST "$APP_INTERNAL_CALLBACK_URL" -H "X-Repo-Id: $repo_id" --data-binary @-
 fi
 "#;
 
@@ -232,12 +238,13 @@ mod tests {
     #[tokio::test]
     async fn create_repo_makes_a_bare_repo_with_the_hook_installed() {
         let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
         let id = repo_id();
 
         backend.create_repo(id).await.unwrap();
 
-        let dir = root.path().join(format!("{id}.git"));
+        let dir = storage.repo_dir(id);
         assert!(dir.join("HEAD").exists(), "git init --bare should have created a bare repo");
         let hook = dir.join("hooks").join("post-receive");
         assert!(hook.exists(), "post-receive hook should be installed");
@@ -252,10 +259,11 @@ mod tests {
     #[tokio::test]
     async fn list_refs_matches_a_real_push_made_via_the_git_cli() {
         let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
         let id = repo_id();
         backend.create_repo(id).await.unwrap();
-        let bare_path = root.path().join(format!("{id}.git"));
+        let bare_path = storage.repo_dir(id);
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;
@@ -283,10 +291,11 @@ mod tests {
     #[tokio::test]
     async fn update_ref_cas_rejects_a_stale_old_value() {
         let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
         let id = repo_id();
         backend.create_repo(id).await.unwrap();
-        let bare_path = root.path().join(format!("{id}.git"));
+        let bare_path = storage.repo_dir(id);
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;
@@ -316,10 +325,11 @@ mod tests {
     #[tokio::test]
     async fn update_ref_is_idempotent_when_already_at_new() {
         let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
         let id = repo_id();
         backend.create_repo(id).await.unwrap();
-        let bare_path = root.path().join(format!("{id}.git"));
+        let bare_path = storage.repo_dir(id);
 
         let work = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work.path()).await;

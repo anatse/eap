@@ -42,7 +42,6 @@ fn build_state(
     identity_provider: KeycloakJwtVerifier,
 ) -> AppState {
     AppState {
-        repo_root: repo_root.to_path_buf(),
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         metadata: Arc::new(PostgresMetadataRepository::new(db_pool)),
@@ -144,7 +143,6 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use common::RepoId;
-    use git::GitBackend;
     use rdkafka::Message;
     use std::time::Duration;
     use tower::ServiceExt;
@@ -168,6 +166,27 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    /// Creates a repo the way `POST /repos` does (real `GitBackend::create_repo`
+    /// + a real `MetadataRepository::create_repository` row) without going
+    /// through the HTTP API — for tests whose actual subject is something
+    /// downstream of repo creation. **PFIX-2:** the git-HTTP route now
+    /// resolves every request through `MetadataRepository::resolve_path`
+    /// (Finding 4 — `RepositoryStorage` is back on the hot path), so *every*
+    /// test that clones/pushes over HTTP needs the repo registered here,
+    /// not just ones that exercise `/repos` directly — a real, deliberate
+    /// tightening, not test-isolation debt.
+    async fn create_test_repo(state: &AppState, path: &str) -> (RepoId, std::path::PathBuf) {
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.expect("failed to create repo fixture on disk");
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(path).unwrap(), None, &disk_path.to_string_lossy())
+            .await
+            .expect("failed to register repo fixture in metadata");
+        (repo_id, disk_path)
+    }
+
     /// Drives the *real* `git` CLI against a *real* bound server socket —
     /// per IMPLEMENTATION_PRINCIPLES.md §4, mocking the git protocol here
     /// would prove nothing. This is the load-bearing test of Phase 0: it
@@ -177,20 +196,22 @@ mod tests {
     async fn git_clone_over_smart_http_succeeds() {
         let token = fetch_test_keycloak_token().await;
         let repo_root = tempfile::tempdir().unwrap();
-        let repo_name = "testrepo.git";
-        let bare_repo_path = repo_root.path().join(repo_name);
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092")
+                .await
+                .expect("failed to construct event producer"),
+            "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("clonetest-{}", Uuid::new_v4().simple());
+        let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
 
         // Seed a bare repo with one commit, entirely via git's local
         // transport — independent of the HTTP code under test, so this
         // is a clean fixture, not a chicken-and-egg dependency on the
-        // thing we're testing. `--bare <name>` is run from the parent dir
-        // so git creates `<repo_root>/testrepo.git` (it doesn't exist yet).
-        run_git(
-            &["init", "--bare", "--initial-branch=main", repo_name],
-            repo_root.path().to_str().unwrap(),
-        )
-        .await;
-
+        // thing we're testing.
         let work_dir = tempfile::tempdir().unwrap();
         run_git(&["init", "--initial-branch=main"], work_dir.path().to_str().unwrap()).await;
         run_git(
@@ -212,28 +233,23 @@ mod tests {
         // *real* identity provider now — this route is auth-gated (P0-6).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(build_state(
-            repo_root.path(),
-            lazy_db_pool(), // this test never touches Postgres
-            EventProducer::new("127.0.0.1:9092")
-                .await
-                .expect("failed to construct event producer"),
-            "http://127.0.0.1:0".to_string(), // unused: no push in this test
-            real_test_jwt_verifier().await,
-        ));
+        let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
         // Drive the real `git` CLI. -c http.extraHeader carries the
         // Bearer token the P0-6 auth gate now requires on this route.
+        // Address by the human path (PFIX-2: the route resolves this
+        // through `MetadataRepository`/`RepositoryStorage`, not a raw
+        // on-disk name).
         let clone_dest = tempfile::tempdir().unwrap();
         let target = clone_dest.path().join("cloned");
         let status = tokio::process::Command::new("git")
             .arg("-c")
             .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .arg("clone")
-            .arg(format!("http://{addr}/{repo_name}"))
+            .arg(format!("http://{addr}/{repo_path}.git"))
             .arg(&target)
             .status()
             .await
@@ -255,28 +271,25 @@ mod tests {
     async fn git_push_over_smart_http_is_visible_to_a_fresh_clone() {
         let token = fetch_test_keycloak_token().await;
         let repo_root = tempfile::tempdir().unwrap();
-        let repo_name = "pushtest.git";
-        run_git(
-            &["init", "--bare", "--initial-branch=main", repo_name],
-            repo_root.path().to_str().unwrap(),
-        )
-        .await;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_app(build_state(
+        let state = build_state(
             repo_root.path(),
-            lazy_db_pool(), // this test never touches Postgres
+            test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: hook not installed here
             real_test_jwt_verifier().await,
-        ));
+        );
+        let repo_path = format!("pushtest-{}", Uuid::new_v4().simple());
+        create_test_repo(&state, &repo_path).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let remote_url = format!("http://{addr}/{repo_name}");
+        let remote_url = format!("http://{addr}/{repo_path}.git");
 
         // 1. Clone the (empty) repo. Its HEAD is "unborn" (no commits yet),
         //    and which branch name that unborn HEAD points at depends on
@@ -394,16 +407,16 @@ mod tests {
     /// specific to this test binary's run and never touched by `cargo
     /// run` or any other test binary.
     ///
-    /// **PFIX-1:** the API response's human-facing `path` and the on-disk
-    /// directory name are no longer the same string — `repo_dir()` now
-    /// derives the dir name from the generated `RepoId` (a UUID), not the
-    /// path the client asked for. Cloning "by path" over raw HTTP against
-    /// the still-flat `GIT_PROJECT_ROOT` (pre-PFIX-2's git-HTTP route
-    /// doesn't resolve path->id yet) means addressing the repo by its
-    /// actual on-disk name, read back from `disk_path` in the response —
-    /// exactly the gap PFIX-2 exists to close.
+    /// **PFIX-1/PFIX-2:** the API response's human-facing `path` and the
+    /// on-disk directory name are no longer the same string (`repo_dir()`
+    /// derives the dir name from the generated `RepoId`, a UUID, not the
+    /// path the client asked for) — but PFIX-2 puts `RepositoryStorage`
+    /// back on the git-HTTP hot path specifically so clients can still
+    /// clone by the human path they created the repo with. This test is
+    /// that resolution's actual proof: clone by `path`, not by the
+    /// on-disk name.
     #[tokio::test]
-    async fn create_repo_via_api_then_clone_by_its_disk_path() {
+    async fn create_repo_via_api_then_clone_by_its_path() {
         let repo_root = tempfile::tempdir().unwrap();
         // Still unique, even though the database itself is now ephemeral:
         // other DB-touching tests in *this* binary share the same
@@ -442,16 +455,12 @@ mod tests {
             .unwrap();
         let created: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
         assert_eq!(created["path"], slug);
-        let disk_path = created["disk_path"].as_str().expect("disk_path should be a string");
-        let repo_dir_name = std::path::Path::new(disk_path)
-            .file_name()
-            .expect("disk_path should have a file name")
-            .to_str()
-            .unwrap()
-            .to_string();
 
         // 2. Now bind a real listener and drive the real `git` CLI against
-        //    the repo's actual on-disk name — the same Router, reused.
+        //    the path the API was asked to create — the same Router,
+        //    reused. The route resolves this back through
+        //    `MetadataRepository`/`RepositoryStorage` (PFIX-2), not a raw
+        //    on-disk name guess.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -464,7 +473,7 @@ mod tests {
             .arg("-c")
             .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .arg("clone")
-            .arg(format!("http://{addr}/{repo_dir_name}"))
+            .arg(format!("http://{addr}/{slug}.git"))
             .arg(&target)
             .status()
             .await
@@ -521,40 +530,33 @@ mod tests {
 
     /// P0-5's proof point: a push into a repo with the `post-receive`
     /// hook installed publishes exactly one `RepositoryUpdated` event to
-    /// Kafka/Redpanda. Needs the real dev stack running (Redpanda) — see
-    /// `test_kafka_consumer()` below for the panic message if it isn't.
+    /// Kafka/Redpanda. Needs the real dev stack running (Redpanda **and**,
+    /// as of PFIX-2, Postgres — the git-HTTP route now resolves every
+    /// request through `MetadataRepository`) — see `test_kafka_consumer()`
+    /// below for the panic message if Redpanda isn't reachable.
     #[tokio::test]
     async fn git_push_publishes_repository_updated_event() {
         let repo_root = tempfile::tempdir().unwrap();
-
-        // Create the repo (bare + hook installed) via the real `GitBackend`
-        // directly — not the `/repos` API — to keep this test's dependency
-        // surface to "Kafka must be up" only, not Postgres too. Post-PFIX-1,
-        // `RepoId` is an opaque UUID, so the on-disk dir name (what the
-        // still-flat, pre-PFIX-2 git-HTTP route addresses) is derived from
-        // the generated id, not a literal slug.
-        let fixture_backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root.path()));
-        let repo_id = RepoId::generate();
-        fixture_backend.create_repo(repo_id).await.expect("failed to create repo fixture");
-        let repo_name = format!("{repo_id}.git");
-
         let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
-            lazy_db_pool(), // this test never touches Postgres
+            test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", bound_addr.port()),
             real_test_jwt_verifier().await,
         );
+        let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+
         let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let remote_url = format!("http://127.0.0.1:{}/{repo_name}", bound_addr.port());
+        let remote_url = format!("http://127.0.0.1:{}/{repo_path}.git", bound_addr.port());
 
         // Subscribe *before* pushing, then do one throwaway poll so the
         // consumer group actually completes its join/rebalance before we
@@ -601,28 +603,25 @@ mod tests {
     #[tokio::test]
     async fn git_http_route_requires_a_valid_keycloak_jwt() {
         let repo_root = tempfile::tempdir().unwrap();
-        let repo_name = "authtest.git";
-        run_git(
-            &["init", "--bare", "--initial-branch=main", repo_name],
-            repo_root.path().to_str().unwrap(),
-        )
-        .await;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_app(build_state(
+        let state = build_state(
             repo_root.path(),
-            lazy_db_pool(), // this test never touches Postgres
+            test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
             real_test_jwt_verifier().await,
-        ));
+        );
+        let repo_path = format!("authtest-{}", Uuid::new_v4().simple());
+        create_test_repo(&state, &repo_path).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let remote_url = format!("http://{addr}/{repo_name}");
+        let remote_url = format!("http://{addr}/{repo_path}.git");
 
         // 1. No token at all -> 401. Bypass `git` here and hit the route
         //    directly with reqwest, so the assertion is against the exact

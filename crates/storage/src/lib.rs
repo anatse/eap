@@ -33,10 +33,14 @@ pub trait RepositoryStorage: Send + Sync {
 }
 
 /// Local NVMe implementation — the only one that exists before P1-10 adds
-/// CephFS/NFS parity. `root` is `GIT_PROJECT_ROOT`: every repo lives at
-/// `root/<id>.git`, keyed by the repo's stable `RepoId` (a UUID as of
-/// PFIX-1), not any human-facing name — flat today, hashed-fanout as of
-/// PFIX-2.
+/// CephFS/NFS parity. `root` is `GIT_PROJECT_ROOT`'s ancestor: every repo
+/// lives at `root/<aa>/<bb>/<id>.git`, a two-level hashed fanout keyed by
+/// the repo's stable `RepoId` (a UUID as of PFIX-1) — `<aa>`/`<bb>` are the
+/// UUID's first two hex byte-pairs. **PFIX-2 (Phase FIX, Finding 4):**
+/// hashing on the UUID (not any human-facing name) means renaming or
+/// moving a repo never touches this path — the whole point of PFIX-1
+/// separating identity from address — and avoids one flat directory ever
+/// accumulating an unbounded number of entries.
 pub struct LocalFilesystemRepositoryStorage {
     root: PathBuf,
 }
@@ -50,7 +54,8 @@ impl LocalFilesystemRepositoryStorage {
 #[async_trait]
 impl RepositoryStorage for LocalFilesystemRepositoryStorage {
     fn repo_dir(&self, id: RepoId) -> PathBuf {
-        self.root.join(format!("{id}.git"))
+        let hex = id.as_uuid().simple().to_string();
+        self.root.join(&hex[0..2]).join(&hex[2..4]).join(format!("{id}.git"))
     }
 
     async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
@@ -109,10 +114,22 @@ mod tests {
     }
 
     #[test]
-    fn repo_dir_resolves_id_to_bare_repo_convention() {
+    fn repo_dir_resolves_id_to_a_two_level_hashed_fanout() {
         let storage = LocalFilesystemRepositoryStorage::new("/data/repos");
         let id = repo_id();
-        assert_eq!(storage.repo_dir(id), PathBuf::from(format!("/data/repos/{id}.git")));
+        let hex = id.as_uuid().simple().to_string();
+        assert_eq!(
+            storage.repo_dir(id),
+            PathBuf::from(format!("/data/repos/{}/{}/{id}.git", &hex[0..2], &hex[2..4]))
+        );
+    }
+
+    #[test]
+    fn repo_dir_is_stable_for_the_same_id_and_distinct_across_ids() {
+        let storage = LocalFilesystemRepositoryStorage::new("/data/repos");
+        let id = repo_id();
+        assert_eq!(storage.repo_dir(id), storage.repo_dir(id), "resolving the same id twice must agree");
+        assert_ne!(storage.repo_dir(id), storage.repo_dir(repo_id()), "different ids must not collide");
     }
 
     #[tokio::test]

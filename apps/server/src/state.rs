@@ -8,17 +8,11 @@ use auth::IdentityProvider;
 use crate::events::EventProducer;
 use git::GitBackend;
 use metadata::MetadataRepository;
-use std::path::PathBuf;
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
 #[derive(Clone)]
 pub struct AppState {
-    /// `GIT_PROJECT_ROOT` — directory containing bare repositories. Kept
-    /// directly (not only reachable via `storage`) because
-    /// `git::smart_http::serve_smart_http` needs the raw root path for the
-    /// CGI subprocess env var, independent of any `RepositoryStorage` impl.
-    pub repo_root: PathBuf,
     pub storage: Arc<dyn RepositoryStorage>,
     pub git_backend: Arc<dyn GitBackend>,
     pub metadata: Arc<dyn MetadataRepository>,

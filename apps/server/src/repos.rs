@@ -57,7 +57,7 @@ pub async fn create_repo(
     // implementation needs either a transactional create (repo row first,
     // dir second, with rollback) or a reconciliation sweep — tracked in
     // the context log, not silently ignored.
-    match state.metadata.create_repository(repo_path.clone(), req.org_id, &disk_path).await {
+    match state.metadata.create_repository(repo_id, repo_path.clone(), req.org_id, &disk_path).await {
         Ok(repository) => (
             StatusCode::CREATED,
             Json(RepoResponse {

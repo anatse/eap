@@ -45,8 +45,14 @@ pub struct Permission {
 
 #[async_trait]
 pub trait MetadataRepository: Send + Sync {
+    /// `id` is the caller-generated `RepoId` (`RepoId::generate()`) that
+    /// already determined the on-disk directory via `RepositoryStorage`
+    /// — **must** be stored verbatim as the row's PK, not left for
+    /// Postgres to mint its own via a column default, or the metadata
+    /// row and the actual bare-repo directory silently diverge.
     async fn create_repository(
         &self,
+        id: RepoId,
         path: RepoPath,
         org_id: Option<Uuid>,
         disk_path: &str,
@@ -87,14 +93,16 @@ fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
 impl MetadataRepository for PostgresMetadataRepository {
     async fn create_repository(
         &self,
+        id: RepoId,
         path: RepoPath,
         org_id: Option<Uuid>,
         disk_path: &str,
     ) -> Result<Repository> {
         let row: RepositoryRow = sqlx::query_as(
-            "INSERT INTO repository (org_id, path, disk_path) VALUES ($1, $2, $3) \
+            "INSERT INTO repository (id, org_id, path, disk_path) VALUES ($1, $2, $3, $4) \
              RETURNING id, org_id, path, disk_path, created_at",
         )
+        .bind(id.as_uuid())
         .bind(org_id)
         .bind(path.as_str())
         .bind(disk_path)
@@ -165,7 +173,9 @@ mod tests {
         let repo = PostgresMetadataRepository::new(pool);
         let path = unique_path("meta");
 
-        let created = repo.create_repository(path.clone(), None, "/data/repos/meta.git").await.unwrap();
+        let id = RepoId::generate();
+        let created = repo.create_repository(id, path.clone(), None, "/data/repos/meta.git").await.unwrap();
+        assert_eq!(created.id, id, "the stored id must be the caller-generated RepoId, not a DB-minted one");
         assert_eq!(created.path, path);
         assert_eq!(created.org_id, None);
         assert_eq!(created.disk_path, "/data/repos/meta.git");
@@ -181,9 +191,10 @@ mod tests {
         let repo = PostgresMetadataRepository::new(pool);
         let path = unique_path("resolvable");
 
-        let created = repo.create_repository(path.clone(), None, "/data/repos/resolvable.git").await.unwrap();
+        let id = RepoId::generate();
+        repo.create_repository(id, path.clone(), None, "/data/repos/resolvable.git").await.unwrap();
         let resolved = repo.resolve_path(path, None).await.unwrap();
-        assert_eq!(resolved, created.id);
+        assert_eq!(resolved, id);
     }
 
     #[tokio::test]
@@ -217,17 +228,23 @@ mod tests {
         let org_b = Uuid::new_v4();
 
         // Two distinct orgs may each own a repo at the same path.
-        repo.create_repository(path.clone(), Some(org_a), "/data/repos/a.git").await.unwrap();
-        repo.create_repository(path.clone(), Some(org_b), "/data/repos/b.git").await.unwrap();
+        repo.create_repository(RepoId::generate(), path.clone(), Some(org_a), "/data/repos/a.git").await.unwrap();
+        repo.create_repository(RepoId::generate(), path.clone(), Some(org_b), "/data/repos/b.git").await.unwrap();
 
         // The same org, same path, twice: rejected.
-        let err = repo.create_repository(path.clone(), Some(org_a), "/data/repos/a2.git").await.unwrap_err();
+        let err = repo
+            .create_repository(RepoId::generate(), path.clone(), Some(org_a), "/data/repos/a2.git")
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
 
         // NULL-org (today's only case) still enforces global uniqueness.
         let global_path = unique_path("global");
-        repo.create_repository(global_path.clone(), None, "/data/repos/g.git").await.unwrap();
-        let err = repo.create_repository(global_path, None, "/data/repos/g2.git").await.unwrap_err();
+        repo.create_repository(RepoId::generate(), global_path.clone(), None, "/data/repos/g.git").await.unwrap();
+        let err = repo
+            .create_repository(RepoId::generate(), global_path, None, "/data/repos/g2.git")
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
     }
 
