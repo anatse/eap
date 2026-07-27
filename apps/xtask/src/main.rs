@@ -1,17 +1,35 @@
-//! Forbidden-edge lint (P1-1, `ARCHITECTURE.md` §4.1): fails if `git` ever
-//! gains a real dependency edge toward `auth`/`metadata`, or if
-//! `storage`/`secrets` ever gain a real dependency edge toward anything
-//! beyond `common`. "Real" means a normal (non-dev, non-build) dependency
-//! — a crate's own test suite reaching for `test-support` doesn't create
-//! the architectural coupling this guards against.
+//! Workspace utility binary. Two subcommands:
+//! - `lint-deps` (P1-1, `ARCHITECTURE.md` §4.1): fails if `git` ever gains
+//!   a real dependency edge toward `auth`/`metadata`, or if
+//!   `storage`/`secrets` ever gain a real dependency edge toward anything
+//!   beyond `common`. "Real" means a normal (non-dev, non-build)
+//!   dependency — a crate's own test suite reaching for `test-support`
+//!   doesn't create the architectural coupling this guards against.
+//! - `bench-storage` (PFIX-5, `tasks/phase-fix-architecture-alignment.md`):
+//!   the large-repo `gix`-vs-`git` storage/plumbing bench for
+//!   `ARCHITECTURE.md` §9's #1-ranked risk — see `bench_storage.rs`.
 //!
-//! Run via `cargo run -p xtask -- lint-deps` (see also `.github/workflows/ci.yml`).
+//! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
+
+mod bench_storage;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 use std::collections::HashSet;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("bench-storage") => bench_storage::run(&args[1..]),
+        Some("lint-deps") | None => lint_deps(),
+        Some(other) => {
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps` or `bench-storage`)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn lint_deps() -> ExitCode {
     match check_forbidden_edges() {
         Ok(()) => {
             println!("xtask lint-deps: OK — no forbidden crate-dependency edges found.");

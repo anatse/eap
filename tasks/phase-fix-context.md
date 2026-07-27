@@ -131,6 +131,43 @@ Recorded so a later session doesn't burn time re-litigating things that are corr
 - **Verified the test actually catches drift, not just that it passes today:** temporarily renamed the spec's `201` response key to `299` and reran — the `create_repo_responses_match_the_spec` test failed with a clear message (`"spec doesn't declare 201 for POST /repos"`), then reverted. This is the actual point of a contract test (spec and code provably cannot silently diverge), demonstrated rather than assumed.
 - Full `cargo test --workspace` green (server binary now 16 tests, up from 12), `cargo run -p xtask -- lint-deps` clean.
 
+### PFIX-5 implemented and measured (status: TESTED, deliberately not DONE — verdict pending, see below)
+
+- **2026-07-27.** This is `ARCHITECTURE.md` §9's **#1-ranked risk**, measured for the first time in the project's history. P0-7's gitoxide spike explicitly scoped itself to a small test repo; this is the large-repo pass that spike said was still needed.
+
+**Corpus generator** (`scripts/bench/generate_corpus.py` + `generate_corpus.sh`): synthetic, not a downloaded real-world repo — reproducible without a network dependency, and its shape (commit count, blob size, file layout) is a parameter, not whatever a scraped mirror happens to be today. Deterministic (fixed PRNG seed `20260727`): the same invocation always produces byte-identical history. Emits a `git fast-import` stream rather than issuing 50,000 individual `git commit` invocations — the latter would cost tens of minutes of process-spawn overhead alone; `fast-import` built the whole corpus (stream generation + import) in well under a minute.
+
+- **Corpus built:** 50,000 commits (meets the ≥50,000 DoD), linear history on `main`, 400 distinct file paths across 5 directories (`src/lib/pkg/internal/vendor`), ~30KiB of new pseudo-random content per commit. **On-disk pack: 1.45 GiB** (meets the ≥1GB DoD). Verified with `git fsck --full` — clean, 0 errors, ~5.6s to check.
+
+**Bench** (`apps/xtask/src/bench_storage.rs`, run via `cargo run -p xtask --release -- bench-storage --corpus bench-data/corpus.git`): compares `gix` (in-process) against the real `git` binary (subprocess) on three read shapes `RepositoryStorage`/`GitBackend` actually need — full ref listing, a full graph walk from HEAD (50,000 commits), and a tree diff between two commits ~1000 apart. Peak RSS sampled every 5ms (own process for `gix`, polled `/proc/<pid>/status` for the `git` subprocess) for the duration of each operation.
+
+**Numbers** (warm-cache steady state, release build, 3 runs, consistent within noise):
+
+| operation | engine | wall (ms) | peak RSS (MiB) | result |
+|---|---|---|---|---|
+| ref listing | gix | ~0 | ~4.6–4.9 | 1 ref |
+| ref listing | git | ~0–1 | ~0.4–0.7 | ok |
+| graph walk, 50k commits from HEAD | gix | ~185–193 | ~1449–1494 | 50000 commits |
+| graph walk (`rev-list HEAD`) | git | ~199–207 | ~1454–1494 | ok |
+| tree diff, commits ~1000 apart | gix | ~3 | ~6.1 | 805 changed entries |
+| tree diff (`git diff --stat`) | git | ~6 | ~0.6 | ok |
+
+**First invocation after generation (cooler cache, single sample, not repeated — recorded because it differs meaningfully from steady state):** graph walk — gix 519ms, git 200ms; RSS already near steady-state (~1488/1454 MiB) even on this first run. No sudo in this sandbox to actually drop the OS page cache for a genuinely cold run; this is the closest available proxy.
+
+**A real methodology bug caught and fixed while building this, not a hypothetical one:** the first working version of this bench asserted a single flat "gix RSS must stay under 300 MiB" ceiling for every operation — and it correctly *failed* on the graph walk, with gix showing ~1.49 GiB RSS. Investigating rather than just raising the ceiling to make it pass: the **real `git` binary's own RSS for the identical `rev-list HEAD` walk was ~1.45 GiB too** — both engines mmap the same 1.45 GiB packfile, and a full-history walk touches nearly every object in it, so the OS pages nearly the whole pack in as *resident, shared, evictable* memory regardless of which engine asked for it. **`VmRSS` does not distinguish "resident because it's mmap'd and touched" from "owned heap, copied out of the pack" — the actual thing §4.9/§9 care about.** A flat absolute ceiling is the wrong check for an operation whose whole point is touching most of the repo. Fixed by using two different checks depending on what the operation should actually need:
+  - **Ref listing and the tree diff** (neither needs to touch most of the pack): absolute ceiling, 100 MiB — both stay in single-digit MiB, genuinely low, confirming no full-object-into-memory anti-pattern for these shapes.
+  - **The full graph walk** (legitimately touches ~everything): a *relative* check instead — `gix`'s peak RSS against `git`'s own peak RSS for the identical walk, ceiling 1.5x. Measured ratio: **0.97x–1.02x** — gix is not materializing meaningfully more memory than the real git binary does for the same operation, which is the actual question worth asking here.
+  - **Lesson worth carrying forward:** when benchmarking anything that mmaps a large file, RSS alone conflates "shared, evictable, OS-paged-in" with "owned, heap-allocated, duplicated out of source data." A same-shape comparison against a known-correct reference (here, the real git binary) is a more honest signal than an absolute number picked in advance.
+
+**Other findings, recorded without editorializing about what they mean for §6:**
+- **`open_pack`/`read_object_range`/`write_object`/`list_objects` on `RepositoryStorage`** weren't exercised by this bench (the `gix::open` + traversal APIs used here don't route through those methods directly — they're gitoxide's own pack access, not our trait) — worth noting as a real bridging-cleanliness question the numbers above don't answer, since the actual `RepositoryStorage` trait surface wasn't driven end-to-end here, only `gix` used standalone against the corpus directory.
+- Tree diff: gix (in-process, no subprocess spawn) is consistently faster than shelling to `git diff --stat` for the same two commits (3ms vs 6ms) — expected, not surprising, but now measured rather than assumed.
+- Graph walk wall time: git's own binary and gix converge to comparable wall-clock time at steady state (within ~10% of each other, well inside run-to-run noise); the first-invocation gix number (519ms) was meaningfully slower than git's own first-invocation number (200ms) — whether that gap is warm-up cost specific to gix's object/pack indexing or something else wasn't isolated further here.
+
+**Verdict — deliberately not rendered here.** Per the task file's own instruction, interpreting these numbers against `ARCHITECTURE.md` §6's git-engine decision gate (how much of the launch-time `git`-binary transport gitoxide is ready to take over, and on what timeline) is an Opus call, not a Sonnet one. `PFIX-5` is marked `TESTED`, not `DONE` — flip it to `DONE` once that verdict lands and is recorded here or in `ARCHITECTURE.md` §6 directly, whichever the reviewing session judges is the right home for it.
+
+**Reproducing this:** `./scripts/bench/generate_corpus.sh` (defaults: 50,000 commits, 400 files, 30KiB/commit, seed 20260727 — override via `--commits`/`--files`/`--blob-kb`/`--seed`), then `cargo run -p xtask --release -- bench-storage --corpus bench-data/corpus.git`. `bench-data/` is gitignored (≈1.5 GiB, never committed) — the generator, not the corpus itself, is what's committed for reproducibility.
+
 ### Explicitly NOT in scope for this phase
 
 Not defects, not deferred-by-accident — leave them alone here: `BlobStore` (P1-9), claims→identity mapping (P1-2), casbin/authorization (P1-5), the `auth → metadata` and `server → secrets` edges (P1-5 / P1-11), and the `.github/workflows/ci.yml` caveat that it has never been validated against a real GitHub Actions runner (correct it from real CI results the first time it runs, per its own header comment).

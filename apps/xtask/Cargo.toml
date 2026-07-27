@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 cargo_metadata = "0.20"
+gix = "0.86.0"
