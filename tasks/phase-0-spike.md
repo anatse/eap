@@ -20,8 +20,8 @@
 | P0-3 | Serve **`git push`** over the same path; ref update lands on disk | DONE | clone → commit → push → fresh clone sees the commit; `git fsck` clean; integration test |
 | P0-4 | Repo creation API + Postgres `repository` row (id, slug, disk path) | DONE | `POST /repos` creates a bare repo + a Postgres row; clone works addressing it by slug; test |
 | P0-5 | Publish `RepositoryUpdated` to Redpanda on push (post-receive hook → producer) + tiny logging consumer | DONE | one push → exactly one event on the topic; consumer logs it; test asserts single delivery |
-| P0-6 | Auth gate: verify a **Keycloak-issued JWT** on the git HTTP route | TESTED | no/invalid token → 401; valid token → clone/push works; test covers both |
-| P0-7 | **gitoxide read spike** (seeds the P0-T2 decision gate, `ARCHITECTURE.md` §6): open the same bare repo with `gix`, list refs + read a commit in-process | TODO | `gix` output matches `git` on a test repo; a short feasibility note appended to the context log below |
+| P0-6 | Auth gate: verify a **Keycloak-issued JWT** on the git HTTP route | DONE | no/invalid token → 401; valid token → clone/push works; test covers both |
+| P0-7 | **gitoxide read spike** (seeds the P0-T2 decision gate, `ARCHITECTURE.md` §6): open the same bare repo with `gix`, list refs + read a commit in-process | TESTED | `gix` output matches `git` on a test repo; a short feasibility note appended to the context log below |
 
 **Notes on the decomposition (why these tasks, this size):**
 - Each task is independently verifiable and committable in ~one session — the §2 rule.
@@ -33,7 +33,7 @@
 
 - A git client clones and pushes over HTTP against our Rust server, authenticated by a Keycloak JWT, with a repo row in Postgres and a `RepositoryUpdated` event on Redpanda — all on the real stack, all covered by integration tests driving the real `git` CLI.
 - The gitoxide read spike (P0-7) has a written feasibility note in `phase-0-context.md`.
-- `docker compose up` + `cargo test` reproduces the whole thing from a clean checkout.
+- `docker compose up` (or `podman compose up`) + `./scripts/migrate.sh` + `cargo test` reproduces the whole thing from a clean checkout. **Verification status:** the migration step was undocumented/manual until this was checked — now scripted (`scripts/migrate.sh`) and confirmed idempotent. A *genuinely* clean run (fresh volumes, not just an already-migrated stack) is still unverified as of this writing — see the open question below before treating this criterion as fully closed.
 
 ---
 

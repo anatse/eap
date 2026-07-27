@@ -8,6 +8,15 @@
 # Then check health with `docker compose ps` / `podman compose ps` — wait
 # for all four to report healthy.
 #
+# THEN run the schema migration (deliberately NOT automated into the
+# above — schema migration is its own step, matching how it'd run as a
+# separate job in a real deploy pipeline, not baked into service startup):
+#
+#   ./scripts/migrate.sh
+#
+# Only then is `cargo test --workspace` expected to pass — P0-4/P0-6's
+# tests need the `repository` table to already exist.
+#
 # NOTE (see tasks/phase-0-context.md): these healthchecks were authored
 # without a local container engine to verify against. Keycloak's in
 # particular may need a first-run tweak (its image may not ship bash/curl).

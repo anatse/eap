@@ -13,6 +13,7 @@ path = "src/main.rs"
 axum = "0.8.9"
 common = { workspace = true }
 figment = { version = "0.10.19", features = ["env"] }
+gix = "0.86.0"
 jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
 rdkafka = { version = "0.39.0", features = ["tokio"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
