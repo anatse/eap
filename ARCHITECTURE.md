@@ -325,29 +325,39 @@ These are the traits that the compiler uses to enforce §2's decoupling rules �
 
 ```rust
 // crates/git/src/lib.rs — knows: refs, packs, protocol, object graph. Nothing else.
+//
+// P1-1 note (2026-07-27): Phase 0's actual transport — a full CGI pass-through
+// to `git http-backend`, which negotiates the smart-HTTP protocol itself as a
+// black box — cannot be decomposed into typed `upload_pack`/`receive_pack`
+// calls without a real protocol-v2 implementation (a genuine later-phase
+// migration, §6's "adopted incrementally behind GitBackend"). `create_repo`
+// and `list_refs`/`update_ref` are real (git-init subprocess; gix, extending
+// the P0-7 read spike). Everything below marked "not yet implemented" returns
+// a clear typed error rather than a silent stand-in, tagged with the task
+// that's expected to build it for real.
 #[async_trait]
 pub trait GitBackend: Send + Sync {
     async fn create_repo(&self, id: RepoId) -> Result<()>;
-    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>;
+    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>; // not yet implemented — P1-8
     async fn list_refs(&self, id: RepoId) -> Result<Vec<Ref>>;
     // Idempotent: if `name` is already at `new`, returns Ok(()) rather than a CAS-conflict
     // error — absorbs duplicate delivery from stateless, non-sticky routing (§4.3) without
     // requiring any per-repo lock.
     async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
-    async fn upload_pack(&self, id: RepoId, wants: &[Oid], haves: &[Oid]) -> Result<PackStream>;
-    async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>;
+    async fn upload_pack(&self, id: RepoId, wants: &[Oid], haves: &[Oid]) -> Result<PackStream>; // not yet implemented — real protocol-v2 negotiation, tracked under §6's gitoxide-transport migration
+    async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>; // not yet implemented — same as upload_pack
 
     // Review & merge primitives — still pure git plumbing, no policy, used by review-service.
-    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
-    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>;
-    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>;
-    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>;
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>; // not yet implemented — Phase 2 review-service
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>; // not yet implemented — Phase 2 review-service
+    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>; // not yet implemented — P2-T1a (git binary at launch, §6)
+    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>; // not yet implemented — Phase 2 review-service
 
     // Client-side operations (fork-sync + mirror-service). gitoxide's client fetch is mature
     // (cargo ships it); client push may ride the git binary until gitoxide's is proven (§6).
     // The same two methods serve both fork-sync and mirror-service; the caller decides the remote.
-    async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport>;
-    async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport>;
+    async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport>; // not yet implemented — P1-8 fork-sync / P3-T7 mirror-service
+    async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport>; // not yet implemented — P3-T7 mirror-service
 }
 
 // crates/storage/src/lib.rs — TWO traits, because git's hot path and blob storage are
@@ -400,6 +410,18 @@ impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
 // crates/auth/src/lib.rs — knows: credentials, claims. Nothing about git or storage.
 #[async_trait]
 pub trait IdentityProvider: Send + Sync {
+    // The enterprise path (§3.3): Keycloak already made the auth decision and
+    // signed the token: this verifies that signature (against a cached/rotating
+    // JWKS) and maps its claims onto our own `Claims` shape. Added 2026-07-27
+    // (P1-1) once extracting Phase 0's JwtVerifier out of `apps/server` showed
+    // `authenticate`/`refresh` don't fit this path at all — they assume *we*
+    // originate the auth decision from raw credentials, which is the
+    // git-protocol path (PAT/SSH, §3.3) below, not this one.
+    async fn verify_token(&self, token: &str) -> Result<Claims>;
+
+    // The git-protocol path (§3.3): PAT-over-HTTPS (P1-3) / SSH pubkey
+    // (P3-T6) clients that can't do a browser OIDC redirect authenticate
+    // with raw credentials and we self-issue the resulting `Claims`.
     async fn authenticate(&self, creds: Credentials) -> Result<Claims>;
     async fn refresh(&self, token: &RefreshToken) -> Result<Claims>;
     async fn user(&self, claims: &Claims) -> Result<UserProfile>;
@@ -408,9 +430,32 @@ pub trait IdentityProvider: Send + Sync {
 // crates/metadata/src/lib.rs — knows: rows. Never git blobs.
 #[async_trait]
 pub trait MetadataRepository: Send + Sync {
+    // Added 2026-07-27 (P1-1): Phase 0's repo-creation API needed this from
+    // day one, and the trait was missing it — the row a repo needs the
+    // moment `GitBackend::create_repo` succeeds on disk.
+    async fn create_repository(&self, slug: RepoId, disk_path: &str) -> Result<Repository>;
     async fn get_repository(&self, id: RepoId) -> Result<Repository>;
     async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>>;
     async fn cas_update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+}
+
+// crates/secrets/src/lib.rs — knows: opaque ciphertext handles. Never what a
+// secret is *for* (that's the caller's business, e.g. Mirror/Notification,
+// §4.10). Trait defined 2026-07-27 (P1-1, carving the crate boundary); the
+// KMS-envelope impl (P1-11) is the first real implementation — nothing in
+// Phase 0 touched secrets, so there is nothing to extract, only the shape
+// to pin ahead of that task.
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    // Encrypts `plaintext` and stores only ciphertext (+ nonce, dek_id) —
+    // returns the opaque id later callers resolve through, e.g. a
+    // `MIRROR_CONFIG.credentials_secret_id` (§4.7).
+    async fn put_secret(&self, plaintext: &[u8]) -> Result<SecretId>;
+    // Decrypts and returns the plaintext for the duration of the caller's
+    // operation only. Every call is a distinct, audited capability — an
+    // `AUDIT_EVENT` per resolve, not per read of the ciphertext row (§4.10).
+    async fn resolve(&self, id: SecretId) -> Result<SecretValue>;
+    async fn delete_secret(&self, id: SecretId) -> Result<()>;
 }
 
 // crates/ci/src/lib.rs — OPTIONAL, Phase 6 only (§3.3, §8). Not part of the default workspace.

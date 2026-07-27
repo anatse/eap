@@ -3,8 +3,13 @@
 //! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
 //! `RepositoryUpdated` events published to Kafka/Redpanda on push (P0-5);
 //! Keycloak JWT auth gate on the git HTTP route (P0-6).
+//!
+//! P1-1: `apps/server` is now purely a composition root
+//! (`ARCHITECTURE.md` §4.1, §7) — `auth`/`git`/`metadata`/`storage`'s
+//! concrete impls are wired together in [`build_state`], and every
+//! handler depends on the trait objects in [`state::AppState`], never a
+//! concrete type directly.
 
-mod auth;
 mod config;
 mod events;
 mod git_http;
@@ -12,15 +17,40 @@ mod hooks;
 mod repos;
 mod state;
 
-use auth::JwtVerifier;
+use auth::KeycloakJwtVerifier;
 use axum::{
     routing::{get, post},
     Router,
 };
 use config::AppConfig;
 use events::EventProducer;
+use git::GitBinaryBackend;
+use metadata::PostgresMetadataRepository;
 use state::AppState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use storage::LocalFilesystemRepositoryStorage;
+
+/// Wires the five target trait crates' concrete implementations into an
+/// [`AppState`] — the one place `apps/server` actually depends on
+/// concrete types, per its composition-root role.
+fn build_state(
+    repo_root: &Path,
+    db_pool: sqlx::PgPool,
+    event_producer: EventProducer,
+    callback_base_url: String,
+    identity_provider: KeycloakJwtVerifier,
+) -> AppState {
+    AppState {
+        repo_root: repo_root.to_path_buf(),
+        storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
+        git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
+        metadata: Arc::new(PostgresMetadataRepository::new(db_pool)),
+        identity_provider: Arc::new(identity_provider),
+        event_producer,
+        callback_base_url,
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -39,7 +69,7 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
-    let jwt_verifier = JwtVerifier::fetch(&cfg.keycloak_jwks_url)
+    let identity_provider = KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url)
         .await
         .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url));
 
@@ -61,13 +91,13 @@ async fn main() {
     let bound_addr = listener.local_addr().unwrap();
     tracing::info!(addr = %bound_addr, "listening");
 
-    let state = AppState {
-        repo_root,
+    let state = build_state(
+        &repo_root,
         db_pool,
         event_producer,
-        callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
-        jwt_verifier,
-    };
+        format!("http://127.0.0.1:{}", bound_addr.port()),
+        identity_provider,
+    );
     axum::serve(listener, build_app(state))
         .await
         .expect("server error");
@@ -113,6 +143,8 @@ mod tests {
     use crate::events::RepositoryUpdated;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use common::RepoId;
+    use git::GitBackend;
     use rdkafka::Message;
     use std::time::Duration;
     use tower::ServiceExt;
@@ -177,18 +209,18 @@ mod tests {
         .await;
 
         // Start our real server on an OS-assigned ephemeral port. Needs a
-        // *real* jwt_verifier now — this route is auth-gated (P0-6).
+        // *real* identity provider now — this route is auth-gated (P0-6).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(AppState {
-            repo_root: repo_root.path().to_path_buf(),
-            db_pool: lazy_db_pool(), // this test never touches Postgres
-            event_producer: EventProducer::new("127.0.0.1:9092")
+        let app = build_app(build_state(
+            repo_root.path(),
+            lazy_db_pool(), // this test never touches Postgres
+            EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
-            jwt_verifier: real_test_jwt_verifier().await,
-        });
+            "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            real_test_jwt_verifier().await,
+        ));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -232,15 +264,15 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(AppState {
-            repo_root: repo_root.path().to_path_buf(),
-            db_pool: lazy_db_pool(), // this test never touches Postgres
-            event_producer: EventProducer::new("127.0.0.1:9092")
+        let app = build_app(build_state(
+            repo_root.path(),
+            lazy_db_pool(), // this test never touches Postgres
+            EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: hook not installed here
-            jwt_verifier: real_test_jwt_verifier().await,
-        });
+            "http://127.0.0.1:0".to_string(), // unused: hook not installed here
+            real_test_jwt_verifier().await,
+        ));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -371,15 +403,15 @@ mod tests {
         // fixed slug would still collide with a sibling test.
         let slug = format!("p04-{}", Uuid::new_v4().simple());
         let token = fetch_test_keycloak_token().await;
-        let app = build_app(AppState {
-            repo_root: repo_root.path().to_path_buf(),
-            db_pool: test_support::ephemeral_db_pool().await,
-            event_producer: EventProducer::new("127.0.0.1:9092")
+        let app = build_app(build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push happens here
-            jwt_verifier: real_test_jwt_verifier().await,
-        });
+            "http://127.0.0.1:0".to_string(), // unused: no push happens here
+            real_test_jwt_verifier().await,
+        ));
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
         //    for a plain JSON API call.
@@ -480,30 +512,28 @@ mod tests {
     async fn git_push_publishes_repository_updated_event() {
         let repo_root = tempfile::tempdir().unwrap();
         let repo_name = "eventtest.git";
-        let bare_repo_path = repo_root.path().join(repo_name);
-        run_git(
-            &["init", "--bare", "--initial-branch=main", repo_name],
-            repo_root.path().to_str().unwrap(),
-        )
-        .await;
-        // Install the hook directly (this fixture is built via `git init`,
-        // not the `/repos` API, to keep this test's dependency surface to
-        // "Kafka must be up" only — not Postgres too).
-        crate::repos::install_post_receive_hook(&bare_repo_path)
-            .expect("failed to install post-receive hook for test fixture");
+
+        // Create the repo (bare + hook installed) via the real `GitBackend`
+        // directly — not the `/repos` API — to keep this test's dependency
+        // surface to "Kafka must be up" only, not Postgres too.
+        let fixture_backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root.path()));
+        fixture_backend
+            .create_repo(RepoId::new("eventtest").unwrap())
+            .await
+            .expect("failed to create repo fixture");
 
         let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
-        let state = AppState {
-            repo_root: repo_root.path().to_path_buf(),
-            db_pool: lazy_db_pool(), // this test never touches Postgres
-            event_producer: EventProducer::new("127.0.0.1:9092")
+        let state = build_state(
+            repo_root.path(),
+            lazy_db_pool(), // this test never touches Postgres
+            EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
-            jwt_verifier: real_test_jwt_verifier().await,
-        };
+            format!("http://127.0.0.1:{}", bound_addr.port()),
+            real_test_jwt_verifier().await,
+        );
         let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -558,15 +588,15 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(AppState {
-            repo_root: repo_root.path().to_path_buf(),
-            db_pool: lazy_db_pool(), // this test never touches Postgres
-            event_producer: EventProducer::new("127.0.0.1:9092")
+        let app = build_app(build_state(
+            repo_root.path(),
+            lazy_db_pool(), // this test never touches Postgres
+            EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
-            jwt_verifier: real_test_jwt_verifier().await,
-        });
+            "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            real_test_jwt_verifier().await,
+        ));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -646,17 +676,17 @@ mod tests {
     /// `real_test_jwt_verifier()` below — not this one.) `db_pool` uses
     /// `connect_lazy` (validates the URL, no real connection);
     /// `event_producer` is real but never asked to publish here, so it's
-    /// harmless if Kafka isn't reachable; `jwt_verifier` is empty and
-    /// would fail closed if anything actually tried to use it.
+    /// harmless if Kafka isn't reachable; the identity provider is empty
+    /// and would fail closed if anything actually tried to use it.
     fn test_state_lazy_db(repo_root: &std::path::Path) -> AppState {
-        AppState {
-            repo_root: repo_root.to_path_buf(),
-            db_pool: lazy_db_pool(),
-            event_producer: EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
+        build_state(
+            repo_root,
+            lazy_db_pool(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
-            jwt_verifier: crate::auth::JwtVerifier::empty_for_test(),
-        }
+            "http://127.0.0.1:0".to_string(),
+            KeycloakJwtVerifier::empty_for_test(),
+        )
     }
 
     fn lazy_db_pool() -> sqlx::PgPool {
@@ -665,15 +695,15 @@ mod tests {
             .expect("lazy pool construction only validates the URL, it shouldn't fail")
     }
 
-    /// Fetches a real `JwtVerifier` from the live Keycloak JWKS endpoint —
-    /// for tests that exercise the auth-gated git HTTP route (P0-6) and
-    /// therefore genuinely need real signature verification to work, not
-    /// a stand-in. Panics with an explicit pointer to
+    /// Fetches a real `KeycloakJwtVerifier` from the live Keycloak JWKS
+    /// endpoint — for tests that exercise the auth-gated git HTTP route
+    /// (P0-6) and therefore genuinely need real signature verification to
+    /// work, not a stand-in. Panics with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 (and the realm-import command)
     /// if Keycloak or the realm isn't there.
-    async fn real_test_jwt_verifier() -> crate::auth::JwtVerifier {
+    async fn real_test_jwt_verifier() -> KeycloakJwtVerifier {
         let url = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs";
-        crate::auth::JwtVerifier::fetch(url).await.unwrap_or_else(|e| {
+        KeycloakJwtVerifier::fetch(url).await.unwrap_or_else(|e| {
             panic!(
                 "failed to fetch JWKS from {url}: {e}\n\
                  This test needs the real dev stack running, with the 'platform' realm \

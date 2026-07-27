@@ -1,0 +1,144 @@
+//! `GitBackend` — refs, packs, protocol, object graph (`ARCHITECTURE.md`
+//! §3.4). Depends only on `storage` + `common`, never `auth`/`metadata` —
+//! the forbidden edges P1-1's lint enforces.
+//!
+//! **P1-1 scope note (2026-07-27):** Phase 0's actual transport is a full
+//! CGI pass-through to `git http-backend` (see [`smart_http`]), which
+//! negotiates the smart-HTTP protocol itself as a black box — our code
+//! never sees discrete wants/haves. That can't be decomposed into typed
+//! `upload_pack`/`receive_pack` trait calls without a real protocol-v2
+//! implementation (a genuine later migration, `ARCHITECTURE.md` §6). So:
+//! `create_repo` (git-init subprocess) and `list_refs`/`update_ref` (gix,
+//! extending the P0-7 read spike) are real; everything else on
+//! [`GitBackend`] returns [`common::Error::NotImplemented`], tagged with
+//! the task expected to build it for real — see each method's doc comment.
+
+mod git_binary;
+pub mod smart_http;
+
+pub use git_binary::GitBinaryBackend;
+
+use async_trait::async_trait;
+use common::{Oid, RepoId, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ref {
+    pub name: String,
+    pub target: Oid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub name: String,
+    pub old: Oid,
+    pub new: Oid,
+}
+
+/// Placeholder shape for a pack byte stream — real streaming (rather than
+/// a buffered `Vec<u8>`) matters once `upload_pack`/`receive_pack` get a
+/// real implementation; not before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackStream(pub Vec<u8>);
+
+/// Placeholder — Phase 2 review-service builds out the real shape.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreeDiff;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStrategy {
+    Recursive,
+    Ort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeResult {
+    pub tree: Oid,
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteCredentials {
+    pub username: Option<String>,
+    pub password_or_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchReport {
+    pub updated_refs: Vec<RefUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushReport {
+    pub updated_refs: Vec<RefUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefSpec(pub String);
+
+#[async_trait]
+pub trait GitBackend: Send + Sync {
+    async fn create_repo(&self, id: RepoId) -> Result<()>;
+
+    /// Not yet implemented — P1-8 (`ForkAwareRepositoryStorage`).
+    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>;
+
+    async fn list_refs(&self, id: RepoId) -> Result<Vec<Ref>>;
+
+    /// Idempotent: if `name` is already at `new`, returns `Ok(())` rather
+    /// than a CAS-conflict error — absorbs duplicate delivery from
+    /// stateless, non-sticky routing (§4.3) without requiring any
+    /// per-repo lock.
+    async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+
+    /// Not yet implemented — real protocol-v2 negotiation, tracked under
+    /// §6's gitoxide-transport migration. Phase 0's actual transport
+    /// bypasses this entirely (see [`smart_http`]).
+    async fn upload_pack(&self, id: RepoId, wants: &[Oid], haves: &[Oid]) -> Result<PackStream>;
+    /// Not yet implemented — see `upload_pack`.
+    async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>;
+
+    /// Not yet implemented — Phase 2 review-service.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
+    /// Not yet implemented — Phase 2 review-service.
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>;
+    /// Not yet implemented — P2-T1a ("git binary at launch", §6).
+    async fn merge_trees(
+        &self,
+        id: RepoId,
+        base: Oid,
+        ours: Oid,
+        theirs: Oid,
+        strategy: MergeStrategy,
+    ) -> Result<MergeResult>;
+    /// Not yet implemented — Phase 2 review-service.
+    async fn create_commit(
+        &self,
+        id: RepoId,
+        tree: Oid,
+        parents: &[Oid],
+        author: Signature,
+        message: &str,
+    ) -> Result<Oid>;
+
+    /// Not yet implemented — P1-8 fork-sync / P3-T7 mirror-service.
+    async fn fetch_from_remote(
+        &self,
+        id: RepoId,
+        remote_url: &str,
+        creds: RemoteCredentials,
+    ) -> Result<FetchReport>;
+    /// Not yet implemented — P3-T7 mirror-service.
+    async fn push_to_remote(
+        &self,
+        id: RepoId,
+        remote_url: &str,
+        creds: RemoteCredentials,
+        refspecs: &[RefSpec],
+    ) -> Result<PushReport>;
+}

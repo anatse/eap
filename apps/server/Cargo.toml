@@ -10,16 +10,17 @@ name = "server"
 path = "src/main.rs"
 
 [dependencies]
+auth = { workspace = true }
 axum = "0.8.9"
 common = { workspace = true }
 figment = { version = "0.10.19", features = ["env"] }
-gix = "0.86.0"
-jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
+git = { workspace = true }
+metadata = { workspace = true }
 rdkafka = { version = "0.39.0", features = ["tokio"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid"] }
+storage = { workspace = true }
 tokio = { version = "1.53.1", features = ["full"] }
 tower-http = { version = "0.7.0", default-features = false, features = ["catch-panic"] }
 tracing = "0.1.44"
@@ -28,6 +29,8 @@ uuid = { version = "1.24.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["test"] }
+gix = "0.86.0"
+reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 serde_json = "1.0.151"
 tempfile = "3.27.0"
 test-support = { workspace = true }

@@ -1,0 +1,345 @@
+//! `GitBinaryBackend` — the launch-time `GitBackend` impl (`ARCHITECTURE.md`
+//! §6: "git binary primary at launch"). `create_repo` is Phase 0's
+//! `repos.rs` git-init + hook-install logic, moved verbatim; `list_refs`/
+//! `update_ref` are new-but-real, extending the P0-7 gix read spike to a
+//! genuine write path (ref CAS). Everything else on [`GitBackend`] returns
+//! [`common::Error::NotImplemented`] — see `lib.rs`'s trait doc comments
+//! for why and which task owns each.
+
+use crate::{
+    FetchReport, GitBackend, MergeResult, MergeStrategy, PackStream, PushReport, RefSpec,
+    RefUpdate, RemoteCredentials, Signature, TreeDiff,
+};
+use crate::Ref;
+use async_trait::async_trait;
+use common::{Error, Oid, RepoId, Result};
+use storage::RepositoryStorage;
+
+/// Installed into every new bare repo's `hooks/post-receive` (moved
+/// verbatim from Phase 0's `apps/server/src/repos.rs`, P0-5). A thin
+/// forwarder — it does not talk to the event bus itself; it POSTs the raw
+/// ref-update lines back to whatever `$APP_INTERNAL_CALLBACK_URL` points
+/// at (set by `apps/server`'s git-HTTP route on the `http-backend`
+/// subprocess, inherited down through `receive-pack` to this hook).
+///
+/// NOTE: deliberately does NOT use `$GIT_DIR` for this — `git
+/// http-backend` chdir()s into the repo and invokes `receive-pack .`, so
+/// `GIT_DIR` is often the literal relative string "." here, not a real
+/// path (confirmed by a real Phase-0 test failure: `basename "." .git"`
+/// => "." instead of the real slug). `pwd` is reliably the actual bare
+/// repo directory during hook execution, so it's the only value trusted
+/// here.
+const POST_RECEIVE_HOOK: &str = r#"#!/bin/sh
+# Installed by the platform at repo-creation time (Phase 0, P0-5).
+# Forwards ref-update info to our own server, which publishes
+# RepositoryUpdated to the event bus (ARCHITECTURE.md §3.3, Hook Dispatcher).
+# $APP_INTERNAL_CALLBACK_URL is set by the smart-HTTP bridge on the
+# http-backend subprocess and inherited down through receive-pack to this hook.
+repo_slug=$(basename "$(pwd)" .git)
+if [ -n "$APP_INTERNAL_CALLBACK_URL" ]; then
+  curl -s -X POST "$APP_INTERNAL_CALLBACK_URL" -H "X-Repo-Slug: $repo_slug" --data-binary @-
+fi
+"#;
+
+fn install_post_receive_hook(bare_repo_path: &std::path::Path) -> std::io::Result<()> {
+    let hook_path = bare_repo_path.join("hooks").join("post-receive");
+    std::fs::write(&hook_path, POST_RECEIVE_HOOK)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hook_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms)?;
+    }
+    Ok(())
+}
+
+pub struct GitBinaryBackend<S> {
+    storage: S,
+}
+
+impl<S: RepositoryStorage> GitBinaryBackend<S> {
+    pub fn new(storage: S) -> Self {
+        Self { storage }
+    }
+}
+
+#[async_trait]
+impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
+    async fn create_repo(&self, id: RepoId) -> Result<()> {
+        let dir = self.storage.repo_dir(id);
+        let status = tokio::process::Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&dir)
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(Error::Other(format!("git init --bare failed for {}", dir.display())));
+        }
+        install_post_receive_hook(&dir)?;
+        Ok(())
+    }
+
+    async fn create_repo_as_fork(&self, _id: RepoId, _network_root: RepoId) -> Result<()> {
+        Err(Error::NotImplemented("GitBackend::create_repo_as_fork — P1-8 (ForkAwareRepositoryStorage)"))
+    }
+
+    async fn list_refs(&self, id: RepoId) -> Result<Vec<Ref>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let platform = repo
+            .references()
+            .map_err(|e| Error::Other(format!("failed to access references: {e}")))?;
+        let all = platform.all().map_err(|e| Error::Other(format!("failed to iterate references: {e}")))?;
+
+        let mut refs = Vec::new();
+        for reference in all {
+            let reference = reference.map_err(|e| Error::Other(format!("failed to read a reference: {e}")))?;
+            let Some(target_id) = reference.try_id() else {
+                continue; // symbolic ref (e.g. a stray HEAD entry) — no direct object id to report
+            };
+            refs.push(Ref {
+                name: reference.name().as_bstr().to_string(),
+                target: Oid::new(target_id.to_string())?,
+            });
+        }
+        Ok(refs)
+    }
+
+    async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let full_name: gix::refs::FullName = name
+            .try_into()
+            .map_err(|e| Error::InvalidInput(format!("invalid ref name {name}: {e}")))?;
+
+        // Idempotent: a duplicate delivery that already landed is success,
+        // not a conflict (§4.3) — checked before the CAS attempt below.
+        if let Ok(current) = repo.find_reference(name) {
+            if let Some(current_id) = current.try_id() {
+                if current_id.to_string() == new.as_str() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
+            .map_err(|e| Error::InvalidInput(format!("invalid old oid {old}: {e}")))?;
+        let new_oid = gix::ObjectId::from_hex(new.as_str().as_bytes())
+            .map_err(|e| Error::InvalidInput(format!("invalid new oid {new}: {e}")))?;
+
+        repo.edit_reference(gix::refs::transaction::RefEdit {
+            change: gix::refs::transaction::Change::Update {
+                log: gix::refs::transaction::LogChange {
+                    mode: gix::refs::transaction::RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: "platform: update_ref".into(),
+                },
+                expected: gix::refs::transaction::PreviousValue::ExistingMustMatch(
+                    gix::refs::Target::Object(old_oid),
+                ),
+                new: gix::refs::Target::Object(new_oid),
+            },
+            name: full_name,
+            deref: false,
+        })
+        .map_err(|e| Error::Other(format!("ref CAS update failed for {name}: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn upload_pack(&self, _id: RepoId, _wants: &[Oid], _haves: &[Oid]) -> Result<PackStream> {
+        Err(Error::NotImplemented(
+            "GitBackend::upload_pack — real protocol-v2 negotiation, tracked under §6's gitoxide-transport migration; Phase 0's transport bypasses this via smart_http::serve_smart_http",
+        ))
+    }
+
+    async fn receive_pack(&self, _id: RepoId, _pack: PackStream) -> Result<Vec<RefUpdate>> {
+        Err(Error::NotImplemented("GitBackend::receive_pack — see upload_pack"))
+    }
+
+    async fn diff_tree(&self, _id: RepoId, _from: Oid, _to: Oid) -> Result<TreeDiff> {
+        Err(Error::NotImplemented("GitBackend::diff_tree — Phase 2 review-service"))
+    }
+
+    async fn merge_base(&self, _id: RepoId, _a: Oid, _b: Oid) -> Result<Oid> {
+        Err(Error::NotImplemented("GitBackend::merge_base — Phase 2 review-service"))
+    }
+
+    async fn merge_trees(
+        &self,
+        _id: RepoId,
+        _base: Oid,
+        _ours: Oid,
+        _theirs: Oid,
+        _strategy: MergeStrategy,
+    ) -> Result<MergeResult> {
+        Err(Error::NotImplemented("GitBackend::merge_trees — P2-T1a (git binary at launch, §6)"))
+    }
+
+    async fn create_commit(
+        &self,
+        _id: RepoId,
+        _tree: Oid,
+        _parents: &[Oid],
+        _author: Signature,
+        _message: &str,
+    ) -> Result<Oid> {
+        Err(Error::NotImplemented("GitBackend::create_commit — Phase 2 review-service"))
+    }
+
+    async fn fetch_from_remote(
+        &self,
+        _id: RepoId,
+        _remote_url: &str,
+        _creds: RemoteCredentials,
+    ) -> Result<FetchReport> {
+        Err(Error::NotImplemented("GitBackend::fetch_from_remote — P1-8 fork-sync / P3-T7 mirror-service"))
+    }
+
+    async fn push_to_remote(
+        &self,
+        _id: RepoId,
+        _remote_url: &str,
+        _creds: RemoteCredentials,
+        _refspecs: &[RefSpec],
+    ) -> Result<PushReport> {
+        Err(Error::NotImplemented("GitBackend::push_to_remote — P3-T7 mirror-service"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::LocalFilesystemRepositoryStorage;
+
+    async fn run_git(args: &[&str], cwd: &std::path::Path) {
+        let status = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .await
+            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
+        assert!(status.success(), "git {args:?} in {} failed", cwd.display());
+    }
+
+    fn repo_id(s: &str) -> RepoId {
+        RepoId::new(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_repo_makes_a_bare_repo_with_the_hook_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id("created");
+
+        backend.create_repo(id.clone()).await.unwrap();
+
+        let dir = root.path().join("created.git");
+        assert!(dir.join("HEAD").exists(), "git init --bare should have created a bare repo");
+        let hook = dir.join("hooks").join("post-receive");
+        assert!(hook.exists(), "post-receive hook should be installed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "post-receive hook should be executable");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_refs_matches_a_real_push_made_via_the_git_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id("listable");
+        backend.create_repo(id.clone()).await.unwrap();
+        let bare_path = root.path().join("listable.git");
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id).await.unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "refs/heads/main");
+
+        let output = tokio::process::Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_eq!(refs[0].target.as_str(), expected);
+    }
+
+    #[tokio::test]
+    async fn update_ref_cas_rejects_a_stale_old_value() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id("cas");
+        backend.create_repo(id.clone()).await.unwrap();
+        let bare_path = root.path().join("cas.git");
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id.clone()).await.unwrap();
+        let real_current = refs[0].target.clone();
+        let wrong_old = Oid::new("0".repeat(40)).unwrap();
+        let new = Oid::new("1".repeat(40)).unwrap();
+
+        let err = backend
+            .update_ref(id.clone(), "refs/heads/main", wrong_old, new)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "a stale CAS old-value should be rejected, got {err:?}");
+
+        // Untouched: still at the real current value.
+        let refs_after = backend.list_refs(id).await.unwrap();
+        assert_eq!(refs_after[0].target, real_current);
+    }
+
+    #[tokio::test]
+    async fn update_ref_is_idempotent_when_already_at_new() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id("idempotent");
+        backend.create_repo(id.clone()).await.unwrap();
+        let bare_path = root.path().join("idempotent.git");
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id.clone()).await.unwrap();
+        let current = refs[0].target.clone();
+        let bogus_old = Oid::new("0".repeat(40)).unwrap();
+
+        // `new` already equals the current value — must succeed as a
+        // no-op, per the trait's idempotency contract (§4.3), even though
+        // `old` doesn't match what's actually on disk.
+        backend
+            .update_ref(id, "refs/heads/main", bogus_old, current)
+            .await
+            .expect("a duplicate delivery that already landed should be Ok(()), not a CAS conflict");
+    }
+}

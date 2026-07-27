@@ -1,0 +1,18 @@
+[package]
+name = "git"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+common = { workspace = true }
+gix = "0.86.0"
+storage = { workspace = true }
+tokio = { version = "1.53.1", features = ["process", "fs", "io-util"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["rt", "macros", "process"] }

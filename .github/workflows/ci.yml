@@ -1,0 +1,76 @@
+# CI (P1-1). Brings up the real target stack (IMPLEMENTATION_PRINCIPLES.md
+# §1 — no substitutes even in CI), applies migrations, then builds, lints
+# the crate-dependency graph (ARCHITECTURE.md §4.1's forbidden edges), and
+# runs the full workspace test suite — the same three steps a session runs
+# locally, just automated on every push/PR.
+#
+# NOTE (like docker-compose.yml's own healthchecks): authored without a
+# real GitHub Actions runner available to verify against in this session's
+# sandbox (Podman only, no `gh`/Actions access) — the forbidden-edge lint
+# itself (`cargo run -p xtask -- lint-deps`) *was* run and verified for
+# real (see tasks/phase-1-context.md's P1-1 entry), but this workflow
+# file's own mechanics (the health-wait loop, `docker compose` availability
+# on the runner image) are not yet confirmed by a real green run. Correct
+# from real CI results the first time this actually runs, the same way
+# docker-compose.yml's healthchecks got corrected in Phase 0.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Start dev stack (Postgres, Redpanda, Keycloak, MinIO)
+        run: docker compose up -d
+
+      - name: Wait for dev stack to report healthy
+        run: |
+          for i in $(seq 1 60); do
+            ids=$(docker compose ps -q)
+            total=$(echo "$ids" | grep -c . || true)
+            healthy=0
+            for id in $ids; do
+              status=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}' "$id")
+              [ "$status" = "healthy" ] && healthy=$((healthy + 1))
+            done
+            if [ "$total" -gt 0 ] && [ "$healthy" -eq "$total" ]; then
+              echo "all $total services healthy"
+              exit 0
+            fi
+            echo "waiting for services to become healthy ($healthy/$total)..."
+            sleep 5
+          done
+          echo "dev stack did not become healthy in time:"
+          docker compose ps
+          docker compose logs
+          exit 1
+
+      - name: Apply Liquibase changelogs
+        run: ./scripts/migrate.sh
+
+      - name: cargo build --workspace
+        run: cargo build --workspace --all-targets
+
+      - name: Forbidden-edge lint (ARCHITECTURE.md §4.1)
+        run: cargo run -p xtask -- lint-deps
+
+      - name: cargo test --workspace
+        run: cargo test --workspace

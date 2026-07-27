@@ -1,0 +1,220 @@
+//! Serves git Smart HTTP (clone/fetch/push) by shelling out to `git
+//! http-backend` as a CGI subprocess — one process per request, the
+//! launch-time transport engine chosen in `ARCHITECTURE.md` §6 ("git
+//! binary primary, gitoxide plumbing adopted incrementally"). This module
+//! is a faithful CGI bridge: it does not interpret the git protocol
+//! itself, it only translates a generic request/response shape <-> CGI
+//! env vars / stdio.
+//!
+//! Moved out of `apps/server/src/git_http.rs` (P0-2/P0-3) as P1-1's
+//! crate-boundary extraction — no behavior change. Deliberately **not**
+//! expressed as `GitBackend` trait methods (see `lib.rs`'s module doc):
+//! this is a full protocol pass-through, not typed wants/haves calls.
+//! Deliberately **not** axum types either, so this crate never depends on
+//! a web framework — `apps/server`'s git HTTP route does the thin
+//! axum-Request/Response <-> [`CgiRequest`]/[`CgiResponse`] translation,
+//! and does its own auth-gate check (via `auth`) *before* calling this,
+//! since `git` must never depend on `auth` (forbidden edge, §4.1).
+
+use std::path::Path;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+pub struct CgiRequest<'a> {
+    pub method: &'a str,
+    /// URL path *without* the leading slash, e.g. `"myrepo.git/info/refs"`.
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+pub struct CgiResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl CgiResponse {
+    fn error(status: u16, message: &str) -> Self {
+        Self { status, headers: Vec::new(), body: message.as_bytes().to_vec() }
+    }
+}
+
+/// `repo_root` is `GIT_PROJECT_ROOT`; `callback_url` is where the
+/// `post-receive` hook (`git_binary`'s `install_post_receive_hook`) POSTs
+/// ref-update info back to on a successful push (P0-5).
+pub async fn serve_smart_http(repo_root: &Path, callback_url: &str, req: CgiRequest<'_>) -> CgiResponse {
+    if req.path.contains("..") {
+        return CgiResponse::error(400, "invalid repository path");
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.arg("http-backend");
+    cmd.env("GIT_PROJECT_ROOT", repo_root);
+    cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    // `git http-backend` refuses git-receive-pack (push) over HTTP unless
+    // the repo's own config sets `http.receivepack = true` — a sensible
+    // git default. Overridden centrally via GIT_CONFIG_* env vars
+    // (propagates to the receive-pack subprocess http-backend spawns)
+    // rather than requiring every repo on disk to carry that config —
+    // *who* is allowed to push is the auth/authz layer's job
+    // (`apps/server`, calling into `auth`), not git's.
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "http.receivepack");
+    cmd.env("GIT_CONFIG_VALUE_0", "true");
+    cmd.env("APP_INTERNAL_CALLBACK_URL", callback_url);
+    cmd.env("PATH_INFO", format!("/{}", req.path));
+    cmd.env("REQUEST_METHOD", req.method);
+    cmd.env("QUERY_STRING", req.query.unwrap_or(""));
+    cmd.env("CONTENT_LENGTH", req.body.len().to_string());
+    if let Some(ct) = req.content_type {
+        cmd.env("CONTENT_TYPE", ct);
+    }
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn git http-backend");
+            return CgiResponse::error(500, "failed to start git http-backend");
+        }
+    };
+
+    // Write the request body, then let `stdin` drop out of scope to close
+    // the pipe — http-backend reads until EOF (or CONTENT_LENGTH bytes).
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(req.body).await {
+            tracing::error!(error = %e, "failed to write request body to git http-backend");
+            return CgiResponse::error(500, "failed to write request body");
+        }
+    }
+
+    let output = match child.wait_with_output().await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(error = %e, "git http-backend process failed");
+            return CgiResponse::error(500, "git http-backend process failed");
+        }
+    };
+
+    if !output.status.success() {
+        // Not necessarily fatal — http-backend can exit non-zero on a
+        // well-formed 4xx (e.g. unknown repo) while still writing a valid
+        // CGI response to stdout. Log it; let parse_cgi_response decide.
+        tracing::warn!(
+            status = ?output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "git http-backend exited non-zero"
+        );
+    }
+
+    parse_cgi_response(&output.stdout)
+}
+
+/// Parses a CGI-style response (headers, blank line, body) into a
+/// [`CgiResponse`]. `git http-backend` emits a `Status:` header for
+/// non-200 responses; its absence means 200 OK, per the CGI convention.
+fn parse_cgi_response(raw: &[u8]) -> CgiResponse {
+    let separator = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+
+    let Some((split_at, sep_len)) = separator else {
+        tracing::error!(output_len = raw.len(), "git http-backend output had no header/body separator");
+        return CgiResponse::error(500, "malformed CGI response from git http-backend");
+    };
+
+    let header_bytes = &raw[..split_at];
+    let body = raw[split_at + sep_len..].to_vec();
+
+    let mut status = 200u16;
+    let mut headers = Vec::new();
+
+    for line in header_bytes.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&line[..colon]).trim().to_string();
+        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
+
+        if name.eq_ignore_ascii_case("status") {
+            // "200 OK" / "404 Not Found" — take the leading numeric code.
+            if let Some(code) = value.split_whitespace().next().and_then(|s| s.parse::<u16>().ok()) {
+                status = code;
+            }
+            continue; // "Status" is a CGI-ism, not a real HTTP header.
+        }
+
+        headers.push((name, value));
+    }
+
+    CgiResponse { status, headers, body }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drives the real `git` CLI against a real bound-repo-root, same
+    /// spirit as Phase 0's `git_clone_over_smart_http_succeeds` — proving
+    /// this module's CGI bridge still works after moving out of
+    /// `apps/server`, independent of axum/auth entirely.
+    #[tokio::test]
+    async fn info_refs_advertisement_for_a_real_bare_repo_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let status = tokio::process::Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main", "smarttest.git"])
+            .current_dir(root.path())
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let response = serve_smart_http(
+            root.path(),
+            "http://127.0.0.1:0/unused",
+            CgiRequest {
+                method: "GET",
+                path: "smarttest.git/info/refs",
+                query: Some("service=git-upload-pack"),
+                content_type: None,
+                body: &[],
+            },
+        )
+        .await;
+
+        assert_eq!(response.status, 200, "body: {}", String::from_utf8_lossy(&response.body));
+        assert!(
+            response.body.starts_with(b"001e# service=git-upload-pack\n"),
+            "expected a valid git-upload-pack advertisement, got {:?}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+
+    #[tokio::test]
+    async fn path_traversal_is_rejected_before_spawning_git() {
+        let response = serve_smart_http(
+            Path::new("/tmp"),
+            "http://127.0.0.1:0/unused",
+            CgiRequest {
+                method: "GET",
+                path: "../../etc/passwd",
+                query: None,
+                content_type: None,
+                body: &[],
+            },
+        )
+        .await;
+        assert_eq!(response.status, 400);
+    }
+}
