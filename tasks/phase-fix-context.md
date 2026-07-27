@@ -168,6 +168,73 @@ Recorded so a later session doesn't burn time re-litigating things that are corr
 
 **Reproducing this:** `./scripts/bench/generate_corpus.sh` (defaults: 50,000 commits, 400 files, 30KiB/commit, seed 20260727 — override via `--commits`/`--files`/`--blob-kb`/`--seed`), then `cargo run -p xtask --release -- bench-storage --corpus bench-data/corpus.git`. `bench-data/` is gitignored (≈1.5 GiB, never committed) — the generator, not the corpus itself, is what's committed for reproducibility.
 
+### PFIX-5 VERDICT (Opus 5 session, 2026-07-27) — §6 decision gate: **outcome (1), conditionally**; §9 risk #1 **stays open**
+
+Rendering the verdict the entry above deliberately deferred. I re-derived it from the code and the corpus rather than from the recorded numbers alone — which changed the answer's foundation, see the first point.
+
+#### The metric was fixable, and fixing it changed the strength of the result
+
+The entry above says "`VmRSS` does not distinguish 'resident because it's mmap'd and touched' from 'owned heap, copied out of the pack'." That is true of `VmRSS` **but the kernel exposes exactly that split one line below the field the bench was already parsing** — `/proc/<pid>/status` carries `RssAnon:` (heap/stack) and `RssFile:` (file-backed) alongside `VmRSS:`. `RssAnon` *is* §4.9's "never load the whole object into owned `Bytes`," measured directly. I extended `bench_storage.rs` to sample it (~30 lines) and re-ran, 3 runs:
+
+| operation | engine | wall (ms) | total RSS (MiB) | **owned heap / `RssAnon` (MiB)** |
+|---|---|---|---|---|
+| ref listing | gix | ~0 | ~4.5–4.7 | **0.4** |
+| ref listing | git | ~1 | ~0.2–0.5 | ~0.0 |
+| graph walk, 50k commits | gix | ~199–206 | ~1452–1492 | **1.9** |
+| graph walk (`rev-list HEAD`) | git | ~222–229 | ~1456–1502 | ~9.6–9.8 |
+| tree diff, ~1000 commits apart | gix | ~3–4 | ~6.0–6.1 | **0.6** |
+| tree diff (`git diff --stat`) | git | ~5–6 | ~0.4–0.6 | ~0.0 |
+
+**gix walks 50,000 commits across a 1.45 GiB pack on 1.9 MiB of owned heap — and uses ~5x *less* owned memory than the `git` binary does for the identical walk (1.9 vs 9.6 MiB).** Stable to 0.1 MiB across runs. The ~1.49 GiB was file-backed mmap pages throughout, exactly as the previous session reasoned — but that reasoning was an inference from a ratio; this is the direct measurement, and it is a much stronger result than "not worse than git." The gate now checks `RssAnon` (256 MiB ceiling, ~135x headroom over the measured 1.9 MiB); total RSS is still printed, explicitly labelled not-gated, for context.
+
+**Process lesson, sharper than the one already recorded:** the earlier entry's lesson ("compare against a known-correct reference instead of an absolute number") is good advice and I've kept it. But the *first* move when a metric can't distinguish the thing you care about should be to check whether a metric that can is already available — here it was, in the same file, one line away. Reaching for a comparative proxy is the right fallback, not the right first step.
+
+#### The verdict
+
+**Outcome (1) — "gitoxide plumbing bridges onto `RepositoryStorage` cleanly → adopt it for all read-shaped operations immediately" — is the supported answer, with one scope boundary recorded below.** Ratified as the §6 gate outcome; `ARCHITECTURE.md` §6 and §9 updated accordingly.
+
+- **Outcome (3) is affirmatively ruled out.** Nothing in the data hints that gix can't serve reads at this scale. No escalation, no foundational finding. This was the outcome that could have cost the program real time; it's off the table.
+- **Outcome (2) (server transport ready early) has _zero_ evidence either way — nothing about transport was measured.** Recorded explicitly so no later session reads "PFIX-5 passed" as transport clearance. The `git` binary remains the transport engine; §6's transport decision is untouched by this bench.
+
+**What is now genuinely proven:** on a 50k-commit / 1.45 GiB repo, for ref reads, full-history commit-graph traversal, and tree diffing, `gix` is at wall-clock parity-or-better with the `git` binary and streams through mmap'd packs without materializing owned copies. That is §6's predicted "expected case," now measured instead of assumed, on the metric that actually tests the claim.
+
+#### The scope boundary — why this is "conditionally" and not a clean close
+
+**The bench measured `gix`, not the bridge.** Every operation called `gix::open(corpus)` — gitoxide's own filesystem access — and no `RepositoryStorage` trait method (`open_pack`/`read_object_range`/`write_object`/`list_objects`) was invoked. The previous entry flagged this honestly; I'm upgrading it from a footnote to the reason the gate doesn't close outright, because outcome (1)'s wording is literally *"bridges onto `RepositoryStorage`"* and §9 risk #1(a) is literally *"bridging gitoxide's object database onto the `RepositoryStorage` trait cleanly."*
+
+This is not pedantry, and the reason is specific: **`read_object_range` returns owned `Bytes`.** Routing gix's object database through that signature is precisely the shape that could reintroduce the owned-copy cost §4.9 warns about — the 1.9 MiB figure is gix *bypassing* our trait and is not evidence the bridge would preserve it. The one number that matters most here is the one the bench structurally could not produce.
+
+**Corpus limits that bound the claim** (verified against the pack itself with `git verify-pack -v`, not assumed):
+- **Zero blob deltas.** All 50,000 blobs are stored as full objects, because the generator emits `rng.randbytes()` — incompressible and undeltifiable. The pack *does* carry 98,033 **tree** deltas spread evenly across depths 1–50 (hitting git's `pack.depth=50` default), so delta *traversal* is genuinely exercised — but only over 32–42-byte trees. The expensive half of §4.9's "delta resolution" row — reconstructing real file content through a long chain — is structurally impossible in this corpus. Worth fixing in the generator (compressible/derived content instead of random bytes) before this bench is trusted for delta-heavy conclusions.
+- **1 ref.** The "ref listing" row lists a single ref; it is not a ref-listing benchmark. §4.4/§4.8 want ref queries against thousands of branches/tags.
+- **400 files, linear history, no merges.** Real monorepos are 10k–100k+ paths with merge commits. **`merge-base` — named in §4.9's own hot-path diagram — was not measured at all**, and can't be on a merge-free history.
+- **Clone/fetch pack generation was not measured for either engine** — that is the *first* row of §4.9's hot-path diagram ("thousands of small random object reads") and the highest-volume real workload. It stays unmeasured.
+
+#### §9 risk #1 does **not** close
+
+Its two named sub-risks are **(a)** the storage bridge and **(b)** shared-filesystem (CephFS/NFS) behaviour under concurrent multi-node access. This bench addressed **neither**. What it addressed is a *necessary precondition* to (a): that gix itself is fast and memory-clean at scale. That's real progress worth banking — the risk is smaller and better-characterised than it was — but "the §9 #1 risk has measured numbers" (Phase FIX's exit criterion) is now satisfied in the sense of *evidence produced*, not in the sense of *risk retired*. §9 updated to say exactly which half is measured and which half is open, so no later session mistakes one for the other.
+
+#### Recommendation flagged for user ratification — **not** enacted (`self-ident.md` guardrails)
+
+Working through the bridge question surfaced something that goes beyond the gate I was asked to decide, so I'm proposing it rather than writing it into the compass:
+
+**§4.9's "bridge gitoxide's object database onto `RepositoryStorage`" may be over-specified, and worth narrowing before anyone builds it.** The argument:
+- The *valuable* half of the bridge — resolving a `RepoId` to its on-disk directory so nothing bypasses the storage abstraction — **is already done and on the hot path as of PFIX-2**. That was Finding 4, and it's closed.
+- The *expensive* half — reimplementing gix's odb over `open_pack`/`read_object_range` — buys the `ForkAwareRepositoryStorage` read-fallback decorator and a swap point for a non-POSIX backend. But **Finding 4 already established that git-binary transport will never consult a Rust decorator**, which is why forks must be real on-disk `objects/info/alternates` (§4.6 blesses this as "the common case"). gix reads `alternates` natively — it's git's own mechanism. So the decorator's main use case is served without the bridge.
+- Shared-FS (CephFS/NFS) behaviour is a property of the *mount*, not of our trait — gix's mmap either works there or doesn't, and wrapping it changes nothing about that.
+- Against that, the bridge's cost is real and its `Bytes`-returning signature is a live risk to the exact property just measured good.
+
+If that reasoning holds, the honest move is to narrow §4.9's bridge language to path-resolution (done) plus our own in-process object reads, and drop "reimplement gix's odb over the trait" as a goal — which would also collapse most of §9 risk #1(a). **This is a change to architecture direction, so it's the user's call, not mine.** Left unrecorded in `ARCHITECTURE.md` pending an explicit decision — same handling as Findings 1 and 2.
+
+#### Follow-up work this verdict implies (none blocking; not scheduled here)
+
+1. **Corpus realism** — compressible/derived blob content so blob delta chains exist; merge commits so `merge-base` is measurable; thousands of refs so ref listing means something. Cheap generator changes, high value for any future perf claim.
+2. **Measure clone/fetch pack generation** — §4.9's hottest path, currently unmeasured for either engine.
+3. **The bridge question (a)** — only becomes load-bearing at P1-8 (fork alternates) and P1-10 (shared FS); fold the question into those DoDs rather than carrying it as a free-floating risk. Contingent on the ratification above.
+4. **Shared-FS behaviour (b)** — P1-10, unchanged and correctly out of scope here.
+
+`PFIX-5` → `DONE`.
+
 ### Explicitly NOT in scope for this phase
 
 Not defects, not deferred-by-accident — leave them alone here: `BlobStore` (P1-9), claims→identity mapping (P1-2), casbin/authorization (P1-5), the `auth → metadata` and `server → secrets` edges (P1-5 / P1-11), and the `.github/workflows/ci.yml` caveat that it has never been validated against a real GitHub Actions runner (correct it from real CI results the first time it runs, per its own header comment).
