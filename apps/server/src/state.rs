@@ -2,6 +2,7 @@
 //! rather than per-module state types — nothing here justifies the extra
 //! indirection yet (rule of three, `IMPLEMENTATION_PRINCIPLES.md` §2).
 
+use crate::auth::JwtVerifier;
 use crate::events::EventProducer;
 use sqlx::PgPool;
 use std::path::PathBuf;
@@ -24,4 +25,6 @@ pub struct AppState {
     /// descendants), so the real bound loopback address is the only
     /// correct target regardless of how clients reach us externally.
     pub callback_base_url: String,
+    /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
+    pub jwt_verifier: JwtVerifier,
 }

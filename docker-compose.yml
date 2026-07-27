@@ -70,11 +70,16 @@ services:
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
-    command: start-dev
+    # --import-realm: reproducible realm/client setup from version-controlled
+    # JSON (P0-6), not one-off manual admin-console/API clicks that would be
+    # lost on container recreate and undocumented for the next session.
+    command: start-dev --import-realm
     environment:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
       KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:Z
     ports:
       - "8081:8080" # 8080 is used by our own API gateway later; keep Keycloak off it
       - "9010:9000" # management interface (health/metrics) — 9000 is MinIO's API port, so remapped host-side

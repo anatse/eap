@@ -1,0 +1,18 @@
+{
+  "realm": "platform",
+  "enabled": true,
+  "clients": [
+    {
+      "clientId": "platform-server",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "platform-server-secret",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [],
+      "webOrigins": []
+    }
+  ]
+}

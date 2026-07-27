@@ -22,6 +22,10 @@ pub struct AppConfig {
     /// Kafka-protocol broker address (Redpanda by default, ARCHITECTURE.md
     /// §4.2/§5 — "Kafka protocol, not NATS").
     pub kafka_brokers: String,
+    /// Keycloak realm JWKS endpoint (ARCHITECTURE.md §3.3 — enterprise
+    /// auth path). Default matches `keycloak/realm-export.json`'s
+    /// "platform" realm on the dev Keycloak.
+    pub keycloak_jwks_url: String,
 }
 
 impl Default for AppConfig {
@@ -31,6 +35,8 @@ impl Default for AppConfig {
             repo_root: "./data/repos".to_string(),
             database_url: "postgres://platform:platform@127.0.0.1:5432/platform".to_string(),
             kafka_brokers: "127.0.0.1:9092".to_string(),
+            keycloak_jwks_url:
+                "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs".to_string(),
         }
     }
 }
@@ -58,6 +64,10 @@ mod tests {
         assert_eq!(cfg.repo_root, "./data/repos");
         assert_eq!(cfg.database_url, "postgres://platform:platform@127.0.0.1:5432/platform");
         assert_eq!(cfg.kafka_brokers, "127.0.0.1:9092");
+        assert_eq!(
+            cfg.keycloak_jwks_url,
+            "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs"
+        );
     }
 
     #[test]

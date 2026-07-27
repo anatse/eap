@@ -5,15 +5,21 @@
 //! is a faithful CGI bridge: it does not interpret the git protocol
 //! itself, it only translates HTTP <-> CGI env vars / stdio.
 //!
-//! Repo-level access control (who can reach this route at all) is a
-//! Phase 1 concern (`ARCHITECTURE.md` §3.3, Identity & Authorization) —
-//! this module only guards against obvious path traversal.
+//! Requires a valid Keycloak-issued JWT (P0-6, `ARCHITECTURE.md` §3.3
+//! enterprise auth path) — the *authentication* boundary. Fine-grained
+//! *authorization* (which repos/branches this specific caller may reach)
+//! is still a Phase 1 concern; this module only proves "some valid
+//! identity," not "the right identity for this repo." The path-traversal
+//! check below remains sanity, not the access-control boundary.
 
 use crate::state::AppState;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
+    },
     response::{IntoResponse, Response},
 };
 use std::process::Stdio;
@@ -31,6 +37,18 @@ pub async fn handler(
     Path(path): Path<String>,
     body: Bytes,
 ) -> Response {
+    let Some(token) = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return (StatusCode::UNAUTHORIZED, "missing Bearer token").into_response();
+    };
+    if let Err(e) = state.jwt_verifier.verify(token) {
+        tracing::warn!(error = %e, "JWT verification failed on git HTTP route");
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+
     if path.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid repository path").into_response();
     }

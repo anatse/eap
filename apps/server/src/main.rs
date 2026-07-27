@@ -1,8 +1,10 @@
 //! Phase 0: minimal axum server — `/healthz`, layered config, structured
 //! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
 //! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
-//! `RepositoryUpdated` events published to Kafka/Redpanda on push (P0-5).
+//! `RepositoryUpdated` events published to Kafka/Redpanda on push (P0-5);
+//! Keycloak JWT auth gate on the git HTTP route (P0-6).
 
+mod auth;
 mod config;
 mod events;
 mod git_http;
@@ -10,6 +12,7 @@ mod hooks;
 mod repos;
 mod state;
 
+use auth::JwtVerifier;
 use axum::{
     routing::{get, post},
     Router,
@@ -35,10 +38,15 @@ async fn main() {
     let event_producer = EventProducer::new(&cfg.kafka_brokers)
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
+    let jwt_verifier = JwtVerifier::fetch(&cfg.keycloak_jwks_url)
+        .await
+        .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url));
+
     tracing::info!(
         bind_addr = %cfg.bind_addr,
         repo_root = %repo_root.display(),
         kafka_brokers = %cfg.kafka_brokers,
+        keycloak_jwks_url = %cfg.keycloak_jwks_url,
         "{} starting",
         common::platform_name()
     );
@@ -57,6 +65,7 @@ async fn main() {
         db_pool,
         event_producer,
         callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
+        jwt_verifier,
     };
     axum::serve(listener, build_app(state))
         .await
@@ -77,6 +86,12 @@ fn build_app(state: AppState) -> Router {
             get(git_http::handler).post(git_http::handler),
         )
         .with_state(state)
+        // Discovered for real (P0-6): an unhandled panic inside a handler
+        // (jsonwebtoken's missing-CryptoProvider panic) silently killed
+        // the connection ("Empty reply from server") instead of degrading
+        // to a clean error. This converts any future handler panic into a
+        // 500 response instead of a dropped connection.
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
 }
 
 async fn healthz() -> &'static str {
@@ -127,6 +142,7 @@ mod tests {
     /// over our Smart HTTP bridge (ARCHITECTURE.md §6 decision gate).
     #[tokio::test]
     async fn git_clone_over_smart_http_succeeds() {
+        let token = fetch_test_keycloak_token().await;
         let repo_root = tempfile::tempdir().unwrap();
         let repo_name = "testrepo.git";
         let bare_repo_path = repo_root.path().join(repo_name);
@@ -159,18 +175,29 @@ mod tests {
         )
         .await;
 
-        // Start our real server on an OS-assigned ephemeral port.
+        // Start our real server on an OS-assigned ephemeral port. Needs a
+        // *real* jwt_verifier now — this route is auth-gated (P0-6).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(test_state_lazy_db(repo_root.path()));
+        let app = build_app(AppState {
+            repo_root: repo_root.path().to_path_buf(),
+            db_pool: lazy_db_pool(), // this test never touches Postgres
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            jwt_verifier: real_test_jwt_verifier().await,
+        });
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
 
-        // Drive the real `git` CLI.
+        // Drive the real `git` CLI. -c http.extraHeader carries the
+        // Bearer token the P0-6 auth gate now requires on this route.
         let clone_dest = tempfile::tempdir().unwrap();
         let target = clone_dest.path().join("cloned");
         let status = tokio::process::Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .arg("clone")
             .arg(format!("http://{addr}/{repo_name}"))
             .arg(&target)
@@ -192,6 +219,7 @@ mod tests {
     /// the pushing client's local view.
     #[tokio::test]
     async fn git_push_over_smart_http_is_visible_to_a_fresh_clone() {
+        let token = fetch_test_keycloak_token().await;
         let repo_root = tempfile::tempdir().unwrap();
         let repo_name = "pushtest.git";
         run_git(
@@ -202,7 +230,14 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(test_state_lazy_db(repo_root.path()));
+        let app = build_app(AppState {
+            repo_root: repo_root.path().to_path_buf(),
+            db_pool: lazy_db_pool(), // this test never touches Postgres
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: hook not installed here
+            jwt_verifier: real_test_jwt_verifier().await,
+        });
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -214,7 +249,7 @@ mod tests {
         //    control here — force it explicitly rather than assume "main".
         let first_clone_root = tempfile::tempdir().unwrap();
         let first_clone = first_clone_root.path().join("first");
-        run_git(&["clone", &remote_url, first_clone.to_str().unwrap()], ".").await;
+        run_git_authed(&["clone", &remote_url, first_clone.to_str().unwrap()], ".", &token).await;
         run_git(
             &["symbolic-ref", "HEAD", "refs/heads/main"],
             first_clone.to_str().unwrap(),
@@ -230,18 +265,12 @@ mod tests {
 
         // 3. Push over Smart HTTP — this is the actual P0-3 code path
         //    under test (git-receive-pack via our CGI bridge).
-        let push_status = tokio::process::Command::new("git")
-            .args(["push", "origin", "main"])
-            .current_dir(&first_clone)
-            .status()
-            .await
-            .expect("failed to spawn git push");
-        assert!(push_status.success(), "git push over Smart HTTP should succeed");
+        run_git_authed(&["push", "origin", "main"], first_clone.to_str().unwrap(), &token).await;
 
         // 4. A completely independent fresh clone must see the pushed commit.
         let second_clone_root = tempfile::tempdir().unwrap();
         let second_clone = second_clone_root.path().join("second");
-        run_git(&["clone", &remote_url, second_clone.to_str().unwrap()], ".").await;
+        run_git_authed(&["clone", &remote_url, second_clone.to_str().unwrap()], ".", &token).await;
         let content = std::fs::read_to_string(second_clone.join("pushed.txt"))
             .expect("fresh clone should contain the pushed file");
         assert_eq!(content, "pushed over smart http\n");
@@ -275,6 +304,49 @@ mod tests {
         );
     }
 
+    /// Same as `run_git`, but carries the Bearer token the P0-6 auth gate
+    /// requires on the git HTTP route, via `-c http.extraHeader`. Only
+    /// needed for commands that actually talk to our server (clone/push
+    /// against an `http://` remote) — purely local git commands don't
+    /// need it and use plain `run_git`.
+    async fn run_git_authed(args: &[&str], cwd: &str, token: &str) {
+        let header_cfg = format!("http.extraHeader=Authorization: Bearer {token}");
+        let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
+        full_args.push("-c");
+        full_args.push(&header_cfg);
+        full_args.extend_from_slice(args);
+        run_git(&full_args, cwd).await;
+    }
+
+    /// Fetches a real, Keycloak-signed JWT via the `platform-server`
+    /// service account (client_credentials grant, `keycloak/realm-export.json`)
+    /// — needs the real dev stack, with the realm actually imported.
+    async fn fetch_test_keycloak_token() -> String {
+        let url = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token";
+        let resp = reqwest::Client::new()
+            .post(url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", "platform-server"),
+                ("client_secret", "platform-server-secret"),
+            ])
+            .send()
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to reach Keycloak token endpoint at {url}: {e}\n\
+                     This test needs the real dev stack running, with the 'platform' realm \
+                     imported (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                     Run: podman compose up -d --force-recreate keycloak"
+                )
+            });
+        let body: serde_json::Value = resp.json().await.expect("token response should be JSON");
+        body["access_token"]
+            .as_str()
+            .expect("token response should contain access_token")
+            .to_string()
+    }
+
     /// P0-4's proof point: `POST /repos` creates both the bare repo on
     /// disk *and* the Postgres row, and the result is immediately
     /// cloneable by slug. This is the one Phase 0 test that needs the
@@ -292,12 +364,14 @@ mod tests {
         // open question this raises about DB test isolation going
         // forward).
         let slug = format!("p04-{}", Uuid::new_v4().simple());
+        let token = fetch_test_keycloak_token().await;
         let app = build_app(AppState {
             repo_root: repo_root.path().to_path_buf(),
             db_pool: db_pool.clone(),
             event_producer: EventProducer::new("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push happens here
+            jwt_verifier: real_test_jwt_verifier().await,
         });
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
@@ -333,6 +407,8 @@ mod tests {
         let clone_dest = tempfile::tempdir().unwrap();
         let target = clone_dest.path().join("cloned");
         let status = tokio::process::Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
             .arg("clone")
             .arg(format!("http://{addr}/{slug}.git"))
             .arg(&target)
@@ -371,6 +447,7 @@ mod tests {
         crate::repos::install_post_receive_hook(&bare_repo_path)
             .expect("failed to install post-receive hook for test fixture");
 
+        let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
         let state = AppState {
@@ -379,6 +456,7 @@ mod tests {
             event_producer: EventProducer::new("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             callback_base_url: format!("http://127.0.0.1:{}", bound_addr.port()),
+            jwt_verifier: real_test_jwt_verifier().await,
         };
         let app = build_app(state);
         tokio::spawn(async move {
@@ -395,20 +473,14 @@ mod tests {
         // clone -> commit -> push (same shape as the P0-3 push test).
         let clone_root = tempfile::tempdir().unwrap();
         let work = clone_root.path().join("work");
-        run_git(&["clone", &remote_url, work.to_str().unwrap()], ".").await;
+        run_git_authed(&["clone", &remote_url, work.to_str().unwrap()], ".", &token).await;
         run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work.to_str().unwrap()).await;
         run_git(&["config", "user.email", "test@example.com"], work.to_str().unwrap()).await;
         run_git(&["config", "user.name", "Test"], work.to_str().unwrap()).await;
         std::fs::write(work.join("f.txt"), b"event test\n").unwrap();
         run_git(&["add", "f.txt"], work.to_str().unwrap()).await;
         run_git(&["commit", "-m", "trigger event"], work.to_str().unwrap()).await;
-        let push_status = tokio::process::Command::new("git")
-            .args(["push", "origin", "main"])
-            .current_dir(&work)
-            .status()
-            .await
-            .expect("failed to spawn git push");
-        assert!(push_status.success(), "push should succeed");
+        run_git_authed(&["push", "origin", "main"], work.to_str().unwrap(), &token).await;
 
         // Exactly one event should arrive...
         let msg = tokio::time::timeout(Duration::from_secs(10), consumer.recv())
@@ -426,6 +498,67 @@ mod tests {
         assert!(second.is_err(), "expected exactly one event, got a second");
     }
 
+    /// P0-6's proof point, matching its DoD verbatim: no token -> 401,
+    /// invalid token -> 401, valid Keycloak-issued token -> clone works.
+    #[tokio::test]
+    async fn git_http_route_requires_a_valid_keycloak_jwt() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let repo_name = "authtest.git";
+        run_git(
+            &["init", "--bare", "--initial-branch=main", repo_name],
+            repo_root.path().to_str().unwrap(),
+        )
+        .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(AppState {
+            repo_root: repo_root.path().to_path_buf(),
+            db_pool: lazy_db_pool(), // this test never touches Postgres
+            event_producer: EventProducer::new("127.0.0.1:9092")
+                .expect("failed to construct event producer"),
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            jwt_verifier: real_test_jwt_verifier().await,
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_name}");
+
+        // 1. No token at all -> 401. Bypass `git` here and hit the route
+        //    directly with reqwest, so the assertion is against the exact
+        //    HTTP status rather than git's own opaque CLI exit code.
+        let no_token_resp = reqwest::get(format!("{remote_url}/info/refs?service=git-upload-pack"))
+            .await
+            .expect("request should complete (even if rejected)");
+        assert_eq!(no_token_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Garbage token -> 401.
+        let bad_token_resp = reqwest::Client::new()
+            .get(format!("{remote_url}/info/refs?service=git-upload-pack"))
+            .header("Authorization", "Bearer not-a-real-jwt")
+            .send()
+            .await
+            .expect("request should complete (even if rejected)");
+        assert_eq!(bad_token_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. A real, valid, Keycloak-issued token -> the git HTTP route
+        //    actually works — same real-CLI-clone proof as P0-2/P0-3.
+        let token = fetch_test_keycloak_token().await;
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned");
+        let status = tokio::process::Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
+            .arg("clone")
+            .arg(&remote_url)
+            .arg(&target)
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(status.success(), "clone with a valid token should succeed");
+    }
+
     /// Builds a Kafka consumer subscribed to the `RepositoryUpdated`
     /// topic, panicking with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 if Redpanda isn't reachable.
@@ -434,7 +567,16 @@ mod tests {
         let consumer: rdkafka::consumer::StreamConsumer = rdkafka::ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:9092")
             .set("group.id", group_id)
-            .set("auto.offset.reset", "earliest")
+            // "latest", not "earliest": this test asserts "this push
+            // produced exactly one NEW event." With "earliest", a fresh
+            // consumer group replays the topic's entire history — which,
+            // on a shared dev Redpanda that's already seen many prior
+            // test/manual runs, means leftover old messages get mistaken
+            // for a second event of *this* push (a real failure this
+            // caused, not a hypothetical). The pre-push throwaway poll
+            // below matters more with "latest": a message produced before
+            // this consumer group finishes joining is gone for good.
+            .set("auto.offset.reset", "latest")
             .set("enable.auto.commit", "false")
             .create()
             .unwrap_or_else(|e| {
@@ -450,18 +592,23 @@ mod tests {
         consumer
     }
 
-    /// Builds an `AppState` for tests that need the type but never
-    /// actually touch the database or Kafka (healthz, clone, push).
-    /// `db_pool` uses `connect_lazy` (validates the URL, no real
-    /// connection); `event_producer` is real but never asked to publish
-    /// in these tests, so it's harmless if Kafka isn't reachable.
+    /// Builds an `AppState` for tests that need the type but genuinely
+    /// touch neither the database, Kafka, nor auth — as of P0-6, that's
+    /// only `healthz`. (Clone/push tests now hit the auth-gated git HTTP
+    /// route for real, so they need a *real* JWT verifier — see
+    /// `real_test_jwt_verifier()` below — not this one.) `db_pool` uses
+    /// `connect_lazy` (validates the URL, no real connection);
+    /// `event_producer` is real but never asked to publish here, so it's
+    /// harmless if Kafka isn't reachable; `jwt_verifier` is empty and
+    /// would fail closed if anything actually tried to use it.
     fn test_state_lazy_db(repo_root: &std::path::Path) -> AppState {
         AppState {
             repo_root: repo_root.to_path_buf(),
             db_pool: lazy_db_pool(),
             event_producer: EventProducer::new("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
-            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in these tests
+            callback_base_url: "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            jwt_verifier: crate::auth::JwtVerifier::empty_for_test(),
         }
     }
 
@@ -471,8 +618,8 @@ mod tests {
             .expect("lazy pool construction only validates the URL, it shouldn't fail")
     }
 
-    /// Builds a `PgPool` with a real, eager connection — for the one test
-    /// that actually queries Postgres. Panics with an explicit pointer to
+    /// Builds a `PgPool` with a real, eager connection — for tests that
+    /// actually query Postgres. Panics with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 if the dev stack isn't up, rather
     /// than a bare connection-refused error a cold-start session would
     /// have to puzzle out.
@@ -484,6 +631,24 @@ mod tests {
                 "failed to connect to Postgres at {url}: {e}\n\
                  This test needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
                  Run: podman compose up -d   (or: docker compose up -d)"
+            )
+        })
+    }
+
+    /// Fetches a real `JwtVerifier` from the live Keycloak JWKS endpoint —
+    /// for tests that exercise the auth-gated git HTTP route (P0-6) and
+    /// therefore genuinely need real signature verification to work, not
+    /// a stand-in. Panics with an explicit pointer to
+    /// `IMPLEMENTATION_PRINCIPLES.md` §1 (and the realm-import command)
+    /// if Keycloak or the realm isn't there.
+    async fn real_test_jwt_verifier() -> crate::auth::JwtVerifier {
+        let url = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs";
+        crate::auth::JwtVerifier::fetch(url).await.unwrap_or_else(|e| {
+            panic!(
+                "failed to fetch JWKS from {url}: {e}\n\
+                 This test needs the real dev stack running, with the 'platform' realm \
+                 imported (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                 Run: podman compose up -d --force-recreate keycloak"
             )
         })
     }
