@@ -1,13 +1,18 @@
 //! Phase 0: minimal axum server — `/healthz`, layered config, structured
-//! (JSON) logs (P0-1), and Smart HTTP git clone/push via `git http-backend`
-//! (P0-2/P0-3).
+//! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
+//! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4).
 
 mod config;
 mod git_http;
+mod repos;
+mod state;
 
-use axum::{routing::get, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
 use config::AppConfig;
-use git_http::GitHttpState;
+use state::AppState;
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -18,6 +23,10 @@ async fn main() {
     let repo_root = PathBuf::from(&cfg.repo_root);
     std::fs::create_dir_all(&repo_root)
         .unwrap_or_else(|e| panic!("failed to create repo root {}: {e}", repo_root.display()));
+
+    let db_pool = sqlx::PgPool::connect(&cfg.database_url)
+        .await
+        .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
 
     tracing::info!(
         bind_addr = %cfg.bind_addr,
@@ -32,7 +41,8 @@ async fn main() {
 
     tracing::info!(addr = %listener.local_addr().unwrap(), "listening");
 
-    axum::serve(listener, build_app(repo_root))
+    let state = AppState { repo_root, db_pool };
+    axum::serve(listener, build_app(state))
         .await
         .expect("server error");
 }
@@ -41,10 +51,10 @@ async fn main() {
 /// be exercised in tests via `tower::ServiceExt::oneshot` (or a real bound
 /// socket + real `git` CLI, for the Smart HTTP tests) without depending on
 /// `main()`.
-fn build_app(repo_root: PathBuf) -> Router {
-    let state = GitHttpState { repo_root };
+fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/repos", post(repos::create_repo))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -70,11 +80,12 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn healthz_returns_200_ok() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(repo_root.path().to_path_buf());
+        let app = build_app(test_state_lazy_db(repo_root.path()));
 
         let response = app
             .oneshot(
@@ -131,7 +142,7 @@ mod tests {
         // Start our real server on an OS-assigned ephemeral port.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(repo_root.path().to_path_buf());
+        let app = build_app(test_state_lazy_db(repo_root.path()));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -171,7 +182,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_app(repo_root.path().to_path_buf());
+        let app = build_app(test_state_lazy_db(repo_root.path()));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -242,5 +253,110 @@ mod tests {
             "git {args:?} in {cwd} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// P0-4's proof point: `POST /repos` creates both the bare repo on
+    /// disk *and* the Postgres row, and the result is immediately
+    /// cloneable by slug. This is the one Phase 0 test that needs the
+    /// real dev stack (`podman compose up -d` / `docker compose up -d`)
+    /// actually running — see `live_test_db_pool()` below for why the
+    /// panic message says so explicitly if it isn't.
+    #[tokio::test]
+    async fn create_repo_via_api_then_clone_by_slug() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let db_pool = live_test_db_pool().await;
+        // Unique per run so repeated `cargo test` invocations against the
+        // same persistent dev Postgres don't collide on the UNIQUE slug
+        // constraint (unlike the other Phase 0 tests, this one's Postgres
+        // row outlives the test's tempdirs — see the context log for the
+        // open question this raises about DB test isolation going
+        // forward).
+        let slug = format!("p04-{}", Uuid::new_v4().simple());
+        let app = build_app(AppState {
+            repo_root: repo_root.path().to_path_buf(),
+            db_pool: db_pool.clone(),
+        });
+
+        // 1. POST /repos — exercised via `oneshot`, no real socket needed
+        //    for a plain JSON API call.
+        let create_body = serde_json::to_vec(&serde_json::json!({ "slug": slug })).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
+        assert_eq!(created["slug"], slug);
+
+        // 2. Now bind a real listener and drive the real `git` CLI against
+        //    the slug the API just created — the same Router, reused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned");
+        let status = tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(format!("http://{addr}/{slug}.git"))
+            .arg(&target)
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(status.success(), "clone of an API-created repo should succeed");
+
+        // Cleanup: this test writes to the real, persistent dev Postgres
+        // (unlike the tempdir-backed repo on disk, which cleans itself
+        // up) — delete the row so repeated runs don't accumulate cruft.
+        sqlx::query("DELETE FROM repository WHERE slug = $1")
+            .bind(&slug)
+            .execute(&db_pool)
+            .await
+            .expect("test cleanup: failed to delete test repository row");
+    }
+
+    /// Builds an `AppState` for tests that need the type but never
+    /// actually touch the database (healthz, clone, push). Uses
+    /// `connect_lazy`, which only validates the URL — it does not open a
+    /// real connection, so these tests don't require Postgres to be
+    /// running at all.
+    fn test_state_lazy_db(repo_root: &std::path::Path) -> AppState {
+        let db_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://platform:platform@127.0.0.1:5432/platform")
+            .expect("lazy pool construction only validates the URL, it shouldn't fail");
+        AppState {
+            repo_root: repo_root.to_path_buf(),
+            db_pool,
+        }
+    }
+
+    /// Builds a `PgPool` with a real, eager connection — for the one test
+    /// that actually queries Postgres. Panics with an explicit pointer to
+    /// `IMPLEMENTATION_PRINCIPLES.md` §1 if the dev stack isn't up, rather
+    /// than a bare connection-refused error a cold-start session would
+    /// have to puzzle out.
+    async fn live_test_db_pool() -> sqlx::PgPool {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:5432/platform".to_string());
+        sqlx::PgPool::connect(&url).await.unwrap_or_else(|e| {
+            panic!(
+                "failed to connect to Postgres at {url}: {e}\n\
+                 This test needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                 Run: podman compose up -d   (or: docker compose up -d)"
+            )
+        })
     }
 }

@@ -9,28 +9,22 @@
 //! Phase 1 concern (`ARCHITECTURE.md` §3.3, Identity & Authorization) —
 //! this module only guards against obvious path traversal.
 
+use crate::state::AppState;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
     http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-
-#[derive(Clone)]
-pub struct GitHttpState {
-    /// `GIT_PROJECT_ROOT` — directory containing bare repositories.
-    pub repo_root: PathBuf,
-}
 
 /// Handles both GET (`/repo.git/info/refs?service=...`) and POST
 /// (`/repo.git/git-upload-pack`, `/repo.git/git-receive-pack`) Smart HTTP
 /// requests.
 pub async fn handler(
-    State(state): State<GitHttpState>,
+    State(state): State<AppState>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,

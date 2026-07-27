@@ -16,6 +16,9 @@ pub struct AppConfig {
     /// `git http-backend`, ARCHITECTURE.md §4.9 — this is the
     /// `RepositoryStorage` hot path, local filesystem for now).
     pub repo_root: String,
+    /// Postgres connection string. Defaults match `docker-compose.yml`'s
+    /// dev credentials.
+    pub database_url: String,
 }
 
 impl Default for AppConfig {
@@ -23,6 +26,7 @@ impl Default for AppConfig {
         Self {
             bind_addr: "0.0.0.0:8080".to_string(),
             repo_root: "./data/repos".to_string(),
+            database_url: "postgres://platform:platform@127.0.0.1:5432/platform".to_string(),
         }
     }
 }
@@ -48,6 +52,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
         assert_eq!(cfg.repo_root, "./data/repos");
+        assert_eq!(cfg.database_url, "postgres://platform:platform@127.0.0.1:5432/platform");
     }
 
     #[test]
