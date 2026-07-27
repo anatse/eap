@@ -1,0 +1,47 @@
+# Enterprise Git Platform
+
+A Rust-native, enterprise-grade git hosting platform — Gitea/Bitbucket-class
+functionality, built with clustering, pluggable storage backends, pluggable
+identity providers, and CI/CD as first-class, decoupled concerns from day one.
+
+This is a two-person project: a human architect/product owner and an AI
+author who writes and maintains the code across many sessions, including
+cold-start ones with no memory of prior work. The documents below exist to
+make that work.
+
+## Start here
+
+| Doc | What it's for |
+|---|---|
+| [`self-ident.md`](self-ident.md) | **Read this first, every session.** Role, session bootstrap order, model-selection guide. |
+| [`IMPLEMENTATION_PRINCIPLES.md`](IMPLEMENTATION_PRINCIPLES.md) | The working rulebook: target stack from day 0, vertical slices, light DoD, how tasks/context are tracked. |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | The target architecture — the compass. C4 levels, component design, technology choices, decision records (e.g. the git-engine two-layer split in §6). |
+| [`DELIVERY_PLAN.md`](DELIVERY_PLAN.md) | The phase map (0 through 7) at a high level. |
+| [`tasks/`](tasks/) | Where the real work is tracked: one `phase-<n>-<name>.md` (task table) + `phase-<n>-context.md` (append-only decisions/gotchas log) per phase, detailed just before that phase starts. |
+
+## Current status
+
+**Phase 0 (the walking spine) is done.** A real Rust server serves
+`git clone`/`git push` over Smart HTTP, gated by real Keycloak JWT auth,
+with a repo-creation API backed by Postgres, push events published to
+Redpanda, and a `gix` feasibility spike on file. See
+[`tasks/phase-0-spike.md`](tasks/phase-0-spike.md) and
+[`tasks/phase-0-context.md`](tasks/phase-0-context.md) for the full
+task-by-task record, including the real bugs found and fixed along the way.
+
+Phase 1 hasn't been decomposed yet — phases are detailed one at a time,
+just before entering them (not planned far in advance, since later phases
+will be shaped by what earlier ones actually teach).
+
+## Running the dev stack
+
+Real infrastructure from day 0 — Postgres, Redpanda (Kafka protocol),
+Keycloak, MinIO — via Docker or Podman compose:
+
+```bash
+docker compose up -d      # or: podman compose up -d
+docker compose ps         # wait for all four to report healthy
+./scripts/migrate.sh      # applies db/changelogs/ via Liquibase
+cargo test --workspace    # drives the real git/curl/Kafka clients
+cargo run --bin server    # starts the server (default: 0.0.0.0:8080)
+```

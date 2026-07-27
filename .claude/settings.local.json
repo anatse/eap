@@ -2,7 +2,18 @@
   "permissions": {
     "allow": [
       "Skill(artifact-design)",
-      "Artifact"
+      "Artifact",
+      "Bash(cargo --version)",
+      "Bash(rustc --version)",
+      "Bash(git --version)",
+      "Bash(cargo build *)",
+      "Bash(cargo run *)",
+      "Bash(cargo test *)",
+      "Bash(git checkout *)",
+      "WebFetch(domain:hub.docker.com)",
+      "WebSearch",
+      "Bash(podman --version)",
+      "Bash(podman-compose --version)"
     ]
   }
 }
