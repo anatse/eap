@@ -35,6 +35,8 @@
 - The gitoxide read spike (P0-7) has a written feasibility note in `phase-0-context.md`.
 - `docker compose up` (or `podman compose up`) + `./scripts/migrate.sh` + `cargo test` reproduces the whole thing from a clean checkout. **Verified from genuinely fresh volumes** (`podman compose down -v`, driver-jar cache cleared, rebuilt from scratch) — found and fixed one real bug in the process (Kafka topic auto-creation race on a cold broker; see the context log), then re-verified clean twice more, including against a deliberately re-deleted topic. Criterion fully closed.
 
+**Correction (2026-07-27, `tasks/phase-fix-*`):** the table above marks every task `DONE`, which reads as "Phase 0 fully delivered" — that overstates it. When Phase 0 was decomposed from `DELIVERY_PLAN.md`'s original `P0-Tn` tasks into this `P0-0..P0-7` re-slice, three original DoDs were dropped silently: `P0-T3a` (large-repo gitoxide/storage bench), `P0-T3c` (idempotent `update_ref` CAS + ref table), `P0-T8` (REST API + OpenAPI contract). None of the `P0-0..P0-7` tasks above actually discharge them — see `tasks/phase-0-context.md`'s carried-debt entry for the detail. They're tracked as `PFIX-5`, `PFIX-3`, and `PFIX-6` respectively in `tasks/phase-fix-architecture-alignment.md`. This phase's own tasks (`P0-0..P0-7`) remain genuinely done; it's the *coverage* claim that needed correcting.
+
 ---
 
 Context, decisions, gotchas, and the P0-7 feasibility note live in [`phase-0-context.md`](./phase-0-context.md) (kept separate so this table stays scannable).
