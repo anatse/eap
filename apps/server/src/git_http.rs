@@ -28,6 +28,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use crate::lease;
 use common::RepoPath;
 use git::smart_http::{serve_smart_http, CgiRequest, CgiResponse, HookCallbacks};
 
@@ -78,6 +79,40 @@ pub async fn handler(
     };
     let repo_dir = state.storage.repo_dir(repo_id);
 
+    // PFIX-7: only the operation that actually writes takes the lease.
+    // `POST .../git-receive-pack` is the push itself; ref advertisement
+    // (`info/refs?service=git-receive-pack`) announces refs but writes
+    // nothing, and every upload-pack path is a read. Keeping the lease this
+    // narrow is what leaves clone/fetch fully stateless across all nodes.
+    let lease = if is_write_operation(&method, remainder) {
+        match lease::acquire_waiting(&state.db_pool, repo_id.as_uuid(), lease::PUSH, &state.node_id).await {
+            Ok(Some(handle)) => Some(handle),
+            Ok(None) => {
+                // Another node is mid-push on this repository and did not
+                // finish within the wait window. Proceeding without the lease
+                // is precisely the concurrent-write case this prevents, so
+                // the honest answer is "retry", not "go ahead anyway".
+                tracing::warn!(repo_id = %repo_id, "timed out waiting for the repository write lease");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "repository is busy with another push, please retry",
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                // Postgres is the write path's arbiter (§3.3): if we cannot
+                // reach it we cannot know whether another node is writing, so
+                // we refuse rather than risk a silent concurrent write. This
+                // is the deliberately accepted cost of the model — reads are
+                // unaffected.
+                tracing::error!(error = %e, repo_id = %repo_id, "failed to claim the repository write lease");
+                return (StatusCode::SERVICE_UNAVAILABLE, "cannot claim repository write lease").into_response();
+            }
+        }
+    } else {
+        None
+    };
+
     let post_receive_url = format!("{}/internal/hooks/post-receive", state.callback_base_url);
     let ref_txn_url = format!("{}/internal/hooks/reference-transaction", state.callback_base_url);
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
@@ -94,7 +129,26 @@ pub async fn handler(
     )
     .await;
 
+    // Released on every path out of the push, including a git-level failure —
+    // the lease guards the repository, not the outcome. A missed release (this
+    // task panicking, the process dying) is covered by the lease's expiry, not
+    // by leaving the repository blocked.
+    if let Some(handle) = &lease {
+        if let Err(e) = lease::release(&state.db_pool, handle).await {
+            // The expiry will clear it; log loudly because until then this
+            // repository rejects pushes.
+            tracing::error!(error = %e, repo_id = %repo_id, "failed to release the repository write lease");
+        }
+    }
+
     to_axum_response(response)
+}
+
+/// Whether this Smart HTTP request is the one that writes. Only
+/// `POST .../git-receive-pack` mutates the repository; `git-upload-pack`
+/// (clone/fetch) and `info/refs` (advertisement, either service) are reads.
+fn is_write_operation(method: &Method, remainder: &str) -> bool {
+    method == Method::POST && remainder.trim_end_matches('/').ends_with("git-receive-pack")
 }
 
 fn to_axum_response(response: CgiResponse) -> Response {

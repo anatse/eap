@@ -14,6 +14,7 @@ mod config;
 mod events;
 mod git_http;
 mod hooks;
+mod lease;
 mod outbox;
 mod refs;
 mod repos;
@@ -50,6 +51,7 @@ fn build_state(
         identity_provider: Arc::new(identity_provider),
         event_producer,
         db_pool,
+        node_id: uuid::Uuid::new_v4().to_string(),
         callback_base_url,
     }
 }
@@ -355,6 +357,173 @@ mod tests {
             after_delete,
             "REF read-model should drop a ref git deleted"
         );
+    }
+
+    /// PFIX-7's proof point: the git write path genuinely respects a lease
+    /// held by another node — it blocks while the lease is held, and proceeds
+    /// once it is released.
+    ///
+    /// **Why it is shaped this way.** The obvious test — two concurrent
+    /// pushes, assert nothing is lost — would pass *even with the lease
+    /// removed entirely*, because on a single node over local NVMe git's own
+    /// `O_EXCL` ref locking is already correct. That test would prove nothing
+    /// about the mechanism this task adds. So instead: hold the lease as if a
+    /// *different* node were mid-push, and observe that the push waits rather
+    /// than proceeding — which is exactly the behaviour that makes the shared
+    /// filesystem safe, and which fails loudly if the lease is not wired in.
+    ///
+    /// Also avoids waiting out the full 30s lease timeout: releasing the lease
+    /// mid-test proves both halves (blocks, then proceeds) in well under a
+    /// second.
+    #[tokio::test]
+    async fn push_waits_for_a_write_lease_held_by_another_node() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", addr.port()),
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("leasetest-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let db_pool = state.db_pool.clone();
+
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_path}.git");
+
+        // Prepare a real commit to push.
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git_authed(&["clone", &remote_url, work.to_str().unwrap()], ".", &token).await;
+        let work_dir = work.to_str().unwrap().to_string();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], &work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], &work_dir).await;
+        run_git(&["config", "user.name", "Test"], &work_dir).await;
+        std::fs::write(work.join("f.txt"), b"lease test\n").unwrap();
+        run_git(&["add", "f.txt"], &work_dir).await;
+        run_git(&["commit", "-m", "c1"], &work_dir).await;
+
+        // Another node is mid-push on this repository.
+        let foreign = lease::try_acquire(&db_pool, repo_id.as_uuid(), lease::PUSH, "some-other-node")
+            .await
+            .unwrap()
+            .expect("the lease should be free before the test starts");
+
+        // Start the push; it must not complete while the foreign lease is held.
+        let push_token = token.clone();
+        let push_dir = work_dir.clone();
+        let push = tokio::spawn(async move {
+            let header_cfg = format!("http.extraHeader=Authorization: Bearer {push_token}");
+            tokio::process::Command::new("git")
+                .args(["-c", &header_cfg, "push", "origin", "main"])
+                .current_dir(&push_dir)
+                .output()
+                .await
+                .expect("failed to spawn git push")
+        });
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !push.is_finished(),
+            "push completed while another node held the write lease — the lease is not being honoured"
+        );
+        // Nothing reached the repository either.
+        assert!(
+            git_for_each_ref(&bare_repo_path).await.is_empty(),
+            "a blocked push must not have written any refs"
+        );
+
+        // The other node finishes; ours should now go through.
+        lease::release(&db_pool, &foreign).await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(20), push)
+            .await
+            .expect("push should complete once the lease is released")
+            .expect("push task panicked");
+        assert!(
+            output.status.success(),
+            "push should succeed after the lease is released: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            git_for_each_ref(&bare_repo_path).await.iter().any(|(name, _)| name == "refs/heads/main"),
+            "the ref should be present once the push went through"
+        );
+
+        // And the lease is handed back, not leaked — otherwise this repository
+        // would reject pushes until the TTL expired.
+        let after: Option<(String,)> =
+            sqlx::query_as("SELECT holder_node FROM job_lease WHERE repo_id = $1 AND job_kind = $2")
+                .bind(repo_id.as_uuid())
+                .bind(lease::PUSH)
+                .fetch_optional(&db_pool)
+                .await
+                .unwrap();
+        assert!(after.is_none(), "the write lease must be released when the push finishes, got {after:?}");
+    }
+
+    /// The other half of the scope decision: **reads never take the lease.**
+    /// A clone must succeed while another node is mid-push, or the whole
+    /// "reads stay stateless across every node" property (§4.3) is false.
+    #[tokio::test]
+    async fn clone_is_not_blocked_by_a_held_write_lease() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", addr.port()),
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("leaseread-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let db_pool = state.db_pool.clone();
+
+        // Seed a commit directly, so there is something to clone.
+        let seed_root = tempfile::tempdir().unwrap();
+        let seed = seed_root.path().join("seed");
+        run_git(&["init", "--initial-branch=main", seed.to_str().unwrap()], ".").await;
+        let seed_dir = seed.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], seed_dir).await;
+        run_git(&["config", "user.name", "Test"], seed_dir).await;
+        std::fs::write(seed.join("f.txt"), b"readable\n").unwrap();
+        run_git(&["add", "f.txt"], seed_dir).await;
+        run_git(&["commit", "-m", "seed"], seed_dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], seed_dir).await;
+
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Another node is mid-push for the entire duration of the clone.
+        let _held = lease::try_acquire(&db_pool, repo_id.as_uuid(), lease::PUSH, "busy-node")
+            .await
+            .unwrap()
+            .expect("lease should be free");
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("cloned");
+        let status = tokio::process::Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {token}"))
+            .arg("clone")
+            .arg(format!("http://{addr}/{repo_path}.git"))
+            .arg(&dest)
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(status.success(), "a clone must not be blocked by a write lease held elsewhere");
+        assert_eq!(std::fs::read_to_string(dest.join("f.txt")).unwrap(), "readable\n");
     }
 
     /// The `REF` read-model's contents for a repo, in `git for-each-ref` order.

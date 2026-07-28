@@ -16,4 +16,5 @@
     <include file="0002-repoid-uuid-and-org-scoping.sql" relativeToChangelogFile="true"/>
     <include file="0003-outbox.sql" relativeToChangelogFile="true"/>
     <include file="0004-ref-read-model.sql" relativeToChangelogFile="true"/>
+    <include file="0005-job-lease.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

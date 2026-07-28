@@ -26,8 +26,15 @@ pub struct AppState {
     /// Raw pool, kept alongside `metadata` because the transactional
     /// outbox (PFIX-4) needs a single Postgres transaction spanning
     /// several `INSERT`s — a shape `MetadataRepository`'s per-call methods
-    /// don't (and shouldn't) expose.
+    /// don't (and shouldn't) expose. Also carries the push write lease
+    /// (PFIX-7) and the `REF` read-model (PFIX-3).
     pub db_pool: sqlx::PgPool,
+    /// Identifies this process as a lease holder (PFIX-7). Purely for
+    /// diagnostics — "which node is holding this repository" has to be
+    /// answerable from the `job_lease` table when a push is stuck. Fresh
+    /// per process start, since a restarted node is a different holder as
+    /// far as any lease it left behind is concerned.
+    pub node_id: String,
     /// Our own real bound loopback address, e.g. "http://127.0.0.1:54321"
     /// — used as the target for the `post-receive` hook's callback (P0-5).
     /// Deliberately *not* derived from the configured `bind_addr` (which
