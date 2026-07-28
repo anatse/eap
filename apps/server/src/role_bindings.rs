@@ -129,6 +129,15 @@ pub async fn create_binding(
                 actor = %claims.subject, org_id = %org_id, subject = %binding.subject,
                 role = %binding.role, effect = %binding.effect, "role binding created"
             );
+            // P1-6: this node's cache is stale the instant the row commits
+            // — invalidate before responding, so a client that immediately
+            // acts on the new grant never races its own write.
+            crate::policy_relay::notify_policy_changed(
+                state.authorizer.as_ref(),
+                &state.event_producer,
+                &binding.org_path,
+            )
+            .await;
             (StatusCode::CREATED, Json(RoleBindingResponse::from(binding))).into_response()
         }
         Err(e) => error_response(e),
@@ -149,18 +158,22 @@ pub async fn delete_binding(
     // The binding id is a global primary key, but `grant` was only checked
     // on *this* org — so confirm the binding actually lives here before
     // deleting it. Without this, an Owner of any org could revoke a binding
-    // in any other org just by knowing its id.
+    // in any other org just by knowing its id. This lookup also gives us
+    // the org's path for the P1-6 invalidation below, at no extra cost.
     let bindings = match state.role_bindings.list_bindings_at(org_id).await {
         Ok(bindings) => bindings,
         Err(e) => return error_response(e),
     };
-    if !bindings.iter().any(|b| b.id == binding_id) {
+    let Some(target) = bindings.iter().find(|b| b.id == binding_id) else {
         return (StatusCode::NOT_FOUND, "no such role binding in this organization").into_response();
-    }
+    };
+    let org_path = target.org_path.clone();
 
     match state.role_bindings.delete_binding(binding_id).await {
         Ok(()) => {
             tracing::info!(actor = %claims.subject, org_id = %org_id, binding_id = %binding_id, "role binding deleted");
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org_path)
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => error_response(e),

@@ -54,13 +54,37 @@
 //!    + `deny Developer` at the same node takes `read` away too, because
 //!    Developer's action set contains Reader's.
 //!
-//! # What is out of scope here (P1-6 owns it)
+//! # P1-6 — the two cache layers, and how `invalidate` replaced the
+//! per-decision `load_policy` call
 //!
-//! The policy is reloaded from Postgres on **every decision**. That is
-//! correct and simple, and deliberately slow: `ARCHITECTURE.md` §4.4a's two
-//! cache layers (a warm compiled policy reloaded on `PolicyChanged`, plus a
-//! per-decision TTL memo) are **P1-6**, a separate task. The seam for it is
-//! exactly one line — [`CasbinAuthorizer::enforce`]'s `load_policy` call.
+//! P1-5 reloaded the whole policy from Postgres on *every* decision —
+//! correct, simple, and deliberately slow, with the seam named explicitly:
+//! "the seam for [caching] is exactly one line — `enforce`'s `load_policy`
+//! call." P1-6 is that line, replaced by two layers (`ARCHITECTURE.md`
+//! §4.4a):
+//!
+//! 1. **The compiled policy model** — the casbin `Enforcer` itself, now
+//!    reloaded only by [`CasbinAuthorizer::invalidate`], never by
+//!    `enforce`. Behind a `tokio::sync::RwLock` rather than a `Mutex`: most
+//!    calls only read it (`Enforcer::enforce` takes `&self`), and only
+//!    `invalidate` needs `&mut` (`Enforcer::load_policy`) — a `Mutex` here
+//!    would serialize concurrent decisions for no reason once reloads stop
+//!    happening on every one of them.
+//! 2. **A per-`(subject, org_path, action)` TTL memo** — deliberately
+//!    keyed on the *resolved org path*, not the resource id: two different
+//!    repositories in the same org, same subject, same action always
+//!    resolve to the same verdict (nothing about a specific repository ever
+//!    enters the matcher), so keying on the resource would only fragment
+//!    the cache. This is also exactly the granularity
+//!    [`org_scope_match`]-based invalidation needs — see `invalidate`'s doc.
+//!
+//! **What still triggers a reload:** `invalidate(org_path)` — called
+//! synchronously by whatever process just wrote a binding (so *this*
+//! node's very next decision is correct, matching P1-5's tests for that
+//! property, which still pass unchanged), and by a background consumer of
+//! the `PolicyChanged` Kafka topic (`apps/server/src/policy_relay.rs`), so
+//! every *other* node picks it up within one bus hop — the DoD's exact
+//! phrase, and now a real, tested property rather than an aspiration.
 
 use crate::Claims;
 use async_trait::async_trait;
@@ -69,8 +93,11 @@ use common::{Error, OrgId, RepoId, Result};
 use metadata::{
     Effect, MetadataRepository, OrganizationRepository, PolicyLine, Role, RoleBindingRepository,
 };
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 
 /// What a caller wants to do. Every variant is driven by a real endpoint —
 /// there are no reserved-for-later actions here, and no role in [`Role`]
@@ -165,6 +192,19 @@ pub trait Authorizer: Send + Sync {
     /// repository stays as open as it is today until someone gives it an
     /// org.
     async fn enforce(&self, claims: &Claims, resource: Resource, action: Action) -> Result<Decision>;
+
+    /// Reloads the policy from Postgres and drops every cached decision at
+    /// or below `org_path` (P1-6) — the whole point being that a binding
+    /// change is visible on the very next [`enforce`](Self::enforce) call,
+    /// not after some TTL or restart. Called synchronously by whatever
+    /// process just wrote the binding, and by every other node's
+    /// `PolicyChanged` consumer — see the module doc.
+    ///
+    /// `org_path` scopes the *cache invalidation*, not the policy reload:
+    /// casbin has no partial `load_policy`, so the compiled model is always
+    /// reloaded in full; only the per-decision memo can be — and is —
+    /// narrowed to the affected subtree.
+    async fn invalidate(&self, org_path: &str) -> Result<()>;
 }
 
 /// The casbin model. `p_eft` + the priority effector is what makes
@@ -307,15 +347,43 @@ impl casbin::Adapter for OrgRoleBindingAdapter {
     }
 }
 
-/// The real [`Authorizer`]: a casbin enforcer over `ORG_ROLE_BINDING`.
+/// One decision the memo has already computed — an `Allowed`/`Denied` pair
+/// rather than a `Result`, since a cached denial has to reconstruct the
+/// same `Error::Forbidden` a fresh miss would produce, not just "no."
+#[derive(Debug, Clone)]
+enum CachedOutcome {
+    Allowed,
+    Denied(String),
+}
+
+struct MemoEntry {
+    outcome: CachedOutcome,
+    inserted_at: Instant,
+}
+
+/// Default TTL for the per-decision memo (§4.4a: "memoized with a short
+/// TTL"). Not load-bearing for correctness — [`CasbinAuthorizer::invalidate`]
+/// is what bounds staleness after a real change — this only bounds how long
+/// an *unchanged* answer is repeated without re-asking casbin. 30s is
+/// arbitrary but not blind: short enough that a process that somehow missed
+/// its own invalidation (a bug, not the designed path) self-heals well
+/// inside a human's patience, long enough that a hot path (a CI job
+/// re-checking the same repo hundreds of times) gets real benefit.
+const DEFAULT_MEMO_TTL: Duration = Duration::from_secs(30);
+
+/// The real [`Authorizer`]: a casbin enforcer over `ORG_ROLE_BINDING`, plus
+/// P1-6's two cache layers — see the module doc for the shape and why.
 pub struct CasbinAuthorizer {
-    /// `Mutex`, not `RwLock`, because every decision currently reloads the
-    /// policy (`&mut` on the enforcer). When P1-6 makes reloads
-    /// event-driven this becomes a read-mostly lock; until then a read lock
-    /// would be a lie about what happens under it.
-    enforcer: Mutex<Enforcer>,
+    enforcer: RwLock<Enforcer>,
     metadata: Arc<dyn MetadataRepository>,
     organizations: Arc<dyn OrganizationRepository>,
+    memo: Mutex<HashMap<(String, String, &'static str), MemoEntry>>,
+    memo_ttl: Duration,
+    /// Exposed only as `cache_stats()`, an inherent method — introspection
+    /// for the DoD's "cache-hit baselines," not a real authorization
+    /// capability, so it stays off the [`Authorizer`] trait.
+    memo_hits: AtomicUsize,
+    memo_misses: AtomicUsize,
 }
 
 impl CasbinAuthorizer {
@@ -323,6 +391,18 @@ impl CasbinAuthorizer {
         bindings: Arc<dyn RoleBindingRepository>,
         metadata: Arc<dyn MetadataRepository>,
         organizations: Arc<dyn OrganizationRepository>,
+    ) -> Result<Self> {
+        Self::with_memo_ttl(bindings, metadata, organizations, DEFAULT_MEMO_TTL).await
+    }
+
+    /// Exists so tests can use a short TTL instead of waiting out the
+    /// production default — the same pattern as
+    /// `KeycloakJwtVerifier::fetch_with_tuning` (P1-2).
+    pub async fn with_memo_ttl(
+        bindings: Arc<dyn RoleBindingRepository>,
+        metadata: Arc<dyn MetadataRepository>,
+        organizations: Arc<dyn OrganizationRepository>,
+        memo_ttl: Duration,
     ) -> Result<Self> {
         let model = DefaultModel::from_str(MODEL)
             .await
@@ -345,7 +425,15 @@ impl CasbinAuthorizer {
         // See `OrgRoleBindingAdapter`'s doc: casbin must never write back.
         enforcer.enable_auto_save(false);
 
-        Ok(Self { enforcer: Mutex::new(enforcer), metadata, organizations })
+        Ok(Self {
+            enforcer: RwLock::new(enforcer),
+            metadata,
+            organizations,
+            memo: Mutex::new(HashMap::new()),
+            memo_ttl,
+            memo_hits: AtomicUsize::new(0),
+            memo_misses: AtomicUsize::new(0),
+        })
     }
 
     /// Where in the org tree this resource sits: `None` means "outside the
@@ -362,6 +450,21 @@ impl CasbinAuthorizer {
             }
         }
     }
+
+    /// `(hits, misses)` on the per-decision memo since construction — the
+    /// raw counters behind the DoD's "cache-hit baselines in context log."
+    /// Not reset by `invalidate`: a burst of misses right after a real
+    /// policy change is expected and informative, not noise to hide.
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.memo_hits.load(Ordering::Relaxed), self.memo_misses.load(Ordering::Relaxed))
+    }
+
+    fn outcome_to_decision(outcome: &CachedOutcome) -> Result<Decision> {
+        match outcome {
+            CachedOutcome::Allowed => Ok(Decision::Allowed),
+            CachedOutcome::Denied(detail) => Err(Error::Forbidden(detail.clone())),
+        }
+    }
 }
 
 #[async_trait]
@@ -373,33 +476,54 @@ impl Authorizer for CasbinAuthorizer {
                 action = action.as_str(),
                 "authorization skipped: resource is outside the org tree (P1-5 unscoped default)"
             );
+            // Unscoped resources never consult a policy, so they never
+            // touch the memo either — there is nothing to cache.
             return Ok(Decision::AllowedUnscoped);
         };
 
-        let mut enforcer = self.enforcer.lock().await;
-        // P1-6's seam — see the module doc. Until the `PolicyChanged`
-        // invalidation exists, a freshly created binding has to take effect
-        // on the very next request, so the policy is re-read every time.
-        enforcer
-            .load_policy()
-            .await
-            .map_err(|e| Error::Other(format!("failed to load the authorization policy: {e}")))?;
+        let key = (claims.subject.clone(), org_path.clone(), action.as_str());
+        {
+            let memo = self.memo.lock().await;
+            if let Some(entry) = memo.get(&key) {
+                if entry.inserted_at.elapsed() < self.memo_ttl {
+                    self.memo_hits.fetch_add(1, Ordering::Relaxed);
+                    return Self::outcome_to_decision(&entry.outcome);
+                }
+            }
+        }
+        self.memo_misses.fetch_add(1, Ordering::Relaxed);
 
+        let enforcer = self.enforcer.read().await;
         let allowed = enforcer
             .enforce((claims.subject.as_str(), org_path.as_str(), action.as_str()))
             .map_err(|e| Error::Other(format!("authorization check failed: {e}")))?;
         drop(enforcer);
 
-        if allowed {
-            Ok(Decision::Allowed)
+        let outcome = if allowed {
+            CachedOutcome::Allowed
         } else {
             // The message is for our logs; handlers must not echo it back.
-            Err(Error::Forbidden(format!(
-                "subject {} may not {} at org {org_path}",
-                claims.subject,
-                action.as_str()
-            )))
+            CachedOutcome::Denied(format!("subject {} may not {} at org {org_path}", claims.subject, action.as_str()))
+        };
+        self.memo.lock().await.insert(key, MemoEntry { outcome: outcome.clone(), inserted_at: Instant::now() });
+        Self::outcome_to_decision(&outcome)
+    }
+
+    async fn invalidate(&self, org_path: &str) -> Result<()> {
+        {
+            let mut enforcer = self.enforcer.write().await;
+            enforcer
+                .load_policy()
+                .await
+                .map_err(|e| Error::Other(format!("failed to reload the authorization policy: {e}")))?;
         }
+        // Drop every memo entry whose org scope is at-or-below `org_path` —
+        // the same [`org_scope_match`] the matcher itself uses, so "does
+        // this binding apply here" and "does this invalidation reach here"
+        // are answered by the same one function, not two that could drift
+        // apart. Entries for unrelated org subtrees are untouched.
+        self.memo.lock().await.retain(|(_, entry_org_path, _), _| !org_scope_match(entry_org_path, org_path));
+        Ok(())
     }
 }
 

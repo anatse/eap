@@ -1,7 +1,9 @@
 //! Domain events published to the event bus (`ARCHITECTURE.md` §4.2 —
-//! Kafka protocol, Redpanda by default). Phase 0 (P0-5) has exactly one
-//! event: `RepositoryUpdated`, published once per updated ref that a
-//! repo's `post-receive` hook reports back to us.
+//! Kafka protocol, Redpanda by default). Phase 0 (P0-5) shipped
+//! `RepositoryUpdated`, published once per updated ref that a repo's
+//! `post-receive` hook reports back to us. P1-6 adds `PolicyChanged`
+//! (`ARCHITECTURE.md` §4.4a) — the signal every node's authorization cache
+//! (`apps/server/src/policy_relay.rs`) listens for.
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -10,6 +12,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
+/// P1-6. One partition, like `REPOSITORY_UPDATED_TOPIC` — a
+/// cache-invalidation signal has no per-key ordering requirement to
+/// preserve (unlike ref updates, which do matter per-repo), but it must
+/// never reorder relative to *itself* across nodes, and Kafka only
+/// guarantees ordering within a partition, so a single one is the simplest
+/// way to get that for free rather than reasoning about partition
+/// assignment for a low-volume control-plane topic.
+pub const POLICY_CHANGED_TOPIC: &str = "policy-changed";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryUpdated {
@@ -18,6 +28,26 @@ pub struct RepositoryUpdated {
     pub r#ref: String,
     pub old: String,
     pub new: String,
+}
+
+/// A binding (or the org tree itself, via a move/rename — see
+/// `apps/server/src/orgs.rs`) changed in a way that can affect
+/// authorization decisions at or below `org_path`. Every node's
+/// authorization cache invalidates its own subtree on receipt
+/// (`policy_relay::spawn_consumer`).
+///
+/// **Deliberately not outbox-backed**, unlike `RepositoryUpdated`
+/// (PFIX-4). A lost `RepositoryUpdated` is a permanently missed event with
+/// no other path to recovery; a lost `PolicyChanged` only means another
+/// node's cache stays stale until its own TTL memo entries naturally
+/// expire (`CasbinAuthorizer`'s `DEFAULT_MEMO_TTL`) — Postgres is still the
+/// source of truth and a restart or any later `invalidate` call on that
+/// node self-heals it. That bounded, self-healing staleness is exactly
+/// what the TTL is *for*, so building a second reliability mechanism on
+/// top of it here would be solving an already-solved problem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyChanged {
+    pub org_path: String,
 }
 
 #[derive(Clone)]
@@ -41,22 +71,23 @@ impl EventProducer {
             .create()
             .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
 
-        Self::ensure_topic_exists(brokers).await?;
+        Self::ensure_topic_exists(brokers, REPOSITORY_UPDATED_TOPIC).await?;
+        Self::ensure_topic_exists(brokers, POLICY_CHANGED_TOPIC).await?;
 
         Ok(Self { producer })
     }
 
-    async fn ensure_topic_exists(brokers: &str) -> Result<(), String> {
+    async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
         let admin: AdminClient<rdkafka::client::DefaultClientContext> = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .create()
             .map_err(|e| format!("failed to construct Kafka admin client: {e}"))?;
 
-        let new_topic = NewTopic::new(REPOSITORY_UPDATED_TOPIC, 1, TopicReplication::Fixed(1));
+        let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
         let results = admin
             .create_topics(&[new_topic], &AdminOptions::new())
             .await
-            .map_err(|e| format!("failed to create topic {REPOSITORY_UPDATED_TOPIC}: {e}"))?;
+            .map_err(|e| format!("failed to create topic {topic}: {e}"))?;
 
         for result in results {
             match result {
@@ -84,6 +115,21 @@ impl EventProducer {
                 FutureRecord::to(REPOSITORY_UPDATED_TOPIC)
                     .key(&event.repo)
                     .payload(&payload),
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|(e, _)| e.to_string())?;
+        Ok(())
+    }
+
+    /// Publishes a `PolicyChanged`, keyed by `org_path` — same per-key
+    /// ordering reasoning as `publish_repository_updated`, and it gives a
+    /// human something meaningful to grep for in a Kafka UI.
+    pub async fn publish_policy_changed(&self, event: &PolicyChanged) -> Result<(), String> {
+        let payload = serde_json::to_vec(event).map_err(|e| e.to_string())?;
+        self.producer
+            .send(
+                FutureRecord::to(POLICY_CHANGED_TOPIC).key(&event.org_path).payload(&payload),
                 Duration::from_secs(5),
             )
             .await

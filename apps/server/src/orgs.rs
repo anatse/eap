@@ -159,6 +159,11 @@ pub async fn create_org(
                 "created a root org but failed to grant its creator Owner");
             return error_response(e);
         }
+        // P1-6: a brand-new authorizer instance would pick this up anyway,
+        // but *this* process's already-running authorizer has no reason to
+        // know a binding just appeared under a node it never saw before.
+        crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org.path)
+            .await;
     }
 
     (StatusCode::CREATED, Json(OrgResponse::from(org))).into_response()
@@ -227,8 +232,25 @@ pub async fn move_org(
             return authn::forbidden(e);
         }
     }
+    // P1-6: a move changes `organization.path`, the exact string every
+    // binding attached to this subtree gets baked into the cached policy
+    // as — without invalidating *both* addresses, a binding directly on
+    // this node (not just an inherited one) would silently stop matching
+    // until the next reload. Verified for real while building the cache,
+    // not assumed — see `crates/auth/tests/authz_matrix.rs`'s
+    // `moving_a_node_keeps_a_binding_attached_directly_to_it_working`.
+    let old_path = match state.organizations.get_organization(id).await {
+        Ok(org) => org.path,
+        Err(e) => return error_response(e),
+    };
     match state.organizations.move_organization(id, new_parent).await {
-        Ok(org) => Json(OrgResponse::from(org)).into_response(),
+        Ok(org) => {
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &old_path)
+                .await;
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org.path)
+                .await;
+            Json(OrgResponse::from(org)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -247,8 +269,20 @@ pub async fn rename_org(
         Ok(slug) => slug,
         Err(e) => return error_response(e),
     };
+    // P1-6: a rename changes this node's own path segment, so it needs the
+    // same before-and-after invalidation a move does — see `move_org`.
+    let old_path = match state.organizations.get_organization(id).await {
+        Ok(org) => org.path,
+        Err(e) => return error_response(e),
+    };
     match state.organizations.rename_organization(id, slug).await {
-        Ok(org) => Json(OrgResponse::from(org)).into_response(),
+        Ok(org) => {
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &old_path)
+                .await;
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org.path)
+                .await;
+            Json(OrgResponse::from(org)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

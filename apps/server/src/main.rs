@@ -19,6 +19,7 @@ mod lease;
 mod orgs;
 mod outbox;
 mod pats;
+mod policy_relay;
 mod refs;
 mod repos;
 mod role_bindings;
@@ -154,6 +155,11 @@ async fn main() {
     // itself (a bare background task, matching the log_consumer binary's
     // own "runs until the process exits" shape).
     outbox::spawn_relay(state.db_pool.clone(), state.event_producer.clone(), std::time::Duration::from_millis(500));
+    // P1-6: the other end of `notify_policy_changed` — every other node's
+    // binding/move/rename writes land here as `Authorizer::invalidate`
+    // calls on this process's own cache. One consumer per process, same
+    // "runs until the process exits" shape as the outbox relay above.
+    policy_relay::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.authorizer.clone());
 
     axum::serve(listener, build_app(state))
         .await
@@ -328,6 +334,24 @@ mod tests {
         (org_id, disk_path, format!("{}/{repo_path}", org.path.replace('.', "/")))
     }
 
+    /// Creates a role binding directly against the repository (bypassing
+    /// `role_bindings.rs`'s HTTP handler, which these fixtures don't go
+    /// through) and invalidates the authorizer's cache — the P1-6 mirror
+    /// of what that handler now does after the same write. Since `enforce`
+    /// no longer reloads on every call, skipping this would make the
+    /// binding invisible for the rest of the test.
+    async fn bind_and_invalidate(
+        state: &AppState,
+        org_id: common::OrgId,
+        subject: &str,
+        role: metadata::Role,
+        effect: metadata::Effect,
+    ) {
+        state.role_bindings.create_binding(Uuid::new_v4(), org_id, subject, role, effect).await.unwrap();
+        let org_path = state.organizations.get_organization(org_id).await.unwrap().path;
+        state.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
     /// Seeds a bare repo with one commit over git's *local* transport —
     /// deliberately not through our HTTP route, so the fixture never
     /// depends on the thing under test.
@@ -378,11 +402,7 @@ mod tests {
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
         seed_bare_repo(&bare_repo_path).await;
 
-        state
-            .role_bindings
-            .create_binding(Uuid::new_v4(), org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow)
-            .await
-            .unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
 
         let pool = state.db_pool.clone();
         let alice_url = pat_remote_url(&pool, "alice", addr, &address).await;
@@ -423,14 +443,16 @@ mod tests {
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
         seed_bare_repo(&bare_repo_path).await;
 
-        let bindings = state.role_bindings.clone();
-        bindings
-            .create_binding(Uuid::new_v4(), org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow)
-            .await
-            .unwrap();
+        bind_and_invalidate(&state, org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
 
         let pool = state.db_pool.clone();
         let bob_url = pat_remote_url(&pool, "bob", addr, &address).await;
+        // Captured before `state` moves into the server task below — the
+        // upgrade further down needs these to mint another binding and
+        // invalidate for it, same as `bind_and_invalidate` does.
+        let role_bindings = state.role_bindings.clone();
+        let organizations = state.organizations.clone();
+        let authorizer = state.authorizer.clone();
 
         tokio::spawn(async move {
             axum::serve(listener, build_app(state)).await.unwrap();
@@ -464,11 +486,16 @@ mod tests {
 
         // Same subject, same credential, same clone: only the binding
         // changes. If the push still fails now, the refusal above was not
-        // about authorization.
-        bindings
+        // about authorization. Invalidate (P1-6) the same way
+        // `role_bindings.rs`'s real handler now does after this write —
+        // "no cache, no restart" is the property under test, and without
+        // this the enforcer would never see the upgrade at all.
+        role_bindings
             .create_binding(Uuid::new_v4(), org_id, "bob", metadata::Role::Developer, metadata::Effect::Allow)
             .await
             .unwrap();
+        let org_path = organizations.get_organization(org_id).await.unwrap().path;
+        authorizer.invalidate(&org_path).await.unwrap();
         assert!(
             push(checkout_dir.to_string()).await,
             "with a Developer binding the very same push must succeed — no cache, no restart"
@@ -645,6 +672,97 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {uri} must require authentication");
+        }
+    }
+
+    /// **The DoD's own words, made real: "a role change propagates across
+    /// nodes within one bus hop."** Two fully independent `CasbinAuthorizer`
+    /// instances ("node A" and "node B") over the *same* Postgres database
+    /// and the *same* real Redpanda broker, with node B running its own
+    /// `policy_relay::spawn_consumer` — the same background task `main()`
+    /// starts for real. Node A writes a binding and calls
+    /// `notify_policy_changed` (exactly what `role_bindings.rs`'s handler
+    /// does); node B is never told directly. If node B's decision changes,
+    /// it can only be because its own consumer received and acted on the
+    /// Kafka event — there is no other channel between them in this test.
+    #[tokio::test]
+    async fn a_role_change_propagates_to_another_node_via_policy_changed_within_one_bus_hop() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let metadata: Arc<dyn metadata::MetadataRepository> =
+            Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
+        let organizations: Arc<dyn metadata::OrganizationRepository> =
+            Arc::new(metadata::PostgresOrganizationRepository::new(pool.clone()));
+        let bindings: Arc<dyn metadata::RoleBindingRepository> =
+            Arc::new(metadata::PostgresRoleBindingRepository::new(pool.clone()));
+
+        let node_a_authorizer =
+            auth::authz::CasbinAuthorizer::new(bindings.clone(), metadata.clone(), organizations.clone())
+                .await
+                .unwrap();
+        let node_a_producer =
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct node A's producer");
+
+        let node_b_authorizer: Arc<dyn auth::authz::Authorizer> = Arc::new(
+            auth::authz::CasbinAuthorizer::new(bindings.clone(), metadata.clone(), organizations.clone())
+                .await
+                .unwrap(),
+        );
+        // The real background consumer, not a stand-in — same function
+        // `main()` calls, given a unique node id the way `AppState::node_id`
+        // (fresh per process, PFIX-7) always is.
+        let node_b_consumer_id = format!("test-node-b-{}", Uuid::new_v4().simple());
+        policy_relay::spawn_consumer("127.0.0.1:9092", &node_b_consumer_id, node_b_authorizer.clone());
+        // Give the consumer group time to actually join before node A
+        // publishes — otherwise the very message under test could be
+        // produced before node B's subscription is live and (with
+        // `auto.offset.reset = latest`) be gone before it ever joins.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let org_id = common::OrgId::generate();
+        let org = organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let repo_id = RepoId::generate();
+        metadata
+            .create_repository(repo_id, common::RepoPath::new("svc").unwrap(), Some(org_id.as_uuid()), "/data/repos/svc.git")
+            .await
+            .unwrap();
+
+        // Before any binding exists, node B (like node A) denies. Warms
+        // node B's own memo with a *denial*, so the later flip is proven
+        // to come from a real invalidation, not from an entry that was
+        // never cached at all.
+        let claims = auth::Claims::from_subject("dana".to_string());
+        assert!(matches!(
+            node_b_authorizer.enforce(&claims, auth::authz::Resource::Repository(repo_id), auth::authz::Action::Read).await,
+            Err(common::Error::Forbidden(_))
+        ));
+
+        // Node A performs the write and notifies — exactly what
+        // `role_bindings.rs`'s real handler does.
+        bindings.create_binding(Uuid::new_v4(), org_id, "dana", metadata::Role::Reader, metadata::Effect::Allow).await.unwrap();
+        policy_relay::notify_policy_changed(&node_a_authorizer, &node_a_producer, &org.path).await;
+
+        // Node B was never invalidated directly — only its background
+        // consumer, reacting to Kafka, can make this pass. Polled rather
+        // than a single fixed sleep: proves the property without coupling
+        // the test to a specific consumer-lag budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let decision =
+                node_b_authorizer.enforce(&claims, auth::authz::Resource::Repository(repo_id), auth::authz::Action::Read).await;
+            if matches!(decision, Ok(auth::authz::Decision::Allowed)) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "node B never observed the grant via PolicyChanged — last decision: {decision:?}. \
+                     Node B's cache was never invalidated directly in this test, only through its own \
+                     Kafka consumer, so this means cross-node propagation is broken."
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 

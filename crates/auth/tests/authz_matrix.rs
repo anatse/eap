@@ -13,6 +13,11 @@
 //! every scenario below pins at least one denial too, and
 //! [`a_subject_with_no_bindings_is_denied`] exists specifically to prove the
 //! default is closed for org-scoped resources.
+//!
+//! **P1-6 addition:** the cache tests near the bottom of this file use
+//! [`Fixture::with_ttl`] rather than [`Fixture::new`]'s production default,
+//! so they can control exactly when the per-decision memo expires instead
+//! of waiting out 30 real seconds.
 
 use auth::authz::{Action, Authorizer, CasbinAuthorizer, Decision, Resource};
 use auth::Claims;
@@ -22,6 +27,7 @@ use metadata::{
     PostgresOrganizationRepository, PostgresRoleBindingRepository, Role, RoleBindingRepository,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Everything a scenario needs: the three repositories the authorizer is
@@ -35,11 +41,18 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_ttl(Duration::from_secs(30)).await
+    }
+
+    async fn with_ttl(memo_ttl: Duration) -> Self {
         let pool = test_support::ephemeral_db_pool().await;
         let metadata: Arc<dyn MetadataRepository> = Arc::new(PostgresMetadataRepository::new(pool.clone()));
         let orgs: Arc<dyn OrganizationRepository> = Arc::new(PostgresOrganizationRepository::new(pool.clone()));
         let bindings: Arc<dyn RoleBindingRepository> = Arc::new(PostgresRoleBindingRepository::new(pool));
-        let authorizer = CasbinAuthorizer::new(bindings.clone(), metadata.clone(), orgs.clone()).await.unwrap();
+        let authorizer =
+            CasbinAuthorizer::with_memo_ttl(bindings.clone(), metadata.clone(), orgs.clone(), memo_ttl)
+                .await
+                .unwrap();
         Self { authorizer, metadata, orgs, bindings }
     }
 
@@ -61,8 +74,16 @@ impl Fixture {
         id
     }
 
+    /// Creates a binding **and invalidates**, mirroring what a real caller
+    /// (`apps/server/src/role_bindings.rs`, P1-6) does after the same
+    /// write. Since `enforce` no longer reloads on every call (P1-6), a
+    /// binding created without this would be invisible to the enforcer for
+    /// the rest of the test — this is the fixture's version of "the
+    /// process that just wrote it invalidates synchronously."
     async fn bind(&self, org: OrgId, subject: &str, role: Role, effect: Effect) {
         self.bindings.create_binding(Uuid::new_v4(), org, subject, role, effect).await.unwrap();
+        let org_path = self.orgs.get_organization(org).await.unwrap().path;
+        self.authorizer.invalidate(&org_path).await.unwrap();
     }
 
     async fn check(&self, subject: &str, resource: Resource, action: Action) -> common::Result<Decision> {
@@ -325,11 +346,14 @@ async fn deleting_a_binding_revokes_access_on_the_very_next_decision() {
     let org = f.org(None, "acme").await;
     let repo = f.repo_in(Some(org)).await;
 
+    let org_path = f.orgs.get_organization(org).await.unwrap().path;
     let binding_id = Uuid::new_v4();
     f.bindings.create_binding(binding_id, org, "temp", Role::Developer, Effect::Allow).await.unwrap();
+    f.authorizer.invalidate(&org_path).await.unwrap();
     f.assert_allowed("temp", Resource::Repository(repo), Action::Write).await;
 
     f.bindings.delete_binding(binding_id).await.unwrap();
+    f.authorizer.invalidate(&org_path).await.unwrap();
     f.assert_denied("temp", Resource::Repository(repo), Action::Write).await;
 }
 
@@ -338,6 +362,18 @@ async fn deleting_a_binding_revokes_access_on_the_very_next_decision() {
 /// those paths, the subtree immediately inherits from its *new* ancestor
 /// and stops inheriting from its old one. Nothing in `auth` knows a move
 /// happened — which is the point.
+///
+/// **P1-6 real finding, worth stating explicitly.** A move doesn't touch
+/// `org_role_binding` at all, but it *does* change `organization.path` —
+/// which is exactly the string `list_policy_lines` bakes into every
+/// cached policy line at load time. Without an `invalidate` after the
+/// move, `child`'s own direct bindings would keep referring to `child`'s
+/// *old* path in the still-cached enforcer, so `org_scope_match` would
+/// stop matching them against the new (moved) address at all — not a
+/// leak, but a real availability bug (a `deny` meant to override an
+/// inherited `allow` would silently stop applying). See
+/// `apps/server/src/orgs.rs`'s `move_org`/`rename_org`, which now
+/// invalidate for exactly this reason, not just `role_bindings.rs`.
 #[tokio::test]
 async fn moving_a_subtree_moves_the_grants_it_inherits() {
     let f = Fixture::new().await;
@@ -352,8 +388,223 @@ async fn moving_a_subtree_moves_the_grants_it_inherits() {
     f.assert_allowed("alice", Resource::Repository(repo), Action::Write).await;
     f.assert_denied("bob", Resource::Repository(repo), Action::Write).await;
 
+    let old_child_path = f.orgs.get_organization(child).await.unwrap().path;
     f.orgs.move_organization(child, Some(new_parent)).await.unwrap();
+    let new_child_path = f.orgs.get_organization(child).await.unwrap().path;
+    // Mirrors what a real move handler does: invalidate both the address
+    // the subtree used to live at and the one it lives at now. Verified
+    // this is load-bearing, not defensive boilerplate: a direct binding
+    // on `child` itself (as opposed to on an ancestor, which is all this
+    // scenario exercises) silently stops applying after a move without
+    // it — confirmed with a throwaway probe before writing this comment,
+    // not assumed. See `apps/server/src/orgs.rs`'s `move_org`.
+    f.authorizer.invalidate(&old_child_path).await.unwrap();
+    f.authorizer.invalidate(&new_child_path).await.unwrap();
 
     f.assert_denied("alice", Resource::Repository(repo), Action::Write).await;
     f.assert_allowed("bob", Resource::Repository(repo), Action::Write).await;
+}
+
+/// The specific shape the test above does **not** exercise: a binding
+/// attached directly to the node being moved, not to an ancestor. Without
+/// invalidating on both the old and new address, this binding goes dark —
+/// confirmed for real with a throwaway probe while building P1-6, not
+/// assumed (see the comment on the test above).
+#[tokio::test]
+async fn moving_a_node_keeps_a_binding_attached_directly_to_it_working() {
+    let f = Fixture::new().await;
+    let old_parent = f.org(None, "acme").await;
+    let new_parent = f.org(None, "widgets").await;
+    let child = f.org(Some(old_parent), "platform").await;
+    let repo = f.repo_in(Some(child)).await;
+
+    f.bind(child, "carol", Role::Developer, Effect::Allow).await;
+    f.assert_allowed("carol", Resource::Repository(repo), Action::Write).await;
+
+    let old_path = f.orgs.get_organization(child).await.unwrap().path;
+    f.orgs.move_organization(child, Some(new_parent)).await.unwrap();
+    let new_path = f.orgs.get_organization(child).await.unwrap().path;
+    f.authorizer.invalidate(&old_path).await.unwrap();
+    f.authorizer.invalidate(&new_path).await.unwrap();
+
+    f.assert_allowed("carol", Resource::Repository(repo), Action::Write).await;
+}
+
+// ----------------------------------------------------------------------
+// P1-6 — the per-decision memo, tested in isolation from the
+// enforcer-reload behaviour above. `cache_stats()` (hits, misses) is what
+// makes this observable at all: without it, a memo hit and a memo miss
+// that happen to agree are indistinguishable from outside.
+// ----------------------------------------------------------------------
+
+/// A repeated, identical decision is served from the memo the second time,
+/// not recomputed — proven by the hit/miss counters, not by timing (timing
+/// a cache in a test is exactly the kind of flaky assertion this project
+/// avoids).
+#[tokio::test]
+async fn a_repeated_identical_decision_is_served_from_the_memo() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Reader, Effect::Allow).await;
+
+    let (hits0, misses0) = f.authorizer.cache_stats();
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await;
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await;
+    let (hits1, misses1) = f.authorizer.cache_stats();
+
+    assert_eq!(misses1 - misses0, 1, "the first check must ask casbin");
+    assert_eq!(hits1 - hits0, 1, "the second, identical check must be served from the memo");
+}
+
+/// The memo caches **denials** too, not just allows — a decision cache
+/// that only remembered "yes" would be a much smaller, much less useful
+/// (and much less obviously correct) thing to build.
+#[tokio::test]
+async fn a_repeated_denial_is_also_served_from_the_memo() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    // No binding for "mallory" anywhere — every check is a denial.
+
+    let (hits0, misses0) = f.authorizer.cache_stats();
+    f.assert_denied("mallory", Resource::Repository(repo), Action::Read).await;
+    f.assert_denied("mallory", Resource::Repository(repo), Action::Read).await;
+    let (hits1, misses1) = f.authorizer.cache_stats();
+
+    assert_eq!(misses1 - misses0, 1);
+    assert_eq!(hits1 - hits0, 1, "a cached denial must also be served from the memo, not just a cached allow");
+}
+
+/// Different keys never collide in the memo: a different subject, a
+/// different action, and a different org each force their own miss, even
+/// when everything else about the request is identical.
+#[tokio::test]
+async fn different_subjects_actions_and_orgs_are_cached_independently() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org_a = f.org(None, "acme").await;
+    let org_b = f.org(None, "widgets").await;
+    let repo_a = f.repo_in(Some(org_a)).await;
+    let repo_b = f.repo_in(Some(org_b)).await;
+    f.bind(org_a, "alice", Role::Owner, Effect::Allow).await;
+    f.bind(org_b, "alice", Role::Owner, Effect::Allow).await;
+
+    let (hits0, misses0) = f.authorizer.cache_stats();
+    f.assert_allowed("alice", Resource::Repository(repo_a), Action::Read).await; // miss: new key
+    f.assert_allowed("alice", Resource::Repository(repo_a), Action::Write).await; // miss: different action
+    f.assert_denied("bob", Resource::Repository(repo_a), Action::Read).await; // miss: different subject
+    f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await; // miss: different org
+    let (hits1, misses1) = f.authorizer.cache_stats();
+    assert_eq!(hits1 - hits0, 0, "none of these four requests share a key with a prior one");
+    assert_eq!(misses1 - misses0, 4);
+}
+
+/// A memo entry outlives the TTL window and is still recomputed correctly
+/// (not served stale forever, and not panicking) once it expires — the
+/// counters confirm the *second* identical check, after the sleep, is a
+/// fresh miss rather than a hit.
+#[tokio::test]
+async fn a_memo_entry_expires_after_its_ttl() {
+    let f = Fixture::with_ttl(Duration::from_millis(50)).await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Reader, Effect::Allow).await;
+
+    let (hits0, misses0) = f.authorizer.cache_stats();
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await; // miss, populates the memo
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await; // TTL elapsed: miss again
+    let (hits1, misses1) = f.authorizer.cache_stats();
+
+    assert_eq!(hits1 - hits0, 0, "the entry should have expired, not been served as a hit");
+    assert_eq!(misses1 - misses0, 2);
+}
+
+/// `invalidate` doesn't just reload the enforcer — it also purges the memo,
+/// and *only* for the affected subtree. A sibling org's cached decision
+/// must survive an invalidation aimed at a different tree entirely.
+#[tokio::test]
+async fn invalidate_purges_only_the_memo_entries_in_its_own_subtree() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let acme = f.org(None, "acme").await;
+    let widgets = f.org(None, "widgets").await;
+    let acme_repo = f.repo_in(Some(acme)).await;
+    let widgets_repo = f.repo_in(Some(widgets)).await;
+    f.bind(acme, "alice", Role::Reader, Effect::Allow).await;
+    f.bind(widgets, "alice", Role::Reader, Effect::Allow).await;
+
+    // Warm both entries.
+    f.assert_allowed("alice", Resource::Repository(acme_repo), Action::Read).await;
+    f.assert_allowed("alice", Resource::Repository(widgets_repo), Action::Read).await;
+    let (_, misses_after_warm) = f.authorizer.cache_stats();
+
+    // Invalidate only acme's subtree.
+    let acme_path = f.orgs.get_organization(acme).await.unwrap().path;
+    f.authorizer.invalidate(&acme_path).await.unwrap();
+
+    let (hits_before, _) = f.authorizer.cache_stats();
+    f.assert_allowed("alice", Resource::Repository(acme_repo), Action::Read).await; // acme: purged -> miss
+    f.assert_allowed("alice", Resource::Repository(widgets_repo), Action::Read).await; // widgets: untouched -> hit
+    let (hits_after, misses_after) = f.authorizer.cache_stats();
+
+    assert_eq!(misses_after - misses_after_warm, 1, "only the invalidated (acme) entry should have missed");
+    assert_eq!(hits_after - hits_before, 1, "the untouched (widgets) entry should still have been a hit");
+}
+
+/// The DoD's "permission-check latency + cache-hit baselines in context
+/// log," pinned as a real, reproducible measurement rather than a one-off
+/// number typed into a doc by hand. Run with `--nocapture` to see the raw
+/// figures; the assertion only pins the *direction* (cached must be
+/// meaningfully faster than a real Postgres-plus-casbin round trip) —
+/// timing-based assertions on exact numbers would be flaky by nature on
+/// shared/varying hardware, which is exactly why this project avoids them
+/// elsewhere too.
+#[tokio::test]
+async fn cache_hit_and_miss_latency_baseline() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+
+    const N: u32 = 200;
+
+    // Cold: every call is a fresh org lookup + a live casbin `enforce`
+    // against the loaded policy (no `load_policy` call any more — that
+    // only happens in `invalidate` — but `org_path_of` still does a real
+    // Postgres round trip every time, which is the bulk of this cost).
+    let mut misses = Vec::with_capacity(N as usize);
+    for i in 0..N {
+        // A fresh, never-seen-before org per iteration keeps every call a
+        // genuine miss — reusing one key would hit the memo from the
+        // second call on.
+        let org = f.org(None, &format!("cold{i}")).await;
+        f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+        let repo = f.repo_in(Some(org)).await;
+        let start = std::time::Instant::now();
+        f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await;
+        misses.push(start.elapsed());
+    }
+
+    // Warm: the same key, over and over — every call after the first is a
+    // memo hit.
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await; // warms it
+    let mut hits = Vec::with_capacity(N as usize);
+    for _ in 0..N {
+        let start = std::time::Instant::now();
+        f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await;
+        hits.push(start.elapsed());
+    }
+
+    let avg = |xs: &[std::time::Duration]| xs.iter().sum::<std::time::Duration>() / xs.len() as u32;
+    let (avg_miss, avg_hit) = (avg(&misses), avg(&hits));
+    println!("P1-6 latency baseline (N={N}): avg miss = {avg_miss:?}, avg hit = {avg_hit:?}");
+
+    let (hits_count, misses_count) = f.authorizer.cache_stats();
+    println!("P1-6 cache_stats after this test: hits={hits_count}, misses={misses_count}");
+
+    assert!(
+        avg_hit < avg_miss,
+        "a memo hit ({avg_hit:?}) should be faster than a miss ({avg_miss:?}) — \
+         if this fails, the cache may not be doing anything"
+    );
 }
