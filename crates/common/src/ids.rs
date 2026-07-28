@@ -83,6 +83,70 @@ impl fmt::Display for RepoPath {
     }
 }
 
+/// The stable, opaque identifier for a node in the org tree
+/// (`ARCHITECTURE.md` §4.4a) — the Postgres primary key (`organization.id`).
+/// Same shape and reasoning as [`RepoId`]: moving or renaming an org
+/// (changing its [`OrgSlug`] or parent) never touches this value, only the
+/// materialized `ltree` `path` derived from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OrgId(uuid::Uuid);
+
+impl OrgId {
+    pub fn new(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn generate() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+
+    pub fn as_uuid(&self) -> uuid::Uuid {
+        self.0
+    }
+}
+
+impl fmt::Display for OrgId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// One level of an org tree path — what Postgres `ltree` calls a *label*.
+/// Deliberately **not** the same character class as [`RepoPath`]'s segments:
+/// `ltree` labels only permit `[A-Za-z0-9_]` (no `-`), since the label is
+/// concatenated with dots into the materialized `path` column
+/// (`ARCHITECTURE.md` §4.4a's `acme.platform.backend` example) and that's
+/// `ltree`'s own wire format, not ours to relax. An org's free-text display
+/// `name` is separate and unvalidated beyond non-empty — `slug` is what the
+/// path-maintenance trigger actually concatenates, so it alone needs the
+/// restricted charset and (enforced in schema, not here) sibling
+/// uniqueness.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrgSlug(String);
+
+impl OrgSlug {
+    pub fn new(slug: impl Into<String>) -> Result<Self> {
+        let slug = slug.into();
+        let valid = !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(Error::InvalidInput(format!(
+                "org slug must be non-empty [A-Za-z0-9_] (ltree label charset, no '-'), got {slug:?}"
+            )));
+        }
+        Ok(Self(slug))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OrgSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// An opaque handle a caller resolves through `SecretStore` (§4.10) — never
 /// the secret's plaintext, never even a hint at what the secret is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,6 +231,35 @@ mod tests {
     fn repo_path_rejects_path_traversal_characters() {
         assert!(RepoPath::new("../etc/passwd").is_err());
         assert!(RepoPath::new("a//b").is_err());
+    }
+
+    #[test]
+    fn org_id_round_trips_through_display() {
+        let uuid = uuid::Uuid::new_v4();
+        let id = OrgId::new(uuid);
+        assert_eq!(id.as_uuid(), uuid);
+        assert_eq!(id.to_string(), uuid.to_string());
+    }
+
+    #[test]
+    fn org_id_generate_produces_distinct_ids() {
+        assert_ne!(OrgId::generate(), OrgId::generate());
+    }
+
+    #[test]
+    fn org_slug_accepts_alphanumeric_and_underscore() {
+        assert!(OrgSlug::new("acme_platform1").is_ok());
+    }
+
+    #[test]
+    fn org_slug_rejects_hyphens_and_other_non_ltree_label_characters() {
+        // Unlike `RepoPath`, `-` is not valid here — it's not a legal ltree
+        // label character, and `slug` is concatenated directly into the
+        // materialized `path` column.
+        assert!(OrgSlug::new("acme-platform").is_err());
+        assert!(OrgSlug::new("acme.platform").is_err());
+        assert!(OrgSlug::new("acme/platform").is_err());
+        assert!(OrgSlug::new("").is_err());
     }
 
     #[test]

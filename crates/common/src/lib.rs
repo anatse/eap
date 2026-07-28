@@ -10,7 +10,7 @@ pub mod error;
 pub mod ids;
 
 pub use error::{Error, Result};
-pub use ids::{Oid, RepoId, RepoPath, SecretId};
+pub use ids::{Oid, OrgId, OrgSlug, RepoId, RepoPath, SecretId};
 
 /// Human-readable platform name, used in startup banners and `/healthz`.
 pub fn platform_name() -> &'static str {

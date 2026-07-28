@@ -18,11 +18,15 @@
 //! `tasks/phase-fix-context.md`), so this remains git's own on-disk refs as
 //! the CAS boundary, unchanged from Phase 0/P1-1.
 
+pub mod organization;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId, RepoPath, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {

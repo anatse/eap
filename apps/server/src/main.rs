@@ -15,6 +15,7 @@ mod events;
 mod git_http;
 mod hooks;
 mod lease;
+mod orgs;
 mod outbox;
 mod pats;
 mod refs;
@@ -29,7 +30,7 @@ use axum::{
 use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
-use metadata::PostgresMetadataRepository;
+use metadata::{PostgresMetadataRepository, PostgresOrganizationRepository};
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +50,7 @@ fn build_state(
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         metadata: Arc::new(PostgresMetadataRepository::new(db_pool.clone())),
+        organizations: Arc::new(PostgresOrganizationRepository::new(db_pool.clone())),
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
         // function was handed. `pats.rs` (P1-3) doesn't need the concrete
@@ -141,6 +143,11 @@ fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
         .route("/pats", post(pats::create_pat))
+        .route("/orgs", post(orgs::create_org))
+        .route("/orgs/{id}", get(orgs::get_org).patch(orgs::rename_org))
+        .route("/orgs/{id}/descendants", get(orgs::list_descendants))
+        .route("/orgs/{id}/ancestors", get(orgs::list_ancestors))
+        .route("/orgs/{id}/move", post(orgs::move_org))
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route(
@@ -1301,6 +1308,126 @@ mod tests {
             )
         }));
         Arc::new(PlatformIdentityProvider::new(keycloak, test_support::ephemeral_db_pool().await))
+    }
+
+    /// Builds an `AppState` backed by a real (ephemeral) Postgres pool but
+    /// an empty identity provider — for org-API tests, which need real DB
+    /// round trips (the org tree lives in Postgres) but not real auth (the
+    /// org API has no auth gate yet, same known P1-5 gap as `POST /repos`).
+    async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
+        build_state(
+            repo_root,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+        )
+    }
+
+    async fn post_json(app: &Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        // Error responses (`orgs::error_response`) are plain text, not
+        // JSON — fall back to wrapping the raw body rather than unwrap()ing
+        // a parse that was never going to succeed for those.
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response =
+            app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        // Error responses (`orgs::error_response`) are plain text, not
+        // JSON — fall back to wrapping the raw body rather than unwrap()ing
+        // a parse that was never going to succeed for those.
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// P1-4's own proof point, at the HTTP layer this time (the trigger
+    /// mechanics are already covered directly against `metadata` — see
+    /// `crates/metadata/src/organization.rs`'s tests): create a parent and
+    /// child org through the real API, confirm the child's `path` is the
+    /// parent's path dot-joined with its own slug, then move the child
+    /// under a new parent and confirm `GET` reflects the rewritten path —
+    /// end to end through `POST /orgs`, `GET /orgs/{id}`, and
+    /// `POST /orgs/{id}/move`, not just the repository layer directly.
+    #[tokio::test]
+    async fn org_create_and_move_via_http_api_rewrites_path() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let app = build_app(test_state_real_db(repo_root.path()).await);
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let (status, parent) =
+            post_json(&app, "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let parent_id = parent["id"].as_str().unwrap();
+
+        let (status, child) = post_json(
+            &app,
+            "/orgs",
+            serde_json::json!({ "name": "Platform", "slug": format!("platform_{suffix}"), "parent_id": parent_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(child["path"], format!("{}.{}", parent["path"].as_str().unwrap(), child["slug"].as_str().unwrap()));
+        let child_id = child["id"].as_str().unwrap().to_string();
+
+        let (status, new_root) =
+            post_json(&app, "/orgs", serde_json::json!({ "name": "Widgets", "slug": format!("widgets_{suffix}") }))
+                .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, moved) = post_json(
+            &app,
+            &format!("/orgs/{child_id}/move"),
+            serde_json::json!({ "parent_id": new_root["id"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            moved["path"],
+            format!("{}.{}", new_root["path"].as_str().unwrap(), child["slug"].as_str().unwrap())
+        );
+
+        let (status, refetched) = get_json(&app, &format!("/orgs/{child_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refetched["path"], moved["path"]);
+    }
+
+    #[tokio::test]
+    async fn get_org_on_unknown_id_returns_404() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let app = build_app(test_state_real_db(repo_root.path()).await);
+
+        let (status, _) = get_json(&app, &format!("/orgs/{}", Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn create_org_rejects_a_slug_with_invalid_ltree_label_characters() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let app = build_app(test_state_real_db(repo_root.path()).await);
+
+        let (status, _) = post_json(&app, "/orgs", serde_json::json!({ "name": "Bad", "slug": "not-a-valid-slug" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one

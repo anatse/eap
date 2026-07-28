@@ -7,7 +7,7 @@
 use auth::IdentityProvider;
 use crate::events::EventProducer;
 use git::GitBackend;
-use metadata::MetadataRepository;
+use metadata::{MetadataRepository, OrganizationRepository};
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
@@ -16,6 +16,12 @@ pub struct AppState {
     pub storage: Arc<dyn RepositoryStorage>,
     pub git_backend: Arc<dyn GitBackend>,
     pub metadata: Arc<dyn MetadataRepository>,
+    /// The org tree (P1-4, `ARCHITECTURE.md` §4.4a) — a separate trait from
+    /// `metadata` (see `metadata::organization`'s module doc for why),
+    /// wired in as its own `AppState` field for the same reason `metadata`
+    /// gets one: handlers depend on the trait, never the concrete Postgres
+    /// impl.
+    pub organizations: Arc<dyn OrganizationRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Publishes domain events (`ARCHITECTURE.md` §4.2) — used by the
