@@ -39,6 +39,7 @@
 //! now would be exactly the "design for a hypothetical"
 //! `IMPLEMENTATION_PRINCIPLES.md` §2 warns against.
 
+pub mod authz;
 pub mod pat;
 
 use async_trait::async_trait;
@@ -151,7 +152,13 @@ impl Claims {
     /// than inventing placeholder values. `raw` carries just enough to be
     /// useful if something inspects it later (e.g. the P1-13 audit trail)
     /// without pretending this came from a real JWT payload.
-    fn from_subject(subject: String) -> Self {
+    /// (P1-5: made `pub`. Authorization is keyed on `subject` alone, so
+    /// anything that needs to *test* an authorization decision needs to be
+    /// able to name a subject without minting a real JWT. Widening this is
+    /// safe: it constructs a claims set with no roles and no client, i.e.
+    /// strictly the least-privileged shape, and it verifies nothing — a
+    /// caller still has to have authenticated to get here.)
+    pub fn from_subject(subject: String) -> Self {
         Claims {
             preferred_username: None,
             client_id: None,

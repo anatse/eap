@@ -8,8 +8,15 @@ rust-version.workspace = true
 [dependencies]
 argon2 = "0.5.3"
 async-trait = "0.1"
+casbin = { version = "2.20.0", default-features = false, features = ["runtime-tokio", "incremental"] }
 chrono = "0.4.45"
 common = { workspace = true }
+# P1-5: the `auth -> metadata` edge `ARCHITECTURE.md` §4.1 always showed,
+# deferred by P1-1 until something actually needed it ("Add it when `user()`
+# actually needs Postgres"). The authorization engine needs it now, to read
+# `ORG_ROLE_BINDING` and the org tree through `metadata`'s traits rather
+# than issuing its own SQL. Not a forbidden edge — see `apps/xtask`'s lint.
+metadata = { workspace = true }
 jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
