@@ -29,6 +29,15 @@ paths:
     post:
       operationId: createRepo
       summary: Create a bare repository on disk and its metadata row.
+      description: >
+        Requires authentication (P1-5). Creating a repository inside an org
+        (`org_id` set) additionally requires the `admin` action on that org
+        node; an org-less repository (`org_id` null) is open to any
+        authenticated caller — the documented unscoped default, see
+        auth::authz::Decision::AllowedUnscoped.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
       requestBody:
         required: true
         content:
@@ -44,6 +53,14 @@ paths:
                 $ref: "#/components/schemas/RepoResponse"
         "400":
           description: The requested path is not a valid RepoPath.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: >
+            Authenticated, but not permitted to create a repository in the
+            requested org.
+        "404":
+          description: The requested org does not exist.
         "500":
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
@@ -70,7 +87,12 @@ paths:
           content:
             application/octet-stream: {}
         "401":
-          description: Missing or invalid Bearer token.
+          description: Missing or invalid credentials (Bearer JWT or Basic PAT).
+        "403":
+          description: >
+            Authenticated, but not permitted to perform this operation on
+            this repository (P1-5) — `read` for clone/fetch and ref
+            advertisement, `write` for receive-pack.
         "404":
           description: No repository is registered at this path.
     post:
@@ -93,7 +115,12 @@ paths:
           content:
             application/octet-stream: {}
         "401":
-          description: Missing or invalid Bearer token.
+          description: Missing or invalid credentials (Bearer JWT or Basic PAT).
+        "403":
+          description: >
+            Authenticated, but not permitted to perform this operation on
+            this repository (P1-5) — `read` for clone/fetch and ref
+            advertisement, `write` for receive-pack.
         "404":
           description: No repository is registered at this path.
 components:
@@ -102,6 +129,14 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    basicAuth:
+      type: http
+      scheme: basic
+      description: >
+        Personal access token (P1-3): the password half carries the
+        `pat_<id>_<secret>` token; the username half is free text and is
+        never checked. Accepted on every route except POST /pats, which is
+        Bearer-only so a leaked PAT cannot mint its own successor.
   schemas:
     CreateRepoRequest:
       type: object
@@ -117,9 +152,10 @@ components:
           format: uuid
           nullable: true
           description: >
-            Accepted and stored, not yet validated against anything — no
-            `organization` table exists before P1-4. `null` means the one
-            global, org-less path space.
+            The owning org node. Since P1-5 it is authorized against
+            (`admin` on that node is required); `null` means the one
+            global, org-less path space, which stays open to any
+            authenticated caller.
     RepoResponse:
       type: object
       required: [id, path, disk_path]

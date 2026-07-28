@@ -1,28 +1,48 @@
 //! Org CRUD API (P1-4, `P1-T3a`, `ARCHITECTURE.md` §4.4a): create, read,
-//! move, and rename nodes in the org tree. No bespoke auth check here —
-//! same known, deliberately tracked gap as `POST /repos` (`repos.rs`):
-//! Phase 1's real authorization (P1-5) closes it for every structural
-//! resource at once, and unlike `POST /pats` (which mints a *credential*
-//! as a given identity — privilege escalation by construction if
-//! unauthenticated), creating or moving an org node is not a different
-//! kind of gap than creating a repo, so it doesn't get a different,
-//! inconsistent rule ahead of P1-5.
+//! move, and rename nodes in the org tree.
 //!
-//! **Delete is deliberately not exposed.** What "delete an org" should even
-//! mean — refuse if it has children or repos, cascade, reparent orphans —
-//! is a real design decision `ARCHITECTURE.md` §4.4a doesn't make and
-//! P1-4's DoD doesn't require; adding one now would be guessing at a shape
-//! no test drives.
+//! **P1-5 closes this module's tracked "no auth check" gap.** Every route
+//! authenticates, and each one names the action it needs on the node it
+//! touches:
+//!
+//! | route | requires |
+//! |---|---|
+//! | `GET /orgs/{id}` (+ `/descendants`, `/ancestors`) | `read` on the org |
+//! | `POST /orgs` with a `parent_id` | `admin` on the parent |
+//! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
+//! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent |
+//! | `PATCH /orgs/{id}` (rename) | `admin` on the org |
+//!
+//! **Why creating a *root* org is open to any authenticated caller, and
+//! why the creator is auto-granted `Owner` on it.** A root org has no
+//! ancestor, so there is no node on which anyone could hold a grant that
+//! would authorize its creation — a strict rule here would make the whole
+//! authorization system unbootstrappable (no org could ever be created, so
+//! no binding could ever exist). The two honest options were a
+//! platform-superuser concept (a second, parallel authority outside the org
+//! tree — a bigger design decision than this task should make unilaterally)
+//! or GitLab's model: anyone may create a top-level group and owns what
+//! they create. This takes the second, and the auto-`Owner` binding is what
+//! makes it a *closed* system rather than an open one — the creator, and
+//! only the creator, can act inside the new tree until they grant someone
+//! else in.
+//!
+//! **Delete is deliberately not exposed** (unchanged from P1-4). What
+//! "delete an org" should even mean — refuse if it has children or repos,
+//! cascade, reparent orphans — is a real design decision `ARCHITECTURE.md`
+//! §4.4a doesn't make and no DoD requires.
 
+use crate::authn;
 use crate::state::AppState;
+use auth::authz::{Action, Resource};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use common::{Error, OrgId, OrgSlug};
-use metadata::Organization;
+use metadata::{Effect, Organization, Role};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -77,34 +97,109 @@ fn error_response(e: Error) -> axum::response::Response {
     }
 }
 
-pub async fn create_org(State(state): State<AppState>, Json(req): Json<CreateOrgRequest>) -> impl IntoResponse {
+/// Authenticates, then requires `action` on org `id`. The one place every
+/// org route's gate is written, so a new route can't quietly ship without
+/// one.
+pub(crate) async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: OrgId,
+    action: Action,
+) -> Result<auth::Claims, axum::response::Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state
+        .authorizer
+        .enforce(&claims, Resource::Organization(id), action)
+        .await
+        .map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+pub async fn create_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateOrgRequest>,
+) -> impl IntoResponse {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let parent_id = req.parent_id.map(OrgId::new);
+    // A sub-org needs `admin` on its parent. A root org has no parent to
+    // check — see the module doc for why that is open, and why the
+    // auto-`Owner` binding below is what keeps it from being a hole.
+    if let Some(parent_id) = parent_id {
+        if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(parent_id), Action::Admin).await {
+            return authn::forbidden(e);
+        }
+    }
+
     let slug = match OrgSlug::new(req.slug) {
         Ok(slug) => slug,
         Err(e) => return error_response(e),
     };
     let id = OrgId::generate();
-    match state.organizations.create_organization(id, req.parent_id.map(OrgId::new), &req.name, slug).await {
-        Ok(org) => (StatusCode::CREATED, Json(OrgResponse::from(org))).into_response(),
-        Err(e) => error_response(e),
+    let org = match state.organizations.create_organization(id, parent_id, &req.name, slug).await {
+        Ok(org) => org,
+        Err(e) => return error_response(e),
+    };
+
+    if parent_id.is_none() {
+        // The bootstrap grant. Without it a freshly created root org would
+        // be one no one — including its creator — could do anything in.
+        if let Err(e) = state
+            .role_bindings
+            .create_binding(Uuid::new_v4(), id, &claims.subject, Role::Owner, Effect::Allow)
+            .await
+        {
+            // The org exists but nobody owns it: worth shouting about,
+            // because it is unusable and (deliberately, per P1-4) not
+            // deletable through the API either.
+            tracing::error!(error = %e, org_id = %id, subject = %claims.subject,
+                "created a root org but failed to grant its creator Owner");
+            return error_response(e);
+        }
     }
+
+    (StatusCode::CREATED, Json(OrgResponse::from(org))).into_response()
 }
 
-pub async fn get_org(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
-    match state.organizations.get_organization(OrgId::new(id)).await {
+pub async fn get_org(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let id = OrgId::new(id);
+    if let Err(response) = authorize(&state, &headers, id, Action::Read).await {
+        return response;
+    }
+    match state.organizations.get_organization(id).await {
         Ok(org) => Json(OrgResponse::from(org)).into_response(),
         Err(e) => error_response(e),
     }
 }
 
-pub async fn list_descendants(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
-    match state.organizations.list_descendants(OrgId::new(id)).await {
+pub async fn list_descendants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let id = OrgId::new(id);
+    if let Err(response) = authorize(&state, &headers, id, Action::Read).await {
+        return response;
+    }
+    match state.organizations.list_descendants(id).await {
         Ok(orgs) => Json(orgs.into_iter().map(OrgResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
 }
 
-pub async fn list_ancestors(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
-    match state.organizations.list_ancestors(OrgId::new(id)).await {
+pub async fn list_ancestors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    let id = OrgId::new(id);
+    if let Err(response) = authorize(&state, &headers, id, Action::Read).await {
+        return response;
+    }
+    match state.organizations.list_ancestors(id).await {
         Ok(orgs) => Json(orgs.into_iter().map(OrgResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
@@ -112,10 +207,27 @@ pub async fn list_ancestors(State(state): State<AppState>, Path(id): Path<Uuid>)
 
 pub async fn move_org(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(req): Json<MoveOrgRequest>,
 ) -> impl IntoResponse {
-    match state.organizations.move_organization(OrgId::new(id), req.parent_id.map(OrgId::new)).await {
+    let id = OrgId::new(id);
+    // **Both** ends of the move are checked. `admin` on the node being
+    // moved is not enough on its own: re-parenting a subtree hands every
+    // admin of the *new* parent authority over everything in it, so the
+    // caller must already hold that authority rather than acquiring it by
+    // the act of moving.
+    let claims = match authorize(&state, &headers, id, Action::Admin).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let new_parent = req.parent_id.map(OrgId::new);
+    if let Some(new_parent) = new_parent {
+        if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(new_parent), Action::Admin).await {
+            return authn::forbidden(e);
+        }
+    }
+    match state.organizations.move_organization(id, new_parent).await {
         Ok(org) => Json(OrgResponse::from(org)).into_response(),
         Err(e) => error_response(e),
     }
@@ -123,14 +235,19 @@ pub async fn move_org(
 
 pub async fn rename_org(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(req): Json<RenameOrgRequest>,
 ) -> impl IntoResponse {
+    let id = OrgId::new(id);
+    if let Err(response) = authorize(&state, &headers, id, Action::Admin).await {
+        return response;
+    }
     let slug = match OrgSlug::new(req.slug) {
         Ok(slug) => slug,
         Err(e) => return error_response(e),
     };
-    match state.organizations.rename_organization(OrgId::new(id), slug).await {
+    match state.organizations.rename_organization(id, slug).await {
         Ok(org) => Json(OrgResponse::from(org)).into_response(),
         Err(e) => error_response(e),
     }

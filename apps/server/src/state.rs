@@ -4,10 +4,11 @@
 //! `secrets`) actually get wired together into concrete implementations;
 //! every handler depends on the traits, never a concrete type directly.
 
+use auth::authz::Authorizer;
 use auth::IdentityProvider;
 use crate::events::EventProducer;
 use git::GitBackend;
-use metadata::{MetadataRepository, OrganizationRepository};
+use metadata::{MetadataRepository, OrganizationRepository, RoleBindingRepository};
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
@@ -22,8 +23,18 @@ pub struct AppState {
     /// gets one: handlers depend on the trait, never the concrete Postgres
     /// impl.
     pub organizations: Arc<dyn OrganizationRepository>,
+    /// `ORG_ROLE_BINDING` rows (P1-5) — the admin/write side of the policy
+    /// store. The *read* side is inside `authorizer`, which loads through
+    /// this same trait; handlers use this one only to create, list and
+    /// delete bindings.
+    pub role_bindings: Arc<dyn RoleBindingRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
+    /// Answers "may this identity do this to this resource" (P1-5,
+    /// `ARCHITECTURE.md` §4.4a) — casbin over the org tree. Every route
+    /// that touches an org-scoped resource goes through it; see
+    /// `apps/server/src/authn.rs` for the authentication half.
+    pub authorizer: Arc<dyn Authorizer>,
     /// Publishes domain events (`ARCHITECTURE.md` §4.2) — used by the
     /// outbox relay (`outbox::spawn_relay`, PFIX-4), not by request
     /// handlers directly any more (`hooks::post_receive` only writes

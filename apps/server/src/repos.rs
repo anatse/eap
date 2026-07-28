@@ -9,14 +9,22 @@
 //! (`path`) and the identifier `GitBackend`/`RepositoryStorage` actually
 //! key on (`RepoId`, now an opaque UUID) are no longer the same value —
 //! `RepoId::generate()` mints the stable id here, `MetadataRepository`
-//! records the human path alongside it. `org_id` is accepted and passed
-//! through but not yet validated against anything (no `organization`
-//! table exists before P1-4) — `None` today means "the global, org-less
-//! path space," matching pre-PFIX-1 behavior exactly.
+//! records the human path alongside it.
+//!
+//! **P1-5** closes this endpoint's long-tracked "zero auth check" gap.
+//! Every caller must now authenticate, and creating a repository *inside an
+//! org* requires `admin` on that org node. `org_id: None` still means "the
+//! global, org-less path space" and is still open to any authenticated
+//! caller — the deliberate, documented unscoped default (see
+//! `auth::authz::Decision::AllowedUnscoped`); org-less repos are the only
+//! kind that existed before P1-4 and there is no tree above them to carry a
+//! binding.
 
+use crate::authn;
 use crate::state::AppState;
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
-use common::{RepoId, RepoPath};
+use auth::authz::{Action, Resource};
+use axum::{extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
+use common::{OrgId, RepoId, RepoPath};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -36,8 +44,25 @@ pub struct RepoResponse {
 
 pub async fn create_repo(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateRepoRequest>,
 ) -> impl IntoResponse {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    // Authorize *before* creating anything on disk: a denied request must
+    // leave no trace, and `create_repo` below is not transactional.
+    if let Some(org_id) = req.org_id {
+        if let Err(e) =
+            state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await
+        {
+            return authn::forbidden(e);
+        }
+    } else {
+        tracing::debug!(subject = %claims.subject, "creating an org-less repository (P1-5 unscoped default)");
+    }
+
     let repo_path = match RepoPath::new(req.path) {
         Ok(path) => path,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

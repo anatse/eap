@@ -17,29 +17,33 @@
 //! resolve the path to a `RepoId` via `MetadataRepository`, then to a real
 //! on-disk directory via `RepositoryStorage::repo_dir` — *that* directory
 //! is what gets handed to `serve_smart_http`, not a raw root + guess.
+//!
+//! **P1-5:** this route is now *authorized*, not merely authenticated. The
+//! doc comment that used to sit on `handler` — "this only proves 'some
+//! valid identity,' not 'the right identity for this repo'" — described the
+//! Phase-0 posture the phase's exit criteria required closing, and it is
+//! closed: a clone needs `read` and a push needs `write` on the
+//! repository's org node. The check stays here in `apps/server` rather than
+//! moving into `crates/git`, for the same reason the auth check always did:
+//! `git` must never depend on `auth` (§4.1's forbidden edge).
 
+use crate::authn;
 use crate::state::AppState;
-use auth::Credentials;
+use auth::authz::{Action, Resource};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
-        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
-    },
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use base64::Engine;
 use crate::lease;
-use common::RepoPath;
+use common::{RepoId, RepoPath};
 use git::smart_http::{serve_smart_http, CgiRequest, CgiResponse, HookCallbacks};
 
 /// Handles both GET (`/repo.git/info/refs?service=...`) and POST
 /// (`/repo.git/git-upload-pack`, `/repo.git/git-receive-pack`) Smart HTTP
-/// requests. Fine-grained *authorization* (which repos/branches this
-/// specific caller may reach) is still a Phase 1 concern (P1-5); this
-/// only proves "some valid identity," not "the right identity for this
-/// repo."
+/// requests, authenticating the caller and then authorizing the specific
+/// operation against the specific repository.
 pub async fn handler(
     State(state): State<AppState>,
     method: Method,
@@ -48,56 +52,35 @@ pub async fn handler(
     Path(path): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        // `git`'s http transport (libcurl) never sends Basic credentials —
-        // even ones embedded straight in the remote URL — on the *first*
-        // request; it only retries with them after a 401 that carries a
-        // `WWW-Authenticate` challenge naming a scheme it supports. Without
-        // this header a PAT clone would 401 forever, never getting to the
-        // point where `decode_basic_auth` even runs. Bearer clients are
-        // unaffected: `-c http.extraHeader` sends the header unconditionally
-        // on every request, challenge or not.
-        return unauthorized("missing Authorization header");
+    // Two ways in, one claims shape out (`ARCHITECTURE.md` §3.3) — see
+    // `authn::authenticate`, which every route now shares.
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
     };
-    // Two ways in, one claims shape out (`ARCHITECTURE.md` §3.3): a browser
-    // OIDC session shows up here as a Bearer JWT; a git-over-HTTPS client
-    // (can't do a browser redirect) sends Basic auth with a PAT as the
-    // password (P1-3) — `PlatformIdentityProvider::authenticate` resolves
-    // that to the same `Claims` shape `verify_token` produces.
-    let auth_result = if let Some(jwt) = auth_header.strip_prefix("Bearer ") {
-        state.identity_provider.verify_token(jwt).await
-    } else if let Some(basic) = auth_header.strip_prefix("Basic ") {
-        match decode_basic_auth(basic) {
-            Some((principal, secret)) => state.identity_provider.authenticate(Credentials { principal, secret }).await,
-            None => return unauthorized("malformed Basic auth header"),
-        }
-    } else {
-        return unauthorized("unsupported Authorization scheme");
-    };
-    if let Err(e) = auth_result {
-        tracing::warn!(error = %e, "authentication failed on git HTTP route");
-        return unauthorized("invalid credentials");
-    }
 
     // Every real git-protocol request against a repo carries a `.git/`
     // separator (git itself appends `/info/refs`, `/git-upload-pack`, etc.
     // onto a `...repo.git` remote URL) — split there rather than assuming
-    // a single path segment, so a future multi-segment org path
-    // (`acme/platform.git/info/refs`, P1-4) already resolves correctly.
+    // a single path segment, so an org-scoped address
+    // (`acme/platform/backend.git/info/refs`, P1-4/P1-5) resolves correctly.
     let Some((repo_path_str, remainder)) = path.split_once(".git/") else {
         return (StatusCode::NOT_FOUND, "repository not found").into_response();
     };
-    let Ok(repo_path) = RepoPath::new(repo_path_str) else {
+    let Some(repo_id) = resolve_repository(&state, repo_path_str).await else {
+        tracing::debug!(path = %repo_path_str, "repository not found");
         return (StatusCode::NOT_FOUND, "repository not found").into_response();
     };
-    // `org_id: None` — the one global, org-less path space until P1-4.
-    let repo_id = match state.metadata.resolve_path(repo_path, None).await {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::debug!(error = %e, path = %repo_path_str, "repository not found");
-            return (StatusCode::NOT_FOUND, "repository not found").into_response();
-        }
-    };
+
+    // P1-5: the actual authorization gate. Which of the two actions this
+    // request needs is the same question the write lease below already
+    // asks, deliberately reusing one definition of "this request writes"
+    // rather than two that could disagree.
+    let action = if is_write_operation(&method, remainder) { Action::Write } else { Action::Read };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await {
+        return authn::forbidden(e);
+    }
+
     let repo_dir = state.storage.repo_dir(repo_id);
 
     // PFIX-7: only the operation that actually writes takes the lease.
@@ -165,31 +148,38 @@ pub async fn handler(
     to_axum_response(response)
 }
 
+/// Resolves the repository a clone/push URL addresses.
+///
+/// Two address spaces coexist, tried **most-specific-first**:
+/// 1. **Org-qualified** — the owning org's `ltree` path with `/` for `.`,
+///    then the repository's own path (`acme/platform/backend`). This is how
+///    every org-owned repository is reachable, and P1-5 needs it: a
+///    repository has to be *addressable* before "may this caller reach it"
+///    means anything.
+/// 2. **Org-less** — the single global path space every repository created
+///    before P1-4 lives in (`org_id IS NULL`).
+///
+/// Trying (1) first means a nested org is never shadowed by an org-less
+/// repository that happens to share its address.
+async fn resolve_repository(state: &AppState, address: &str) -> Option<RepoId> {
+    if let Ok(id) = state.metadata.resolve_org_qualified_path(address).await {
+        return Some(id);
+    }
+    let repo_path = RepoPath::new(address).ok()?;
+    state.metadata.resolve_path(repo_path, None).await.ok()
+}
+
 /// Whether this Smart HTTP request is the one that writes. Only
 /// `POST .../git-receive-pack` mutates the repository; `git-upload-pack`
 /// (clone/fetch) and `info/refs` (advertisement, either service) are reads.
+///
+/// Used twice, deliberately from one definition: to pick the authorization
+/// action (P1-5) and to decide whether to take the write lease (PFIX-7).
+/// Two separate notions of "this request writes" could disagree, and the
+/// disagreement would be a security hole in one direction and a
+/// correctness hole in the other.
 fn is_write_operation(method: &Method, remainder: &str) -> bool {
     method == Method::POST && remainder.trim_end_matches('/').ends_with("git-receive-pack")
-}
-
-/// A 401 that also carries the `WWW-Authenticate` challenge `git`'s http
-/// transport needs before it will retry with Basic credentials — see the
-/// call site's comment for why this matters for PAT clients specifically.
-fn unauthorized(message: &'static str) -> Response {
-    (StatusCode::UNAUTHORIZED, [("WWW-Authenticate", "Basic realm=\"git\"")], message).into_response()
-}
-
-/// Decodes `Authorization: Basic <base64(username:password)>`. `username`
-/// is the Basic-auth *principal* — conventionally free text (git clients
-/// commonly send the literal string `git`, or the account name) and never
-/// itself checked; `PlatformIdentityProvider::authenticate` only trusts
-/// the password half (the PAT itself), matching how every other PAT-over-
-/// HTTPS tool (GitHub, GitLab) treats this field.
-fn decode_basic_auth(basic: &str) -> Option<(String, String)> {
-    let decoded = base64::engine::general_purpose::STANDARD.decode(basic).ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (principal, secret) = decoded.split_once(':')?;
-    Some((principal.to_string(), secret.to_string()))
 }
 
 fn to_axum_response(response: CgiResponse) -> Response {

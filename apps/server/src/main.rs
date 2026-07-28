@@ -10,6 +10,7 @@
 //! handler depends on the trait objects in [`state::AppState`], never a
 //! concrete type directly.
 
+mod authn;
 mod config;
 mod events;
 mod git_http;
@@ -20,6 +21,7 @@ mod outbox;
 mod pats;
 mod refs;
 mod repos;
+mod role_bindings;
 mod state;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -30,7 +32,10 @@ use axum::{
 use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
-use metadata::{PostgresMetadataRepository, PostgresOrganizationRepository};
+use metadata::{
+    MetadataRepository, OrganizationRepository, PostgresMetadataRepository, PostgresOrganizationRepository,
+    PostgresRoleBindingRepository, RoleBindingRepository,
+};
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,18 +44,39 @@ use storage::LocalFilesystemRepositoryStorage;
 /// Wires the five target trait crates' concrete implementations into an
 /// [`AppState`] — the one place `apps/server` actually depends on
 /// concrete types, per its composition-root role.
-fn build_state(
+///
+/// `async` since P1-5: the casbin enforcer parses its model and loads its
+/// policy from Postgres at construction, so building the authorization
+/// component is genuinely I/O, not a struct literal.
+async fn build_state(
     repo_root: &Path,
     db_pool: sqlx::PgPool,
     event_producer: EventProducer,
     callback_base_url: String,
     identity_provider: Arc<PlatformIdentityProvider>,
 ) -> AppState {
+    let metadata: Arc<dyn MetadataRepository> = Arc::new(PostgresMetadataRepository::new(db_pool.clone()));
+    let organizations: Arc<dyn OrganizationRepository> =
+        Arc::new(PostgresOrganizationRepository::new(db_pool.clone()));
+    let role_bindings: Arc<dyn RoleBindingRepository> =
+        Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
+    // P1-5. The authorizer is handed the same trait objects the handlers
+    // use, not its own pool — one view of the policy store, and the
+    // ephemeral-DB test harness gets authorization over the same database
+    // its fixtures write to, for free.
+    let authorizer = Arc::new(
+        auth::authz::CasbinAuthorizer::new(role_bindings.clone(), metadata.clone(), organizations.clone())
+            .await
+            .expect("failed to build the authorization engine"),
+    );
+
     AppState {
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
-        metadata: Arc::new(PostgresMetadataRepository::new(db_pool.clone())),
-        organizations: Arc::new(PostgresOrganizationRepository::new(db_pool.clone())),
+        metadata,
+        organizations,
+        role_bindings,
+        authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
         // function was handed. `pats.rs` (P1-3) doesn't need the concrete
@@ -121,7 +147,7 @@ async fn main() {
         event_producer,
         format!("http://127.0.0.1:{}", bound_addr.port()),
         identity_provider,
-    );
+    ).await;
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
     // process; not tied to the axum server's lifetime beyond the process
@@ -148,6 +174,12 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/descendants", get(orgs::list_descendants))
         .route("/orgs/{id}/ancestors", get(orgs::list_ancestors))
         .route("/orgs/{id}/move", post(orgs::move_org))
+        // P1-5: how authorization is administered (`role_bindings.rs`).
+        .route(
+            "/orgs/{id}/role-bindings",
+            get(role_bindings::list_bindings).post(role_bindings::create_binding),
+        )
+        .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route(
@@ -181,6 +213,7 @@ mod tests {
     use crate::events::RepositoryUpdated;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use base64::Engine as _;
     use common::RepoId;
     use rdkafka::Message;
     use std::time::Duration;
@@ -203,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn healthz_returns_200_ok() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(test_state_lazy_db(repo_root.path()));
+        let app = build_app(test_state_ephemeral_db(repo_root.path()).await);
 
         let response = app
             .oneshot(
@@ -239,6 +272,382 @@ mod tests {
         (repo_id, disk_path)
     }
 
+    // ------------------------------------------------------------------
+    // P1-5 — authorization, end to end.
+    //
+    // These are the tests behind the DoD line "unauthorized clone/push now
+    // **rejected** (closes Phase-0's 'any valid token can push' posture)".
+    // The permission-*matrix* proof lives in `crates/auth/tests/authz_matrix.rs`
+    // against the authorizer directly; what these add is that the decision
+    // is actually reached and honoured by the real routes, driven by the
+    // real `git` CLI over a real socket with real credentials.
+    // ------------------------------------------------------------------
+
+    /// An `AppState` whose identity provider has a real (PAT) half and an
+    /// empty Keycloak half — everything here authenticates with a PAT, so
+    /// these tests need Postgres and Redpanda but not a live Keycloak.
+    async fn authz_test_state(repo_root: &std::path::Path, callback_base_url: String) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
+        build_state(
+            repo_root,
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+        )
+        .await
+    }
+
+    /// A root org plus a repository inside it, returning the org id, the
+    /// bare repo's on-disk path, and the **org-qualified address** a git
+    /// remote URL uses for it (`<org.ltree.path with slashes>/<repo path>`).
+    async fn create_test_repo_in_new_org(state: &AppState) -> (common::OrgId, std::path::PathBuf, String) {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        let org = state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .expect("failed to create org fixture");
+
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.expect("failed to create repo fixture on disk");
+        let disk_path = state.storage.repo_dir(repo_id);
+        let repo_path = format!("svc-{suffix}");
+        state
+            .metadata
+            .create_repository(
+                repo_id,
+                common::RepoPath::new(&repo_path).unwrap(),
+                Some(org_id.as_uuid()),
+                &disk_path.to_string_lossy(),
+            )
+            .await
+            .expect("failed to register repo fixture in metadata");
+
+        (org_id, disk_path, format!("{}/{repo_path}", org.path.replace('.', "/")))
+    }
+
+    /// Seeds a bare repo with one commit over git's *local* transport —
+    /// deliberately not through our HTTP route, so the fixture never
+    /// depends on the thing under test.
+    async fn seed_bare_repo(bare_repo_path: &std::path::Path) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.path().join("seed.txt"), b"seed\n").unwrap();
+        run_git(&["add", "seed.txt"], dir).await;
+        run_git(&["commit", "-m", "seed"], dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
+    }
+
+    /// Mints a PAT for `subject` and returns a remote URL carrying it as
+    /// Basic-auth credentials, the way a real git client is configured.
+    async fn pat_remote_url(pool: &sqlx::PgPool, subject: &str, addr: std::net::SocketAddr, address: &str) -> String {
+        let issued = auth::pat::create(pool, subject, "test", None).await.expect("failed to mint a test PAT");
+        format!("http://git:{}@{addr}/{address}.git", issued.token)
+    }
+
+    async fn try_git_clone(remote_url: &str, target: &std::path::Path) -> bool {
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(remote_url)
+            .arg(target)
+            .status()
+            .await
+            .expect("failed to spawn git clone")
+            .success()
+    }
+
+    /// **The headline P1-5 test.** A repository that lives inside an org is
+    /// clonable by a subject the org grants, and *not* clonable by a
+    /// subject holding an equally valid credential and no grant.
+    ///
+    /// The order matters: the allowed clone runs first and must succeed, so
+    /// that the subsequent refusal is demonstrably about authorization and
+    /// not about a broken fixture, a bad URL, or an unreachable server.
+    /// Before P1-5 both of these succeeded.
+    #[tokio::test]
+    async fn an_org_scoped_repository_rejects_a_clone_from_a_subject_with_no_binding() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        state
+            .role_bindings
+            .create_binding(Uuid::new_v4(), org_id, "alice", metadata::Role::Developer, metadata::Effect::Allow)
+            .await
+            .unwrap();
+
+        let pool = state.db_pool.clone();
+        let alice_url = pat_remote_url(&pool, "alice", addr, &address).await;
+        let mallory_url = pat_remote_url(&pool, "mallory", addr, &address).await;
+
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state)).await.unwrap();
+        });
+
+        let dest = tempfile::tempdir().unwrap();
+        assert!(
+            try_git_clone(&alice_url, &dest.path().join("alice")).await,
+            "alice holds a Developer binding on the owning org, so her clone must succeed \
+             (if this fails, the refusal below proves nothing)"
+        );
+        assert!(
+            !try_git_clone(&mallory_url, &dest.path().join("mallory")).await,
+            "mallory has a valid PAT but no binding anywhere in this org tree — her clone must be REJECTED. \
+             This is exactly the Phase-0 posture P1-5 closes: a valid token used to be enough."
+        );
+    }
+
+    /// The read/write split on the git route, which is what makes `Reader`
+    /// a meaningful role rather than a label: the same subject, the same
+    /// credential, the same repository — clone succeeds, push is refused —
+    /// and then the push succeeds the moment the binding is upgraded to
+    /// `Developer`, with nothing else changed.
+    ///
+    /// The upgrade half is deliberate: without it, a push that fails for
+    /// some unrelated reason (hooks, lease, transport) would look exactly
+    /// like a successful authorization denial.
+    #[tokio::test]
+    async fn a_reader_may_clone_an_org_scoped_repository_but_may_not_push_to_it() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        let bindings = state.role_bindings.clone();
+        bindings
+            .create_binding(Uuid::new_v4(), org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow)
+            .await
+            .unwrap();
+
+        let pool = state.db_pool.clone();
+        let bob_url = pat_remote_url(&pool, "bob", addr, &address).await;
+
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state)).await.unwrap();
+        });
+
+        let dest = tempfile::tempdir().unwrap();
+        let checkout = dest.path().join("bob");
+        assert!(try_git_clone(&bob_url, &checkout).await, "a Reader must be able to clone");
+
+        let checkout_dir = checkout.to_str().unwrap();
+        run_git(&["config", "user.email", "bob@example.com"], checkout_dir).await;
+        run_git(&["config", "user.name", "Bob"], checkout_dir).await;
+        std::fs::write(checkout.join("bob.txt"), b"bob was here\n").unwrap();
+        run_git(&["add", "bob.txt"], checkout_dir).await;
+        run_git(&["commit", "-m", "bob"], checkout_dir).await;
+
+        let push = |dir: String| async move {
+            tokio::process::Command::new("git")
+                .args(["push", "origin", "main"])
+                .current_dir(dir)
+                .status()
+                .await
+                .expect("failed to spawn git push")
+                .success()
+        };
+
+        assert!(
+            !push(checkout_dir.to_string()).await,
+            "a Reader must NOT be able to push — `read` and `write` are separate actions on this route"
+        );
+
+        // Same subject, same credential, same clone: only the binding
+        // changes. If the push still fails now, the refusal above was not
+        // about authorization.
+        bindings
+            .create_binding(Uuid::new_v4(), org_id, "bob", metadata::Role::Developer, metadata::Effect::Allow)
+            .await
+            .unwrap();
+        assert!(
+            push(checkout_dir.to_string()).await,
+            "with a Developer binding the very same push must succeed — no cache, no restart"
+        );
+    }
+
+    /// The REST half of the same gate: `POST /repos` into an org the caller
+    /// has no authority over is refused, while the org's own admin may.
+    #[tokio::test]
+    async fn creating_a_repository_inside_someone_elses_org_is_forbidden() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, org) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mallory),
+            "/repos",
+            serde_json::json!({ "path": format!("intruder-{suffix}"), "org_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory holds no grant in alice's org");
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&alice),
+            "/repos",
+            serde_json::json!({ "path": format!("legit-{suffix}"), "org_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "alice owns the org she created, so she may create in it");
+    }
+
+    /// `grant` is the narrowest action for a reason: a `Maintainer` runs
+    /// the org (creates repos, sub-orgs, renames) but cannot change **who**
+    /// may do so, because the power to grant power is the one that lets a
+    /// principal escape its own role.
+    #[tokio::test]
+    async fn a_maintainer_may_administer_an_org_but_may_not_grant_roles_in_it() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mo = authenticated_as(&pool, "mo").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+
+        // Alice (Owner, auto-granted on creation) makes Mo a Maintainer.
+        let (status, binding) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/orgs/{org_id}/role-bindings"),
+            serde_json::json!({ "subject": "mo", "role": "maintainer" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "the Owner may grant: {binding}");
+
+        // Mo can administer: create a sub-org.
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mo),
+            "/orgs",
+            serde_json::json!({ "name": "Sub", "slug": format!("sub_{suffix}"), "parent_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "a Maintainer holds `admin`, so sub-orgs are fair game");
+
+        // ...but Mo cannot hand himself, or anyone else, more power.
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mo),
+            &format!("/orgs/{org_id}/role-bindings"),
+            serde_json::json!({ "subject": "mo", "role": "owner" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a Maintainer must not be able to escalate itself to Owner");
+
+        // And cannot revoke the Owner's own binding either.
+        let (status, listed) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}/role-bindings")).await;
+        assert_eq!(status, StatusCode::OK);
+        let alice_binding = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["subject"] == "alice")
+            .expect("alice's auto-granted Owner binding should be listed");
+        let alice_binding_id = alice_binding["id"].as_str().unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/orgs/{org_id}/role-bindings/{alice_binding_id}"))
+                    .header("authorization", &mo)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "revoking a binding needs `grant`, not `admin`");
+    }
+
+    /// Every route P1-5 gates must reject an unauthenticated caller. A
+    /// sweep rather than one test per route, so a route added later that
+    /// forgets its gate shows up here — the whole point of the shared
+    /// `authn::authenticate` helper.
+    #[tokio::test]
+    async fn every_gated_route_rejects_an_unauthenticated_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let app = build_app(state);
+        let some_id = Uuid::new_v4();
+
+        let gets = [
+            format!("/orgs/{some_id}"),
+            format!("/orgs/{some_id}/descendants"),
+            format!("/orgs/{some_id}/ancestors"),
+            format!("/orgs/{some_id}/role-bindings"),
+        ];
+        for uri in &gets {
+            let (status, _) = get_json(&app, uri).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "GET {uri} must require authentication");
+        }
+
+        let posts = [
+            ("/repos".to_string(), serde_json::json!({ "path": "x" })),
+            ("/orgs".to_string(), serde_json::json!({ "name": "x", "slug": "x" })),
+            (format!("/orgs/{some_id}/move"), serde_json::json!({ "parent_id": null })),
+            (format!("/orgs/{some_id}/role-bindings"), serde_json::json!({ "subject": "x", "role": "reader" })),
+        ];
+        for (uri, body) in &posts {
+            let (status, _) = post_json(&app, uri, body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "POST {uri} must require authentication");
+        }
+
+        // PATCH (rename) and DELETE (revoke) round out the set.
+        for (method, uri, body) in [
+            ("PATCH", format!("/orgs/{some_id}"), Body::from(r#"{"slug":"x"}"#)),
+            ("DELETE", format!("/orgs/{some_id}/role-bindings/{some_id}"), Body::empty()),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {uri} must require authentication");
+        }
+    }
+
     /// Drives the *real* `git` CLI against a *real* bound server socket —
     /// per IMPLEMENTATION_PRINCIPLES.md §4, mocking the git protocol here
     /// would prove nothing. This is the load-bearing test of Phase 0: it
@@ -256,7 +665,7 @@ mod tests {
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("clonetest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
 
@@ -321,7 +730,7 @@ mod tests {
     #[tokio::test]
     async fn post_pats_requires_a_bearer_token() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(test_state_lazy_db(repo_root.path()));
+        let app = build_app(test_state_ephemeral_db(repo_root.path()).await);
         let response = app
             .oneshot(
                 Request::builder()
@@ -354,7 +763,7 @@ mod tests {
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("pattest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
 
@@ -430,7 +839,7 @@ mod tests {
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
         let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -498,7 +907,7 @@ mod tests {
             // able to reach us, which is the whole point of this test.
             format!("http://127.0.0.1:{}", addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("reftest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -574,7 +983,7 @@ mod tests {
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("leasetest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -670,7 +1079,7 @@ mod tests {
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("leaseread-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -755,7 +1164,7 @@ mod tests {
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: hook not installed here
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("pushtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
 
@@ -908,7 +1317,7 @@ mod tests {
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push happens here
             real_test_jwt_verifier().await,
-        ));
+        ).await);
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
         //    for a plain JSON API call.
@@ -920,6 +1329,11 @@ mod tests {
                     .method("POST")
                     .uri("/repos")
                     .header("content-type", "application/json")
+                    // P1-5: `POST /repos` authenticates now. This one is
+                    // org-less, so no authorization check applies (the
+                    // documented unscoped default) — but the caller still
+                    // has to be somebody.
+                    .header("authorization", format!("Bearer {token}"))
                     .body(Body::from(create_body))
                     .unwrap(),
             )
@@ -1031,7 +1445,7 @@ mod tests {
                 .expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", bound_addr.port()),
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
         let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -1183,7 +1597,7 @@ mod tests {
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
             real_test_jwt_verifier().await,
-        );
+        ).await;
         let repo_path = format!("authtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
 
@@ -1262,30 +1676,30 @@ mod tests {
         consumer
     }
 
-    /// Builds an `AppState` for tests that need the type but genuinely
-    /// touch neither the database, Kafka, nor auth — as of P0-6, that's
-    /// only `healthz`. (Clone/push tests now hit the auth-gated git HTTP
-    /// route for real, so they need a *real* JWT verifier — see
-    /// `real_test_jwt_verifier()` below — not this one.) `db_pool` uses
-    /// `connect_lazy` (validates the URL, no real connection);
-    /// `event_producer` is real but never asked to publish here, so it's
-    /// harmless if Kafka isn't reachable; the identity provider is empty
-    /// and would fail closed if anything actually tried to use it.
-    fn test_state_lazy_db(repo_root: &std::path::Path) -> AppState {
+    /// Builds an `AppState` for tests that exercise a route needing neither
+    /// Kafka nor a real identity (`healthz`, and the two "unauthenticated
+    /// request is rejected" cases).
+    ///
+    /// **P1-5 changed this helper's premise, deliberately.** It used to use
+    /// `connect_lazy` — a pool that validates its URL and never connects —
+    /// because no `AppState` field touched Postgres at construction time.
+    /// The composition root now builds an authorization engine that loads
+    /// its policy from Postgres up front (and, like `PgPool::connect` and
+    /// `KeycloakJwtVerifier::fetch` beside it in `main()`, refuses to boot
+    /// if it can't), so "an `AppState` that touches no database" no longer
+    /// exists. Rather than weaken that fail-fast to keep a test helper's
+    /// old shape, the helper takes a real ephemeral database — which
+    /// `test_support` makes cheap.
+    async fn test_state_ephemeral_db(repo_root: &std::path::Path) -> AppState {
+        let pool = test_support::ephemeral_db_pool().await;
         build_state(
             repo_root,
-            lazy_db_pool(),
+            pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(),
-            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), lazy_db_pool())),
-        )
-    }
-
-    fn lazy_db_pool() -> sqlx::PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://platform:platform@127.0.0.1:5432/platform")
-            .expect("lazy pool construction only validates the URL, it shouldn't fail")
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+        ).await
     }
 
     /// Fetches a real `KeycloakJwtVerifier` from the live Keycloak JWKS
@@ -1310,10 +1724,14 @@ mod tests {
         Arc::new(PlatformIdentityProvider::new(keycloak, test_support::ephemeral_db_pool().await))
     }
 
-    /// Builds an `AppState` backed by a real (ephemeral) Postgres pool but
-    /// an empty identity provider — for org-API tests, which need real DB
-    /// round trips (the org tree lives in Postgres) but not real auth (the
-    /// org API has no auth gate yet, same known P1-5 gap as `POST /repos`).
+    /// Builds an `AppState` backed by a real (ephemeral) Postgres pool and
+    /// an identity provider whose Keycloak half is empty but whose **PAT
+    /// half is real** (it shares that pool). Since P1-5 every REST route
+    /// authenticates, and these tests authenticate with a real PAT minted
+    /// straight into the ephemeral database (`authenticated_as` below) —
+    /// which keeps the org/authorization tests independent of a live
+    /// Keycloak while still exercising the real credential path end to end,
+    /// rather than a bypass that only tests suites use.
     async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
         let pool = test_support::ephemeral_db_pool().await;
         build_state(
@@ -1322,20 +1740,41 @@ mod tests {
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        )
+        ).await
+    }
+
+    /// Mints a real PAT for `subject` straight into the test's ephemeral
+    /// database and returns the `Authorization` header value for it.
+    ///
+    /// Deliberately a **real credential through the real code path**
+    /// (`auth::pat::create` -> Basic auth -> `PlatformIdentityProvider::
+    /// authenticate`), not a test-only bypass: an authorization suite whose
+    /// authentication is faked is testing a configuration that never runs
+    /// in production. It also keeps these tests independent of a live
+    /// Keycloak, since P1-5 requires *every* REST route to authenticate.
+    async fn authenticated_as(pool: &sqlx::PgPool, subject: &str) -> String {
+        let issued = auth::pat::create(pool, subject, "test", None).await.expect("failed to mint a test PAT");
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("git:{}", issued.token));
+        format!("Basic {basic}")
     }
 
     async fn post_json(app: &Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        post_json_as(app, None, uri, body).await
+    }
+
+    async fn post_json_as(
+        app: &Router,
+        auth: Option<&str>,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                    .unwrap(),
-            )
+            .oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -1349,8 +1788,15 @@ mod tests {
     }
 
     async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
-        let response =
-            app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        get_json_as(app, None, uri).await
+    }
+
+    async fn get_json_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         // Error responses (`orgs::error_response`) are plain text, not
@@ -1372,16 +1818,27 @@ mod tests {
     #[tokio::test]
     async fn org_create_and_move_via_http_api_rewrites_path() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(test_state_real_db(repo_root.path()).await);
+        let state = test_state_real_db(repo_root.path()).await;
+        // P1-5: every org route authenticates now, and the creator of a
+        // root org is auto-granted Owner on it — which is what makes the
+        // rest of this scenario (a sub-org, a move) authorized at all.
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
         let suffix = Uuid::new_v4().simple().to_string();
 
-        let (status, parent) =
-            post_json(&app, "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let (status, parent) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED);
         let parent_id = parent["id"].as_str().unwrap();
 
-        let (status, child) = post_json(
+        let (status, child) = post_json_as(
             &app,
+            Some(&alice),
             "/orgs",
             serde_json::json!({ "name": "Platform", "slug": format!("platform_{suffix}"), "parent_id": parent_id }),
         )
@@ -1390,13 +1847,18 @@ mod tests {
         assert_eq!(child["path"], format!("{}.{}", parent["path"].as_str().unwrap(), child["slug"].as_str().unwrap()));
         let child_id = child["id"].as_str().unwrap().to_string();
 
-        let (status, new_root) =
-            post_json(&app, "/orgs", serde_json::json!({ "name": "Widgets", "slug": format!("widgets_{suffix}") }))
-                .await;
+        let (status, new_root) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Widgets", "slug": format!("widgets_{suffix}") }),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED);
 
-        let (status, moved) = post_json(
+        let (status, moved) = post_json_as(
             &app,
+            Some(&alice),
             &format!("/orgs/{child_id}/move"),
             serde_json::json!({ "parent_id": new_root["id"] }),
         )
@@ -1407,26 +1869,40 @@ mod tests {
             format!("{}.{}", new_root["path"].as_str().unwrap(), child["slug"].as_str().unwrap())
         );
 
-        let (status, refetched) = get_json(&app, &format!("/orgs/{child_id}")).await;
+        let (status, refetched) = get_json_as(&app, Some(&alice), &format!("/orgs/{child_id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(refetched["path"], moved["path"]);
     }
 
+    /// An unknown org is a 404, not a 403 — a resource that doesn't exist
+    /// can't be authorized against, and reporting it as a denial would be
+    /// a lie the caller can't act on. (The reverse — leaking existence via
+    /// a 403 — isn't at stake here: an org id is a UUID nobody can guess.)
     #[tokio::test]
     async fn get_org_on_unknown_id_returns_404() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(test_state_real_db(repo_root.path()).await);
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
 
-        let (status, _) = get_json(&app, &format!("/orgs/{}", Uuid::new_v4())).await;
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/orgs/{}", Uuid::new_v4())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn create_org_rejects_a_slug_with_invalid_ltree_label_characters() {
         let repo_root = tempfile::tempdir().unwrap();
-        let app = build_app(test_state_real_db(repo_root.path()).await);
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
 
-        let (status, _) = post_json(&app, "/orgs", serde_json::json!({ "name": "Bad", "slug": "not-a-valid-slug" })).await;
+        let (status, _) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Bad", "slug": "not-a-valid-slug" }),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -1470,7 +1946,7 @@ mod tests {
             let op = spec.paths.paths["/healthz"].as_item().unwrap().get.as_ref().unwrap();
 
             let repo_root = tempfile::tempdir().unwrap();
-            let app = build_app(test_state_lazy_db(repo_root.path()));
+            let app = build_app(test_state_ephemeral_db(repo_root.path()).await);
             let response = app
                 .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
                 .await
@@ -1495,8 +1971,12 @@ mod tests {
                 db_pool.clone(),
                 EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
                 "http://127.0.0.1:0".to_string(),
-                Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), db_pool)),
-            ));
+                Arc::new(PlatformIdentityProvider::new(
+                    Arc::new(KeycloakJwtVerifier::empty_for_test()),
+                    db_pool.clone(),
+                )),
+            ).await);
+            let auth = authenticated_as(&db_pool, "openapi-caller").await;
 
             // Success: 201, and the JSON body has every property the spec's
             // `RepoResponse` schema requires.
@@ -1508,6 +1988,7 @@ mod tests {
                         .method("POST")
                         .uri("/repos")
                         .header("content-type", "application/json")
+                        .header("authorization", &auth)
                         .body(Body::from(serde_json::to_vec(&serde_json::json!({ "path": path })).unwrap()))
                         .unwrap(),
                 )
@@ -1536,11 +2017,13 @@ mod tests {
             // Validation failure: an invalid path (`RepoPath::new` rejects
             // `/`-adjacent empties) -> 400, matching the spec.
             let rejected = app
+                .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
                         .uri("/repos")
                         .header("content-type", "application/json")
+                        .header("authorization", &auth)
                         .body(Body::from(serde_json::to_vec(&serde_json::json!({ "path": "a//b" })).unwrap()))
                         .unwrap(),
                 )
@@ -1548,6 +2031,23 @@ mod tests {
                 .unwrap();
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
             assert!(declares_status(op, 400), "spec doesn't declare 400 for POST /repos");
+
+            // P1-5: unauthenticated -> 401, which the spec must now declare
+            // too. Checked here rather than in a separate test so the
+            // contract for this operation stays in one place.
+            let anonymous = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&serde_json::json!({ "path": "whatever" })).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+            assert!(declares_status(op, 401), "spec doesn't declare 401 for POST /repos");
         }
 
         /// The git Smart HTTP route's auth gate: an unauthenticated
@@ -1559,7 +2059,7 @@ mod tests {
             let item = spec.paths.paths["/{path}"].as_item().unwrap();
 
             let repo_root = tempfile::tempdir().unwrap();
-            let app = build_app(test_state_lazy_db(repo_root.path()));
+            let app = build_app(test_state_ephemeral_db(repo_root.path()).await);
             let response = app
                 .oneshot(
                     Request::builder()
