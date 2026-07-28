@@ -6,17 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = "0.5.3"
 async-trait = "0.1"
+chrono = "0.4.45"
 common = { workspace = true }
 jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
 tokio = { version = "1.53.1", features = ["sync", "time", "rt"] }
 tracing = "0.1.44"
+uuid = { version = "1.24.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
 base64 = "0.23.0"
 tempfile = "3.27.0"
+test-support = { path = "../test-support" }
 testcontainers = "0.27.3"
 tokio = { version = "1.53.1", features = ["rt", "macros", "time"] }

@@ -21,15 +21,25 @@
 //!   `preferred_username` at all — see `tasks/phase-1-context.md`'s P1-2
 //!   entry).
 //!
-//! `authenticate`/`refresh`/`user` are the git-protocol path (PAT-over-HTTPS
-//! P1-3, SSH pubkey P3-T6) and claims→profile lookup — none of that exists
-//! yet, so they return a clear `NotImplemented` rather than a silent
-//! stand-in. `ARCHITECTURE.md`'s `auth --> metadata` edge (for `user()` to
-//! eventually resolve a `UserProfile`) is deliberately **not** wired into
-//! this crate's `Cargo.toml` yet — nothing calls through it until `user()`
-//! has a real implementation; adding an unused dependency now would be
-//! exactly the "design for a hypothetical" `IMPLEMENTATION_PRINCIPLES.md`
-//! §2 warns against.
+//! **P1-3** implements `authenticate` for real: `PlatformIdentityProvider`
+//! (below) composes `KeycloakJwtVerifier` with Postgres-backed personal
+//! access tokens (`pat` module) behind the *same* `IdentityProvider`
+//! trait object `apps/server` already wires everywhere — `verify_token`
+//! delegates to Keycloak, `authenticate` validates a PAT, and both produce
+//! the same `Claims` shape so nothing downstream branches on which path a
+//! caller came in through (`ARCHITECTURE.md` §3.3's "one claims format,
+//! three ways to get there").
+//!
+//! `refresh`/`user` and SSH pubkey auth (P3-T6) remain `NotImplemented` —
+//! none of that exists yet, so they return a clear error rather than a
+//! silent stand-in. `ARCHITECTURE.md`'s `auth --> metadata` edge (for
+//! `user()` to eventually resolve a `UserProfile`) is deliberately **not**
+//! wired into this crate's `Cargo.toml` yet — nothing calls through it
+//! until `user()` has a real implementation; adding an unused dependency
+//! now would be exactly the "design for a hypothetical"
+//! `IMPLEMENTATION_PRINCIPLES.md` §2 warns against.
+
+pub mod pat;
 
 use async_trait::async_trait;
 use common::{Error, Result};
@@ -132,6 +142,24 @@ impl Claims {
     /// caller.
     pub fn display_name(&self) -> &str {
         self.preferred_username.as_deref().unwrap_or(&self.subject)
+    }
+
+    /// Builds `Claims` for a caller identified by something other than a
+    /// Keycloak JWT — currently just PAT auth (P1-3). No `preferred_username`,
+    /// `client_id`, or roles: those are genuinely absent for this path, not
+    /// merely unmapped, so `None`/empty is the honest representation rather
+    /// than inventing placeholder values. `raw` carries just enough to be
+    /// useful if something inspects it later (e.g. the P1-13 audit trail)
+    /// without pretending this came from a real JWT payload.
+    fn from_subject(subject: String) -> Self {
+        Claims {
+            preferred_username: None,
+            client_id: None,
+            realm_roles: Vec::new(),
+            client_roles: HashMap::new(),
+            raw: serde_json::json!({ "sub": subject, "auth_method": "pat" }),
+            subject,
+        }
     }
 }
 
@@ -482,9 +510,102 @@ impl IdentityProvider for KeycloakJwtVerifier {
     }
 }
 
+/// The real `IdentityProvider` `apps/server` wires up (P1-3) — one facade
+/// over both live paths, matching `ARCHITECTURE.md` §3.3's C4 diagram:
+/// `verify_token` delegates to a Keycloak-backed `KeycloakJwtVerifier`,
+/// `authenticate` validates a Postgres-backed personal access token
+/// (`pat` module). Both produce the same `Claims` shape, so `apps/server`
+/// never has to know or care which path a given caller came in through.
+///
+/// Holds `keycloak` as an `Arc` (not owned) so `apps/server`'s `main()` can
+/// call `.spawn_periodic_refresh()` on the exact same instance this struct
+/// delegates to, rather than needing two independently-refreshing copies.
+#[derive(Clone)]
+pub struct PlatformIdentityProvider {
+    keycloak: Arc<KeycloakJwtVerifier>,
+    pat_pool: sqlx::PgPool,
+}
+
+impl PlatformIdentityProvider {
+    pub fn new(keycloak: Arc<KeycloakJwtVerifier>, pat_pool: sqlx::PgPool) -> Self {
+        Self { keycloak, pat_pool }
+    }
+
+    /// Exposes the inner Keycloak verifier so `main()` can start its
+    /// periodic refresh — see the struct doc for why this isn't a second,
+    /// independent `KeycloakJwtVerifier`.
+    pub fn keycloak(&self) -> &Arc<KeycloakJwtVerifier> {
+        &self.keycloak
+    }
+}
+
+#[async_trait]
+impl IdentityProvider for PlatformIdentityProvider {
+    async fn verify_token(&self, token: &str) -> Result<Claims> {
+        self.keycloak.verify_token(token).await
+    }
+
+    /// Validates `creds.secret` as a personal access token. `creds.principal`
+    /// (the HTTP Basic-auth username, conventionally) is deliberately
+    /// **ignored** — the same convention GitHub/GitLab use: the token
+    /// itself carries and proves its own owner (`pat::verify` returns the
+    /// `subject` the token was minted for), so the username field is just
+    /// along for the Basic-auth ride and never authoritative. Accepting
+    /// whatever a client sends there rather than requiring it to match
+    /// avoids a second, redundant identity claim that could disagree with
+    /// the token's real owner.
+    async fn authenticate(&self, creds: Credentials) -> Result<Claims> {
+        let subject = pat::verify(&self.pat_pool, &creds.secret).await?;
+        Ok(Claims::from_subject(subject))
+    }
+
+    async fn refresh(&self, _token: &RefreshToken) -> Result<Claims> {
+        Err(Error::NotImplemented("IdentityProvider::refresh — not built by any Phase-1 task yet"))
+    }
+
+    async fn user(&self, _claims: &Claims) -> Result<UserProfile> {
+        Err(Error::NotImplemented(
+            "IdentityProvider::user — claims\u{2192}profile lookup needs the auth->metadata edge, not wired up yet",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PlatformIdentityProvider::authenticate` end to end: mint a real PAT
+    /// via `pat::create`, then verify it through the *facade*, not by
+    /// calling `pat::verify` directly — proving the delegation actually
+    /// wires up, not just that the two pieces work in isolation.
+    #[tokio::test]
+    async fn platform_identity_provider_authenticates_a_real_pat() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let issued = pat::create(&pool, &subject, "test token", None).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool);
+        let claims = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .expect("a freshly issued PAT should authenticate");
+        assert_eq!(claims.subject, subject);
+        assert_eq!(claims.display_name(), subject, "PAT-derived claims have no preferred_username to prefer");
+    }
+
+    #[tokio::test]
+    async fn platform_identity_provider_rejects_a_revoked_pat() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let issued = pat::create(&pool, "someone", "test token", None).await.unwrap();
+        pat::revoke(&pool, issued.id).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool);
+        let err = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
 
     #[tokio::test]
     async fn verify_token_rejects_a_token_with_unknown_kid() {

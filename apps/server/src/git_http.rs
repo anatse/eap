@@ -19,6 +19,7 @@
 //! is what gets handed to `serve_smart_http`, not a raw root + guess.
 
 use crate::state::AppState;
+use auth::Credentials;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
@@ -28,6 +29,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use base64::Engine;
 use crate::lease;
 use common::RepoPath;
 use git::smart_http::{serve_smart_http, CgiRequest, CgiResponse, HookCallbacks};
@@ -46,16 +48,35 @@ pub async fn handler(
     Path(path): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Some(token) = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return (StatusCode::UNAUTHORIZED, "missing Bearer token").into_response();
+    let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        // `git`'s http transport (libcurl) never sends Basic credentials —
+        // even ones embedded straight in the remote URL — on the *first*
+        // request; it only retries with them after a 401 that carries a
+        // `WWW-Authenticate` challenge naming a scheme it supports. Without
+        // this header a PAT clone would 401 forever, never getting to the
+        // point where `decode_basic_auth` even runs. Bearer clients are
+        // unaffected: `-c http.extraHeader` sends the header unconditionally
+        // on every request, challenge or not.
+        return unauthorized("missing Authorization header");
     };
-    if let Err(e) = state.identity_provider.verify_token(token).await {
-        tracing::warn!(error = %e, "JWT verification failed on git HTTP route");
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    // Two ways in, one claims shape out (`ARCHITECTURE.md` §3.3): a browser
+    // OIDC session shows up here as a Bearer JWT; a git-over-HTTPS client
+    // (can't do a browser redirect) sends Basic auth with a PAT as the
+    // password (P1-3) — `PlatformIdentityProvider::authenticate` resolves
+    // that to the same `Claims` shape `verify_token` produces.
+    let auth_result = if let Some(jwt) = auth_header.strip_prefix("Bearer ") {
+        state.identity_provider.verify_token(jwt).await
+    } else if let Some(basic) = auth_header.strip_prefix("Basic ") {
+        match decode_basic_auth(basic) {
+            Some((principal, secret)) => state.identity_provider.authenticate(Credentials { principal, secret }).await,
+            None => return unauthorized("malformed Basic auth header"),
+        }
+    } else {
+        return unauthorized("unsupported Authorization scheme");
+    };
+    if let Err(e) = auth_result {
+        tracing::warn!(error = %e, "authentication failed on git HTTP route");
+        return unauthorized("invalid credentials");
     }
 
     // Every real git-protocol request against a repo carries a `.git/`
@@ -149,6 +170,26 @@ pub async fn handler(
 /// (clone/fetch) and `info/refs` (advertisement, either service) are reads.
 fn is_write_operation(method: &Method, remainder: &str) -> bool {
     method == Method::POST && remainder.trim_end_matches('/').ends_with("git-receive-pack")
+}
+
+/// A 401 that also carries the `WWW-Authenticate` challenge `git`'s http
+/// transport needs before it will retry with Basic credentials — see the
+/// call site's comment for why this matters for PAT clients specifically.
+fn unauthorized(message: &'static str) -> Response {
+    (StatusCode::UNAUTHORIZED, [("WWW-Authenticate", "Basic realm=\"git\"")], message).into_response()
+}
+
+/// Decodes `Authorization: Basic <base64(username:password)>`. `username`
+/// is the Basic-auth *principal* — conventionally free text (git clients
+/// commonly send the literal string `git`, or the account name) and never
+/// itself checked; `PlatformIdentityProvider::authenticate` only trusts
+/// the password half (the PAT itself), matching how every other PAT-over-
+/// HTTPS tool (GitHub, GitLab) treats this field.
+fn decode_basic_auth(basic: &str) -> Option<(String, String)> {
+    let decoded = base64::engine::general_purpose::STANDARD.decode(basic).ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (principal, secret) = decoded.split_once(':')?;
+    Some((principal.to_string(), secret.to_string()))
 }
 
 fn to_axum_response(response: CgiResponse) -> Response {

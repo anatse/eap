@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 auth = { workspace = true }
 axum = "0.8.9"
+base64 = "0.23.0"
+chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 figment = { version = "0.10.19", features = ["env"] }
 git = { workspace = true }

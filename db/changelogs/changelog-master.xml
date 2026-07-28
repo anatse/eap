@@ -17,4 +17,5 @@
     <include file="0003-outbox.sql" relativeToChangelogFile="true"/>
     <include file="0004-ref-read-model.sql" relativeToChangelogFile="true"/>
     <include file="0005-job-lease.sql" relativeToChangelogFile="true"/>
+    <include file="0006-personal-access-token.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -16,11 +16,12 @@ mod git_http;
 mod hooks;
 mod lease;
 mod outbox;
+mod pats;
 mod refs;
 mod repos;
 mod state;
 
-use auth::KeycloakJwtVerifier;
+use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
 use axum::{
     routing::{get, post},
     Router,
@@ -42,16 +43,18 @@ fn build_state(
     db_pool: sqlx::PgPool,
     event_producer: EventProducer,
     callback_base_url: String,
-    identity_provider: Arc<KeycloakJwtVerifier>,
+    identity_provider: Arc<PlatformIdentityProvider>,
 ) -> AppState {
     AppState {
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         metadata: Arc::new(PostgresMetadataRepository::new(db_pool.clone())),
-        // `Arc<KeycloakJwtVerifier>` -> `Arc<dyn IdentityProvider>` is an
-        // unsized coercion — no new allocation, the same Arc this function
-        // was handed (needed as a concrete `Arc<KeycloakJwtVerifier>` by
-        // `main()` to call `spawn_periodic_refresh`, §P1-2).
+        // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
+        // an unsized coercion — no new allocation, the same Arc this
+        // function was handed. `pats.rs` (P1-3) doesn't need the concrete
+        // type: it authenticates the caller via the trait's `verify_token`
+        // and mints the new PAT directly against `db_pool` below, which is
+        // the same pool `PlatformIdentityProvider` was constructed with.
         identity_provider,
         event_producer,
         db_pool,
@@ -77,7 +80,7 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
-    let identity_provider = Arc::new(
+    let keycloak = Arc::new(
         KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url, &cfg.keycloak_expected_audience)
             .await
             .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url)),
@@ -86,7 +89,11 @@ async fn main() {
     // refresh `verify_token` triggers on an unknown kid — see
     // `KeycloakJwtVerifier::spawn_periodic_refresh`'s doc. Runs for the
     // life of the process; not awaited, matching the outbox relay below.
-    identity_provider.spawn_periodic_refresh(std::time::Duration::from_secs(5 * 60));
+    keycloak.spawn_periodic_refresh(std::time::Duration::from_secs(5 * 60));
+    // P1-3: the composite facade — verify_token (Keycloak) + authenticate
+    // (Postgres-backed PAT) behind one IdentityProvider, see
+    // PlatformIdentityProvider's doc.
+    let identity_provider = Arc::new(PlatformIdentityProvider::new(keycloak, db_pool.clone()));
 
     tracing::info!(
         bind_addr = %cfg.bind_addr,
@@ -133,6 +140,7 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
+        .route("/pats", post(pats::create_pat))
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route(
@@ -297,6 +305,167 @@ mod tests {
         let content = std::fs::read_to_string(target.join("hello.txt"))
             .expect("cloned repo should contain hello.txt");
         assert_eq!(content, "hello phase 0\n");
+    }
+
+    /// `POST /pats` is itself auth-gated (see its module doc): no Bearer
+    /// token, no token minted. Uses `test_state_lazy_db` — this doesn't
+    /// even need a real database, since the request must be rejected
+    /// before anything touches Postgres.
+    #[tokio::test]
+    async fn post_pats_requires_a_bearer_token() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let app = build_app(test_state_lazy_db(repo_root.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/pats")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&serde_json::json!({ "name": "x" })).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// P1-3's proof point: a PAT minted via `POST /pats` — presented as
+    /// `Authorization: Basic`, password half — clones and pushes over
+    /// Smart HTTP exactly like a Bearer JWT does. Git-over-HTTPS clients
+    /// that can't do a browser OIDC redirect are the entire reason this
+    /// exists (`ARCHITECTURE.md` §3.3's "one claims format, three ways to
+    /// get there").
+    #[tokio::test]
+    async fn git_clone_and_push_via_pat_over_smart_http_succeeds() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", addr.port()),
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("pattest-{}", Uuid::new_v4().simple());
+        let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
+
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Mint a PAT the way a real client would: `POST /pats` with the
+        // Bearer JWT it already has from the OIDC leg.
+        let pat_resp = reqwest::Client::new()
+            .post(format!("http://{addr}/pats"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": "test pat" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pat_resp.status(), reqwest::StatusCode::CREATED);
+        let pat: serde_json::Value = pat_resp.json().await.unwrap();
+        let pat_token = pat["token"].as_str().unwrap();
+
+        // Username is free text — `PlatformIdentityProvider::authenticate`
+        // never checks it, only the password (the PAT itself).
+        let remote_url = format!("http://git:{pat_token}@{addr}/{repo_path}.git");
+
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned");
+        let status = tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(&remote_url)
+            .arg(&target)
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(status.success(), "git clone via PAT (Basic auth) should succeed");
+
+        let target_dir = target.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], target_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], target_dir).await;
+        run_git(&["config", "user.name", "Test"], target_dir).await;
+        std::fs::write(target.join("f.txt"), b"pat push\n").unwrap();
+        run_git(&["add", "f.txt"], target_dir).await;
+        run_git(&["commit", "-m", "c1"], target_dir).await;
+        let push_status = tokio::process::Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(target_dir)
+            .status()
+            .await
+            .expect("failed to spawn git push");
+        assert!(push_status.success(), "git push via PAT (Basic auth) should succeed");
+
+        // Confirm it actually landed, via git's own view of the bare repo —
+        // not just that the client-side commands exited 0.
+        assert!(
+            git_for_each_ref(&bare_repo_path).await.iter().any(|(name, _)| name == "refs/heads/main"),
+            "push via PAT should have actually written the ref"
+        );
+    }
+
+    /// The other half of the DoD, verbatim: "revoked PAT rejected
+    /// immediately." Clones once to prove the PAT was genuinely valid (not
+    /// just malformed in a way that always fails), revokes it, then proves
+    /// the very next request is rejected — no cache, no TTL delay.
+    #[tokio::test]
+    async fn a_revoked_pat_is_rejected_immediately_on_git_http() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", addr.port()),
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
+        let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let db_pool = state.db_pool.clone();
+
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pat_resp = reqwest::Client::new()
+            .post(format!("http://{addr}/pats"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": "revoke-me" }))
+            .send()
+            .await
+            .unwrap();
+        let pat: serde_json::Value = pat_resp.json().await.unwrap();
+        let pat_id: Uuid = pat["id"].as_str().unwrap().parse().unwrap();
+        let pat_token = pat["token"].as_str().unwrap();
+        let remote_url = format!("http://git:{pat_token}@{addr}/{repo_path}.git");
+
+        let before = tempfile::tempdir().unwrap();
+        let status = tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(&remote_url)
+            .arg(before.path().join("before"))
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(status.success(), "clone should succeed before revocation");
+
+        auth::pat::revoke(&db_pool, pat_id).await.unwrap();
+
+        let after = tempfile::tempdir().unwrap();
+        let status = tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(&remote_url)
+            .arg(after.path().join("after"))
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        assert!(!status.success(), "clone should be rejected immediately after revocation");
     }
 
     /// PFIX-3's proof point: a real push over Smart HTTP makes the Postgres
@@ -1102,7 +1271,7 @@ mod tests {
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(),
-            Arc::new(KeycloakJwtVerifier::empty_for_test()),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), lazy_db_pool())),
         )
     }
 
@@ -1113,14 +1282,16 @@ mod tests {
     }
 
     /// Fetches a real `KeycloakJwtVerifier` from the live Keycloak JWKS
-    /// endpoint — for tests that exercise the auth-gated git HTTP route
-    /// (P0-6) and therefore genuinely need real signature verification to
-    /// work, not a stand-in. Panics with an explicit pointer to
+    /// endpoint and pairs it with a real (ephemeral) Postgres pool behind
+    /// `PlatformIdentityProvider` — for tests that exercise the auth-gated
+    /// git HTTP route (P0-6, P1-3) and therefore genuinely need real
+    /// signature verification (and, for PAT-based tests, real PAT lookups)
+    /// to work, not a stand-in. Panics with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 (and the realm-import command)
     /// if Keycloak or the realm isn't there.
-    async fn real_test_jwt_verifier() -> Arc<KeycloakJwtVerifier> {
+    async fn real_test_jwt_verifier() -> Arc<PlatformIdentityProvider> {
         let url = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs";
-        Arc::new(KeycloakJwtVerifier::fetch(url, "platform-api").await.unwrap_or_else(|e| {
+        let keycloak = Arc::new(KeycloakJwtVerifier::fetch(url, "platform-api").await.unwrap_or_else(|e| {
             panic!(
                 "failed to fetch JWKS from {url}: {e}\n\
                  This test needs the real dev stack running, with the 'platform' realm \
@@ -1128,7 +1299,8 @@ mod tests {
                  update to keycloak/realm-export.json.\n\
                  Run: podman compose up -d --force-recreate keycloak"
             )
-        }))
+        }));
+        Arc::new(PlatformIdentityProvider::new(keycloak, test_support::ephemeral_db_pool().await))
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
@@ -1190,12 +1362,13 @@ mod tests {
             let op = spec.paths.paths["/repos"].as_item().unwrap().post.as_ref().unwrap();
 
             let repo_root = tempfile::tempdir().unwrap();
+            let db_pool = test_support::ephemeral_db_pool().await;
             let app = build_app(build_state(
                 repo_root.path(),
-                test_support::ephemeral_db_pool().await,
+                db_pool.clone(),
                 EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
                 "http://127.0.0.1:0".to_string(),
-                Arc::new(KeycloakJwtVerifier::empty_for_test()),
+                Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), db_pool)),
             ));
 
             // Success: 201, and the JSON body has every property the spec's
