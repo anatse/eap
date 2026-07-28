@@ -4,6 +4,23 @@
 //! verbatim (P0-6's `JwtVerifier`, now `KeycloakJwtVerifier`) as P1-1's
 //! crate-boundary extraction; no behavior change.
 //!
+//! **P1-2 hardening**, on top of P0-6's signature+expiry-only gate:
+//! - **JWKS periodic refresh + key rotation** — a background task refreshes
+//!   the key set on a schedule; an unknown `kid` also triggers a reactive
+//!   refresh, throttled by a cooldown (and single-flighted) so an attacker
+//!   sending tokens with random `kid`s can't turn every request into a live
+//!   call to Keycloak.
+//! - **`aud`/`iss` checks** — a pure function (`check_aud_iss`) validates
+//!   both against configured expected values, deliberately separate from
+//!   `jsonwebtoken`'s own audience/issuer validation so it's unit-testable
+//!   against synthetic claims with no network dependency and no real JWT.
+//! - **Claims → `Claims` mapping** — `sub` is the only mandatory field
+//!   (Keycloak's realm-stable, guaranteed-unique subject); everything else
+//!   is best-effort, since not every token shape carries it (confirmed
+//!   directly: this platform's own service-account token has no
+//!   `preferred_username` at all — see `tasks/phase-1-context.md`'s P1-2
+//!   entry).
+//!
 //! `authenticate`/`refresh`/`user` are the git-protocol path (PAT-over-HTTPS
 //! P1-3, SSH pubkey P3-T6) and claims→profile lookup — none of that exists
 //! yet, so they return a clear `NotImplemented` rather than a silent
@@ -20,14 +37,102 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 
-/// The token's raw JSON claims, unmapped. Claims→identity mapping is
-/// P1-2's job (`ARCHITECTURE.md` §3.3's "JWKS Cache" hardening task) —
-/// `verify_token` only proves "this token's signature and expiry are
-/// valid," exactly what Phase 0's `JwtVerifier::verify` proved, no more.
+/// The token's claims, mapped onto our own shape (P1-2 — the doc comment on
+/// `IdentityProvider::verify_token` in `ARCHITECTURE.md` §3.4 has always
+/// said this method "maps its claims onto our own `Claims` shape"; before
+/// P1-2 that mapping didn't actually happen, `raw` was the whole thing).
+///
+/// **`subject` is the only field a caller may assume is present.** It comes
+/// from `sub`, which Keycloak guarantees is stable and unique within a
+/// realm — the only claim safe to anchor an identity on. Everything else is
+/// best-effort: verified directly against a real token from this platform's
+/// own dev realm that `preferred_username` can be **absent** (a
+/// `client_credentials` service-account token carries none), so treat every
+/// other field as optional, not "usually there."
 #[derive(Debug, Clone)]
 pub struct Claims {
+    /// From `sub`. Mandatory — `Claims` cannot be constructed without one
+    /// (see `Claims::from_raw`), so a token missing `sub` is rejected
+    /// before this type exists, not represented as an empty string here.
+    pub subject: String,
+    /// From `preferred_username`, when present. **Not guaranteed** — see
+    /// the struct doc. Use [`Claims::display_name`] for a value that's
+    /// always present.
+    pub preferred_username: Option<String>,
+    /// From `azp` (authorized party): which OAuth client this token was
+    /// issued to. Distinguishes a service-account/machine caller from a
+    /// human one — not consumed yet, but needed for P1-3 (PAT auth) and the
+    /// P1-13 audit trail to attribute actions correctly.
+    pub client_id: Option<String>,
+    /// From `realm_access.roles` — Keycloak's realm-wide role grants.
+    /// Captured raw, unenforced: real authorization is P1-5's job: this is
+    /// only responsible for carrying the claim faithfully.
+    pub realm_roles: Vec<String>,
+    /// From `resource_access.<client>.roles`, keyed by client id. Same
+    /// "captured, not enforced" note as `realm_roles`.
+    pub client_roles: HashMap<String, Vec<String>>,
+    /// The full, unmodified claims payload, for anything not modeled above.
+    /// The structured fields are additive, not a replacement for this.
     pub raw: serde_json::Value,
+}
+
+impl Claims {
+    /// Maps a verified token's raw claims onto `Claims`. The token's
+    /// signature/expiry must already have been checked by the caller —
+    /// this function only shapes data, it does not re-verify anything.
+    ///
+    /// Fails only if `sub` is missing — every other field degrades to
+    /// `None`/empty rather than failing the whole mapping, since P1-2's
+    /// job is to carry claims faithfully, not to demand a particular
+    /// token shape beyond the one field identity actually depends on.
+    fn from_raw(raw: serde_json::Value) -> Result<Self> {
+        let subject = raw
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::InvalidInput("token has no sub claim".to_string()))?
+            .to_string();
+
+        let preferred_username = raw.get("preferred_username").and_then(|v| v.as_str()).map(str::to_string);
+        let client_id = raw.get("azp").and_then(|v| v.as_str()).map(str::to_string);
+
+        let realm_roles = raw
+            .get("realm_access")
+            .and_then(|v| v.get("roles"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|r| r.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+
+        let client_roles = raw
+            .get("resource_access")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(client, val)| {
+                        let roles = val
+                            .get("roles")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|r| r.as_str().map(str::to_string))
+                            .collect();
+                        Some((client.clone(), roles))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Claims { subject, preferred_username, client_id, realm_roles, client_roles, raw })
+    }
+
+    /// A display-safe name that's always present: `preferred_username` when
+    /// the token carries one, `subject` otherwise. Prefer this over reading
+    /// `preferred_username` directly unless absence is meaningful to the
+    /// caller.
+    pub fn display_name(&self) -> &str {
+        self.preferred_username.as_deref().unwrap_or(&self.subject)
+    }
 }
 
 /// Raw credentials for the git-protocol auth path (PAT-over-HTTPS, P1-3;
@@ -77,83 +182,287 @@ struct TokenExp {
     exp: usize,
 }
 
-/// Verifies Keycloak-issued JWTs (P0-6, `ARCHITECTURE.md` §3.3 enterprise
-/// path). Fetches the realm's JWKS once at startup — periodic refresh +
-/// key rotation is P1-2's hardening task, not this one.
-#[derive(Clone)]
-pub struct KeycloakJwtVerifier {
-    keys_by_kid: Arc<HashMap<String, DecodingKey>>,
+/// Fetches and parses a realm's JWKS into kid-indexed decoding keys. Shared
+/// by the initial fetch and every subsequent refresh.
+async fn fetch_jwks(jwks_url: &str) -> std::result::Result<HashMap<String, DecodingKey>, String> {
+    let jwks: Jwks = reqwest::get(jwks_url)
+        .await
+        .map_err(|e| format!("failed to fetch JWKS from {jwks_url}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse JWKS response: {e}"))?;
+
+    let mut keys = HashMap::new();
+    for jwk in jwks.keys {
+        // The realm's JWKS also contains an RSA-OAEP *encryption* key
+        // alongside the RS256 *signing* key (confirmed by inspecting the
+        // real response, not assumed) — harmless to index both by kid,
+        // since verification always looks up the exact kid the JWT header
+        // names, never guesses which key to try.
+        if jwk.kty != "RSA" {
+            continue;
+        }
+        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
+            .map_err(|e| format!("invalid RSA JWK (kid={}): {e}", jwk.kid))?;
+        keys.insert(jwk.kid, key);
+    }
+
+    if keys.is_empty() {
+        return Err(format!("no usable RSA keys found in JWKS at {jwks_url}"));
+    }
+
+    Ok(keys)
 }
 
+/// Validates `aud`/`iss` against expected values, on the raw claims. A
+/// deliberately **pure** function — no network, no `self`, no real JWT
+/// needed to exercise it — so "wrong aud/iss rejected" is testable with
+/// synthetic claims. `jsonwebtoken`'s own `Validation` audience/issuer
+/// checking is intentionally unused (`validate_aud = false` at the call
+/// site); this function is the single source of truth for both, on the
+/// same code path for real tokens and tests alike.
+///
+/// `aud` is accepted as either a bare string or an array of strings, per
+/// the JWT spec (`RFC 7519` §4.1.3) — Keycloak emits a bare string when a
+/// token has exactly one audience, which is our common case, but the array
+/// form is equally valid and a strict `==` on the raw value would reject it
+/// for no real reason.
+fn check_aud_iss(raw: &serde_json::Value, expected_iss: &str, expected_aud: &str) -> Result<()> {
+    let iss = raw.get("iss").and_then(|v| v.as_str());
+    if iss != Some(expected_iss) {
+        return Err(Error::InvalidInput(format!("unexpected iss (expected {expected_iss:?}, got {iss:?})")));
+    }
+
+    let aud_matches = match raw.get("aud") {
+        Some(serde_json::Value::String(s)) => s == expected_aud,
+        Some(serde_json::Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(expected_aud)),
+        _ => false,
+    };
+    if !aud_matches {
+        return Err(Error::InvalidInput(format!(
+            "unexpected aud (expected {expected_aud:?}, got {:?})",
+            raw.get("aud")
+        )));
+    }
+
+    Ok(())
+}
+
+struct JwksCache {
+    keys_by_kid: HashMap<String, DecodingKey>,
+    /// When this key set was last **successfully** refreshed — the basis
+    /// for the staleness ceiling below, distinct from when a refresh was
+    /// last *attempted* (`KeycloakJwtVerifier::refresh_gate`).
+    fetched_at: Instant,
+}
+
+/// Verifies Keycloak-issued JWTs (P0-6 baseline + P1-2 hardening,
+/// `ARCHITECTURE.md` §3.3 enterprise path).
+#[derive(Clone)]
+pub struct KeycloakJwtVerifier {
+    jwks_url: String,
+    expected_iss: String,
+    expected_aud: String,
+    cache: Arc<RwLock<JwksCache>>,
+    /// Guards both throttling and single-flighting refresh attempts: held
+    /// for the duration of an actual fetch, so concurrent callers queue up
+    /// behind it rather than each firing their own request, and the
+    /// contained `Instant` records the last *attempt* (successful or not)
+    /// so a cooldown applies regardless of outcome.
+    refresh_gate: Arc<Mutex<Instant>>,
+    /// Minimum time between actual JWKS fetches — the DoS bound: an
+    /// attacker sending tokens with random `kid`s cannot make us hit
+    /// Keycloak more often than this, no matter the request volume.
+    refresh_cooldown: Duration,
+    /// How long a key set may go without a *successful* refresh before
+    /// `verify_token` stops trusting it at all — see the module doc and
+    /// `tasks/phase-1-context.md`'s P1-2 entry for why this differs from
+    /// the PFIX-7 write-lease's fail-fast: a cached key is still
+    /// cryptographically valid regardless of whether the next refresh
+    /// succeeded, so a short Keycloak outage shouldn't take down auth: only
+    /// once nothing has refreshed for this long do we stop trusting the
+    /// whole cache (an admin may have rotated out a compromised key while
+    /// unable to reach us to say so).
+    max_staleness: Duration,
+}
+
+/// Default minimum gap between JWKS fetches, whether triggered by an
+/// unknown `kid` or the periodic background refresh. 30s comfortably
+/// exceeds any real key-rotation cadence's need for promptness (rotations
+/// happen on the order of days/weeks) while bounding Keycloak load from an
+/// attacker sending arbitrary `kid`s to at most two requests per minute.
+pub const DEFAULT_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Default staleness ceiling — see `KeycloakJwtVerifier::max_staleness`'s
+/// doc for the reasoning. 24h is generous against a periodic-refresh
+/// interval measured in minutes (`spawn_periodic_refresh`); it only matters
+/// at all if refreshing has been failing continuously for that long.
+pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl KeycloakJwtVerifier {
-    pub async fn fetch(jwks_url: &str) -> std::result::Result<Self, String> {
-        let jwks: Jwks = reqwest::get(jwks_url)
-            .await
-            .map_err(|e| format!("failed to fetch JWKS from {jwks_url}: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("failed to parse JWKS response: {e}"))?;
+    /// Fetches the realm's JWKS and derives `expected_iss` from `jwks_url`
+    /// (Keycloak's certs endpoint is always `<issuer>/protocol/openid-connect/certs`,
+    /// so the issuer is recoverable without a second config value).
+    /// `expected_aud` must match a real audience claim tokens actually carry
+    /// — see `keycloak/realm-export.json`'s `platform-api-audience` client
+    /// scope, which is what makes tokens carry `"platform-api"` instead of
+    /// Keycloak's default `"account"`.
+    pub async fn fetch(jwks_url: &str, expected_aud: &str) -> std::result::Result<Self, String> {
+        Self::fetch_with_tuning(jwks_url, expected_aud, DEFAULT_REFRESH_COOLDOWN, DEFAULT_MAX_STALENESS).await
+    }
 
-        let mut keys = HashMap::new();
-        for jwk in jwks.keys {
-            // The realm's JWKS also contains an RSA-OAEP *encryption* key
-            // alongside the RS256 *signing* key (confirmed by inspecting
-            // the real response, not assumed) — harmless to index both by
-            // kid, since verification always looks up the exact kid the
-            // JWT header names, never guesses which key to try.
-            if jwk.kty != "RSA" {
-                continue;
-            }
-            let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
-                .map_err(|e| format!("invalid RSA JWK (kid={}): {e}", jwk.kid))?;
-            keys.insert(jwk.kid, key);
-        }
+    /// Same as [`Self::fetch`], with explicit cooldown/staleness — for
+    /// tests that need a short cooldown to observe rotation adoption
+    /// without waiting out the production default.
+    pub async fn fetch_with_tuning(
+        jwks_url: &str,
+        expected_aud: &str,
+        refresh_cooldown: Duration,
+        max_staleness: Duration,
+    ) -> std::result::Result<Self, String> {
+        let expected_iss = jwks_url
+            .strip_suffix("/protocol/openid-connect/certs")
+            .ok_or_else(|| format!("JWKS URL {jwks_url:?} doesn't end in the expected Keycloak certs path"))?
+            .to_string();
 
-        if keys.is_empty() {
-            return Err(format!("no usable RSA keys found in JWKS at {jwks_url}"));
-        }
+        let keys = fetch_jwks(jwks_url).await?;
+        let now = Instant::now();
 
-        Ok(Self { keys_by_kid: Arc::new(keys) })
+        Ok(Self {
+            jwks_url: jwks_url.to_string(),
+            expected_iss,
+            expected_aud: expected_aud.to_string(),
+            cache: Arc::new(RwLock::new(JwksCache { keys_by_kid: keys, fetched_at: now })),
+            refresh_gate: Arc::new(Mutex::new(now)),
+            refresh_cooldown,
+            max_staleness,
+        })
     }
 
     /// A verifier with no keys — for callers that need an `IdentityProvider`
     /// but never exercise it. Any real `.verify_token()` call against this
     /// fails closed (unknown kid), never silently "passes."
     pub fn empty_for_test() -> Self {
-        Self { keys_by_kid: Arc::new(HashMap::new()) }
+        let now = Instant::now();
+        Self {
+            jwks_url: String::new(),
+            expected_iss: String::new(),
+            expected_aud: String::new(),
+            cache: Arc::new(RwLock::new(JwksCache { keys_by_kid: HashMap::new(), fetched_at: now })),
+            refresh_gate: Arc::new(Mutex::new(now)),
+            refresh_cooldown: DEFAULT_REFRESH_COOLDOWN,
+            max_staleness: DEFAULT_MAX_STALENESS,
+        }
+    }
+
+    /// Attempts a JWKS refresh, throttled by `refresh_cooldown` and
+    /// single-flighted via `refresh_gate` — see that field's doc. A no-op
+    /// (not an error) if the cooldown hasn't elapsed since the last
+    /// attempt; a failed fetch is logged, not propagated, since the caller
+    /// (`verify_token`) has its own, separate answer for "the cache might
+    /// be too old to trust" (the staleness check).
+    async fn maybe_refresh(&self) {
+        let mut gate = self.refresh_gate.lock().await;
+        if gate.elapsed() < self.refresh_cooldown {
+            return;
+        }
+        // Marked *before* the fetch, while still holding the gate: a
+        // concurrent caller that was waiting on this lock sees a
+        // just-updated timestamp the instant it acquires the lock next,
+        // and skips its own fetch — the single-flight property.
+        *gate = Instant::now();
+
+        match fetch_jwks(&self.jwks_url).await {
+            Ok(keys) => {
+                let mut cache = self.cache.write().await;
+                cache.keys_by_kid = keys;
+                cache.fetched_at = Instant::now();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, url = %self.jwks_url, "JWKS refresh failed; serving cached keys");
+            }
+        }
+    }
+
+    /// Starts the periodic background refresh — the "JWKS periodic
+    /// refresh" half of P1-2, distinct from the reactive refresh
+    /// `verify_token` triggers on an unknown `kid`. Runs for the life of
+    /// the returned handle's task; `apps/server`'s `main()` starts exactly
+    /// one per process and lets it run for the process's lifetime. Shares
+    /// `maybe_refresh`'s cooldown/single-flight gate, so a tick that lands
+    /// shortly after a reactive refresh is a no-op rather than a redundant
+    /// fetch.
+    pub fn spawn_periodic_refresh(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                this.maybe_refresh().await;
+            }
+        })
     }
 }
 
 #[async_trait]
 impl IdentityProvider for KeycloakJwtVerifier {
-    /// Verifies a bearer token's signature (matched by `kid`) and expiry.
-    /// Deliberately does not check `aud`/`iss` yet (P1-2) — this proves
-    /// signature+expiry verification against a real Keycloak JWKS works,
-    /// the same scope P0-6 shipped.
+    /// Verifies a bearer token's signature (matched by `kid`), expiry,
+    /// `aud`/`iss`, and maps its claims — the full P1-2 hardening pass over
+    /// P0-6's signature+expiry-only gate.
     async fn verify_token(&self, token: &str) -> Result<Claims> {
         let header = decode_header(token)
             .map_err(|e| Error::InvalidInput(format!("malformed token header: {e}")))?;
         let kid = header.kid.ok_or_else(|| Error::InvalidInput("token has no kid".to_string()))?;
-        let key = self
-            .keys_by_kid
-            .get(&kid)
-            .ok_or_else(|| Error::InvalidInput("unknown kid — not one of this realm's keys".to_string()))?;
+
+        // Staleness ceiling checked *before* trusting anything in the
+        // cache, including a `kid` we already have — see `max_staleness`'s
+        // doc for why this differs from PFIX-7's write-lease fail-fast.
+        {
+            let cache = self.cache.read().await;
+            if cache.fetched_at.elapsed() > self.max_staleness {
+                return Err(Error::Other(format!(
+                    "JWKS cache exceeds the {:?} staleness ceiling (Keycloak may be unreachable) \
+                     — refusing to trust it; see tasks/phase-1-context.md's P1-2 entry",
+                    self.max_staleness
+                )));
+            }
+        }
+
+        let key = {
+            let cache = self.cache.read().await;
+            cache.keys_by_kid.get(&kid).cloned()
+        };
+        let key = match key {
+            Some(k) => k,
+            None => {
+                self.maybe_refresh().await;
+                let cache = self.cache.read().await;
+                cache
+                    .keys_by_kid
+                    .get(&kid)
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidInput("unknown kid — not one of this realm's keys".to_string()))?
+            }
+        };
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_exp = true;
+        // `aud`/`iss` are validated ourselves, below, via `check_aud_iss` —
+        // see that function's doc for why.
         validation.validate_aud = false;
 
-        decode::<TokenExp>(token, key, &validation)
+        decode::<TokenExp>(token, &key, &validation)
             .map_err(|e| Error::InvalidInput(format!("token verification failed: {e}")))?;
 
         // Re-decode without signature/exp re-checking, purely to capture
-        // the raw claims payload as JSON for `Claims::raw` — the token
-        // already passed verification above.
+        // the raw claims payload as JSON — the token already passed
+        // signature+expiry verification above.
         let raw = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token)
             .map(|data| data.claims)
             .unwrap_or(serde_json::Value::Null);
 
-        Ok(Claims { raw })
+        check_aud_iss(&raw, &self.expected_iss, &self.expected_aud)?;
+
+        Claims::from_raw(raw)
     }
 
     async fn authenticate(&self, _creds: Credentials) -> Result<Claims> {
@@ -187,11 +496,15 @@ mod tests {
     /// Drives the real dev Keycloak (same fixture P0-6's tests used) to
     /// prove this crate is independently testable, not just correct when
     /// driven through `apps/server`. Needs the real dev stack running
-    /// (`IMPLEMENTATION_PRINCIPLES.md` §1).
+    /// (`IMPLEMENTATION_PRINCIPLES.md` §1) with the P1-2 realm update
+    /// applied (`keycloak/realm-export.json`'s `platform-api-audience`
+    /// scope — `podman compose up -d --force-recreate keycloak` if this
+    /// fails on `aud`).
     #[tokio::test]
     async fn verify_token_accepts_a_real_keycloak_issued_token() {
         let verifier = KeycloakJwtVerifier::fetch(
             "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs",
+            "platform-api",
         )
         .await
         .unwrap_or_else(|e| {
@@ -202,6 +515,44 @@ mod tests {
             )
         });
 
+        let token = fetch_real_token().await;
+
+        let claims = verifier.verify_token(&token).await.expect("real Keycloak token should verify");
+        assert!(claims.raw.is_object(), "raw claims should be a JSON object, got {:?}", claims.raw);
+        assert!(!claims.subject.is_empty(), "subject (sub) should be mapped and non-empty");
+        assert_eq!(claims.client_id.as_deref(), Some("platform-server"), "azp should map to client_id");
+        // Real, direct confirmation (not assumed) that this token shape has
+        // no preferred_username — display_name must still return something.
+        assert_eq!(claims.display_name(), claims.subject);
+    }
+
+    #[tokio::test]
+    async fn wrong_aud_or_iss_is_rejected_by_a_real_verifier() {
+        let verifier = KeycloakJwtVerifier::fetch(
+            "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs",
+            "platform-api",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("failed to fetch JWKS: {e}"));
+
+        let token = fetch_real_token().await;
+        // A genuinely valid token (right signature, right exp) that this
+        // verifier is nonetheless configured to reject, because its aud
+        // doesn't match what *this* verifier expects — proves the aud gate
+        // is load-bearing, not decorative.
+        let wrong_aud_verifier = KeycloakJwtVerifier::fetch(
+            "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs",
+            "some-other-audience",
+        )
+        .await
+        .unwrap();
+        let err = wrong_aud_verifier.verify_token(&token).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "wrong aud should be rejected, got {err:?}");
+
+        let _ = verifier; // the correctly-configured verifier is the control; see the pure-function tests below for direct aud/iss coverage.
+    }
+
+    async fn fetch_real_token() -> String {
         let token_resp = reqwest::Client::new()
             .post("http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token")
             .form(&[
@@ -215,9 +566,83 @@ mod tests {
             .json::<serde_json::Value>()
             .await
             .expect("token response should be JSON");
-        let token = token_resp["access_token"].as_str().expect("response should contain access_token");
+        token_resp["access_token"].as_str().expect("response should contain access_token").to_string()
+    }
 
-        let claims = verifier.verify_token(token).await.expect("real Keycloak token should verify");
-        assert!(claims.raw.is_object(), "raw claims should be a JSON object, got {:?}", claims.raw);
+    // ---- check_aud_iss: pure-function tests, no network, no real JWT ----
+
+    fn claims_json(iss: &str, aud: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "iss": iss, "aud": aud, "sub": "test-subject" })
+    }
+
+    #[test]
+    fn check_aud_iss_accepts_matching_string_aud() {
+        let claims = claims_json("https://issuer.example/realms/platform", serde_json::json!("platform-api"));
+        assert!(check_aud_iss(&claims, "https://issuer.example/realms/platform", "platform-api").is_ok());
+    }
+
+    #[test]
+    fn check_aud_iss_accepts_matching_aud_inside_an_array() {
+        let claims = claims_json(
+            "https://issuer.example/realms/platform",
+            serde_json::json!(["account", "platform-api"]),
+        );
+        assert!(check_aud_iss(&claims, "https://issuer.example/realms/platform", "platform-api").is_ok());
+    }
+
+    #[test]
+    fn check_aud_iss_rejects_wrong_aud() {
+        // Exactly the real trap this decision closes: a token whose aud is
+        // Keycloak's default "account", not our platform's audience.
+        let claims = claims_json("https://issuer.example/realms/platform", serde_json::json!("account"));
+        let err = check_aud_iss(&claims, "https://issuer.example/realms/platform", "platform-api").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn check_aud_iss_rejects_wrong_iss() {
+        let claims = claims_json("https://not-our-realm.example/realms/other", serde_json::json!("platform-api"));
+        let err = check_aud_iss(&claims, "https://issuer.example/realms/platform", "platform-api").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn check_aud_iss_rejects_missing_aud() {
+        let claims = serde_json::json!({ "iss": "https://issuer.example/realms/platform", "sub": "x" });
+        let err = check_aud_iss(&claims, "https://issuer.example/realms/platform", "platform-api").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    // ---- Claims::from_raw: pure-function tests ----
+
+    #[test]
+    fn claims_from_raw_requires_sub() {
+        let raw = serde_json::json!({ "preferred_username": "alice" });
+        let err = Claims::from_raw(raw).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn claims_from_raw_maps_roles_and_falls_back_display_name_to_subject() {
+        let raw = serde_json::json!({
+            "sub": "abc-123",
+            "azp": "platform-server",
+            "realm_access": { "roles": ["offline_access", "uma_authorization"] },
+            "resource_access": { "account": { "roles": ["manage-account"] } },
+        });
+        let claims = Claims::from_raw(raw).unwrap();
+        assert_eq!(claims.subject, "abc-123");
+        assert_eq!(claims.client_id.as_deref(), Some("platform-server"));
+        assert_eq!(claims.preferred_username, None);
+        assert_eq!(claims.display_name(), "abc-123");
+        assert_eq!(claims.realm_roles, vec!["offline_access", "uma_authorization"]);
+        assert_eq!(claims.client_roles.get("account"), Some(&vec!["manage-account".to_string()]));
+    }
+
+    #[test]
+    fn claims_from_raw_prefers_preferred_username_for_display_name_when_present() {
+        let raw = serde_json::json!({ "sub": "abc-123", "preferred_username": "alice" });
+        let claims = Claims::from_raw(raw).unwrap();
+        assert_eq!(claims.display_name(), "alice");
     }
 }

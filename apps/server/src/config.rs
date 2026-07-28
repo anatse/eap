@@ -26,6 +26,11 @@ pub struct AppConfig {
     /// auth path). Default matches `keycloak/realm-export.json`'s
     /// "platform" realm on the dev Keycloak.
     pub keycloak_jwks_url: String,
+    /// The `aud` claim tokens must carry to be accepted (P1-2). Matches
+    /// `keycloak/realm-export.json`'s `platform-api-audience` client scope
+    /// — without that scope applied, Keycloak's default `aud` is its own
+    /// built-in `"account"`, not this.
+    pub keycloak_expected_audience: String,
 }
 
 impl Default for AppConfig {
@@ -37,6 +42,7 @@ impl Default for AppConfig {
             kafka_brokers: "127.0.0.1:9092".to_string(),
             keycloak_jwks_url:
                 "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs".to_string(),
+            keycloak_expected_audience: "platform-api".to_string(),
         }
     }
 }
@@ -68,6 +74,7 @@ mod tests {
             cfg.keycloak_jwks_url,
             "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs"
         );
+        assert_eq!(cfg.keycloak_expected_audience, "platform-api");
     }
 
     #[test]

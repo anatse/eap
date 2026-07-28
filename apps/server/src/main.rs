@@ -42,13 +42,17 @@ fn build_state(
     db_pool: sqlx::PgPool,
     event_producer: EventProducer,
     callback_base_url: String,
-    identity_provider: KeycloakJwtVerifier,
+    identity_provider: Arc<KeycloakJwtVerifier>,
 ) -> AppState {
     AppState {
         storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         metadata: Arc::new(PostgresMetadataRepository::new(db_pool.clone())),
-        identity_provider: Arc::new(identity_provider),
+        // `Arc<KeycloakJwtVerifier>` -> `Arc<dyn IdentityProvider>` is an
+        // unsized coercion — no new allocation, the same Arc this function
+        // was handed (needed as a concrete `Arc<KeycloakJwtVerifier>` by
+        // `main()` to call `spawn_periodic_refresh`, §P1-2).
+        identity_provider,
         event_producer,
         db_pool,
         node_id: uuid::Uuid::new_v4().to_string(),
@@ -73,9 +77,16 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
 
-    let identity_provider = KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url)
-        .await
-        .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url));
+    let identity_provider = Arc::new(
+        KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url, &cfg.keycloak_expected_audience)
+            .await
+            .unwrap_or_else(|e| panic!("failed to fetch JWKS from {}: {e}", cfg.keycloak_jwks_url)),
+    );
+    // P1-2: periodic refresh, independent of the reactive per-request
+    // refresh `verify_token` triggers on an unknown kid — see
+    // `KeycloakJwtVerifier::spawn_periodic_refresh`'s doc. Runs for the
+    // life of the process; not awaited, matching the outbox relay below.
+    identity_provider.spawn_periodic_refresh(std::time::Duration::from_secs(5 * 60));
 
     tracing::info!(
         bind_addr = %cfg.bind_addr,
@@ -1091,7 +1102,7 @@ mod tests {
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(),
-            KeycloakJwtVerifier::empty_for_test(),
+            Arc::new(KeycloakJwtVerifier::empty_for_test()),
         )
     }
 
@@ -1107,16 +1118,17 @@ mod tests {
     /// work, not a stand-in. Panics with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 (and the realm-import command)
     /// if Keycloak or the realm isn't there.
-    async fn real_test_jwt_verifier() -> KeycloakJwtVerifier {
+    async fn real_test_jwt_verifier() -> Arc<KeycloakJwtVerifier> {
         let url = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs";
-        KeycloakJwtVerifier::fetch(url).await.unwrap_or_else(|e| {
+        Arc::new(KeycloakJwtVerifier::fetch(url, "platform-api").await.unwrap_or_else(|e| {
             panic!(
                 "failed to fetch JWKS from {url}: {e}\n\
                  This test needs the real dev stack running, with the 'platform' realm \
-                 imported (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                 imported (IMPLEMENTATION_PRINCIPLES.md §1) — including the P1-2 audience-mapper \
+                 update to keycloak/realm-export.json.\n\
                  Run: podman compose up -d --force-recreate keycloak"
             )
-        })
+        }))
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
@@ -1183,7 +1195,7 @@ mod tests {
                 test_support::ephemeral_db_pool().await,
                 EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
                 "http://127.0.0.1:0".to_string(),
-                KeycloakJwtVerifier::empty_for_test(),
+                Arc::new(KeycloakJwtVerifier::empty_for_test()),
             ));
 
             // Success: 201, and the JSON body has every property the spec's

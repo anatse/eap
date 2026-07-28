@@ -1,6 +1,31 @@
 {
   "realm": "platform",
   "enabled": true,
+  "clientScopes": [
+    {
+      "name": "platform-api-audience",
+      "description": "P1-2: mints a real aud (\"platform-api\") instead of Keycloak's default \"account\" — see tasks/phase-1-context.md",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "platform-api-audience-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "platform-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "defaultDefaultClientScopes": ["platform-api-audience"],
   "clients": [
     {
       "clientId": "platform-server",
@@ -12,7 +37,8 @@
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "redirectUris": [],
-      "webOrigins": []
+      "webOrigins": [],
+      "defaultClientScopes": ["platform-api-audience"]
     }
   ]
 }
