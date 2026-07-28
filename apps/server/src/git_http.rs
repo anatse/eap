@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use common::RepoPath;
-use git::smart_http::{serve_smart_http, CgiRequest, CgiResponse};
+use git::smart_http::{serve_smart_http, CgiRequest, CgiResponse, HookCallbacks};
 
 /// Handles both GET (`/repo.git/info/refs?service=...`) and POST
 /// (`/repo.git/git-upload-pack`, `/repo.git/git-receive-pack`) Smart HTTP
@@ -78,11 +78,12 @@ pub async fn handler(
     };
     let repo_dir = state.storage.repo_dir(repo_id);
 
-    let callback_url = format!("{}/internal/hooks/post-receive", state.callback_base_url);
+    let post_receive_url = format!("{}/internal/hooks/post-receive", state.callback_base_url);
+    let ref_txn_url = format!("{}/internal/hooks/reference-transaction", state.callback_base_url);
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let response = serve_smart_http(
         &repo_dir,
-        &callback_url,
+        &HookCallbacks { post_receive: &post_receive_url, reference_transaction: &ref_txn_url },
         CgiRequest {
             method: method.as_str(),
             remainder,

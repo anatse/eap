@@ -15,6 +15,7 @@ mod events;
 mod git_http;
 mod hooks;
 mod outbox;
+mod refs;
 mod repos;
 mod state;
 
@@ -120,6 +121,7 @@ fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
+        .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -282,6 +284,102 @@ mod tests {
         let content = std::fs::read_to_string(target.join("hello.txt"))
             .expect("cloned repo should contain hello.txt");
         assert_eq!(content, "hello phase 0\n");
+    }
+
+    /// PFIX-3's proof point: a real push over Smart HTTP makes the Postgres
+    /// `REF` read-model agree with what git actually wrote on disk.
+    ///
+    /// Deliberately compares against **`git for-each-ref` on the real bare
+    /// repository**, not against what the test pushed — the read-model's
+    /// whole contract is "mirrors what git committed", so git's own view is
+    /// the only meaningful oracle. Covers a multi-ref push (branch + tag,
+    /// one transaction) and a ref deletion, because those are the two shapes
+    /// where a naive mirror silently drifts.
+    #[tokio::test]
+    async fn push_mirrors_refs_into_the_read_model_matching_git() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            // Real callback base: the reference-transaction hook has to be
+            // able to reach us, which is the whole point of this test.
+            format!("http://127.0.0.1:{}", addr.port()),
+            real_test_jwt_verifier().await,
+        );
+        let repo_path = format!("reftest-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let db_pool = state.db_pool.clone();
+
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_path}.git");
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git_authed(&["clone", &remote_url, work.to_str().unwrap()], ".", &token).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"ref mirror test\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+        run_git(&["branch", "feature"], work_dir).await;
+        run_git(&["tag", "v1"], work_dir).await;
+
+        // Multi-ref push: two branches and a tag. git delivers these as ref
+        // transactions the hook must mirror completely.
+        run_git_authed(&["push", "origin", "main", "feature", "v1"], work_dir, &token).await;
+        assert_eq!(
+            mirrored_refs(&db_pool, repo_id).await,
+            git_for_each_ref(&bare_repo_path).await,
+            "REF read-model should match git's own view after a multi-ref push"
+        );
+
+        // A deletion is the other shape that silently drifts if the mirror
+        // only ever upserts.
+        run_git_authed(&["push", "origin", "--delete", "feature"], work_dir, &token).await;
+        let after_delete = git_for_each_ref(&bare_repo_path).await;
+        assert!(
+            !after_delete.iter().any(|(name, _)| name == "refs/heads/feature"),
+            "sanity: git should have actually deleted the branch, got {after_delete:?}"
+        );
+        assert_eq!(
+            mirrored_refs(&db_pool, repo_id).await,
+            after_delete,
+            "REF read-model should drop a ref git deleted"
+        );
+    }
+
+    /// The `REF` read-model's contents for a repo, in `git for-each-ref` order.
+    async fn mirrored_refs(pool: &sqlx::PgPool, repo_id: RepoId) -> Vec<(String, String)> {
+        crate::refs::list_refs(pool, repo_id.as_uuid()).await.expect("failed to read REF read-model")
+    }
+
+    /// Ground truth: what git itself says the refs are, read straight from
+    /// the bare repository on disk.
+    async fn git_for_each_ref(bare_repo: &std::path::Path) -> Vec<(String, String)> {
+        let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(bare_repo)
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .output()
+            .await
+            .expect("failed to spawn git for-each-ref");
+        assert!(output.status.success(), "git for-each-ref failed");
+        let mut refs: Vec<(String, String)> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, oid)| (name.to_string(), oid.to_string()))
+            .collect();
+        refs.sort();
+        refs
     }
 
     /// P0-3's proof point: clone -> commit -> push over Smart HTTP ->

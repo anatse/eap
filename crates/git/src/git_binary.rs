@@ -47,9 +47,40 @@ if [ -n "$APP_INTERNAL_CALLBACK_URL" ]; then
 fi
 "#;
 
-fn install_post_receive_hook(bare_repo_path: &std::path::Path) -> std::io::Result<()> {
-    let hook_path = bare_repo_path.join("hooks").join("post-receive");
-    std::fs::write(&hook_path, POST_RECEIVE_HOOK)?;
+/// Installed into every new bare repo's `hooks/reference-transaction`
+/// (PFIX-3). Mirrors the *committed* result of every ref transaction into
+/// the Postgres `REF` read-model (`ARCHITECTURE.md` §3.3).
+///
+/// **Why the `committed` phase specifically, and why this is a mirror and
+/// not a gate:** git calls this hook in three phases — `preparing`,
+/// `prepared`, `committed` (plus `aborted`). A non-zero exit in
+/// `prepared` *vetoes* the transaction, which is how a Postgres-arbitrated
+/// CAS would be built — that design was considered and rejected (see
+/// `tasks/phase-fix-context.md`): it costs a database round-trip per ref
+/// inside an already-held file lock. Here we only observe, in `committed`,
+/// after git has already made the update durable. So this hook can never
+/// reject a push, and a failed mirror is a reconciliation problem, not a
+/// correctness one — hence no `-f` on curl and no exit-code check: by
+/// design, we do not want a mirror failure to affect the push.
+///
+/// Cross-node write serialisation is a *separate* mechanism (the per-repo
+/// write lease, PFIX-7) — deliberately not this hook's job.
+const REFERENCE_TRANSACTION_HOOK: &str = r#"#!/bin/sh
+# Installed by the platform at repo-creation time (PFIX-3).
+# Mirrors committed ref transactions into the Postgres REF read-model
+# (ARCHITECTURE.md §3.3). Observation only -- never rejects a push.
+# stdin is one "<old> <new> <ref>" line per updated ref.
+[ "$1" = "committed" ] || exit 0
+repo_id=$(basename "$(pwd)" .git)
+if [ -n "$APP_INTERNAL_REF_CALLBACK_URL" ]; then
+  curl -s -X POST "$APP_INTERNAL_REF_CALLBACK_URL" -H "X-Repo-Id: $repo_id" --data-binary @-
+fi
+exit 0
+"#;
+
+fn install_hook(bare_repo_path: &std::path::Path, name: &str, body: &str) -> std::io::Result<()> {
+    let hook_path = bare_repo_path.join("hooks").join(name);
+    std::fs::write(&hook_path, body)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -82,7 +113,8 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         if !status.success() {
             return Err(Error::Other(format!("git init --bare failed for {}", dir.display())));
         }
-        install_post_receive_hook(&dir)?;
+        install_hook(&dir, "post-receive", POST_RECEIVE_HOOK)?;
+        install_hook(&dir, "reference-transaction", REFERENCE_TRANSACTION_HOOK)?;
         Ok(())
     }
 

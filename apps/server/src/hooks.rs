@@ -18,6 +18,7 @@
 //! (`outbox::spawn_relay`) delivers to Kafka on its own schedule.
 
 use crate::outbox;
+use crate::refs;
 use crate::state::AppState;
 use axum::{
     body::Bytes,
@@ -69,4 +70,63 @@ pub async fn post_receive(
 
     tracing::info!(repo_id = %repo_id, count = updates.len(), "outbox rows recorded");
     (StatusCode::OK, format!("recorded {} update(s)", updates.len())).into_response()
+}
+
+/// `reference-transaction` (committed phase) callback — mirrors the refs
+/// git just made durable into the `REF` read-model (PFIX-3,
+/// `ARCHITECTURE.md` §3.3).
+///
+/// **This is a mirror, not a gate.** git has already committed the ref
+/// transaction by the time this runs; nothing here can reject a push, and
+/// the hook script deliberately ignores our response. That is why a
+/// failure below is logged and reported but costs the user nothing — the
+/// authoritative state is on disk, and `REF` is rebuildable from
+/// `git for-each-ref` at any time.
+///
+/// Same body format as `post_receive`: one `<old> <new> <ref>` line per
+/// updated ref. An all-zero `<new>` means the ref was deleted.
+pub async fn reference_transaction(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(repo_id_str) = headers
+        .get("x-repo-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return (StatusCode::BAD_REQUEST, "missing X-Repo-Id header").into_response();
+    };
+    let Ok(repo_id) = Uuid::parse_str(&repo_id_str) else {
+        return (StatusCode::BAD_REQUEST, "X-Repo-Id is not a valid UUID").into_response();
+    };
+
+    let text = String::from_utf8_lossy(&body);
+    let updates: Vec<(String, String, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (Some(old), Some(new), Some(refname)) = (parts.next(), parts.next(), parts.next()) else {
+                return None;
+            };
+            Some((old.to_string(), new.to_string(), refname.to_string()))
+        })
+        .collect();
+
+    if updates.is_empty() {
+        return (StatusCode::OK, "mirrored 0 ref(s)").into_response();
+    }
+
+    match refs::mirror_transaction(&state.db_pool, repo_id, &updates).await {
+        Ok(()) => {
+            tracing::info!(repo_id = %repo_id, count = updates.len(), "REF read-model mirrored");
+            (StatusCode::OK, format!("mirrored {} ref(s)", updates.len())).into_response()
+        }
+        Err(e) => {
+            // Logged loudly, but the push already succeeded — see the doc
+            // comment. Reconciliation, not rollback, is the answer here.
+            tracing::error!(error = %e, repo_id = %repo_id, "failed to mirror REF read-model; push unaffected");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to mirror refs").into_response()
+        }
+    }
 }

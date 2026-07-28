@@ -58,11 +58,27 @@ impl CgiResponse {
     }
 }
 
+/// Where each installed git hook POSTs back to. Passed down as env vars on
+/// the `http-backend` subprocess, which inherits them through
+/// `receive-pack` into the hooks themselves (see `git_binary`'s hook
+/// scripts). A struct rather than positional arguments because there are
+/// now two and they are easy to transpose.
+pub struct HookCallbacks<'a> {
+    /// `post-receive` → publishes `RepositoryUpdated` via the outbox (P0-5, PFIX-4).
+    pub post_receive: &'a str,
+    /// `reference-transaction` → mirrors committed refs into the `REF`
+    /// read-model (PFIX-3). Observation only; never gates a push.
+    pub reference_transaction: &'a str,
+}
+
 /// `repo_dir` is the already-resolved bare-repo directory (`RepositoryStorage::repo_dir`'s
-/// output — hashed-fanout as of PFIX-2); `callback_url` is where the
-/// `post-receive` hook (`git_binary`'s `install_post_receive_hook`) POSTs
-/// ref-update info back to on a successful push (P0-5).
-pub async fn serve_smart_http(repo_dir: &Path, callback_url: &str, req: CgiRequest<'_>) -> CgiResponse {
+/// output — hashed-fanout as of PFIX-2); `callbacks` are where the installed
+/// hooks POST back to on a successful push.
+pub async fn serve_smart_http(
+    repo_dir: &Path,
+    callbacks: &HookCallbacks<'_>,
+    req: CgiRequest<'_>,
+) -> CgiResponse {
     if req.remainder.contains("..") {
         return CgiResponse::error(400, "invalid repository path");
     }
@@ -94,7 +110,8 @@ pub async fn serve_smart_http(repo_dir: &Path, callback_url: &str, req: CgiReque
     cmd.env("GIT_CONFIG_COUNT", "1");
     cmd.env("GIT_CONFIG_KEY_0", "http.receivepack");
     cmd.env("GIT_CONFIG_VALUE_0", "true");
-    cmd.env("APP_INTERNAL_CALLBACK_URL", callback_url);
+    cmd.env("APP_INTERNAL_CALLBACK_URL", callbacks.post_receive);
+    cmd.env("APP_INTERNAL_REF_CALLBACK_URL", callbacks.reference_transaction);
     cmd.env("PATH_INFO", format!("/{repo_name}/{}", req.remainder));
     cmd.env("REQUEST_METHOD", req.method);
     cmd.env("QUERY_STRING", req.query.unwrap_or(""));
@@ -195,6 +212,15 @@ fn parse_cgi_response(raw: &[u8]) -> CgiResponse {
 mod tests {
     use super::*;
 
+    /// Neither test below pushes, so no hook ever fires — the URLs only
+    /// have to be present and well-formed.
+    fn unused_callbacks() -> HookCallbacks<'static> {
+        HookCallbacks {
+            post_receive: "http://127.0.0.1:0/unused",
+            reference_transaction: "http://127.0.0.1:0/unused",
+        }
+    }
+
     /// Drives the real `git` CLI against a real bound-repo-root, same
     /// spirit as Phase 0's `git_clone_over_smart_http_succeeds` — proving
     /// this module's CGI bridge still works after moving out of
@@ -212,7 +238,7 @@ mod tests {
 
         let response = serve_smart_http(
             &root.path().join("smarttest.git"),
-            "http://127.0.0.1:0/unused",
+            &unused_callbacks(),
             CgiRequest {
                 method: "GET",
                 remainder: "info/refs",
@@ -235,7 +261,7 @@ mod tests {
     async fn path_traversal_is_rejected_before_spawning_git() {
         let response = serve_smart_http(
             Path::new("/tmp/whatever.git"),
-            "http://127.0.0.1:0/unused",
+            &unused_callbacks(),
             CgiRequest {
                 method: "GET",
                 remainder: "../../../../etc/passwd",

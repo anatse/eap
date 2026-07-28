@@ -153,8 +153,13 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn cas_update_ref(&self, _id: RepoId, _name: &str, _old: Oid, _new: Oid) -> Result<()> {
         Err(Error::NotImplemented(
-            "MetadataRepository::cas_update_ref — no ref table exists yet; git's own on-disk refs \
-             are the CAS boundary today (see tasks/phase-1-context.md's P1-1 entry)",
+            "MetadataRepository::cas_update_ref — intentionally unimplemented, not pending. \
+             Refs are CAS'd by git on disk while transport rides the git binary (ARCHITECTURE.md \
+             §3.3, ratified 2026-07-28); the `ref` table is a read-model mirrored by a \
+             reference-transaction hook, never a write boundary, so a CAS against it would be a \
+             second opinion about state git already committed. Concurrent writers are serialised \
+             by the per-repo write lease instead. This method becomes meaningful only if transport \
+             moves in-process (Phase 3+, §6) and we own the ref write.",
         ))
     }
 }
