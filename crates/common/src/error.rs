@@ -14,6 +14,19 @@ pub enum Error {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// The caller is authenticated but not *authorized* for this action on
+    /// this resource (P1-5, `ARCHITECTURE.md` §4.4a). Deliberately distinct
+    /// from [`Error::NotFound`] and [`Error::InvalidInput`]: `apps/server`
+    /// maps this — and only this — to HTTP 403, so an authorization denial
+    /// can never be confused with "you sent us nonsense" at the boundary.
+    ///
+    /// The message is for *our* logs, not for the caller: handlers return a
+    /// fixed, resource-shape-free string to the client, since a detailed
+    /// denial reason is itself an information leak about a resource the
+    /// caller was just told it may not see.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     /// A trait method that exists (the trait is the compass, per
     /// `IMPLEMENTATION_PRINCIPLES.md` §1) but has no real implementation
     /// yet — never a silent stand-in, always a clearly labeled gap tagged

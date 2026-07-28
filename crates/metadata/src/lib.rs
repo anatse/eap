@@ -10,15 +10,18 @@
 //! human-facing `RepoPath` (`repository.path`) — `get_repository` now does
 //! a real PK lookup instead of querying by a column named `slug` despite
 //! taking a parameter called `id`; `resolve_path` is the new path->id
-//! lookup direction the API/git-HTTP layer needs. `list_permissions` and
-//! `cas_update_ref` return a clear `NotImplemented` rather than a silent
-//! stand-in: no `PERMISSION` table exists before P1-4/P1-5 (org tree +
-//! casbin), and no `ref` table exists at all — Phase FIX's Finding 1
-//! (ref authority) is on hold pending user ratification (see
-//! `tasks/phase-fix-context.md`), so this remains git's own on-disk refs as
-//! the CAS boundary, unchanged from Phase 0/P1-1.
+//! lookup direction the API/git-HTTP layer needs.
+//!
+//! **P1-5** made `list_permissions` real (it returns the `ORG_ROLE_BINDING`
+//! rows that apply to a repository, inherited ones included, most-specific
+//! first — see [`role_binding`]) and added `resolve_org_qualified_path`, the
+//! lookup a `git clone` URL for an org-owned repository needs.
+//! `cas_update_ref` still returns a clear `NotImplemented` — no `ref` table
+//! is a write boundary; git's own on-disk refs are the CAS boundary
+//! (ratified 2026-07-28, see the method's own doc).
 
 pub mod organization;
+pub mod role_binding;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -27,6 +30,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
+pub use role_binding::{
+    Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {
@@ -37,14 +43,28 @@ pub struct Repository {
     pub created_at: DateTime<Utc>,
 }
 
-/// A single subject/role grant on a resource. Deliberately minimal — the
-/// real shape (`ORG_ROLE_BINDING`, most-specific-wins resolution over the
-/// org tree, `ARCHITECTURE.md` §4.4a) is P1-4/P1-5's job. Exists only so
-/// `list_permissions`'s signature has a real return type to grow into.
+/// One `ORG_ROLE_BINDING` that applies to a repository — either attached
+/// to the repository's own org node or inherited from an ancestor.
+///
+/// **Amended 2026-07-28 (P1-5).** Until now this was a two-field
+/// placeholder (`subject`, `role: String`) with a doc comment saying the
+/// real shape was P1-4/P1-5's job. It is now that real shape: `role` is
+/// the typed [`role_binding::Role`], and the two fields the placeholder was
+/// missing — *where* in the tree the grant sits (`org_path`) and whether
+/// it grants or refuses (`effect`) — are what make most-specific-wins
+/// resolvable at all. Amended rather than superseded by a new type, per the
+/// precedent P1-1 set for `MetadataRepository`/`IdentityProvider`/
+/// `SecretStore` (see `tasks/phase-1-context.md`): the trait method that
+/// returns it was always meant to mean this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permission {
     pub subject: String,
-    pub role: String,
+    pub role: role_binding::Role,
+    pub effect: role_binding::Effect,
+    /// The `ltree` path of the org node the binding is attached to. Equal
+    /// to the repository's own org path for a directly-attached binding,
+    /// a strict prefix of it for an inherited one.
+    pub org_path: String,
 }
 
 #[async_trait]
@@ -67,6 +87,30 @@ pub trait MetadataRepository: Send + Sync {
     /// `org_id` narrows the lookup once P1-4 populates it; `None` matches
     /// today's single global (org-less) path space.
     async fn resolve_path(&self, path: RepoPath, org_id: Option<Uuid>) -> Result<RepoId>;
+    /// Resolves the *org-qualified* address a client uses for a repository
+    /// owned by an org node: the node's `ltree` path with `.` replaced by
+    /// `/`, then the repository's own [`RepoPath`] — so an org at
+    /// `acme.platform` owning a repo at `backend` is addressed as
+    /// `acme/platform/backend` (P1-5).
+    ///
+    /// This exists because [`resolve_path`](Self::resolve_path) can only
+    /// address the org-less path space (`org_id IS NULL`) or an org whose
+    /// id the caller already knows — neither of which a `git clone` URL
+    /// carries. Longest org path wins, so a nested org is never shadowed
+    /// by a shallower one that happens to prefix it.
+    async fn resolve_org_qualified_path(&self, address: &str) -> Result<RepoId>;
+    /// Every `ORG_ROLE_BINDING` that applies to this repository —
+    /// attached to its own org node or inherited from an ancestor —
+    /// **most-specific-first** (see
+    /// [`RoleBindingRepository::list_policy_lines`](role_binding::RoleBindingRepository::list_policy_lines)
+    /// for why that ordering is produced in SQL).
+    ///
+    /// A repository with no `org_id` returns an **empty list, not an
+    /// error**: it sits outside the org tree, so there is genuinely no
+    /// policy attached to it. See `apps/server`'s authorization module and
+    /// `tasks/phase-1-context.md`'s P1-5 entry for what callers must do
+    /// with that emptiness — it is a deliberate, tracked decision, not an
+    /// oversight.
     async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>>;
     async fn cas_update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
 }
@@ -149,10 +193,58 @@ impl MetadataRepository for PostgresMetadataRepository {
             .ok_or_else(|| Error::NotFound(format!("repository {path}")))
     }
 
-    async fn list_permissions(&self, _id: RepoId) -> Result<Vec<Permission>> {
-        Err(Error::NotImplemented(
-            "MetadataRepository::list_permissions — lands in P1-4/P1-5 (org tree + casbin ORG_ROLE_BINDING)",
-        ))
+    async fn resolve_org_qualified_path(&self, address: &str) -> Result<RepoId> {
+        // One query rather than "try every split point of the address":
+        // the join reconstructs each candidate repository's full address
+        // (`replace(org.path, '.', '/') || '/' || repo.path`) and compares
+        // it to what the client asked for. `ORDER BY nlevel(o.path) DESC`
+        // makes the deepest org win, so `acme/platform/backend` resolves
+        // against org `acme.platform` even if an org `acme` also owns a
+        // repo whose own path is literally `platform/backend`.
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT r.id FROM repository r JOIN organization o ON o.id = r.org_id \
+             WHERE replace(o.path::text, '.', '/') || '/' || r.path = $1 \
+             ORDER BY nlevel(o.path) DESC LIMIT 1",
+        )
+        .bind(address)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row.map(|(id,)| RepoId::new(id))
+            .ok_or_else(|| Error::NotFound(format!("repository {address}")))
+    }
+
+    async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>> {
+        // `o.path @> ro.path` is "o is an ancestor **or self** of the
+        // repository's own org node" — self included deliberately, since
+        // the repository's own node is the most specific place a binding
+        // can sit. Ordering matches `list_policy_lines`'s, for the same
+        // reasons (see its doc).
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT b.subject, b.role, b.effect, o.path::text \
+             FROM repository r \
+             JOIN organization ro ON ro.id = r.org_id \
+             JOIN organization o ON o.path @> ro.path \
+             JOIN org_role_binding b ON b.org_id = o.id \
+             WHERE r.id = $1 \
+             ORDER BY nlevel(o.path) DESC, (b.effect = 'deny') DESC, b.subject, b.role",
+        )
+        .bind(id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        rows.into_iter()
+            .map(|(subject, role, effect, org_path)| {
+                Ok(Permission {
+                    subject,
+                    role: role_binding::Role::parse(&role)?,
+                    effect: role_binding::Effect::parse(&effect)?,
+                    org_path,
+                })
+            })
+            .collect()
     }
 
     async fn cas_update_ref(&self, _id: RepoId, _name: &str, _old: Oid, _new: Oid) -> Result<()> {
@@ -257,16 +349,91 @@ mod tests {
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
     }
 
+    /// P1-5: a repository outside the org tree has no policy attached to
+    /// it, and that is an empty list rather than an error — the distinction
+    /// matters, because the authorization layer treats "no bindings apply"
+    /// and "this resource is unscoped" very differently (see
+    /// `apps/server/src/authz.rs`).
     #[tokio::test]
-    async fn list_permissions_and_cas_update_ref_are_clearly_not_implemented() {
+    async fn list_permissions_on_an_org_less_repository_is_empty_not_an_error() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+        let id = RepoId::generate();
+        repo.create_repository(id, unique_path("unscoped"), None, "/data/repos/unscoped.git").await.unwrap();
+
+        assert_eq!(repo.list_permissions(id).await.unwrap(), vec![]);
+    }
+
+    /// The inheritance half of `list_permissions`: a binding on an
+    /// *ancestor* of the repository's own org node still applies to it, and
+    /// the closest binding comes back first.
+    #[tokio::test]
+    async fn list_permissions_returns_inherited_bindings_most_specific_first() {
+        use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
+        use crate::role_binding::{Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository};
+        use common::{OrgId, OrgSlug};
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let bindings = PostgresRoleBindingRepository::new(pool);
+
+        let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
+        let root = OrgId::generate();
+        orgs.create_organization(root, None, "Root", slug("root")).await.unwrap();
+        let child = OrgId::generate();
+        let child_org = orgs.create_organization(child, Some(root), "Child", slug("child")).await.unwrap();
+
+        let repo_id = RepoId::generate();
+        repo.create_repository(repo_id, unique_path("scoped"), Some(child.as_uuid()), "/data/repos/scoped.git")
+            .await
+            .unwrap();
+
+        bindings.create_binding(Uuid::new_v4(), root, "alice", Role::Reader, Effect::Allow).await.unwrap();
+        bindings.create_binding(Uuid::new_v4(), child, "alice", Role::Reader, Effect::Deny).await.unwrap();
+
+        let perms = repo.list_permissions(repo_id).await.unwrap();
+        assert_eq!(perms.len(), 2, "both the direct and the inherited binding apply: {perms:?}");
+        assert_eq!(perms[0].org_path, child_org.path, "the repo's own org node must come first");
+        assert_eq!(perms[0].effect, Effect::Deny);
+        assert_eq!(perms[1].effect, Effect::Allow, "the inherited ancestor grant is still listed, just second");
+    }
+
+    /// P1-5: the org-qualified address a `git clone` URL carries for a repo
+    /// that lives inside the org tree.
+    #[tokio::test]
+    async fn resolve_org_qualified_path_addresses_a_repo_through_its_org_tree_path() {
+        use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
+        use common::{OrgId, OrgSlug};
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+        let orgs = PostgresOrganizationRepository::new(pool);
+
+        let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
+        let root = OrgId::generate();
+        orgs.create_organization(root, None, "Acme", slug("acme")).await.unwrap();
+        let child = OrgId::generate();
+        let child_org = orgs.create_organization(child, Some(root), "Platform", slug("platform")).await.unwrap();
+
+        let repo_id = RepoId::generate();
+        let repo_path = RepoPath::new("backend").unwrap();
+        repo.create_repository(repo_id, repo_path, Some(child.as_uuid()), "/data/repos/backend.git").await.unwrap();
+
+        let address = format!("{}/backend", child_org.path.replace('.', "/"));
+        assert_eq!(repo.resolve_org_qualified_path(&address).await.unwrap(), repo_id);
+        assert!(matches!(
+            repo.resolve_org_qualified_path("nope/nothing/here").await.unwrap_err(),
+            Error::NotFound(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cas_update_ref_is_clearly_not_implemented() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
         let id = RepoId::generate();
 
-        assert!(matches!(
-            repo.list_permissions(id).await.unwrap_err(),
-            Error::NotImplemented(_)
-        ));
         let old = Oid::new("0000000000000000000000000000000000000000").unwrap();
         let new = Oid::new("1111111111111111111111111111111111111111").unwrap();
         assert!(matches!(
