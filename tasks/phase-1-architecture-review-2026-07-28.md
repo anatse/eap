@@ -228,6 +228,8 @@ Both statements are about the same crate, and they disagree. `crates/auth/Cargo.
 
 ### Finding 10 — `policy_relay` is a shipped bus consumer with no dead-letter path, and the plan's ordering rationale is now stale
 
+**RESOLVED 2026-07-29 (Sonnet 5 session), doc-only per its own recommendation.** `tasks/phase-1-enterprise-core.md`'s decomposition note corrected to name `policy_relay` as a pre-existing consumer, not one of the two P1-12 was ordered ahead of; P1-12's DoD row extended to require retrofitting it onto the DLQ wrapper. No code change — `policy_relay`'s current log-and-skip behavior is low-severity and self-healing (bounded by the memo TTL), so leaving it until P1-12 lands the shared wrapper is correct, not neglect.
+
 **Severity: low.**
 
 **Evidence.** `apps/server/src/policy_relay.rs:76` handles a malformed payload by logging and skipping:
