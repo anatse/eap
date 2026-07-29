@@ -92,8 +92,19 @@ async fn build_state(
         node_id: uuid::Uuid::new_v4().to_string(),
         callback_base_url,
         hook_client_paths,
+        repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
     }
 }
+
+/// Cross-architecture review Finding 3 (2026-07-28): how long a
+/// successful address → `RepoId` resolution goes unrefreshed before the
+/// next request tries Postgres again. Same order of magnitude as
+/// `auth::authz`'s `ORG_PATH_CACHE_TTL` and the same reasoning — a
+/// repository's address essentially never changes once created (no
+/// rename-repo or move-repo-between-orgs feature exists yet), so this
+/// bounds freshness, not the fallback-on-outage behavior that's the
+/// actual point.
+const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -104,7 +115,19 @@ async fn main() {
     std::fs::create_dir_all(&repo_root)
         .unwrap_or_else(|e| panic!("failed to create repo root {}: {e}", repo_root.display()));
 
-    let db_pool = sqlx::PgPool::connect(&cfg.database_url)
+    // Cross-architecture review Finding 3 (2026-07-28): sqlx's default
+    // `acquire_timeout` is 30s — confirmed against `sqlx-core`'s own
+    // `PgPoolOptions::default()`, not assumed — which is almost exactly
+    // the hang the review observed (a real request blocked past a 25s
+    // client timeout with Postgres stopped). A DB-down request should fail
+    // *fast*, both so `repo_address_cache`/`org_path_cache`'s
+    // fallback-on-error path actually gets exercised promptly instead of
+    // making every read wait out 30 real seconds first, and because a
+    // hang is worse than a fast, honest error for anything this cache
+    // can't cover (a write, or a resource never seen before).
+    let db_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&cfg.database_url)
         .await
         .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
 

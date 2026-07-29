@@ -6,6 +6,7 @@
 
 use auth::authz::Authorizer;
 use auth::IdentityProvider;
+use common::RepoId;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
@@ -74,4 +75,14 @@ pub struct AppState {
     /// through `git::smart_http::HookCallbacks` into the CGI subprocess's
     /// env, same path `callback_base_url` itself already travels.
     pub hook_client_paths: HookClientPaths,
+    /// Cross-architecture review Finding 3 (2026-07-28), resolved
+    /// 2026-07-29: the git-HTTP route's address → `RepoId` resolution
+    /// (`git_http::resolve_repository`) survives a Postgres outage by
+    /// falling back to the last successful resolution instead of hanging
+    /// or erroring — see [`common::StaleWhileErrorCache`]'s doc for why
+    /// this is a *different* cache shape from `authorizer`'s. `Arc`, not
+    /// owned directly: `AppState` is cloned per request (axum's `State`
+    /// extractor), and every clone must share the one real cache, not get
+    /// its own empty one.
+    pub repo_address_cache: Arc<common::StaleWhileErrorCache<String, RepoId>>,
 }

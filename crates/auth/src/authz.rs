@@ -149,7 +149,7 @@ pub fn actions_for(role: Role) -> &'static [Action] {
 /// the org tree is the authorizer's job, not the caller's — a handler that
 /// had to look up the org path itself could look up the wrong one, and an
 /// authorization API that is easy to hold wrong is a bug generator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Resource {
     Repository(RepoId),
     Organization(OrgId),
@@ -371,6 +371,12 @@ struct MemoEntry {
 /// re-checking the same repo hundreds of times) gets real benefit.
 const DEFAULT_MEMO_TTL: Duration = Duration::from_secs(30);
 
+/// How long a successful `org_path_of` lookup goes unrefreshed before the
+/// next call tries Postgres again (cross-architecture review Finding 3,
+/// 2026-07-29) — see [`StaleWhileErrorCache`]'s doc for why this bounds
+/// freshness, not the fallback-on-error behavior that's the actual point.
+const ORG_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+
 /// The real [`Authorizer`]: a casbin enforcer over `ORG_ROLE_BINDING`, plus
 /// P1-6's two cache layers — see the module doc for the shape and why.
 pub struct CasbinAuthorizer {
@@ -384,6 +390,15 @@ pub struct CasbinAuthorizer {
     /// capability, so it stays off the [`Authorizer`] trait.
     memo_hits: AtomicUsize,
     memo_misses: AtomicUsize,
+    /// Finding 3: `resource -> org path` survives a Postgres outage by
+    /// falling back to the last known answer instead of hanging/erroring.
+    /// A *different* cache from `memo` above — that one is about decision
+    /// freshness (security-sensitive, short TTL, invalidated on every
+    /// binding write); this one is about availability of a structurally
+    /// stable fact. Both get purged together in [`Self::invalidate`],
+    /// since a move/rename is the one write that changes this cache's
+    /// answer.
+    org_path_cache: common::StaleWhileErrorCache<Resource, Option<String>>,
 }
 
 impl CasbinAuthorizer {
@@ -433,22 +448,29 @@ impl CasbinAuthorizer {
             memo_ttl,
             memo_hits: AtomicUsize::new(0),
             memo_misses: AtomicUsize::new(0),
+            org_path_cache: common::StaleWhileErrorCache::new(ORG_PATH_CACHE_TTL),
         })
     }
 
     /// Where in the org tree this resource sits: `None` means "outside the
     /// tree entirely" (see [`Decision::AllowedUnscoped`]).
     async fn org_path_of(&self, resource: Resource) -> Result<Option<String>> {
-        match resource {
-            Resource::Organization(id) => Ok(Some(self.organizations.get_organization(id).await?.path)),
-            Resource::Repository(id) => {
-                let repository = self.metadata.get_repository(id).await?;
-                match repository.org_id {
-                    None => Ok(None),
-                    Some(org_id) => Ok(Some(self.organizations.get_organization(OrgId::new(org_id)).await?.path)),
+        self.org_path_cache
+            .get_or_refresh(resource, || async move {
+                match resource {
+                    Resource::Organization(id) => Ok(Some(self.organizations.get_organization(id).await?.path)),
+                    Resource::Repository(id) => {
+                        let repository = self.metadata.get_repository(id).await?;
+                        match repository.org_id {
+                            None => Ok(None),
+                            Some(org_id) => {
+                                Ok(Some(self.organizations.get_organization(OrgId::new(org_id)).await?.path))
+                            }
+                        }
+                    }
                 }
-            }
-        }
+            })
+            .await
     }
 
     /// `(hits, misses)` on the per-decision memo since construction — the
@@ -523,6 +545,16 @@ impl Authorizer for CasbinAuthorizer {
         // are answered by the same one function, not two that could drift
         // apart. Entries for unrelated org subtrees are untouched.
         self.memo.lock().await.retain(|(_, entry_org_path, _), _| !org_scope_match(entry_org_path, org_path));
+        // Finding 3's cache needs the same scoped purge for the same
+        // reason: a move/rename changes `organization.path`, so a cached
+        // `org_path_of` answer for a resource in the affected subtree is
+        // exactly as stale as a memo entry would be — and unlike the memo
+        // (short TTL, self-heals fast), this cache's TTL is long enough
+        // that leaving it unpurged would mean evaluating decisions against
+        // a pre-move tree position for up to a minute.
+        self.org_path_cache.retain(|_resource, cached_path| {
+            !cached_path.as_deref().is_some_and(|p| org_scope_match(p, org_path))
+        });
         Ok(())
     }
 }

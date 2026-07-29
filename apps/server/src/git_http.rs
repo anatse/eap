@@ -206,12 +206,37 @@ pub async fn handler(
 ///
 /// Trying (1) first means a nested org is never shadowed by an org-less
 /// repository that happens to share its address.
+///
+/// **Cross-architecture review Finding 3 (2026-07-28), resolved
+/// 2026-07-29:** this is the read path's first Postgres round trip on
+/// *every* request, including a bare clone, so it's exactly what made
+/// reads hang instead of degrade during a Postgres outage. Wrapped in
+/// `state.repo_address_cache`: a resolution that already succeeded once
+/// survives a subsequent outage by falling back to that answer instead of
+/// propagating the error.
+///
+/// Only falls through to the org-less address space on a genuine
+/// `NotFound` from the first attempt — not on *any* error. Found by
+/// actually stopping Postgres and timing this by hand: a real backend
+/// failure (`Error::Other`, e.g. a pool-acquire timeout) used to fall
+/// through anyway and pay a *second* doomed query before the cache's
+/// fallback ever got a chance, needlessly compounding the one outage into
+/// two sequential timeouts.
 async fn resolve_repository(state: &AppState, address: &str) -> Option<RepoId> {
-    if let Ok(id) = state.metadata.resolve_org_qualified_path(address).await {
-        return Some(id);
-    }
-    let repo_path = RepoPath::new(address).ok()?;
-    state.metadata.resolve_path(repo_path, None).await.ok()
+    let address_owned = address.to_string();
+    state
+        .repo_address_cache
+        .get_or_refresh(address_owned, || async {
+            match state.metadata.resolve_org_qualified_path(address).await {
+                Ok(id) => return Ok(id),
+                Err(common::Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+            let repo_path = RepoPath::new(address)?;
+            state.metadata.resolve_path(repo_path, None).await
+        })
+        .await
+        .ok()
 }
 
 /// Whether this Smart HTTP request is the one that writes. Only
