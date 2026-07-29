@@ -55,6 +55,8 @@ I recommend (2) as the floor and (3) as the target, but **the choice is the user
 
 ### Finding 2 — Authorization is not "in-memory, not SQL": every check does 1–2 Postgres queries even on a cache hit
 
+**RESOLVED 2026-07-29 (Sonnet 5 session) — both halves.** Doc half: `ARCHITECTURE.md` §4.4a corrected to state precisely what's cached (the compiled policy model, the per-decision memo) versus what still round-trips (`org_path_of`'s resource→org-path resolution) and why that used to cost a real Postgres query even on a memo hit. Code half: folded into Finding 3's fix, landed the same day — `CasbinAuthorizer.org_path_cache` (`common::StaleWhileErrorCache`) now sits in front of exactly this lookup, invalidated by the same `org_scope_match`-scoped purge the decision memo already used. Full writeup in `tasks/phase-1-context.md`'s P1-6 entry and Finding 3 entry.
+
 **Severity: medium. Blast radius: the §4.4a performance claim, the P1-T3 latency SLO, and Finding 3's availability consequence.**
 
 **Evidence — code.** `crates/auth/src/authz.rs:472-486`. `enforce` resolves the resource to an org path **before** consulting the memo:
@@ -211,6 +213,8 @@ The handler's own comment (lines 220-224) reasons carefully about the destinatio
 ---
 
 ### Finding 9 — `crates/auth` issues its own SQL for `personal_access_token`, contradicting the boundary rule the same crate states
+
+**STILL OPEN 2026-07-29 (Sonnet 5 session).** Not touched in the auto-fixable batch — this is a real, small decision (move PAT persistence behind a `metadata` trait, or accept `auth` owning this table and correct §4.1/`authz.rs`'s doc to say so explicitly), not a mechanical fix. Left for whoever picks up P1-11, per the review's own note that it's worth settling before `SecretStore` lands a third convention. Noted in `tasks/phase-1-context.md`.
 
 **Severity: low, but rising — P1-11 is about to add a third SQL owner.**
 
