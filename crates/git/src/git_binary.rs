@@ -41,9 +41,14 @@ const POST_RECEIVE_HOOK: &str = r#"#!/bin/sh
 # RepositoryUpdated to the event bus (ARCHITECTURE.md §3.3, Hook Dispatcher).
 # $APP_INTERNAL_CALLBACK_URL is set by the smart-HTTP bridge on the
 # http-backend subprocess and inherited down through receive-pack to this hook.
+# mTLS client cert (cross-architecture review Finding 1, 2026-07-28): this
+# endpoint requires a client certificate, or curl fails closed (silently,
+# by design -- see the module doc on why a hook must never gate a push).
 repo_id=$(basename "$(pwd)" .git)
 if [ -n "$APP_INTERNAL_CALLBACK_URL" ]; then
-  curl -s -X POST "$APP_INTERNAL_CALLBACK_URL" -H "X-Repo-Id: $repo_id" --data-binary @-
+  curl -s -X POST "$APP_INTERNAL_CALLBACK_URL" \
+    --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
+    -H "X-Repo-Id: $repo_id" --data-binary @-
 fi
 "#;
 
@@ -70,10 +75,14 @@ const REFERENCE_TRANSACTION_HOOK: &str = r#"#!/bin/sh
 # Mirrors committed ref transactions into the Postgres REF read-model
 # (ARCHITECTURE.md §3.3). Observation only -- never rejects a push.
 # stdin is one "<old> <new> <ref>" line per updated ref.
+# mTLS client cert (cross-architecture review Finding 1, 2026-07-28) --
+# see POST_RECEIVE_HOOK's comment; same reasoning applies here.
 [ "$1" = "committed" ] || exit 0
 repo_id=$(basename "$(pwd)" .git)
 if [ -n "$APP_INTERNAL_REF_CALLBACK_URL" ]; then
-  curl -s -X POST "$APP_INTERNAL_REF_CALLBACK_URL" -H "X-Repo-Id: $repo_id" --data-binary @-
+  curl -s -X POST "$APP_INTERNAL_REF_CALLBACK_URL" \
+    --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
+    -H "X-Repo-Id: $repo_id" --data-binary @-
 fi
 exit 0
 "#;

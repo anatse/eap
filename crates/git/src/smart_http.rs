@@ -69,6 +69,17 @@ pub struct HookCallbacks<'a> {
     /// `reference-transaction` → mirrors committed refs into the `REF`
     /// read-model (PFIX-3). Observation only; never gates a push.
     pub reference_transaction: &'a str,
+    /// mTLS client credentials the hook scripts present to the two URLs
+    /// above (cross-architecture review Finding 1, 2026-07-28 — these
+    /// endpoints used to accept unauthenticated callers). File paths, not
+    /// PEM contents: the consumer is `curl` inside a POSIX shell script,
+    /// which only takes `--cert`/`--key`/`--cacert` as paths. `git` itself
+    /// never reads these — it only forwards them into the hook's
+    /// environment, the same way it already forwards the callback URLs —
+    /// so this crate stays ignorant of what mTLS or `rustls` even are.
+    pub client_cert_path: &'a str,
+    pub client_key_path: &'a str,
+    pub ca_cert_path: &'a str,
 }
 
 /// `repo_dir` is the already-resolved bare-repo directory (`RepositoryStorage::repo_dir`'s
@@ -112,6 +123,9 @@ pub async fn serve_smart_http(
     cmd.env("GIT_CONFIG_VALUE_0", "true");
     cmd.env("APP_INTERNAL_CALLBACK_URL", callbacks.post_receive);
     cmd.env("APP_INTERNAL_REF_CALLBACK_URL", callbacks.reference_transaction);
+    cmd.env("APP_INTERNAL_CLIENT_CERT", callbacks.client_cert_path);
+    cmd.env("APP_INTERNAL_CLIENT_KEY", callbacks.client_key_path);
+    cmd.env("APP_INTERNAL_CA_CERT", callbacks.ca_cert_path);
     cmd.env("PATH_INFO", format!("/{repo_name}/{}", req.remainder));
     cmd.env("REQUEST_METHOD", req.method);
     cmd.env("QUERY_STRING", req.query.unwrap_or(""));
@@ -218,6 +232,9 @@ mod tests {
         HookCallbacks {
             post_receive: "http://127.0.0.1:0/unused",
             reference_transaction: "http://127.0.0.1:0/unused",
+            client_cert_path: "/unused",
+            client_key_path: "/unused",
+            ca_cert_path: "/unused",
         }
     }
 

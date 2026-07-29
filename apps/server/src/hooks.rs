@@ -16,6 +16,23 @@
 //! transaction (`outbox::record_push`) — either every ref update from
 //! this push is durably recorded, or none is. A separate relay
 //! (`outbox::spawn_relay`) delivers to Kafka on its own schedule.
+//!
+//! **Cross-architecture review Finding 1 (2026-07-28):** these two
+//! handlers used to sit on the same public router as every other route,
+//! with **no auth check at all** — verified for real during the review
+//! (an anonymous `curl` forged a domain event onto the bus). Deliberately
+//! **no application-level auth check was added here** — instead these
+//! routes moved to their own listener (`build_internal_app`,
+//! `internal_tls`) that requires a valid mTLS client certificate before a
+//! connection is even accepted, so an unauthenticated request never
+//! reaches this module at all. `X-Repo-Id` is still a bare client-supplied
+//! header, unvalidated against what the caller is actually authorized to
+//! report on — mTLS proves "this is one of our own hook scripts," not
+//! "this hook script is telling the truth about which repo it's for." That
+//! residual gap is accepted, not overlooked: the only caller that can ever
+//! reach this listener is a hook script this same process installed, and
+//! git itself (not this code) is what determines which repo directory that
+//! script runs in.
 
 use crate::outbox;
 use crate::refs;

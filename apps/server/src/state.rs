@@ -7,6 +7,7 @@
 use auth::authz::Authorizer;
 use auth::IdentityProvider;
 use crate::events::EventProducer;
+use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{MetadataRepository, OrganizationRepository, RoleBindingRepository};
 use std::sync::Arc;
@@ -52,12 +53,25 @@ pub struct AppState {
     /// per process start, since a restarted node is a different holder as
     /// far as any lease it left behind is concerned.
     pub node_id: String,
-    /// Our own real bound loopback address, e.g. "http://127.0.0.1:54321"
-    /// — used as the target for the `post-receive` hook's callback (P0-5).
-    /// Deliberately *not* derived from the configured `bind_addr` (which
-    /// may be "0.0.0.0") or from any client-facing request — hooks always
-    /// run on the same host as this process (they're literal subprocess
-    /// descendants), so the real bound loopback address is the only
-    /// correct target regardless of how clients reach us externally.
+    /// Our own real bound loopback address, e.g. "https://127.0.0.1:54321"
+    /// — used as the target for the `post-receive`/`reference-transaction`
+    /// hook callbacks (P0-5). Deliberately *not* derived from the
+    /// configured `bind_addr` (which may be "0.0.0.0") or from any
+    /// client-facing request — hooks always run on the same host as this
+    /// process (they're literal subprocess descendants), so the real bound
+    /// loopback address is the only correct target regardless of how
+    /// clients reach us externally.
+    ///
+    /// **Since the cross-architecture review's Finding 1 (2026-07-28):**
+    /// this points at the *internal*, mTLS-protected listener
+    /// (`internal_tls`, `main::build_internal_app`), not the public one —
+    /// the two used to be the same listener, which is exactly how an
+    /// anonymous caller could reach `/internal/hooks/*` with no auth at
+    /// all.
     pub callback_base_url: String,
+    /// File paths a hook script needs to present its client certificate to
+    /// `callback_base_url` (see [`HookClientPaths`]'s doc). Threaded down
+    /// through `git::smart_http::HookCallbacks` into the CGI subprocess's
+    /// env, same path `callback_base_url` itself already travels.
+    pub hook_client_paths: HookClientPaths,
 }

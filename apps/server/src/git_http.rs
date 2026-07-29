@@ -122,7 +122,13 @@ pub async fn handler(
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let response = serve_smart_http(
         &repo_dir,
-        &HookCallbacks { post_receive: &post_receive_url, reference_transaction: &ref_txn_url },
+        &HookCallbacks {
+            post_receive: &post_receive_url,
+            reference_transaction: &ref_txn_url,
+            client_cert_path: &state.hook_client_paths.cert.to_string_lossy(),
+            client_key_path: &state.hook_client_paths.key.to_string_lossy(),
+            ca_cert_path: &state.hook_client_paths.ca.to_string_lossy(),
+        },
         CgiRequest {
             method: method.as_str(),
             remainder,

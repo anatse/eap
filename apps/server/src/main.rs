@@ -15,6 +15,7 @@ mod config;
 mod events;
 mod git_http;
 mod hooks;
+mod internal_tls;
 mod lease;
 mod orgs;
 mod outbox;
@@ -54,6 +55,7 @@ async fn build_state(
     db_pool: sqlx::PgPool,
     event_producer: EventProducer,
     callback_base_url: String,
+    hook_client_paths: internal_tls::HookClientPaths,
     identity_provider: Arc<PlatformIdentityProvider>,
 ) -> AppState {
     let metadata: Arc<dyn MetadataRepository> = Arc::new(PostgresMetadataRepository::new(db_pool.clone()));
@@ -89,6 +91,7 @@ async fn build_state(
         db_pool,
         node_id: uuid::Uuid::new_v4().to_string(),
         callback_base_url,
+        hook_client_paths,
     }
 }
 
@@ -142,11 +145,29 @@ async fn main() {
     let bound_addr = listener.local_addr().unwrap();
     tracing::info!(addr = %bound_addr, "listening");
 
+    // Cross-architecture review Finding 1 (2026-07-28): `/internal/hooks/*`
+    // used to share this same public listener with no auth at all — an
+    // anonymous caller could forge domain events onto the bus. It now gets
+    // its own mTLS-protected listener, loopback-bound, that only the hook
+    // scripts this same process installs can reach (see `internal_tls`'s
+    // module doc for why a process-lifetime CA is the right amount of PKI
+    // for a trust relationship that doesn't outlive the process anyway).
+    let hook_tls = internal_tls::generate()
+        .unwrap_or_else(|e| panic!("failed to generate internal-hooks TLS material: {e}"));
+    let internal_std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|e| panic!("failed to bind the internal hooks listener: {e}"));
+    internal_std_listener
+        .set_nonblocking(true)
+        .expect("failed to set the internal hooks listener non-blocking");
+    let internal_addr = internal_std_listener.local_addr().unwrap();
+    tracing::info!(addr = %internal_addr, "internal hooks listener (mTLS) up");
+
     let state = build_state(
         &repo_root,
         db_pool,
         event_producer,
-        format!("http://127.0.0.1:{}", bound_addr.port()),
+        format!("https://{internal_addr}"),
+        hook_tls.client_paths.clone(),
         identity_provider,
     ).await;
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
@@ -160,6 +181,21 @@ async fn main() {
     // calls on this process's own cache. One consumer per process, same
     // "runs until the process exits" shape as the outbox relay above.
     policy_relay::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.authorizer.clone());
+
+    let internal_server = axum_server::tls_rustls::from_tcp_rustls(
+        internal_std_listener,
+        axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone()),
+    )
+    .unwrap_or_else(|e| panic!("failed to build the internal hooks TLS server: {e}"));
+    let internal_app = build_internal_app(state.clone());
+    tokio::spawn(async move {
+        // `_tempdir` (holding the client cert/key/CA-cert files the hook
+        // scripts read) must outlive every request this listener ever
+        // serves — moving `hook_tls` into this task, which runs for the
+        // life of the process, is what guarantees that.
+        let _keep_tls_material_alive = hook_tls;
+        internal_server.serve(internal_app.into_make_service()).await.expect("internal hooks server error");
+    });
 
     axum::serve(listener, build_app(state))
         .await
@@ -186,8 +222,6 @@ fn build_app(state: AppState) -> Router {
             get(role_bindings::list_bindings).post(role_bindings::create_binding),
         )
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
-        .route("/internal/hooks/post-receive", post(hooks::post_receive))
-        .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -199,6 +233,19 @@ fn build_app(state: AppState) -> Router {
         // to a clean error. This converts any future handler panic into a
         // 500 response instead of a dropped connection.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+}
+
+/// The `/internal/hooks/*` route table — served on its own mTLS-protected
+/// listener (`internal_tls`, cross-architecture review Finding 1), never
+/// on the public one `build_app` returns. Deliberately no
+/// `CatchPanicLayer` here: this listener has exactly one legitimate,
+/// cryptographically-verified caller, so a panic is a real bug worth a
+/// loud failure, not a public-facing edge case to soften.
+fn build_internal_app(state: AppState) -> Router {
+    Router::new()
+        .route("/internal/hooks/post-receive", post(hooks::post_receive))
+        .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
+        .with_state(state)
 }
 
 async fn healthz() -> &'static str {
@@ -299,9 +346,46 @@ mod tests {
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
+            // Neither call site asserts on hook side effects (REF mirror,
+            // RepositoryUpdated) — one is clone-only, the other only
+            // checks push success/failure — so a real internal listener
+            // isn't needed; see `HookClientPaths::unused`'s doc.
+            internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         )
         .await
+    }
+
+    /// Prepares (but does not yet serve) the internal mTLS hooks listener a
+    /// test needs when it drives a real push whose hook side effects (REF
+    /// mirroring, `RepositoryUpdated` publication) the test asserts on —
+    /// the exact thing `main()` does, factored out here so tests don't
+    /// hand-roll it. Split from [`spawn_hook_listener`] because building
+    /// `AppState` needs this call's `callback_base_url` and
+    /// `client_paths` *before* the listener can actually be served
+    /// (`build_internal_app` takes a `State`).
+    fn prepare_hook_listener() -> (std::net::TcpListener, internal_tls::HookTlsMaterial, String) {
+        let hook_tls = internal_tls::generate().expect("failed to generate test hook TLS material");
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind hook listener");
+        std_listener.set_nonblocking(true).expect("failed to set hook listener non-blocking");
+        let addr = std_listener.local_addr().unwrap();
+        let callback_base_url = format!("https://{addr}");
+        (std_listener, hook_tls, callback_base_url)
+    }
+
+    /// The other half of [`prepare_hook_listener`] — serves it, for the
+    /// life of the test binary (never explicitly stopped, same as every
+    /// other real-server test's main listener).
+    fn spawn_hook_listener(std_listener: std::net::TcpListener, hook_tls: internal_tls::HookTlsMaterial, state: AppState) {
+        let server_config =
+            axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone());
+        let server = axum_server::tls_rustls::from_tcp_rustls(std_listener, server_config)
+            .expect("failed to build test hook TLS server");
+        let app = build_internal_app(state);
+        tokio::spawn(async move {
+            let _keep_tls_material_alive = hook_tls;
+            server.serve(app.into_make_service()).await.expect("internal hooks test server error");
+        });
     }
 
     /// A root org plus a repository inside it, returning the org id, the
@@ -782,6 +866,7 @@ mod tests {
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("clonetest-{}", Uuid::new_v4().simple());
@@ -880,6 +965,10 @@ mod tests {
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
+            // Asserted via `git_for_each_ref` directly against the bare
+            // repo, not via the REF read-model or a bus event — no real
+            // hook listener needed.
+            internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("pattest-{}", Uuid::new_v4().simple());
@@ -956,6 +1045,7 @@ mod tests {
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(), // clone-only test, no push
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
@@ -1002,6 +1092,101 @@ mod tests {
         assert!(!status.success(), "clone should be rejected immediately after revocation");
     }
 
+    /// Cross-architecture review Finding 1's actual proof point: the
+    /// internal hooks listener genuinely rejects an unauthenticated caller
+    /// **at the TLS layer**, not merely at the application layer — a
+    /// caller presenting no client certificate never even reaches
+    /// `hooks::post_receive`, and one presenting a cert from an unrelated
+    /// CA is rejected the same way. Only the exact client cert this
+    /// listener's own `internal_tls::generate()` call minted succeeds.
+    ///
+    /// Verified with the real `curl` binary against a real bound TLS
+    /// socket, not a mocked TLS layer — the same discipline every other
+    /// real-server test in this file already uses, applied to the
+    /// listener this whole finding is about.
+    #[tokio::test]
+    async fn internal_hooks_listener_requires_the_right_client_certificate() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let client_paths = hook_tls.client_paths.clone();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url.clone(),
+            client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+        )
+        .await;
+        spawn_hook_listener(hook_listener, hook_tls, state);
+        // The listener is spawned but not necessarily accepting yet — give
+        // it a moment, same as every other test that spawns a server and
+        // immediately drives traffic at it relies on TCP's own connect
+        // retry behavior; here TLS setup adds a touch more startup work.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let url = format!("{callback_base_url}/internal/hooks/post-receive");
+        async fn curl(url: &str, ca: &std::path::Path, extra_args: Vec<String>) -> std::process::Output {
+            let mut args = vec![
+                "-sS".to_string(),
+                "-X".to_string(),
+                "POST".to_string(),
+                url.to_string(),
+                "--cacert".to_string(),
+                ca.to_str().unwrap().to_string(),
+                "--data".to_string(),
+                "x".to_string(),
+            ];
+            args.extend(extra_args);
+            tokio::process::Command::new("curl").args(&args).output().await.unwrap()
+        }
+
+        // No client cert at all: must fail — and fail at the TLS
+        // handshake, not with an application-level 401/403 (this listener
+        // has no application-level auth check at all; the whole point is
+        // that TLS itself is the gate).
+        let no_cert = curl(&url, &client_paths.ca, vec![]).await;
+        assert!(!no_cert.status.success(), "a request with no client cert must be rejected");
+
+        // A cert from a *different*, unrelated CA: must also fail — proves
+        // this listener checks the cert is signed by *its own* CA, not
+        // just "some cert was presented."
+        let other = internal_tls::generate().expect("failed to generate an unrelated CA for this test");
+        let wrong_cert = curl(
+            &url,
+            &client_paths.ca,
+            vec![
+                "--cert".to_string(),
+                other.client_paths.cert.to_str().unwrap().to_string(),
+                "--key".to_string(),
+                other.client_paths.key.to_str().unwrap().to_string(),
+            ],
+        )
+        .await;
+        assert!(!wrong_cert.status.success(), "a client cert from an unrelated CA must be rejected");
+
+        // The real client cert this listener's own CA issued: succeeds.
+        let with_cert = curl(
+            &url,
+            &client_paths.ca,
+            vec![
+                "--cert".to_string(),
+                client_paths.cert.to_str().unwrap().to_string(),
+                "--key".to_string(),
+                client_paths.key.to_str().unwrap().to_string(),
+                "-H".to_string(),
+                "X-Repo-Id: 00000000-0000-0000-0000-000000000000".to_string(),
+            ],
+        )
+        .await;
+        assert!(
+            with_cert.status.success(),
+            "the real client cert should be accepted: {}",
+            String::from_utf8_lossy(&with_cert.stderr)
+        );
+    }
+
     /// PFIX-3's proof point: a real push over Smart HTTP makes the Postgres
     /// `REF` read-model agree with what git actually wrote on disk.
     ///
@@ -1017,19 +1202,22 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // Real hook listener: the reference-transaction hook has to be
+        // able to reach us, which is the whole point of this test.
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
-            // Real callback base: the reference-transaction hook has to be
-            // able to reach us, which is the whole point of this test.
-            format!("http://127.0.0.1:{}", addr.port()),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("reftest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
 
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
         let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1100,6 +1288,7 @@ mod tests {
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(), // about lease timing, not hook outcomes
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("leasetest-{}", Uuid::new_v4().simple());
@@ -1196,6 +1385,7 @@ mod tests {
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(), // clone-only test, no push
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("leaseread-{}", Uuid::new_v4().simple());
@@ -1281,6 +1471,7 @@ mod tests {
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: hook not installed here
+            internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("pushtest-{}", Uuid::new_v4().simple());
@@ -1434,6 +1625,7 @@ mod tests {
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push happens here
+            internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
         ).await);
 
@@ -1555,13 +1747,17 @@ mod tests {
         let token = fetch_test_keycloak_token().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
+        // Real hook listener: this test's whole point is that a push
+        // makes it to Kafka via post-receive -> outbox -> relay.
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
                 .expect("failed to construct event producer"),
-            format!("http://127.0.0.1:{}", bound_addr.port()),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
@@ -1569,6 +1765,7 @@ mod tests {
         let db_pool = state.db_pool.clone();
         let event_producer = state.event_producer.clone();
 
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
         let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1714,6 +1911,7 @@ mod tests {
                 .await
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
+            internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
         ).await;
         let repo_path = format!("authtest-{}", Uuid::new_v4().simple());
@@ -1816,6 +2014,7 @@ mod tests {
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
             "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         ).await
     }
@@ -1857,6 +2056,7 @@ mod tests {
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         ).await
     }
@@ -2089,6 +2289,7 @@ mod tests {
                 db_pool.clone(),
                 EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
                 "http://127.0.0.1:0".to_string(),
+                internal_tls::HookClientPaths::unused(),
                 Arc::new(PlatformIdentityProvider::new(
                     Arc::new(KeycloakJwtVerifier::empty_for_test()),
                     db_pool.clone(),
