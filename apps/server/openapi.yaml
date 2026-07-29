@@ -73,6 +73,53 @@ paths:
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
             already taken in this org's scope).
+  /repos/{id}/fork:
+    post:
+      operationId: forkRepo
+      summary: Fork a repository (P1-8).
+      description: >
+        Requires `read` on the source repository (anyone who can clone it
+        may fork it) and, if `org_id` is set, the same `admin`-on-target-org
+        check `POST /repos` makes. Forking never implicitly grants write
+        access back to the source. The fork shares the source's object
+        store (`objects/info/alternates`) rather than copying it, so
+        creation time and marginal storage are independent of the source's
+        size.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForkRepoRequest"
+      responses:
+        "201":
+          description: Fork created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoResponse"
+        "400":
+          description: The requested path is not a valid RepoPath.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: >
+            Authenticated, but lacks `read` on the source repository, or
+            lacks `admin` on the requested target org.
+        "404":
+          description: The source repository, or the requested target org, does not exist.
+        "500":
+          description: Fork creation or the metadata insert failed.
   /repos/{id}/branch-protection:
     get:
       operationId: listBranchProtection
@@ -570,6 +617,18 @@ components:
             (`admin` on that node is required); `null` means the one
             global, org-less path space, which stays open to any
             authenticated caller.
+    ForkRepoRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          description: The new fork's own human-facing path, in its own (or the source's) path space.
+        org_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The org the fork is created in — same semantics as CreateRepoRequest.org_id.
     RepoResponse:
       type: object
       required: [id, path, disk_path]
@@ -583,6 +642,16 @@ components:
         disk_path:
           type: string
           description: Hashed-fanout on-disk bare-repo directory (PFIX-2).
+        fork_parent_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The repository this one was directly forked from (P1-8). Absent for a non-fork repository.
+        fork_network_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The root of this repository's fork network (P1-8). Absent for a non-fork repository.
     CreatePatRequest:
       type: object
       required: [name]

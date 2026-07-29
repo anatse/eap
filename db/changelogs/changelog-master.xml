@@ -22,4 +22,5 @@
     <include file="0008-org-role-binding.sql" relativeToChangelogFile="true"/>
     <include file="0009-outbox-shard-key.sql" relativeToChangelogFile="true"/>
     <include file="0010-branch-protection.sql" relativeToChangelogFile="true"/>
+    <include file="0011-repository-fork-lineage.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

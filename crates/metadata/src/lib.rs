@@ -45,6 +45,14 @@ pub struct Repository {
     pub path: RepoPath,
     pub disk_path: String,
     pub created_at: DateTime<Utc>,
+    /// The repository this one was directly forked from (P1-8,
+    /// `ARCHITECTURE.md` §4.6). `None` for a non-fork repository.
+    pub fork_parent_id: Option<RepoId>,
+    /// The root of the whole fork tree — the same value for every
+    /// repository in one network, so "all forks in this network" is one
+    /// indexed query (`list_fork_network`) instead of a recursive walk up
+    /// `fork_parent_id` chains. `None` for a non-fork repository.
+    pub fork_network_id: Option<RepoId>,
 }
 
 /// One `ORG_ROLE_BINDING` that applies to a repository — either attached
@@ -117,6 +125,33 @@ pub trait MetadataRepository: Send + Sync {
     /// oversight.
     async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>>;
     async fn cas_update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+
+    /// Records a repository as a fork (P1-8, `ARCHITECTURE.md` §4.6) — the
+    /// metadata half of forking; `GitBackend::create_repo_as_fork` is the
+    /// on-disk half, and the caller (`repos.rs`) is expected to have
+    /// already called that before this. Deliberately a separate method
+    /// from [`create_repository`](Self::create_repository) rather than two
+    /// new optional parameters on it: `create_repository` has many
+    /// existing call sites for the overwhelmingly common non-fork case,
+    /// and every one of them would need touching for a feature that's
+    /// genuinely optional per-repository.
+    async fn create_fork_repository(
+        &self,
+        id: RepoId,
+        path: RepoPath,
+        org_id: Option<Uuid>,
+        disk_path: &str,
+        fork_parent_id: RepoId,
+        fork_network_id: RepoId,
+    ) -> Result<Repository>;
+
+    /// Every repository in `network_id`'s fork network, including the
+    /// network root itself — the one indexed query `fork_network_id`
+    /// exists to make possible (§4.6). The root's own `fork_network_id` is
+    /// `NULL` (it isn't a fork of anything), so this matches on `id =
+    /// network_id` **or** `fork_network_id = network_id` rather than
+    /// requiring every root to carry a self-referential value.
+    async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>>;
 }
 
 pub struct PostgresMetadataRepository {
@@ -129,7 +164,7 @@ impl PostgresMetadataRepository {
     }
 }
 
-type RepositoryRow = (Uuid, Option<Uuid>, String, String, DateTime<Utc>);
+type RepositoryRow = (Uuid, Option<Uuid>, String, String, DateTime<Utc>, Option<Uuid>, Option<Uuid>);
 
 fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
     Ok(Repository {
@@ -138,6 +173,8 @@ fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
         path: RepoPath::new(row.2)?,
         disk_path: row.3,
         created_at: row.4,
+        fork_parent_id: row.5.map(RepoId::new),
+        fork_network_id: row.6.map(RepoId::new),
     })
 }
 
@@ -152,7 +189,7 @@ impl MetadataRepository for PostgresMetadataRepository {
     ) -> Result<Repository> {
         let row: RepositoryRow = sqlx::query_as(
             "INSERT INTO repository (id, org_id, path, disk_path) VALUES ($1, $2, $3, $4) \
-             RETURNING id, org_id, path, disk_path, created_at",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id",
         )
         .bind(id.as_uuid())
         .bind(org_id)
@@ -167,7 +204,8 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn get_repository(&self, id: RepoId) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
-            "SELECT id, org_id, path, disk_path, created_at FROM repository WHERE id = $1",
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id \
+             FROM repository WHERE id = $1",
         )
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
@@ -262,6 +300,46 @@ impl MetadataRepository for PostgresMetadataRepository {
              moves in-process (Phase 3+, §6) and we own the ref write.",
         ))
     }
+
+    async fn create_fork_repository(
+        &self,
+        id: RepoId,
+        path: RepoPath,
+        org_id: Option<Uuid>,
+        disk_path: &str,
+        fork_parent_id: RepoId,
+        fork_network_id: RepoId,
+    ) -> Result<Repository> {
+        let row: RepositoryRow = sqlx::query_as(
+            "INSERT INTO repository (id, org_id, path, disk_path, fork_parent_id, fork_network_id) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id",
+        )
+        .bind(id.as_uuid())
+        .bind(org_id)
+        .bind(path.as_str())
+        .bind(disk_path)
+        .bind(fork_parent_id.as_uuid())
+        .bind(fork_network_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_repository(row)
+    }
+
+    async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>> {
+        let rows: Vec<RepositoryRow> = sqlx::query_as(
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id \
+             FROM repository WHERE id = $1 OR fork_network_id = $1 ORDER BY created_at",
+        )
+        .bind(network_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        rows.into_iter().map(row_to_repository).collect()
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +366,99 @@ mod tests {
         let fetched = repo.get_repository(created.id).await.unwrap();
         assert_eq!(fetched.id, created.id);
         assert_eq!(fetched.disk_path, created.disk_path);
+        assert_eq!(fetched.fork_parent_id, None, "a normal repository must not carry fork lineage");
+        assert_eq!(fetched.fork_network_id, None);
+    }
+
+    #[tokio::test]
+    async fn create_fork_repository_records_its_lineage() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+        let network_root_id = RepoId::generate();
+        repo.create_repository(network_root_id, unique_path("upstream"), None, "/data/repos/upstream.git")
+            .await
+            .unwrap();
+
+        let fork_id = RepoId::generate();
+        let fork = repo
+            .create_fork_repository(
+                fork_id,
+                unique_path("fork"),
+                None,
+                "/data/repos/fork.git",
+                network_root_id,
+                network_root_id,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(fork.fork_parent_id, Some(network_root_id));
+        assert_eq!(fork.fork_network_id, Some(network_root_id));
+
+        let fetched = repo.get_repository(fork_id).await.unwrap();
+        assert_eq!(fetched.fork_parent_id, Some(network_root_id));
+        assert_eq!(fetched.fork_network_id, Some(network_root_id));
+    }
+
+    /// The §4.6 design point `fork_network_id` exists for: every repository
+    /// in a network is one indexed query, including a fork-of-a-fork (whose
+    /// own `fork_parent_id` is the intermediate fork, not the root) and the
+    /// root itself (whose `fork_network_id` column is `NULL` — it isn't a
+    /// fork of anything).
+    #[tokio::test]
+    async fn list_fork_network_returns_the_root_and_every_fork_including_forks_of_forks() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+        let root_id = RepoId::generate();
+        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git").await.unwrap();
+
+        let fork_a_id = RepoId::generate();
+        repo.create_fork_repository(fork_a_id, unique_path("fork-a"), None, "/data/repos/fork-a.git", root_id, root_id)
+            .await
+            .unwrap();
+        // A fork of fork-a: fork_parent_id is fork-a, but fork_network_id
+        // is still the *root* -- the whole point of the column being
+        // separate from fork_parent_id.
+        let fork_of_fork_id = RepoId::generate();
+        repo.create_fork_repository(
+            fork_of_fork_id,
+            unique_path("fork-of-fork"),
+            None,
+            "/data/repos/fork-of-fork.git",
+            fork_a_id,
+            root_id,
+        )
+        .await
+        .unwrap();
+
+        // An unrelated repository, and an unrelated fork network, must not
+        // show up in this network's listing.
+        let unrelated_root_id = RepoId::generate();
+        repo.create_repository(unrelated_root_id, unique_path("unrelated"), None, "/data/repos/unrelated.git")
+            .await
+            .unwrap();
+        let unrelated_fork_id = RepoId::generate();
+        repo.create_fork_repository(
+            unrelated_fork_id,
+            unique_path("unrelated-fork"),
+            None,
+            "/data/repos/unrelated-fork.git",
+            unrelated_root_id,
+            unrelated_root_id,
+        )
+        .await
+        .unwrap();
+
+        let mut network = repo.list_fork_network(root_id).await.unwrap();
+        network.sort_by_key(|r| r.id.as_uuid());
+        let mut expected_ids = vec![root_id, fork_a_id, fork_of_fork_id];
+        expected_ids.sort_by_key(|id| id.as_uuid());
+        let actual_ids: Vec<RepoId> = network.iter().map(|r| r.id).collect();
+        assert_eq!(actual_ids, expected_ids, "the network listing must be exactly the root plus its two forks, no more, no less");
+
+        let fork_of_fork = network.iter().find(|r| r.id == fork_of_fork_id).unwrap();
+        assert_eq!(fork_of_fork.fork_parent_id, Some(fork_a_id), "a fork-of-a-fork's parent is the intermediate fork");
+        assert_eq!(fork_of_fork.fork_network_id, Some(root_id), "but its network is still the root, not the intermediate fork");
     }
 
     #[tokio::test]

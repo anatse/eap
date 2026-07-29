@@ -105,6 +105,110 @@ impl RepositoryStorage for LocalFilesystemRepositoryStorage {
     }
 }
 
+/// Written into a fork's own repo directory at fork-creation time
+/// (`GitBackend::create_repo_as_fork`, P1-8), containing the network
+/// root's `RepoId` as plain text — the marker [`ForkAwareRepositoryStorage`]
+/// reads to know where to fall back. Filesystem-local by design: `storage`
+/// must never depend on `metadata` (§4.1's forbidden edge), and
+/// `ARCHITECTURE.md` §4.6 is explicit that "no component outside `storage`
+/// needs to know forks exist" — so the fork lineage this crate itself
+/// needs is recorded by this crate itself, not fetched from Postgres.
+pub const FORK_NETWORK_MARKER_FILE: &str = ".fork_network_id";
+
+/// A `RepositoryStorage` decorator (`ARCHITECTURE.md` §3.4/§4.6, P1-8):
+/// wraps a single inner storage (the same instance resolves every repo
+/// under one root, fork or not) and, for a repo with a
+/// [`FORK_NETWORK_MARKER_FILE`], falls back to the network root's store on
+/// a local miss. `write_object` never redirects — a push to a fork must
+/// only ever write new objects into the fork's own store, exactly `git`'s
+/// own `objects/info/alternates` idea, which is the mechanism that
+/// actually keeps real `git`/`gitoxide` reads (they honor `alternates`
+/// natively) fork-transparent on the hot path; this decorator gives the
+/// *same* property to `RepositoryStorage`'s own granular methods, for
+/// whatever future gitoxide plumbing bypasses `gix::open`'s automatic
+/// alternates resolution.
+///
+/// Safe to wrap **every** repo uniformly, fork or not: a non-fork repo
+/// simply has no marker file, so the primary lookup either succeeds or
+/// fails with no fallback attempted — behavior identical to the unwrapped
+/// inner storage. This is what lets `apps/server`'s composition root wrap
+/// `AppState.storage` unconditionally, without ever needing to ask "is
+/// this repo a fork" itself.
+pub struct ForkAwareRepositoryStorage<S> {
+    inner: S,
+}
+
+impl<S: RepositoryStorage> ForkAwareRepositoryStorage<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+
+    /// The network root this repo falls back to, if it's a fork — read
+    /// fresh from the marker file on every call rather than cached, since
+    /// this is a cheap local file read and correctness (never serving a
+    /// stale fork/non-fork classification) matters more than shaving a
+    /// syscall.
+    fn fork_network_of(&self, id: RepoId) -> Option<RepoId> {
+        let marker_path = self.inner.repo_dir(id).join(FORK_NETWORK_MARKER_FILE);
+        let contents = std::fs::read_to_string(marker_path).ok()?;
+        let parsed = uuid::Uuid::parse_str(contents.trim()).ok()?;
+        Some(RepoId::new(parsed))
+    }
+}
+
+#[async_trait]
+impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
+    /// Never redirected — this is what `GIT_PROJECT_ROOT` needs, and it
+    /// must always be the fork's *own* directory, not the network root's.
+    fn repo_dir(&self, id: RepoId) -> PathBuf {
+        self.inner.repo_dir(id)
+    }
+
+    async fn open_pack(&self, id: RepoId, name: &str) -> Result<Mmap> {
+        match self.inner.open_pack(id, name).await {
+            Ok(mmap) => Ok(mmap),
+            Err(e) => match self.fork_network_of(id) {
+                Some(network_root) if network_root != id => self.inner.open_pack(network_root, name).await,
+                _ => Err(e),
+            },
+        }
+    }
+
+    async fn read_object_range(&self, id: RepoId, key: &str, range: Range<u64>) -> Result<Bytes> {
+        match self.inner.read_object_range(id, key, range.clone()).await {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => match self.fork_network_of(id) {
+                Some(network_root) if network_root != id => self.inner.read_object_range(network_root, key, range).await,
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// Never redirected — a push to a fork must only ever add objects to
+    /// the fork's own store, never the network root's.
+    async fn write_object(&self, id: RepoId, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.write_object(id, key, data).await
+    }
+
+    /// A listing, not a single-target lookup — the correct fallback shape
+    /// is a union of both stores (deduplicated), not "fall back only if
+    /// local is empty": a fork can genuinely have *some* local objects of
+    /// its own (from its own push) while still needing the network root's
+    /// to see the full set.
+    async fn list_objects(&self, id: RepoId, prefix: &str) -> Result<Vec<String>> {
+        let mut names = self.inner.list_objects(id, prefix).await?;
+        if let Some(network_root) = self.fork_network_of(id) {
+            if network_root != id {
+                let mut upstream = self.inner.list_objects(network_root, prefix).await?;
+                names.append(&mut upstream);
+                names.sort();
+                names.dedup();
+            }
+        }
+        Ok(names)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +292,91 @@ mod tests {
             .unwrap();
         let mmap = storage.open_pack(id, "pack-x.pack").await.unwrap();
         assert_eq!(&mmap[..4], b"PACK");
+    }
+
+    /// Marks `fork_id`'s repo directory as a fork of `network_root`,
+    /// exactly what `GitBackend::create_repo_as_fork` does at fork-creation
+    /// time — used directly here since these tests exercise the storage
+    /// decorator in isolation, without a real `git init`.
+    async fn mark_as_fork(storage: &LocalFilesystemRepositoryStorage, fork_id: RepoId, network_root: RepoId) {
+        let dir = storage.repo_dir(fork_id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join(FORK_NETWORK_MARKER_FILE), network_root.to_string()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fork_read_falls_back_to_the_network_root_on_a_local_miss() {
+        let root = tempfile::tempdir().unwrap();
+        let inner = LocalFilesystemRepositoryStorage::new(root.path());
+        let network_root = repo_id();
+        let fork = repo_id();
+        mark_as_fork(&inner, fork, network_root).await;
+        inner.write_object(network_root, "objects/pack/upstream.pack", b"upstream data").await.unwrap();
+
+        let storage = ForkAwareRepositoryStorage::new(inner);
+        // Nothing local under `fork` at all -- must fall all the way back.
+        let bytes = storage.read_object_range(fork, "objects/pack/upstream.pack", 0..8).await.unwrap();
+        assert_eq!(&bytes[..], b"upstream");
+    }
+
+    #[tokio::test]
+    async fn a_fork_read_prefers_its_own_local_object_over_the_network_root() {
+        let root = tempfile::tempdir().unwrap();
+        let inner = LocalFilesystemRepositoryStorage::new(root.path());
+        let network_root = repo_id();
+        let fork = repo_id();
+        mark_as_fork(&inner, fork, network_root).await;
+        inner.write_object(network_root, "objects/shared", b"upstream version").await.unwrap();
+        inner.write_object(fork, "objects/shared", b"forks own version").await.unwrap();
+
+        let storage = ForkAwareRepositoryStorage::new(inner);
+        let bytes = storage.read_object_range(fork, "objects/shared", 0..17).await.unwrap();
+        assert_eq!(&bytes[..], b"forks own version", "a local hit must never be shadowed by the network root");
+    }
+
+    #[tokio::test]
+    async fn a_non_fork_repo_gets_no_fallback_and_a_miss_is_still_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let inner = LocalFilesystemRepositoryStorage::new(root.path());
+        let network_root = repo_id();
+        let ordinary = repo_id(); // no marker file written -- not a fork
+        inner.write_object(network_root, "objects/shared", b"unrelated content").await.unwrap();
+
+        let storage = ForkAwareRepositoryStorage::new(inner);
+        let err = storage.read_object_range(ordinary, "objects/shared", 0..5).await.unwrap_err();
+        assert!(matches!(err, common::Error::Io(_)), "an ordinary repo's miss must stay a miss, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn writes_to_a_fork_always_land_in_its_own_store_never_the_network_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let inner_for_setup = LocalFilesystemRepositoryStorage::new(root.path());
+        let network_root = repo_id();
+        let fork = repo_id();
+        mark_as_fork(&inner_for_setup, fork, network_root).await;
+
+        let storage = ForkAwareRepositoryStorage::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        storage.write_object(fork, "objects/new", b"fork-unique").await.unwrap();
+
+        let bytes = inner_for_setup.read_object_range(fork, "objects/new", 0..11).await.unwrap();
+        assert_eq!(&bytes[..], b"fork-unique", "the write must have landed in the fork's own directory");
+        let missing = inner_for_setup.read_object_range(network_root, "objects/new", 0..11).await;
+        assert!(missing.is_err(), "a fork's write must never leak into the network root's own store");
+    }
+
+    #[tokio::test]
+    async fn list_objects_on_a_fork_is_the_union_of_both_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let inner = LocalFilesystemRepositoryStorage::new(root.path());
+        let network_root = repo_id();
+        let fork = repo_id();
+        mark_as_fork(&inner, fork, network_root).await;
+        inner.write_object(network_root, "objects/pack/upstream.pack", b"a").await.unwrap();
+        inner.write_object(fork, "objects/pack/fork-own.pack", b"b").await.unwrap();
+
+        let storage = ForkAwareRepositoryStorage::new(inner);
+        let mut names = storage.list_objects(fork, "objects/pack").await.unwrap();
+        names.sort();
+        assert_eq!(names, vec!["fork-own.pack".to_string(), "upstream.pack".to_string()]);
     }
 }

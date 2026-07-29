@@ -4643,6 +4643,7 @@ dependencies = [
  "memmap2",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -42,7 +42,7 @@ use metadata::{
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use storage::LocalFilesystemRepositoryStorage;
+use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
 
 /// Wires the five target trait crates' concrete implementations into an
 /// [`AppState`] — the one place `apps/server` actually depends on
@@ -77,7 +77,13 @@ async fn build_state(
     );
 
     AppState {
-        storage: Arc::new(LocalFilesystemRepositoryStorage::new(repo_root)),
+        // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
+        // no-ops for any repo that isn't a fork (no marker file, no
+        // fallback attempted), so this composition root never needs to
+        // know which repos are forks any more than any other caller does
+        // (`ARCHITECTURE.md` §4.6: "no component outside `storage` needs
+        // to know forks exist").
+        storage: Arc::new(ForkAwareRepositoryStorage::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
         metadata,
         organizations,
@@ -237,6 +243,7 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
+        .route("/repos/{id}/fork", post(repos::fork_repo))
         // P1-7: branch protection admin API (`branch_protection.rs`).
         .route(
             "/repos/{id}/branch-protection",
@@ -352,6 +359,7 @@ mod tests {
 
     const GATED_ROUTES: &[RouteSpec] = &[
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
@@ -718,6 +726,60 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "alice owns the org she created, so she may create in it");
+    }
+
+    /// **P1-8's authorization proof**: forking requires `read` on the
+    /// source, evaluated independently of anything about the destination
+    /// (`ARCHITECTURE.md` §4.6 — "forking is a grant evaluated on the
+    /// network root"). Uses an org-scoped source specifically because an
+    /// org-less one would be `AllowedUnscoped` for `read` too, which would
+    /// make a "no read access" rejection untestable.
+    #[tokio::test]
+    async fn forking_a_repository_requires_read_on_the_source() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        let org_id = org["id"].as_str().unwrap();
+        let (status, repo) = post_json_as(
+            &app,
+            Some(&alice),
+            "/repos",
+            serde_json::json!({ "path": format!("source-{suffix}"), "org_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let source_id = repo["id"].as_str().unwrap();
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mallory),
+            &format!("/repos/{source_id}/fork"),
+            serde_json::json!({ "path": format!("mallorys-fork-{suffix}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory holds no binding anywhere in the source's org tree");
+
+        let (status, fork) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{source_id}/fork"),
+            serde_json::json!({ "path": format!("alices-fork-{suffix}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "alice is the source's org's Owner, so she holds read and may fork it");
+        assert_eq!(fork["fork_parent_id"], source_id);
     }
 
     /// `grant` is the narrowest action for a reason: a `Maintainer` runs
@@ -1094,6 +1156,86 @@ mod tests {
             git_for_each_ref(&bare_repo_path).await.iter().any(|(name, _)| name == "refs/heads/main"),
             "push via PAT should have actually written the ref"
         );
+    }
+
+    /// **P1-8's real end-to-end proof**: `POST /repos/{id}/fork` over the
+    /// real REST API, then a real `git clone` of the *fork itself* over
+    /// real Smart HTTP — proving `objects/info/alternates` resolution
+    /// (`crates/git`'s unit tests already prove this against the bare repo
+    /// directly; this proves it survives the whole CGI bridge, not just
+    /// `gix`/`git` opening the directory locally) — then a real push to the
+    /// fork, confirming the source repository is completely unaffected.
+    #[tokio::test]
+    async fn forking_shares_history_over_real_http_and_isolates_pushes_from_the_source() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let source_path = format!("upstream-{}", Uuid::new_v4().simple());
+        let (source_id, source_bare_path) = create_test_repo(&state, &source_path).await;
+        seed_bare_repo(&source_bare_path).await;
+
+        let alice_header = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let fork_path = format!("fork-{}", Uuid::new_v4().simple());
+        let fork_resp = reqwest::Client::new()
+            .post(format!("http://{addr}/repos/{source_id}/fork"))
+            .header("authorization", &alice_header)
+            .json(&serde_json::json!({ "path": fork_path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), reqwest::StatusCode::CREATED, "alice may fork any repo she can read (org-less, unscoped)");
+        let fork_json: serde_json::Value = fork_resp.json().await.unwrap();
+        assert!(fork_json["id"].as_str().is_some());
+        assert_eq!(fork_json["fork_parent_id"].as_str().unwrap(), source_id.to_string());
+        assert_eq!(fork_json["fork_network_id"].as_str().unwrap(), source_id.to_string());
+
+        // Real clone of the fork over real Smart HTTP -- must see the
+        // source's seeded commit, purely via alternates.
+        let fork_url = pat_remote_url(&pool, "alice", addr, &fork_path).await;
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned-fork");
+        assert!(
+            try_git_clone(&fork_url, &target).await,
+            "cloning the fork over real HTTP must succeed and see the source's history via alternates"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("seed.txt")).unwrap(),
+            "seed\n",
+            "the fork's clone must contain the source's seeded content"
+        );
+
+        // Push a new, fork-unique commit to the fork over real HTTP.
+        let target_dir = target.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], target_dir).await;
+        run_git(&["config", "user.name", "Test"], target_dir).await;
+        std::fs::write(target.join("fork-only.txt"), b"only on the fork\n").unwrap();
+        run_git(&["add", "fork-only.txt"], target_dir).await;
+        run_git(&["commit", "-m", "fork-unique commit"], target_dir).await;
+        assert!(
+            try_git_push(target_dir, &fork_url, "main", false).await,
+            "pushing a new commit to the fork over real HTTP must succeed"
+        );
+
+        // The source repository must be completely unaffected -- forking
+        // and then pushing to the fork must never write back to it.
+        let source_refs = git_for_each_ref(&source_bare_path).await;
+        let source_main = source_refs.iter().find(|(name, _)| name == "refs/heads/main").unwrap();
+        let source_head_before_fork_push = tokio::process::Command::new("git")
+            .args(["log", "--oneline", "main"])
+            .current_dir(&source_bare_path)
+            .output()
+            .await
+            .unwrap();
+        let source_commit_count = String::from_utf8_lossy(&source_head_before_fork_push.stdout).lines().count();
+        assert_eq!(source_commit_count, 1, "the source must still have exactly its one seeded commit, untouched by the fork's own push");
+        assert!(!source_main.1.is_empty());
     }
 
     /// The other half of the DoD, verbatim: "revoked PAT rejected

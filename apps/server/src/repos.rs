@@ -19,12 +19,29 @@
 //! `auth::authz::Decision::AllowedUnscoped`); org-less repos are the only
 //! kind that existed before P1-4 and there is no tree above them to carry a
 //! binding.
+//!
+//! **P1-8** adds `POST /repos/{id}/fork` (`ARCHITECTURE.md` §4.6). Forking
+//! is two authorization checks, not one: `read` on the *source* repo
+//! (anyone who can clone it may fork it — forking never implicitly grants
+//! write access back to upstream) and the same "may I create a repo here"
+//! check `create_repo` already makes on the *target* org. The actual
+//! not-a-copy mechanism (`objects/info/alternates`,
+//! `storage::ForkAwareRepositoryStorage`) lives in `crates/git`/
+//! `crates/storage` — this handler only resolves the fork's network root
+//! (its source's own network root, or the source itself if the source
+//! isn't already a fork) and wires the two trait calls together, the same
+//! shape `create_repo` already has for the non-fork case.
 
 use crate::authn;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
-use axum::{extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
-use common::{OrgId, RepoId, RepoPath};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use common::{Error, OrgId, RepoId, RepoPath};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,11 +52,35 @@ pub struct CreateRepoRequest {
     pub org_id: Option<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ForkRepoRequest {
+    pub path: String,
+    #[serde(default)]
+    pub org_id: Option<Uuid>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RepoResponse {
     pub id: Uuid,
     pub path: String,
     pub disk_path: String,
+    /// `None` unless this repository is itself a fork (P1-8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_parent_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_network_id: Option<Uuid>,
+}
+
+fn error_response(e: Error) -> axum::response::Response {
+    match e {
+        Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Error::Forbidden(_) => authn::forbidden(e),
+        other => {
+            tracing::error!(error = %other, "repo API request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
 }
 
 pub async fn create_repo(
@@ -89,12 +130,90 @@ pub async fn create_repo(
                 id: repository.id.as_uuid(),
                 path: repository.path.to_string(),
                 disk_path: repository.disk_path,
+                fork_parent_id: None,
+                fork_network_id: None,
             }),
         )
             .into_response(),
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, path = %repo_path, "failed to insert repository row");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to record repository").into_response()
+        }
+    }
+}
+
+pub async fn fork_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ForkRepoRequest>,
+) -> impl IntoResponse {
+    let source_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    // §4.6: "forking is a grant evaluated on the network root" -- anyone
+    // who can read the source may fork it. Checked before the target-org
+    // check below so a caller with no standing on the source at all learns
+    // "forbidden" without needing to also name a valid target org first.
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(source_id), Action::Read).await {
+        return authn::forbidden(e);
+    }
+    // Same "may I create a repo here" check `create_repo` already makes --
+    // forking into an org is exactly as privileged as creating any other
+    // repo there, no more, no less. Never implicitly grants anything back
+    // on the source: this check is entirely about the *destination*.
+    if let Some(org_id) = req.org_id {
+        if let Err(e) =
+            state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await
+        {
+            return authn::forbidden(e);
+        }
+    }
+
+    let source = match state.metadata.get_repository(source_id).await {
+        Ok(repository) => repository,
+        Err(e) => return error_response(e),
+    };
+    // A fork of a fork still belongs to the *original* network -- forking
+    // an already-forked repo must not create a chain of alternates several
+    // levels deep, just one more fork pointing directly at the one real
+    // object store every fork in the network ultimately shares.
+    let network_root = source.fork_network_id.unwrap_or(source_id);
+
+    let repo_path = match RepoPath::new(req.path) {
+        Ok(path) => path,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let fork_id = RepoId::generate();
+
+    if let Err(e) = state.git_backend.create_repo_as_fork(fork_id, network_root).await {
+        tracing::error!(error = %e, fork_id = %fork_id, source_id = %source_id, "failed to create fork on disk");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to initialize fork").into_response();
+    }
+
+    let disk_path = state.storage.repo_dir(fork_id).to_string_lossy().to_string();
+
+    match state
+        .metadata
+        .create_fork_repository(fork_id, repo_path.clone(), req.org_id, &disk_path, source_id, network_root)
+        .await
+    {
+        Ok(repository) => (
+            StatusCode::CREATED,
+            Json(RepoResponse {
+                id: repository.id.as_uuid(),
+                path: repository.path.to_string(),
+                disk_path: repository.disk_path,
+                fork_parent_id: repository.fork_parent_id.map(|id| id.as_uuid()),
+                fork_network_id: repository.fork_network_id.map(|id| id.as_uuid()),
+            }),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, fork_id = %fork_id, path = %repo_path, "failed to insert fork repository row");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to record fork repository").into_response()
         }
     }
 }
