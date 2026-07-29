@@ -152,6 +152,8 @@ This is a genuine oversight rather than a decision: PFIX-4's context entry docum
 
 ### Finding 6 — Two tests promise completeness and deliver a hardcoded list; this is why Finding 1 went unnoticed
 
+**RESOLVED 2026-07-29 (Sonnet 5 session).** Both tests now share one `GATED_ROUTES` constant instead of independently hand-typed lists, closing the "two lists disagree with each other" failure mode (which is what actually let `/pats` slip through both). The structural gap — a route added to `build_app` but never added to this constant — cannot be closed without axum exposing route-table introspection, which it doesn't; the new doc comment says this honestly instead of repeating the old "sweep" overclaim. Verified by breaking: bypassing `pats::create_pat`'s own auth check now fails the sweep test immediately with a clear message; reverted. Full writeup in `tasks/phase-1-context.md`.
+
 **Severity: medium (it is the reason other findings exist). Blast radius: every future route.**
 
 **Evidence.** Both tests are named and documented as sweeps over the real system, and both iterate an array someone typed by hand:
@@ -166,6 +168,8 @@ This is the exact failure mode `self-ident.md` names — *"never trust a green t
 ---
 
 ### Finding 7 — The OpenAPI spec covers 3 of 13 routes; PFIX-6's closure of `P0-T8` has silently regressed
+
+**RESOLVED 2026-07-29 (Sonnet 5 session).** `openapi.yaml` now documents all 11 public route registrations (`/internal/hooks/*` is deliberately excluded — its own top-level `description` explains why, tying back to Finding 1's mTLS decision: transport-authenticated, never reachable from outside the process, not part of a public contract). The completeness test now derives its path list from Finding 6's `GATED_ROUTES` rather than a third independent hand-typed list. Verified by breaking: stripped `/pats` out of the spec, confirmed the completeness test failed naming exactly that path, restored it. Full writeup in `tasks/phase-1-context.md`.
 
 **Severity: low-medium. Blast radius: the `P0-T8` DoD Phase FIX explicitly re-opened and closed.**
 

@@ -9,6 +9,14 @@ info:
     against the real implementation by the `openapi_contract` test module
     in apps/server/src/main.rs so this file cannot silently drift from
     the code.
+
+    Deliberately excludes `/internal/hooks/*`: those routes are never
+    reachable from outside the process (cross-architecture review Finding
+    1, resolved 2026-07-29) — served on a separate mTLS-only listener,
+    authenticated by client certificate rather than the Bearer/Basic
+    schemes below, and called only by this server's own git hooks. A
+    public API contract is the wrong place to document a private,
+    transport-authenticated implementation detail.
   version: "0.1.0"
 servers:
   - url: http://127.0.0.1:8080
@@ -65,6 +73,320 @@ paths:
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
             already taken in this org's scope).
+  /pats:
+    post:
+      operationId: createPat
+      summary: Mint a personal access token for the caller.
+      description: >
+        Bearer-only (see basicAuth's description below) — a PAT cannot mint
+        its own successor. The full token is returned exactly once; nothing
+        that could reconstruct it is persisted (auth::pat::create).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePatRequest"
+      responses:
+        "201":
+          description: Token created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PatResponse"
+        "401":
+          description: Missing or invalid credentials, or credentials were a PAT.
+  /orgs:
+    post:
+      operationId: createOrg
+      summary: Create an org node — a root (`parent_id` null) or a sub-org.
+      description: >
+        A sub-org requires `admin` on `parent_id`. A root org needs only
+        authentication — see the module doc on why that is open — and
+        auto-grants the creator `Owner` on it, so a fresh root is never
+        ungoverned.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgRequest"
+      responses:
+        "201":
+          description: Org created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: Invalid slug.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but not permitted to create a sub-org under the requested parent.
+        "404":
+          description: The requested parent org does not exist.
+  /orgs/{id}:
+    get:
+      operationId: getOrg
+      summary: Fetch a single org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The org.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+    patch:
+      operationId: renameOrg
+      summary: Rename an org node (its slug, and so its path).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RenameOrgRequest"
+      responses:
+        "200":
+          description: Renamed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: Invalid slug.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such org.
+  /orgs/{id}/descendants:
+    get:
+      operationId: listOrgDescendants
+      summary: List every descendant of an org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The descendants, in no particular order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+  /orgs/{id}/ancestors:
+    get:
+      operationId: listOrgAncestors
+      summary: List every ancestor of an org node, root-first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The ancestors.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this org.
+        "404":
+          description: No such org.
+  /orgs/{id}/move:
+    post:
+      operationId: moveOrg
+      summary: Re-parent an org subtree onto a new parent.
+      description: >
+        Requires `admin` on both the moved node and the new parent (P1-5).
+        `parent_id: null` (move to the root) is rejected outright —
+        cross-architecture review Finding 8, resolved 2026-07-29: a root org
+        can only ever be minted by POST /orgs' own bootstrap path, which is
+        what keeps a fresh root governable.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveOrgRequest"
+      responses:
+        "200":
+          description: Moved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: "`parent_id` was null — moving to the root is not supported."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on the moved node or the new parent.
+        "404":
+          description: The org or the requested new parent does not exist.
+  /orgs/{id}/role-bindings:
+    get:
+      operationId: listRoleBindings
+      summary: List every role binding attached directly to an org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The bindings.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RoleBindingResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+    post:
+      operationId: createRoleBinding
+      summary: Grant (or deny) a role to a subject on an org node.
+      description: >
+        Requires `grant` — the narrowest action, `Owner`-only, deliberately
+        distinct from `admin` so a Maintainer can run an org without being
+        able to change who else can.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRoleBindingRequest"
+      responses:
+        "201":
+          description: Binding created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RoleBindingResponse"
+        "400":
+          description: Invalid role or effect.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this org.
+  /orgs/{id}/role-bindings/{binding_id}:
+    delete:
+      operationId: deleteRoleBinding
+      summary: Revoke a role binding.
+      description: >
+        Requires `grant` on the org named by `{id}` — and the binding must
+        actually live in that org, so an Owner elsewhere cannot revoke a
+        binding by id alone.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: binding_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `grant` on this org.
+        "404":
+          description: No such binding in this org.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -169,3 +491,104 @@ components:
         disk_path:
           type: string
           description: Hashed-fanout on-disk bare-repo directory (PFIX-2).
+    CreatePatRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+    PatResponse:
+      type: object
+      required: [id, token]
+      properties:
+        id:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: >
+            The full `pat_<id>_<secret>` token, shown exactly once — nothing
+            that could reconstruct it is persisted.
+    CreateOrgRequest:
+      type: object
+      required: [name, slug]
+      properties:
+        name:
+          type: string
+        slug:
+          type: string
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Null mints a new root org, auto-granting the creator `Owner`.
+    RenameOrgRequest:
+      type: object
+      required: [slug]
+      properties:
+        slug:
+          type: string
+    MoveOrgRequest:
+      type: object
+      properties:
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            The new parent. Must not be null — see the `/orgs/{id}/move`
+            operation's description (Finding 8).
+    OrgResponse:
+      type: object
+      required: [id, parent_id, name, slug, path]
+      properties:
+        id:
+          type: string
+          format: uuid
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+        name:
+          type: string
+        slug:
+          type: string
+        path:
+          type: string
+          description: The ltree-style dotted path from the root (§4.4a).
+    CreateRoleBindingRequest:
+      type: object
+      required: [subject, role]
+      properties:
+        subject:
+          type: string
+          description: A Keycloak `sub`, also what a PAT resolves to.
+        role:
+          type: string
+          enum: [reader, maintainer, owner]
+        effect:
+          type: string
+          enum: [allow, deny]
+          description: Defaults to `allow`; `deny` only ever overrides an inherited grant.
+    RoleBindingResponse:
+      type: object
+      required: [id, org_id, org_path, subject, role, effect]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        org_path:
+          type: string
+        subject:
+          type: string
+        role:
+          type: string
+        effect:
+          type: string

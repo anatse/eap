@@ -310,6 +310,59 @@ mod tests {
     /// without needing a new crate (`serial_test` et al.) for one gotcha.
     static OUTBOX_DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// One entry per (method, path) `build_app` registers behind
+    /// `authn::authenticate`, excluding `/healthz` (deliberately open) and
+    /// the git Smart HTTP wildcard route (its own dedicated auth test below
+    /// needs a git-shaped request this generic sweep can't produce).
+    ///
+    /// **Cross-architecture review Finding 6 (2026-07-28), resolved
+    /// 2026-07-29.** `every_gated_route_rejects_an_unauthenticated_request`
+    /// and the OpenAPI completeness test below each used to hand-type their
+    /// *own* independent route list, and neither was actually swept from
+    /// the real router — axum's `Router` exposes no route introspection to
+    /// generate one from — so `/pats` was simply missing from both, and
+    /// nothing failed. One list, consumed by both tests, removes the "two
+    /// lists silently disagree with each other" failure mode. It does
+    /// **not** remove "a route added to `build_app` but never added here
+    /// goes unnoticed" — that gap is structural, not fixable without axum
+    /// exposing route introspection — so this constant stays a real,
+    /// permanent, hand-maintained obligation. Say so honestly rather than
+    /// naming this a "sweep" the way the old doc comment did.
+    struct RouteSpec {
+        method: &'static str,
+        /// Spelled exactly as `build_app` writes it to `.route()` — axum
+        /// 0.8's `{id}`-style path params are spelled identically in
+        /// `openapi.yaml`, so this one string serves both tests.
+        path: &'static str,
+        /// A schema-valid JSON body for POST/PATCH, so a 400 from request
+        /// parsing never masks the 401 this sweep is actually checking for.
+        body: Option<&'static str>,
+    }
+
+    const GATED_ROUTES: &[RouteSpec] = &[
+        RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
+        RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
+        RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
+        RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
+        RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
+        RouteSpec { method: "GET", path: "/orgs/{id}/descendants", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/ancestors", body: None },
+        RouteSpec { method: "POST", path: "/orgs/{id}/move", body: Some(r#"{"parent_id":null}"#) },
+        RouteSpec { method: "GET", path: "/orgs/{id}/role-bindings", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/orgs/{id}/role-bindings",
+            body: Some(r#"{"subject":"x","role":"reader"}"#),
+        },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}/role-bindings/{binding_id}", body: None },
+    ];
+
+    /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
+    /// in a `RouteSpec::path`, so the sweep hits a syntactically real URI.
+    fn instantiate_route(path: &str, id: Uuid) -> String {
+        path.replace("{id}", &id.to_string()).replace("{binding_id}", &id.to_string())
+    }
+
     #[tokio::test]
     async fn healthz_returns_200_ok() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -729,10 +782,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "revoking a binding needs `grant`, not `admin`");
     }
 
-    /// Every route P1-5 gates must reject an unauthenticated caller. A
-    /// sweep rather than one test per route, so a route added later that
-    /// forgets its gate shows up here — the whole point of the shared
-    /// `authn::authenticate` helper.
+    /// Every route P1-5 gates must reject an unauthenticated caller. Swept
+    /// from `GATED_ROUTES` (see its doc for what this test can and cannot
+    /// actually guarantee) rather than one test per route.
     #[tokio::test]
     async fn every_gated_route_rejects_an_unauthenticated_request() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -740,46 +792,20 @@ mod tests {
         let app = build_app(state);
         let some_id = Uuid::new_v4();
 
-        let gets = [
-            format!("/orgs/{some_id}"),
-            format!("/orgs/{some_id}/descendants"),
-            format!("/orgs/{some_id}/ancestors"),
-            format!("/orgs/{some_id}/role-bindings"),
-        ];
-        for uri in &gets {
-            let (status, _) = get_json(&app, uri).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "GET {uri} must require authentication");
-        }
-
-        let posts = [
-            ("/repos".to_string(), serde_json::json!({ "path": "x" })),
-            ("/orgs".to_string(), serde_json::json!({ "name": "x", "slug": "x" })),
-            (format!("/orgs/{some_id}/move"), serde_json::json!({ "parent_id": null })),
-            (format!("/orgs/{some_id}/role-bindings"), serde_json::json!({ "subject": "x", "role": "reader" })),
-        ];
-        for (uri, body) in &posts {
-            let (status, _) = post_json(&app, uri, body.clone()).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "POST {uri} must require authentication");
-        }
-
-        // PATCH (rename) and DELETE (revoke) round out the set.
-        for (method, uri, body) in [
-            ("PATCH", format!("/orgs/{some_id}"), Body::from(r#"{"slug":"x"}"#)),
-            ("DELETE", format!("/orgs/{some_id}/role-bindings/{some_id}"), Body::empty()),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(&uri)
-                        .header("content-type", "application/json")
-                        .body(body)
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {uri} must require authentication");
+        for route in GATED_ROUTES {
+            let uri = instantiate_route(route.path, some_id);
+            let body = route.body.map(Body::from).unwrap_or_else(Body::empty);
+            let mut request = Request::builder().method(route.method).uri(&uri);
+            if route.body.is_some() {
+                request = request.header("content-type", "application/json");
+            }
+            let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{} {uri} must require authentication",
+                route.method
+            );
         }
     }
 
@@ -2180,10 +2206,6 @@ mod tests {
         format!("Basic {basic}")
     }
 
-    async fn post_json(app: &Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-        post_json_as(app, None, uri, body).await
-    }
-
     async fn post_json_as(
         app: &Router,
         auth: Option<&str>,
@@ -2207,10 +2229,6 @@ mod tests {
         let json = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, json)
-    }
-
-    async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
-        get_json_as(app, None, uri).await
     }
 
     async fn get_json_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -2368,11 +2386,21 @@ mod tests {
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
-    /// spec for the platform's real, implemented HTTP surface
-    /// (`/healthz`, `POST /repos`, the git Smart HTTP route's opaque
-    /// passthrough contract) — these tests assert the spec is valid
-    /// OpenAPI *and* that the live implementation's actual responses
-    /// match what it declares, so the two can't silently drift apart.
+    /// spec for the platform's real, public HTTP surface — these tests
+    /// assert the spec is valid OpenAPI *and* that the live
+    /// implementation's actual responses match what it declares, so the
+    /// two can't silently drift apart.
+    ///
+    /// **Cross-architecture review Finding 7 (2026-07-28), resolved
+    /// 2026-07-29:** the spec had regressed to covering 3 of 13 route
+    /// registrations — every route P1-3/P1-4/P1-5 added landed without a
+    /// spec entry, because the completeness check below asserted against
+    /// its own separately hand-typed 3-path list, not the real router.
+    /// `openapi.yaml` now documents all 11 public route registrations
+    /// (`/internal/hooks/*` is deliberately excluded — see the spec's own
+    /// top-level description); the completeness check now shares
+    /// `GATED_ROUTES` with the auth-sweep test above instead of keeping a
+    /// second independent list that could silently disagree with it.
     mod openapi_contract {
         use super::*;
 
@@ -2392,11 +2420,15 @@ mod tests {
         #[test]
         fn spec_parses_as_valid_openapi_and_declares_every_real_route() {
             let spec = spec();
-            // The exact three route shapes `build_app` registers
-            // (`main.rs::build_app`) — a route this handler serves but the
-            // spec doesn't (or vice versa) should fail this test, not go
-            // unnoticed.
-            for path in ["/healthz", "/repos", "/{path}"] {
+            // `/healthz` and the wildcard git route aren't in `GATED_ROUTES`
+            // (see its doc — they're excluded from the auth sweep for
+            // different reasons) but are still part of the public contract,
+            // so they're checked here explicitly rather than via that list.
+            let mut paths: Vec<&str> = vec!["/healthz", "/{path}"];
+            paths.extend(GATED_ROUTES.iter().map(|r| r.path));
+            paths.sort_unstable();
+            paths.dedup();
+            for path in paths {
                 assert!(spec.paths.paths.contains_key(path), "openapi.yaml is missing path {path}");
             }
         }
