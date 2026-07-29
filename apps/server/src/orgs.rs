@@ -10,8 +10,23 @@
 //! | `GET /orgs/{id}` (+ `/descendants`, `/ancestors`) | `read` on the org |
 //! | `POST /orgs` with a `parent_id` | `admin` on the parent |
 //! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
-//! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent |
+//! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent; `parent_id` must not be null (see Finding 8 below) |
 //! | `PATCH /orgs/{id}` (rename) | `admin` on the org |
+//!
+//! **Cross-architecture review Finding 8 (2026-07-28), resolved 2026-07-29
+//! — moving a node to the root is forbidden outright.** The original
+//! `move_org` only checked `admin` on the *new* parent when one was given,
+//! never `grant` (let alone anything) on the node's *current* parent — so
+//! `{"parent_id": null}` let a `Maintainer` (who holds `admin` but
+//! deliberately not `grant`) unilaterally detach a subtree from its owning
+//! org, sometimes into a new root with no principal able to administer it
+//! at all (P1-4 exposes no delete, and a detached root has no ancestor to
+//! inherit a grant from). The user's call: rather than invent a third
+//! governance rule (require `grant` to detach vs. auto-grant `Owner` on
+//! detach), moving to the root is simply not an operation this API
+//! performs — a root org can only ever be minted by [`create_org`]'s own
+//! bootstrap path, which is what actually makes a fresh root governable
+//! (the auto-`Owner` grant below).
 //!
 //! **Why creating a *root* org is open to any authenticated caller, and
 //! why the creator is auto-granted `Owner` on it.** A root org has no
@@ -226,11 +241,20 @@ pub async fn move_org(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let new_parent = req.parent_id.map(OrgId::new);
-    if let Some(new_parent) = new_parent {
-        if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(new_parent), Action::Admin).await {
-            return authn::forbidden(e);
-        }
+    // Cross-architecture review Finding 8: moving a node to the root is
+    // not an operation this API performs at all — see the module doc for
+    // why. Checked after authorizing (a caller with no standing on `id`
+    // learns "forbidden," not "here's a validation rule about an org you
+    // can't touch anyway").
+    let Some(new_parent) = req.parent_id.map(OrgId::new) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "moving an organization to the root is not supported; only creating a new root organization can mint one",
+        )
+            .into_response();
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(new_parent), Action::Admin).await {
+        return authn::forbidden(e);
     }
     // P1-6: a move changes `organization.path`, the exact string every
     // binding attached to this subtree gets baked into the cached policy
@@ -243,7 +267,7 @@ pub async fn move_org(
         Ok(org) => org.path,
         Err(e) => return error_response(e),
     };
-    match state.organizations.move_organization(id, new_parent).await {
+    match state.organizations.move_organization(id, Some(new_parent)).await {
         Ok(org) => {
             crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &old_path)
                 .await;

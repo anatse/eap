@@ -175,6 +175,8 @@ Every route added by P1-3, P1-4 and P1-5 landed without a spec entry, and nothin
 
 ### Finding 8 — `move_org` to the root authorizes only the moved node, letting a Maintainer detach a subtree from its parent org
 
+**RESOLVED 2026-07-29 (Sonnet 5 session).** User's call: forbid move-to-root entirely, rather than inventing a new governance rule (requiring `grant` to detach, or auto-granting `Owner` on detach). `POST /orgs/{id}/move` now rejects `{"parent_id": null}` with `400`, checked after authenticating/authorizing on the moved node itself (so an unauthorized caller still learns "forbidden," not "here's a validation rule"). A root org can now only ever be minted by `create_org`'s own bootstrap path, which is what makes a fresh root governable in the first place (the auto-`Owner` grant). Verified with `moving_an_org_to_the_root_is_rejected` (an org's own Owner still can't do it; the org provably doesn't move) and by breaking (removed the check, watched the assertion fail with `200` where `400` was expected, reverted).
+
 **Severity: medium. Blast radius: the §4.4a inheritance model; worth settling before P1-7 layers branch protection on the same tree.**
 
 **Evidence.** `apps/server/src/orgs.rs:229-234`:

@@ -2273,6 +2273,45 @@ mod tests {
         assert_eq!(refetched["path"], moved["path"]);
     }
 
+    /// Cross-architecture review Finding 8: moving a node to the root
+    /// (`parent_id: null`) is rejected outright, even for the org's own
+    /// Owner — not just gated behind some extra permission. The org must
+    /// stay exactly where it was.
+    #[tokio::test]
+    async fn moving_an_org_to_the_root_is_rejected() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let (_, root) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        let root_id = root["id"].as_str().unwrap().to_string();
+        let (_, child) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Platform", "slug": format!("platform_{suffix}"), "parent_id": root_id }),
+        )
+        .await;
+        let child_id = child["id"].as_str().unwrap().to_string();
+
+        let (status, _) =
+            post_json_as(&app, Some(&alice), &format!("/orgs/{child_id}/move"), serde_json::json!({ "parent_id": null }))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "alice is the Owner of both org and root, but this must still be rejected");
+
+        // The org must not have moved at all.
+        let (_, refetched) = get_json_as(&app, Some(&alice), &format!("/orgs/{child_id}")).await;
+        assert_eq!(refetched["path"], child["path"], "a rejected move must leave the org exactly where it was");
+    }
+
     /// An unknown org is a 404, not a 403 — a resource that doesn't exist
     /// can't be authorized against, and reporting it as a denial would be
     /// a lie the caller can't act on. (The reverse — leaking existence via
