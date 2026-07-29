@@ -38,12 +38,14 @@ use crate::lease;
 use crate::outbox;
 use crate::refs;
 use crate::state::AppState;
+use auth::authz::{Action, Resource};
 use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use common::{Oid, RepoId};
 use uuid::Uuid;
 
 /// Body is git's raw `post-receive` stdin format: one `<old> <new> <ref>`
@@ -189,4 +191,121 @@ pub async fn fence_check(State(state): State<AppState>, headers: HeaderMap) -> i
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to verify the write lease").into_response()
         }
     }
+}
+
+/// The branch-protection check `pre-receive` makes right after fencing
+/// (P1-7). Same gating shape as [`fence_check`]: a non-`200` response makes
+/// the hook script `exit 1`, and because `pre-receive` runs once for the
+/// *whole* push (not once per ref), a single matching-and-rejected line
+/// vetoes every ref update in the batch — the "rejection matrix" the DoD
+/// asks for is a per-push decision, not a per-ref one.
+///
+/// Body is the same raw stdin format as [`post_receive`]: one
+/// `<old> <new> <ref>` line per updated ref. `X-Pusher-Subject` carries the
+/// identity `git_http::handler` already authenticated and authorized
+/// `write` on this repo for, before ever spawning the subprocess this hook
+/// runs inside — reconstructed here as a minimal `Claims`
+/// (`auth::Claims::from_subject`) purely to ask the same authorizer one
+/// more question: does this identity *additionally* hold `admin` (the
+/// documented override)?
+///
+/// **The rejection matrix, precisely.** For each updated ref matching a
+/// rule (`metadata::matching_rule`, longest-pattern-wins on ambiguity):
+/// - Branch **creation** (`old` is all-zero) is never a force-push — there
+///   is nothing to force over — so it is governed by `block_direct_push`
+///   alone.
+/// - Any other update is fast-forward iff `merge_base(old, new) == old`
+///   (`GitBackend::merge_base`, real `gix` ancestry). Fast-forward pushes
+///   are governed by `block_direct_push` alone; anything that is **not**
+///   proven fast-forward — a genuine force-push, a deletion (`new` is
+///   all-zero, so `merge_base` fails because the object doesn't exist —
+///   deliberately not special-cased, "cannot prove fast-forward" already
+///   means the same thing), or two histories with no common ancestor at
+///   all — is governed by `block_direct_push` **or** `block_force_push`,
+///   whichever is set.
+/// - If the governing flag(s) say this update needs `admin` and the pusher
+///   doesn't hold it, the whole push is rejected with `403`.
+pub async fn branch_protection_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(repo_id_str) = headers.get("x-repo-id").and_then(|v| v.to_str().ok()).map(str::to_string) else {
+        return (StatusCode::BAD_REQUEST, "missing X-Repo-Id header").into_response();
+    };
+    let Ok(repo_id_uuid) = Uuid::parse_str(&repo_id_str) else {
+        return (StatusCode::BAD_REQUEST, "X-Repo-Id is not a valid UUID").into_response();
+    };
+    let repo_id = RepoId::new(repo_id_uuid);
+    let pusher_subject =
+        headers.get("x-pusher-subject").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+
+    let text = String::from_utf8_lossy(&body);
+    let updates: Vec<(String, String, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (Some(old), Some(new), Some(refname)) = (parts.next(), parts.next(), parts.next()) else {
+                return None;
+            };
+            Some((old.to_string(), new.to_string(), refname.to_string()))
+        })
+        .collect();
+
+    let rules = match state.branch_protection.list_rules(repo_id).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "branch protection check failed to list rules");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to evaluate branch protection").into_response();
+        }
+    };
+    if rules.is_empty() {
+        return StatusCode::OK.into_response();
+    }
+
+    for (old, new, refname) in &updates {
+        let Some(rule) = metadata::matching_rule(&rules, refname) else {
+            continue;
+        };
+
+        let is_all_zero = |oid: &str| !oid.is_empty() && oid.chars().all(|c| c == '0');
+        let is_creation = is_all_zero(old);
+        let is_fast_forward = if is_creation || old == new {
+            true
+        } else {
+            match (Oid::new(old.clone()), Oid::new(new.clone())) {
+                (Ok(old_oid), Ok(new_oid)) => {
+                    match state.git_backend.merge_base(repo_id, old_oid.clone(), new_oid).await {
+                        Ok(base) => base == old_oid,
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        let requires_admin =
+            if is_fast_forward { rule.block_direct_push } else { rule.block_direct_push || rule.block_force_push };
+        if !requires_admin {
+            continue;
+        }
+
+        let claims = auth::Claims::from_subject(pusher_subject.clone());
+        let is_admin = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Admin).await.is_ok();
+        if is_admin {
+            continue;
+        }
+
+        tracing::warn!(
+            repo_id = %repo_id, r#ref = %refname, pattern = %rule.pattern, subject = %pusher_subject,
+            fast_forward = is_fast_forward, "branch protection rejected a push"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            format!("branch protection: {refname} matches protected pattern {:?}; admin required", rule.pattern),
+        )
+            .into_response();
+    }
+
+    StatusCode::OK.into_response()
 }

@@ -73,6 +73,98 @@ paths:
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
             already taken in this org's scope).
+  /repos/{id}/branch-protection:
+    get:
+      operationId: listBranchProtection
+      summary: List a repository's branch protection rules.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The rules.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BranchProtectionResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    post:
+      operationId: createBranchProtection
+      summary: Add a branch protection rule.
+      description: >
+        Requires `admin` on the repository (P1-7). `pattern` is an exact
+        branch name, or a branch-name prefix ending in `*`
+        (`release/*`) — see `metadata::BranchProtection::matches`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBranchProtectionRequest"
+      responses:
+        "201":
+          description: Rule created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BranchProtectionResponse"
+        "400":
+          description: Empty pattern.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/branch-protection/{rule_id}:
+    delete:
+      operationId: deleteBranchProtection
+      summary: Remove a branch protection rule.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: rule_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such rule on this repository.
   /pats:
     post:
       operationId: createPat
@@ -592,3 +684,34 @@ components:
           type: string
         effect:
           type: string
+    CreateBranchProtectionRequest:
+      type: object
+      required: [pattern]
+      properties:
+        pattern:
+          type: string
+          description: An exact branch name, or a prefix ending in `*` (`release/*`).
+        block_direct_push:
+          type: boolean
+          default: false
+          description: Block every push, fast-forward included, unless the pusher holds `admin`.
+        block_force_push:
+          type: boolean
+          default: true
+          description: Block force-pushes and deletions unless the pusher holds `admin`.
+    BranchProtectionResponse:
+      type: object
+      required: [id, repo_id, pattern, block_direct_push, block_force_push]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        pattern:
+          type: string
+        block_direct_push:
+          type: boolean
+        block_force_push:
+          type: boolean

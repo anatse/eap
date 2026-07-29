@@ -1,0 +1,168 @@
+//! `branch_protection` admin API (P1-7, `ARCHITECTURE.md` §4.4a —
+//! "repository/branch policy answers 'what can they do to this ref'").
+//!
+//! | route | requires |
+//! |---|---|
+//! | `GET /repos/{id}/branch-protection` | `admin` on the repo |
+//! | `POST /repos/{id}/branch-protection` | `admin` on the repo |
+//! | `DELETE /repos/{id}/branch-protection/{rule_id}` | `admin` on the repo |
+//!
+//! `admin` (not `write`) for all three, matching the role ladder's own
+//! definition — "structural changes ... inside an org" already covers
+//! creating/moving/renaming; a repo's branch-protection policy is the same
+//! class of structural change, one level down. The actual rejection matrix
+//! this configures (direct push / force push / the `admin`-holder override)
+//! is enforced separately, in `hooks::branch_protection_check`, called from
+//! the `pre-receive` hook — this module is only the CRUD surface.
+//!
+//! Rules are **not** editable in place, same reasoning as role bindings
+//! (`role_bindings.rs`): change one by deleting and re-creating it.
+
+use crate::authn;
+use crate::state::AppState;
+use auth::authz::{Action, Resource};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use common::{Error, RepoId};
+use metadata::BranchProtection;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct CreateBranchProtectionRequest {
+    /// A branch name, or a branch-name prefix ending in `*` (`release/*`)
+    /// — see `metadata::BranchProtection::matches` for exactly what this
+    /// does and does not match.
+    pub pattern: String,
+    /// Block *every* push to a matching branch, fast-forward included,
+    /// unless the pusher holds `admin`. Defaults to `false` — protecting a
+    /// branch usually means "don't let it be force-pushed or deleted," not
+    /// "nobody but an admin may touch it at all."
+    #[serde(default)]
+    pub block_direct_push: bool,
+    /// Block force-pushes and deletions to a matching branch, unless the
+    /// pusher holds `admin`. Defaults to `true` — the single most common
+    /// reason to protect a branch at all.
+    #[serde(default = "default_true")]
+    pub block_force_push: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+pub struct BranchProtectionResponse {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub pattern: String,
+    pub block_direct_push: bool,
+    pub block_force_push: bool,
+}
+
+impl From<BranchProtection> for BranchProtectionResponse {
+    fn from(r: BranchProtection) -> Self {
+        Self {
+            id: r.id,
+            repo_id: r.repo_id.as_uuid(),
+            pattern: r.pattern,
+            block_direct_push: r.block_direct_push,
+            block_force_push: r.block_force_push,
+        }
+    }
+}
+
+fn error_response(e: Error) -> axum::response::Response {
+    match e {
+        Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Error::Forbidden(_) => authn::forbidden(e),
+        other => {
+            tracing::error!(error = %other, "branch-protection API request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+/// Authenticates, then requires `admin` on repo `id` — the one place every
+/// branch-protection route's gate is written, mirroring `orgs::authorize`.
+async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId) -> Result<auth::Claims, axum::response::Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state
+        .authorizer
+        .enforce(&claims, Resource::Repository(id), Action::Admin)
+        .await
+        .map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+pub async fn list_rules(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    match state.branch_protection.list_rules(repo_id).await {
+        Ok(rules) => Json(rules.into_iter().map(BranchProtectionResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn create_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CreateBranchProtectionRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    if req.pattern.is_empty() {
+        return error_response(Error::InvalidInput("pattern must not be empty".to_string()));
+    }
+
+    match state
+        .branch_protection
+        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push)
+        .await
+    {
+        Ok(rule) => {
+            // Worth an INFO line even before the P1-13 audit service exists
+            // — same reasoning as role_bindings.rs: this is an event that
+            // changes what's allowed to happen to a repository.
+            tracing::info!(
+                actor = %claims.subject, repo_id = %repo_id, pattern = %rule.pattern,
+                block_direct_push = rule.block_direct_push, block_force_push = rule.block_force_push,
+                "branch protection rule created"
+            );
+            (StatusCode::CREATED, Json(BranchProtectionResponse::from(rule))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn delete_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, rule_id)): Path<(Uuid, Uuid)>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    match state.branch_protection.delete_rule(repo_id, rule_id).await {
+        Ok(()) => {
+            tracing::info!(actor = %claims.subject, repo_id = %repo_id, rule_id = %rule_id, "branch protection rule deleted");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}

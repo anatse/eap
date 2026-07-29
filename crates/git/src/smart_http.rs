@@ -74,6 +74,16 @@ pub struct HookCallbacks<'a> {
     /// response here makes the hook script veto the entire push — see
     /// `git_binary`'s `PRE_RECEIVE_HOOK` doc.
     pub fence_check: &'a str,
+    /// `pre-receive` → the branch-protection check (P1-7), called right
+    /// after `fence_check` passes. Same veto power, same reason: this is
+    /// `pre-receive`, the one hook that can still reject the push.
+    pub branch_protection_check: &'a str,
+    /// The identity `git_http::handler` already authenticated and
+    /// authorized `write` for, before spawning this subprocess — passed
+    /// through so the branch-protection check can ask the authorizer one
+    /// more question (does this identity hold `admin`, the documented
+    /// override) without re-deriving who is pushing from scratch.
+    pub pusher_subject: &'a str,
     /// mTLS client credentials the hook scripts present to the URLs
     /// above (cross-architecture review Finding 1, 2026-07-28 — these
     /// endpoints used to accept unauthenticated callers). File paths, not
@@ -129,6 +139,8 @@ pub async fn serve_smart_http(
     cmd.env("APP_INTERNAL_CALLBACK_URL", callbacks.post_receive);
     cmd.env("APP_INTERNAL_REF_CALLBACK_URL", callbacks.reference_transaction);
     cmd.env("APP_INTERNAL_FENCE_URL", callbacks.fence_check);
+    cmd.env("APP_INTERNAL_BRANCH_PROTECTION_URL", callbacks.branch_protection_check);
+    cmd.env("APP_INTERNAL_PUSHER_SUBJECT", callbacks.pusher_subject);
     cmd.env("APP_INTERNAL_CLIENT_CERT", callbacks.client_cert_path);
     cmd.env("APP_INTERNAL_CLIENT_KEY", callbacks.client_key_path);
     cmd.env("APP_INTERNAL_CA_CERT", callbacks.ca_cert_path);
@@ -239,6 +251,8 @@ mod tests {
             post_receive: "http://127.0.0.1:0/unused",
             reference_transaction: "http://127.0.0.1:0/unused",
             fence_check: "http://127.0.0.1:0/unused",
+            branch_protection_check: "http://127.0.0.1:0/unused",
+            pusher_subject: "unused",
             client_cert_path: "/unused",
             client_key_path: "/unused",
             ca_cert_path: "/unused",

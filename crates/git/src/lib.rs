@@ -105,7 +105,11 @@ pub trait GitBackend: Send + Sync {
 
     /// Not yet implemented — Phase 2 review-service.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
-    /// Not yet implemented — Phase 2 review-service.
+    /// The best common ancestor of `a` and `b`, via `gix`. Implemented for
+    /// P1-7 (branch protection's fast-forward detection needs it sooner
+    /// than Phase 2 review-service, its originally-guessed first owner);
+    /// errors, including "no common ancestor," are not specially
+    /// distinguished — see the impl's doc.
     async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>;
     /// Not yet implemented — P2-T1a ("git binary at launch", §6).
     async fn merge_trees(

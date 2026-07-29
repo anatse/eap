@@ -153,6 +153,7 @@ pub async fn handler(
     let post_receive_url = format!("{}/internal/hooks/post-receive", state.callback_base_url);
     let ref_txn_url = format!("{}/internal/hooks/reference-transaction", state.callback_base_url);
     let fence_url = format!("{}/internal/hooks/fence-check", state.callback_base_url);
+    let branch_protection_url = format!("{}/internal/hooks/branch-protection-check", state.callback_base_url);
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let response = serve_smart_http(
         &repo_dir,
@@ -160,6 +161,13 @@ pub async fn handler(
             post_receive: &post_receive_url,
             reference_transaction: &ref_txn_url,
             fence_check: &fence_url,
+            branch_protection_check: &branch_protection_url,
+            // P1-7: this identity has already been authenticated (`claims`,
+            // above) and authorized `write`/`read` for this specific
+            // request — the branch-protection check only needs it to ask
+            // one more question (does it *also* hold `admin`), not to
+            // re-establish who it is.
+            pusher_subject: &claims.subject,
             client_cert_path: &state.hook_client_paths.cert.to_string_lossy(),
             client_key_path: &state.hook_client_paths.key.to_string_lossy(),
             ca_cert_path: &state.hook_client_paths.ca.to_string_lossy(),

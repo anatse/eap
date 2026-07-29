@@ -11,6 +11,7 @@
 //! concrete type directly.
 
 mod authn;
+mod branch_protection;
 mod config;
 mod events;
 mod git_http;
@@ -35,8 +36,8 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    MetadataRepository, OrganizationRepository, PostgresMetadataRepository, PostgresOrganizationRepository,
-    PostgresRoleBindingRepository, RoleBindingRepository,
+    BranchProtectionRepository, MetadataRepository, OrganizationRepository, PostgresBranchProtectionRepository,
+    PostgresMetadataRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,8 @@ async fn build_state(
         Arc::new(PostgresOrganizationRepository::new(db_pool.clone()));
     let role_bindings: Arc<dyn RoleBindingRepository> =
         Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
+    let branch_protection: Arc<dyn BranchProtectionRepository> =
+        Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -79,6 +82,7 @@ async fn build_state(
         metadata,
         organizations,
         role_bindings,
+        branch_protection,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -233,6 +237,12 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/repos", post(repos::create_repo))
+        // P1-7: branch protection admin API (`branch_protection.rs`).
+        .route(
+            "/repos/{id}/branch-protection",
+            get(branch_protection::list_rules).post(branch_protection::create_rule),
+        )
+        .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
         .route("/pats", post(pats::create_pat))
         .route("/orgs", post(orgs::create_org))
         .route("/orgs/{id}", get(orgs::get_org).patch(orgs::rename_org))
@@ -269,6 +279,7 @@ fn build_internal_app(state: AppState) -> Router {
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
         .route("/internal/hooks/fence-check", post(hooks::fence_check))
+        .route("/internal/hooks/branch-protection-check", post(hooks::branch_protection_check))
         .with_state(state)
 }
 
@@ -355,12 +366,17 @@ mod tests {
             body: Some(r#"{"subject":"x","role":"reader"}"#),
         },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/role-bindings/{binding_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
     /// in a `RouteSpec::path`, so the sweep hits a syntactically real URI.
     fn instantiate_route(path: &str, id: Uuid) -> String {
-        path.replace("{id}", &id.to_string()).replace("{binding_id}", &id.to_string())
+        path.replace("{id}", &id.to_string())
+            .replace("{binding_id}", &id.to_string())
+            .replace("{rule_id}", &id.to_string())
     }
 
     #[tokio::test]
@@ -1315,6 +1331,232 @@ mod tests {
         );
         // The original handle is now meaningless; nothing to release.
         drop(handle);
+    }
+
+    async fn try_git_push(cwd: &str, remote_url: &str, refspec: &str, force: bool) -> bool {
+        let mut args = vec!["push"];
+        if force {
+            args.push("--force");
+        }
+        args.push(remote_url);
+        args.push(refspec);
+        tokio::process::Command::new("git")
+            .args(&args)
+            .current_dir(cwd)
+            .status()
+            .await
+            .expect("failed to spawn git push")
+            .success()
+    }
+
+    /// **P1-7's actual DoD: the protected-branch rejection matrix**, proven
+    /// against a real repo, real `branch_protection` rules, real PATs for a
+    /// `Developer` (write, no admin) and a `Maintainer` (admin), and real
+    /// `git push` invocations that route through the real `pre-receive`
+    /// hook and the real internal mTLS listener
+    /// (`branch_protection_check` is only reachable there — unlike the
+    /// plain authz tests above, this needs `prepare_hook_listener`/
+    /// `spawn_hook_listener`, not `HookClientPaths::unused()`).
+    ///
+    /// One repo, two rules, walked in sequence so each assertion's fixture
+    /// state is exactly what the previous assertion left behind — same
+    /// discipline as `a_reader_may_clone_an_org_scoped_repository_but_may_not_push_to_it`'s
+    /// "upgrade and retry" shape, so a push that fails for an unrelated
+    /// reason (transport, lease, a bad fixture) can't be mistaken for a
+    /// correct rejection.
+    #[tokio::test]
+    async fn branch_protection_rejects_direct_and_force_pushes_unless_the_pusher_is_admin() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+        )
+        .await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+
+        bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+
+        // `main`: fully locked -- even an ordinary fast-forward push needs admin.
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap();
+        // `feature/*`: only force-pushes/deletes are blocked.
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let db_pool = state.db_pool.clone();
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dev_url = pat_remote_url(&db_pool, "dev", addr, &address).await;
+        let admin_url = pat_remote_url(&db_pool, "admin-alice", addr, &address).await;
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(
+            &["clone", bare_repo_path.to_str().unwrap(), work.to_str().unwrap()],
+            work_root.path().to_str().unwrap(),
+        )
+        .await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        // The bare repo's own HEAD symref still points at whatever
+        // `init.defaultBranch` this sandbox defaults to (not necessarily
+        // `main`) -- `seed_bare_repo` only ever created `refs/heads/main`
+        // by pushing to it, never repointed HEAD. The clone still fetched
+        // `refs/remotes/origin/main` regardless, so check it out explicitly
+        // rather than relying on whatever branch a bare clone's HEAD landed
+        // on (this is the same gotcha this project's other fixtures work
+        // around by forcing `refs/heads/main` after `git init`).
+        run_git(&["checkout", "main"], work_dir).await;
+
+        // --- main: fully locked ---
+        std::fs::write(work.join("seed.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work_dir).await;
+        assert!(
+            !try_git_push(work_dir, &dev_url, "main", false).await,
+            "dev holds write but not admin, and main blocks direct pushes entirely -- must be rejected \
+             (if this incorrectly succeeds, every other assertion below proves nothing)"
+        );
+        assert!(
+            try_git_push(work_dir, &admin_url, "main", false).await,
+            "an admin-holder's push must be allowed even though main blocks direct pushes -- the documented override"
+        );
+
+        // --- feature/*: only force-pushes/deletes are blocked ---
+        run_git(&["checkout", "-b", "feature/x"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c3\n").unwrap();
+        run_git(&["commit", "-am", "c3"], work_dir).await;
+        assert!(
+            try_git_push(work_dir, &dev_url, "feature/x", false).await,
+            "creating a new branch is not a force-push -- feature/* only blocks force-pushes, so dev's push must succeed"
+        );
+
+        run_git(&["commit", "--amend", "-m", "c3-amended"], work_dir).await;
+        assert!(
+            !try_git_push(work_dir, &dev_url, "feature/x", true).await,
+            "an amended commit is not a fast-forward of what's already on the remote -- dev holds no admin, must be rejected"
+        );
+        assert!(
+            try_git_push(work_dir, &admin_url, "feature/x", true).await,
+            "the same force-push must succeed for an admin-holder -- the documented override"
+        );
+
+        // --- scratch: no matching rule at all ---
+        run_git(&["checkout", "-b", "scratch"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c4\n").unwrap();
+        run_git(&["commit", "-am", "c4"], work_dir).await;
+        assert!(
+            try_git_push(work_dir, &dev_url, "scratch", false).await,
+            "no protection rule matches scratch -- an ordinary push must succeed"
+        );
+        run_git(&["commit", "--amend", "-m", "c4-amended"], work_dir).await;
+        assert!(
+            try_git_push(work_dir, &dev_url, "scratch", true).await,
+            "no protection rule matches scratch -- even a force-push must succeed"
+        );
+    }
+
+    /// The `branch_protection.rs` admin API round-trips over the real REST
+    /// routes, and — same shape as `a_maintainer_may_administer_an_org_but_may_not_grant_roles_in_it` —
+    /// a subject with no standing on the repository at all is refused every
+    /// one of the three operations, not just some of them.
+    #[tokio::test]
+    async fn branch_protection_admin_api_round_trips_and_requires_admin_on_the_repo() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) = post_json_as(
+            &app,
+            Some(&alice),
+            "/repos",
+            serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        // mallory holds no binding anywhere in this org tree — every one of
+        // the three operations must refuse her, not just some of them.
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mallory),
+            &format!("/repos/{repo_id}/branch-protection"),
+            serde_json::json!({ "pattern": "main" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/repos/{repo_id}/branch-protection")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // alice is the repo's org's Owner (auto-granted on root-org
+        // creation), so she holds `admin` and every operation succeeds.
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/branch-protection"),
+            serde_json::json!({ "pattern": "main", "block_direct_push": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "alice holds admin via the org's auto-granted Owner binding");
+        assert_eq!(created["pattern"], "main");
+        assert_eq!(created["block_direct_push"], true);
+        assert_eq!(created["block_force_push"], true, "block_force_push defaults to true when omitted");
+        let rule_id = created["id"].as_str().unwrap().to_string();
+
+        let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let status = delete_rule_as(&app, &mallory, &repo_id, &rule_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory still holds no admin standing on this repo");
+
+        let status = delete_rule_as(&app, &alice, &repo_id, &rule_id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
+        assert!(listed_after.as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    async fn delete_rule_as(app: &Router, auth: &str, repo_id: &str, rule_id: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/repos/{repo_id}/branch-protection/{rule_id}"))
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
     }
 
     /// PFIX-3's proof point: a real push over Smart HTTP makes the Postgres

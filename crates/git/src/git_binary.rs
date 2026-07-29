@@ -46,7 +46,8 @@ use storage::RepositoryStorage;
 /// rejects the push: an authoritative "not held" or "couldn't verify" is
 /// exactly what fencing exists to act on, not tolerate.
 const PRE_RECEIVE_HOOK: &str = r#"#!/bin/sh
-# Installed by the platform at repo-creation time (2026-07-29, Finding 4).
+# Installed by the platform at repo-creation time (2026-07-29, Finding 4;
+# extended 2026-07-29, P1-7).
 # Fencing: verifies this node still holds the write lease for this repo
 # BEFORE any ref update is allowed to land. A non-zero exit here rejects
 # the whole push -- unlike reference-transaction, this hook CAN veto.
@@ -59,6 +60,25 @@ if [ -n "$APP_INTERNAL_FENCE_URL" ]; then
     200|""|000) ;;
     *)
       echo "error: this node no longer holds the write lease for this repository -- rejecting push" >&2
+      exit 1
+      ;;
+  esac
+fi
+# Branch protection (P1-7): forwards this hook's own stdin -- the raw
+# `<old> <new> <ref>` lines git gives pre-receive, one per updated ref --
+# so the server can evaluate each ref against any protection rules for this
+# repo. Only reached if fencing above passed, and only consumes stdin once
+# (nothing after this reads it). Same fail-open-on-unreachable /
+# fail-closed-on-a-real-answer shape as the fence check above, for the same
+# reason -- see that block's comment and this hook's own module doc.
+if [ -n "$APP_INTERNAL_BRANCH_PROTECTION_URL" ]; then
+  http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$APP_INTERNAL_BRANCH_PROTECTION_URL" \
+    --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
+    -H "X-Repo-Id: $repo_id" -H "X-Pusher-Subject: $APP_INTERNAL_PUSHER_SUBJECT" --data-binary @- 2>/dev/null)
+  case "$http_code" in
+    200|""|000) ;;
+    *)
+      echo "error: push rejected by branch protection -- a ref matches a protected pattern and admin is required" >&2
       exit 1
       ;;
   esac
@@ -263,8 +283,29 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Err(Error::NotImplemented("GitBackend::diff_tree — Phase 2 review-service"))
     }
 
-    async fn merge_base(&self, _id: RepoId, _a: Oid, _b: Oid) -> Result<Oid> {
-        Err(Error::NotImplemented("GitBackend::merge_base — Phase 2 review-service"))
+    /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
+    /// (branch protection) needs fast-forward detection now, and
+    /// "is `old` an ancestor of `new`" reduces to `merge_base(old, new) ==
+    /// old`. Errors (including "no common ancestor" — unrelated histories,
+    /// e.g. via `--orphan`) are **not** specially distinguished; a caller
+    /// that cannot establish ancestry should treat that exactly like a
+    /// definite "no," not attempt to guess. `git merge-base`'s own CLI
+    /// exits non-zero for the same case, so this matches git's own
+    /// semantics rather than inventing new ones.
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let a_oid = gix::ObjectId::from_hex(a.as_str().as_bytes())
+            .map_err(|e| Error::InvalidInput(format!("invalid oid {a}: {e}")))?;
+        let b_oid = gix::ObjectId::from_hex(b.as_str().as_bytes())
+            .map_err(|e| Error::InvalidInput(format!("invalid oid {b}: {e}")))?;
+
+        let base = repo
+            .merge_base(a_oid, b_oid)
+            .map_err(|e| Error::Other(format!("merge-base lookup between {a} and {b} failed: {e}")))?;
+
+        Oid::new(base.to_string())
     }
 
     async fn merge_trees(
@@ -446,5 +487,76 @@ mod tests {
             .update_ref(id, "refs/heads/main", bogus_old, current)
             .await
             .expect("a duplicate delivery that already landed should be Ok(()), not a CAS conflict");
+    }
+
+    /// P1-7's actual use of `merge_base`: three real relationships, all
+    /// against real commits in a real repo — a straight-line ancestor
+    /// (fast-forward), two commits that diverged from a shared parent
+    /// (neither is an ancestor of the other, the force-push case), and two
+    /// commits with genuinely no shared history at all (`--orphan`, the
+    /// case `git merge-base` itself errors on).
+    #[tokio::test]
+    async fn merge_base_matches_real_ancestry_including_divergent_and_unrelated_history() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"c1\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let c1 = rev_parse(work.path(), "main").await;
+
+        // c2: a straight fast-forward child of c1, on main.
+        std::fs::write(work.path().join("f.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let c2 = rev_parse(work.path(), "main").await;
+
+        // c3: a sibling of c2, also a direct child of c1 but on its own
+        // branch — pushed as "feature" so both diverging tips are real
+        // objects in the bare repo, sharing exactly one common ancestor: c1.
+        run_git(&["checkout", "-b", "feature", &c1], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"c3\n").unwrap();
+        run_git(&["commit", "-am", "c3"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], work.path()).await;
+        let c3 = rev_parse(work.path(), "feature").await;
+
+        // c4: no shared history with anything above at all.
+        run_git(&["checkout", "--orphan", "unrelated"], work.path()).await;
+        run_git(&["rm", "-rf", "."], work.path()).await;
+        std::fs::write(work.path().join("g.txt"), b"c4\n").unwrap();
+        run_git(&["add", "g.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c4"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "unrelated"], work.path()).await;
+        let c4 = rev_parse(work.path(), "unrelated").await;
+
+        let base_c1_c2 = backend.merge_base(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap()).await.unwrap();
+        assert_eq!(base_c1_c2.as_str(), c1, "c1 is a direct ancestor of c2 — the fast-forward case");
+
+        let base_c2_c3 = backend.merge_base(id, Oid::new(c2.clone()).unwrap(), Oid::new(c3.clone()).unwrap()).await.unwrap();
+        assert_eq!(base_c2_c3.as_str(), c1, "c2 and c3 diverged at c1 — neither is the other's ancestor");
+        assert_ne!(base_c2_c3.as_str(), c2, "the merge-base of diverged siblings must not be either sibling");
+        assert_ne!(base_c2_c3.as_str(), c3, "the merge-base of diverged siblings must not be either sibling");
+
+        let unrelated = backend.merge_base(id, Oid::new(c1).unwrap(), Oid::new(c4).unwrap()).await;
+        assert!(unrelated.is_err(), "two commits with no shared history must not produce a merge-base");
+    }
+
+    async fn rev_parse(cwd: &std::path::Path, rev: &str) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 }

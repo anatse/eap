@@ -10,7 +10,7 @@ use common::RepoId;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
-use metadata::{MetadataRepository, OrganizationRepository, RoleBindingRepository};
+use metadata::{BranchProtectionRepository, MetadataRepository, OrganizationRepository, RoleBindingRepository};
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
@@ -30,6 +30,13 @@ pub struct AppState {
     /// this same trait; handlers use this one only to create, list and
     /// delete bindings.
     pub role_bindings: Arc<dyn RoleBindingRepository>,
+    /// `branch_protection` rows (P1-7) — which branch-name patterns on
+    /// which repos block direct/force pushes. Read from
+    /// `hooks::branch_protection_check` (the actual enforcement, called
+    /// from `pre-receive`) and written through `branch_protection.rs`'s
+    /// REST handlers; a separate trait for the same reason `role_bindings`
+    /// is one rather than living on `metadata` directly.
+    pub branch_protection: Arc<dyn BranchProtectionRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

@@ -1,0 +1,281 @@
+//! `BRANCH_PROTECTION` (P1-7, `P1-T7`, `ARCHITECTURE.md` §4.4a — "repository/
+//! branch policy answers 'what can they do to this ref'"). A rule matches a
+//! branch name within one repository and can block direct pushes and/or
+//! non-fast-forward pushes (force-push, deletion) to any ref that matches
+//! it. Enforcement (the actual rejection matrix, and the `admin`-holder
+//! override) lives in `apps/server::hooks::branch_protection_check`, called
+//! from the `pre-receive` hook — this crate only owns the rules and the
+//! pattern matcher, the same split `role_binding.rs` uses for policy rows
+//! versus enforcement.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Error, RepoId, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// One stored `branch_protection` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchProtection {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub pattern: String,
+    pub block_direct_push: bool,
+    pub block_force_push: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+impl BranchProtection {
+    /// Whether `branch_name` (no `refs/heads/` prefix) matches this rule.
+    ///
+    /// Deliberately **not** a full glob — exact match, or a single trailing
+    /// `*` as a prefix match (`release/*`). A real glob crate would need to
+    /// handle character classes, multi-segment `**`, escaping, none of
+    /// which any real branch-naming convention needs; the two shapes here
+    /// cover "protect this one branch" and "protect this whole family",
+    /// which is what every branch-protection UI anyone has ever used
+    /// actually offers.
+    pub fn matches(&self, branch_name: &str) -> bool {
+        match self.pattern.strip_suffix('*') {
+            Some(prefix) => branch_name.starts_with(prefix),
+            None => branch_name == self.pattern,
+        }
+    }
+}
+
+/// Finds the applicable rule (if any) for a `pre-receive` ref-update line's
+/// ref name. Non-branch refs (tags, notes, anything not under
+/// `refs/heads/`) never match — branch protection is, definitionally, about
+/// branches. When more than one rule matches the same branch, the longest
+/// pattern wins — a plain heuristic for "more specific wins" that's
+/// sufficient here since overlapping patterns on one branch are an edge
+/// case no real deployment is expected to lean on.
+pub fn matching_rule<'a>(rules: &'a [BranchProtection], ref_name: &str) -> Option<&'a BranchProtection> {
+    let branch_name = ref_name.strip_prefix("refs/heads/")?;
+    rules.iter().filter(|r| r.matches(branch_name)).max_by_key(|r| r.pattern.len())
+}
+
+#[async_trait]
+pub trait BranchProtectionRepository: Send + Sync {
+    /// `id` is caller-generated, same reasoning as `RoleBindingRepository`:
+    /// the caller may need to reference the row before Postgres answers.
+    async fn create_rule(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        pattern: &str,
+        block_direct_push: bool,
+        block_force_push: bool,
+    ) -> Result<BranchProtection>;
+
+    /// Scoped to `repo_id` as well as `id` — the same reason
+    /// `role_bindings::delete_binding`'s handler re-checks an org before
+    /// deleting: without it, an admin of any repo could delete a rule in
+    /// any other repo just by guessing its id. `NotFound` if the rule
+    /// isn't there (under that `repo_id`) — a silent success would let a
+    /// removal appear to have happened when it didn't.
+    async fn delete_rule(&self, repo_id: RepoId, id: Uuid) -> Result<()>;
+
+    async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>>;
+}
+
+pub struct PostgresBranchProtectionRepository {
+    pool: PgPool,
+}
+
+impl PostgresBranchProtectionRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+// sqlx 0.9 requires query strings to be `&'static str`, so column lists are
+// spelled out per query rather than composed — same note as
+// `role_binding.rs`/`organization.rs`.
+
+type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>);
+
+fn row_to_rule(row: Row) -> BranchProtection {
+    BranchProtection {
+        id: row.0,
+        repo_id: RepoId::new(row.1),
+        pattern: row.2,
+        block_direct_push: row.3,
+        block_force_push: row.4,
+        created_at: row.5,
+    }
+}
+
+#[async_trait]
+impl BranchProtectionRepository for PostgresBranchProtectionRepository {
+    async fn create_rule(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        pattern: &str,
+        block_direct_push: bool,
+        block_force_push: bool,
+    ) -> Result<BranchProtection> {
+        let row: Row = sqlx::query_as(
+            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push) \
+             VALUES ($1, $2, $3, $4, $5) \
+             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .bind(pattern)
+        .bind(block_direct_push)
+        .bind(block_force_push)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        Ok(row_to_rule(row))
+    }
+
+    async fn delete_rule(&self, repo_id: RepoId, id: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM branch_protection WHERE repo_id = $1 AND id = $2")
+            .bind(repo_id.as_uuid())
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("branch protection rule {id}")));
+        }
+        Ok(())
+    }
+
+    async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>> {
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at \
+             FROM branch_protection WHERE repo_id = $1 ORDER BY pattern",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        Ok(rows.into_iter().map(row_to_rule).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(pattern: &str) -> BranchProtection {
+        BranchProtection {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::generate(),
+            pattern: pattern.to_string(),
+            block_direct_push: false,
+            block_force_push: true,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn exact_pattern_matches_only_that_branch() {
+        let r = rule("main");
+        assert!(r.matches("main"));
+        assert!(!r.matches("mainline"));
+        assert!(!r.matches("dev"));
+    }
+
+    #[test]
+    fn trailing_star_matches_as_a_prefix() {
+        let r = rule("release/*");
+        assert!(r.matches("release/1.0"));
+        assert!(r.matches("release/"));
+        assert!(!r.matches("release"), "the prefix itself without the separator should not match");
+        assert!(!r.matches("hotfix/1.0"));
+    }
+
+    #[test]
+    fn bare_star_matches_every_branch() {
+        let r = rule("*");
+        assert!(r.matches("main"));
+        assert!(r.matches("anything"));
+    }
+
+    #[test]
+    fn matching_rule_ignores_non_branch_refs() {
+        let rules = vec![rule("*")];
+        assert!(matching_rule(&rules, "refs/tags/v1.0.0").is_none());
+        assert!(matching_rule(&rules, "refs/heads/main").is_some());
+    }
+
+    #[test]
+    fn matching_rule_prefers_the_more_specific_pattern() {
+        let broad = rule("release/*");
+        let narrow = rule("release/1.0");
+        let rules = vec![broad.clone(), narrow.clone()];
+
+        let found = matching_rule(&rules, "refs/heads/release/1.0").unwrap();
+        assert_eq!(found.pattern, "release/1.0", "the exact, longer pattern should win over the wildcard");
+
+        let found_other = matching_rule(&rules, "refs/heads/release/2.0").unwrap();
+        assert_eq!(found_other.pattern, "release/*", "only the wildcard matches a different release line");
+    }
+
+    #[tokio::test]
+    async fn create_then_list_then_delete_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap();
+        assert_eq!(created.pattern, "main");
+        assert!(created.block_direct_push);
+        assert!(created.block_force_push);
+
+        let listed = repos.list_rules(repo_id).await.unwrap();
+        assert_eq!(listed, vec![created.clone()]);
+
+        repos.delete_rule(repo_id, created.id).await.unwrap();
+        assert!(repos.list_rules(repo_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_pattern_cannot_be_registered_twice_on_one_repo() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true).await.unwrap();
+        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_same_pattern_is_fine_on_two_different_repos() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_rule_is_not_found_not_a_silent_success() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        let err = repos.delete_rule(RepoId::generate(), Uuid::new_v4()).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_rule_scoped_to_the_wrong_repo_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
+        let other_repo = RepoId::generate();
+
+        let err = repos.delete_rule(other_repo, created.id).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "a rule id from a different repo must not be deletable");
+    }
+}

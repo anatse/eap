@@ -20,6 +20,7 @@
 //! is a write boundary; git's own on-disk refs are the CAS boundary
 //! (ratified 2026-07-28, see the method's own doc).
 
+pub mod branch_protection;
 pub mod organization;
 pub mod role_binding;
 
@@ -29,6 +30,9 @@ use common::{Error, Oid, RepoId, RepoPath, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub use branch_protection::{
+    matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
+};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
