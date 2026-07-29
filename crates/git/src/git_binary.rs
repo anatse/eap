@@ -15,6 +15,57 @@ use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use storage::RepositoryStorage;
 
+/// Installed into every new bare repo's `hooks/pre-receive` (cross-
+/// architecture review Finding 4, 2026-07-29 — the fencing half of the
+/// write-lease renewal fix; see `apps/server/src/lease.rs::is_held_by`'s
+/// doc for the full reasoning). Unlike `reference-transaction`
+/// (`committed` phase, PFIX-3, observation-only, cannot reject a push),
+/// `pre-receive` runs **before any ref lock is even taken**, and a
+/// non-zero exit here vetoes the *entire* push atomically — no refs are
+/// updated. That is what makes this real fencing rather than an
+/// after-the-fact check: if this node's write lease was evicted mid-push
+/// (a legitimately slow push that outran a missed renewal, or a bug), the
+/// push is rejected loudly here instead of two nodes' writes silently
+/// interleaving on disk.
+///
+/// One HTTP round trip per push (not per ref, same reasoning
+/// `post-receive`/`reference-transaction` already rely on) — cheap enough
+/// to always make, and made *before* the file lock `receive-pack` is
+/// about to take, so it cannot itself become a source of lock contention.
+///
+/// **Fails open on unreachability, closed on a real answer.** `curl`'s
+/// `%{http_code}` is empty (a malformed/missing `--cert`, i.e. the
+/// endpoint was never even dialed) or `000` (TLS/connection failure, i.e.
+/// dialed but no response) when no HTTP exchange happened at all —
+/// confirmed by hand against real `curl` runs, not assumed, since the two
+/// failure shapes are easy to conflate. Only those two values are treated
+/// as "couldn't check," matching the same availability-preserving
+/// philosophy `post-receive`/`reference-transaction` already use for a
+/// broken callback. **Any real response that isn't `200`** — `409`
+/// (lease lost), `500` (the check itself failed, e.g. Postgres down) —
+/// rejects the push: an authoritative "not held" or "couldn't verify" is
+/// exactly what fencing exists to act on, not tolerate.
+const PRE_RECEIVE_HOOK: &str = r#"#!/bin/sh
+# Installed by the platform at repo-creation time (2026-07-29, Finding 4).
+# Fencing: verifies this node still holds the write lease for this repo
+# BEFORE any ref update is allowed to land. A non-zero exit here rejects
+# the whole push -- unlike reference-transaction, this hook CAN veto.
+repo_id=$(basename "$(pwd)" .git)
+if [ -n "$APP_INTERNAL_FENCE_URL" ]; then
+  http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$APP_INTERNAL_FENCE_URL" \
+    --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
+    -H "X-Repo-Id: $repo_id" 2>/dev/null)
+  case "$http_code" in
+    200|""|000) ;;
+    *)
+      echo "error: this node no longer holds the write lease for this repository -- rejecting push" >&2
+      exit 1
+      ;;
+  esac
+fi
+exit 0
+"#;
+
 /// Installed into every new bare repo's `hooks/post-receive` (moved
 /// verbatim from Phase 0's `apps/server/src/repos.rs`, P0-5). A thin
 /// forwarder — it does not talk to the event bus itself; it POSTs the raw
@@ -122,6 +173,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         if !status.success() {
             return Err(Error::Other(format!("git init --bare failed for {}", dir.display())));
         }
+        install_hook(&dir, "pre-receive", PRE_RECEIVE_HOOK)?;
         install_hook(&dir, "post-receive", POST_RECEIVE_HOOK)?;
         install_hook(&dir, "reference-transaction", REFERENCE_TRANSACTION_HOOK)?;
         Ok(())
@@ -287,13 +339,15 @@ mod tests {
 
         let dir = storage.repo_dir(id);
         assert!(dir.join("HEAD").exists(), "git init --bare should have created a bare repo");
-        let hook = dir.join("hooks").join("post-receive");
-        assert!(hook.exists(), "post-receive hook should be installed");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
-            assert_eq!(mode & 0o111, 0o111, "post-receive hook should be executable");
+        for name in ["pre-receive", "post-receive", "reference-transaction"] {
+            let hook = dir.join("hooks").join(name);
+            assert!(hook.exists(), "{name} hook should be installed");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0o111, "{name} hook should be executable");
+            }
         }
     }
 

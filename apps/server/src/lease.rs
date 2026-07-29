@@ -136,6 +136,57 @@ pub async fn release(pool: &PgPool, handle: &LeaseHandle) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// How often a held lease is renewed while a push is in flight (cross-
+/// architecture review Finding 4, 2026-07-29) — well under [`LEASE_TTL`]
+/// so a transient missed renewal (one slow Postgres round trip) still
+/// leaves a wide safety margin before expiry, not a race against it.
+pub const RENEW_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Extends a held lease's expiry, scoped to this holder exactly like
+/// [`release`] — a stale holder cannot resurrect a lease someone else now
+/// owns. `Ok(false)` means this node no longer holds it (evicted by TTL
+/// expiry and taken over by another node, or already released): the
+/// caller has lost the lease and must not treat the push as still
+/// exclusively theirs. See [`git_http`](crate::git_http)'s heartbeat task
+/// for the caller, and [`is_held_by`] for the complementary fencing check
+/// a `pre-receive` hook makes right before any ref actually lands.
+pub async fn renew(pool: &PgPool, handle: &LeaseHandle) -> sqlx::Result<bool> {
+    let ttl_secs = LEASE_TTL.as_secs() as i64;
+    let row: Option<(String,)> = sqlx::query_as(
+        "UPDATE job_lease SET expires_at = now() + make_interval(secs => $4) \
+         WHERE repo_id = $1 AND job_kind = $2 AND holder_node = $3 \
+         RETURNING holder_node",
+    )
+    .bind(handle.repo_id)
+    .bind(&handle.job_kind)
+    .bind(&handle.holder_node)
+    .bind(ttl_secs as f64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// The fencing check: does `holder_node` currently, unexpired, hold this
+/// lease? Called from the `pre-receive` hook (via
+/// `apps/server/src/hooks.rs::fence_check`) **before git applies any ref
+/// update** — `pre-receive`'s non-zero exit vetoes the entire push
+/// atomically, which is what makes this real fencing rather than an
+/// after-the-fact check: unlike `reference-transaction` (PFIX-3,
+/// observation-only, `committed` phase, cannot reject), `pre-receive` runs
+/// before any lock is even taken, so failing loudly here costs one lookup
+/// per push, not one per ref inside a held file lock.
+pub async fn is_held_by(pool: &PgPool, repo_id: Uuid, job_kind: &str, holder_node: &str) -> sqlx::Result<bool> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT true FROM job_lease WHERE repo_id = $1 AND job_kind = $2 AND holder_node = $3 AND expires_at > now()",
+    )
+    .bind(repo_id)
+    .bind(job_kind)
+    .bind(holder_node)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +290,82 @@ mod tests {
             }
         }
         assert_eq!(winners, 1, "exactly one concurrent claimant may hold the lease, got {winners}");
+    }
+
+    /// The renewal half of Finding 4: a live holder can extend its own
+    /// lease, and doing so genuinely pushes `expires_at` forward rather
+    /// than being a no-op.
+    #[tokio::test]
+    async fn renew_extends_a_live_holders_expiry() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        let handle = try_acquire(&pool, repo_id, PUSH, "node-a").await.unwrap().unwrap();
+
+        let before: (chrono::DateTime<chrono::Utc>,) =
+            sqlx::query_as("SELECT expires_at FROM job_lease WHERE repo_id = $1 AND job_kind = $2")
+                .bind(repo_id)
+                .bind(PUSH)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert!(renew(&pool, &handle).await.unwrap(), "a live holder's renewal should succeed");
+
+        let after: (chrono::DateTime<chrono::Utc>,) =
+            sqlx::query_as("SELECT expires_at FROM job_lease WHERE repo_id = $1 AND job_kind = $2")
+                .bind(repo_id)
+                .bind(PUSH)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(after.0 > before.0, "renew should push expires_at forward, not leave it unchanged");
+    }
+
+    /// The other half: a holder who has already lost the lease (evicted by
+    /// TTL and taken over by another node) cannot renew it back into
+    /// existence — `renew` must report `false`, not silently succeed.
+    #[tokio::test]
+    async fn renew_fails_once_the_lease_has_been_taken_over() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        let original = try_acquire(&pool, repo_id, PUSH, "node-a").await.unwrap().unwrap();
+
+        // node-a's lease expires and node-b takes over.
+        sqlx::query("UPDATE job_lease SET expires_at = now() - interval '1 second' WHERE repo_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let taken_over = try_acquire(&pool, repo_id, PUSH, "node-b").await.unwrap();
+        assert!(taken_over.is_some(), "sanity: node-b should have taken over the expired lease");
+
+        assert!(
+            !renew(&pool, &original).await.unwrap(),
+            "node-a's renewal must fail once node-b holds the lease, not silently succeed"
+        );
+    }
+
+    /// The fencing check `pre-receive` makes: true for the live holder,
+    /// false for a subject with no lease at all and for a former holder
+    /// who has since released it.
+    #[tokio::test]
+    async fn is_held_by_reflects_the_real_live_holder_only() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+
+        assert!(
+            !is_held_by(&pool, repo_id, PUSH, "node-a").await.unwrap(),
+            "no lease exists yet -- nothing should be considered held"
+        );
+
+        let handle = try_acquire(&pool, repo_id, PUSH, "node-a").await.unwrap().unwrap();
+        assert!(is_held_by(&pool, repo_id, PUSH, "node-a").await.unwrap());
+        assert!(
+            !is_held_by(&pool, repo_id, PUSH, "node-b").await.unwrap(),
+            "a different node must never be reported as the holder"
+        );
+
+        release(&pool, &handle).await.unwrap();
+        assert!(!is_held_by(&pool, repo_id, PUSH, "node-a").await.unwrap(), "a released lease is no longer held");
     }
 }

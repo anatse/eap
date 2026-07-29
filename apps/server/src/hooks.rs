@@ -34,6 +34,7 @@
 //! git itself (not this code) is what determines which repo directory that
 //! script runs in.
 
+use crate::lease;
 use crate::outbox;
 use crate::refs;
 use crate::state::AppState;
@@ -144,6 +145,48 @@ pub async fn reference_transaction(
             // comment. Reconciliation, not rollback, is the answer here.
             tracing::error!(error = %e, repo_id = %repo_id, "failed to mirror REF read-model; push unaffected");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to mirror refs").into_response()
+        }
+    }
+}
+
+/// The fencing check the `pre-receive` hook makes before letting any ref
+/// update land (cross-architecture review Finding 4, 2026-07-29). Unlike
+/// `post_receive`/`reference_transaction`, this one's answer actually
+/// gates the push: a non-`200` response makes the hook script `exit 1`,
+/// which git honors as a full rejection before touching any ref (see
+/// `crates/git::git_binary`'s `PRE_RECEIVE_HOOK` doc for why `pre-receive`
+/// specifically, not `reference-transaction`, is what makes real fencing
+/// possible here).
+///
+/// "Held" means: `job_lease` has an unexpired `push` row for this repo
+/// whose `holder_node` is *this process*. Since `git_http::handler`
+/// already acquired that lease before ever spawning the subprocess this
+/// hook runs inside of, `state.node_id` is always the right node to check
+/// against — no need to thread anything through the request itself beyond
+/// which repo.
+pub async fn fence_check(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(repo_id_str) = headers.get("x-repo-id").and_then(|v| v.to_str().ok()).map(str::to_string) else {
+        return (StatusCode::BAD_REQUEST, "missing X-Repo-Id header").into_response();
+    };
+    let Ok(repo_id) = Uuid::parse_str(&repo_id_str) else {
+        return (StatusCode::BAD_REQUEST, "X-Repo-Id is not a valid UUID").into_response();
+    };
+
+    match lease::is_held_by(&state.db_pool, repo_id, lease::PUSH, &state.node_id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => {
+            tracing::error!(
+                repo_id = %repo_id, node_id = %state.node_id,
+                "fence check failed: this node no longer holds the write lease — rejecting the push"
+            );
+            (StatusCode::CONFLICT, "write lease no longer held by this node").into_response()
+        }
+        Err(e) => {
+            // Postgres is unreachable, or some other real failure: refuse
+            // to guess. A push that can't be fenced is not a push we can
+            // vouch for as exclusive.
+            tracing::error!(error = %e, repo_id = %repo_id, "fence check failed to query the lease");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to verify the write lease").into_response()
         }
     }
 }

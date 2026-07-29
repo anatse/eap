@@ -245,6 +245,7 @@ fn build_internal_app(state: AppState) -> Router {
     Router::new()
         .route("/internal/hooks/post-receive", post(hooks::post_receive))
         .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
+        .route("/internal/hooks/fence-check", post(hooks::fence_check))
         .with_state(state)
 }
 
@@ -1185,6 +1186,86 @@ mod tests {
             "the real client cert should be accepted: {}",
             String::from_utf8_lossy(&with_cert.stderr)
         );
+    }
+
+    /// Finding 4's actual proof point: the fence check genuinely reflects
+    /// lease state, over the real internal listener a `pre-receive` hook
+    /// would call — 200 while this node holds the lease it acquired for
+    /// this push, and a rejection the moment another node takes it over
+    /// (simulating exactly the "TTL expired mid-push, another node won
+    /// the takeover" scenario the whole mechanism exists to catch).
+    #[tokio::test]
+    async fn fence_check_reflects_real_lease_state_and_rejects_once_the_lease_is_taken_over() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let client_paths = hook_tls.client_paths.clone();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url.clone(),
+            client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+        )
+        .await;
+        let node_id = state.node_id.clone();
+        spawn_hook_listener(hook_listener, hook_tls, state);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let repo_id = Uuid::new_v4();
+        let url = format!("{callback_base_url}/internal/hooks/fence-check");
+        async fn fence_check_status(url: &str, client_paths: &internal_tls::HookClientPaths, repo_id: Uuid) -> i32 {
+            let output = tokio::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "-X",
+                    "POST",
+                    url,
+                    "--cert",
+                    client_paths.cert.to_str().unwrap(),
+                    "--key",
+                    client_paths.key.to_str().unwrap(),
+                    "--cacert",
+                    client_paths.ca.to_str().unwrap(),
+                    "-H",
+                    &format!("X-Repo-Id: {repo_id}"),
+                ])
+                .output()
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).parse().unwrap()
+        }
+
+        // No lease at all yet: nothing to hold, must reject.
+        assert_eq!(fence_check_status(&url, &client_paths, repo_id).await, 409);
+
+        // This node (the same one serving the listener) claims the lease,
+        // exactly as `git_http::handler` does at the start of a real push.
+        let handle = lease::try_acquire(&pool, repo_id, lease::PUSH, &node_id).await.unwrap().unwrap();
+        assert_eq!(fence_check_status(&url, &client_paths, repo_id).await, 200);
+
+        // Simulate the exact failure this mechanism exists for: the lease
+        // expires (a missed renewal) and a different node wins the
+        // takeover mid-push.
+        sqlx::query("UPDATE job_lease SET expires_at = now() - interval '1 second' WHERE repo_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        lease::try_acquire(&pool, repo_id, lease::PUSH, "impostor-node").await.unwrap().expect("takeover should succeed");
+
+        assert_eq!(
+            fence_check_status(&url, &client_paths, repo_id).await,
+            409,
+            "once another node holds the lease, this node's fence check must reject, not still say 200"
+        );
+        // The original handle is now meaningless; nothing to release.
+        drop(handle);
     }
 
     /// PFIX-3's proof point: a real push over Smart HTTP makes the Postgres

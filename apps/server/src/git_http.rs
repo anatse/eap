@@ -117,14 +117,49 @@ pub async fn handler(
         None
     };
 
+    // Finding 4 (2026-07-29): a push can run well past `LEASE_TTL` on a
+    // large repo or a saturated shared filesystem (exactly the environment
+    // §4.9/§9 #1 name), and the TTL exists for crash recovery, not as a
+    // deadline on legitimate work. This heartbeat renews the lease for as
+    // long as the push runs; `pre-receive` (`hooks::fence_check`) is the
+    // other half — it checks the lease is still held right before any ref
+    // update lands, so a renewal that failed (Postgres hiccup, or the
+    // lease genuinely lost to another node) turns into a loud rejection
+    // instead of two writers silently interleaving.
+    let renew_task = lease.as_ref().map(|handle| {
+        let pool = state.db_pool.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(lease::RENEW_INTERVAL).await;
+                match lease::renew(&pool, &handle).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!(
+                            repo_id = %handle.repo_id,
+                            "failed to renew the write lease — another node may now hold it; \
+                             the pre-receive fence check will reject this push if so"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, repo_id = %handle.repo_id, "failed to renew the write lease, will retry");
+                    }
+                }
+            }
+        })
+    });
+
     let post_receive_url = format!("{}/internal/hooks/post-receive", state.callback_base_url);
     let ref_txn_url = format!("{}/internal/hooks/reference-transaction", state.callback_base_url);
+    let fence_url = format!("{}/internal/hooks/fence-check", state.callback_base_url);
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let response = serve_smart_http(
         &repo_dir,
         &HookCallbacks {
             post_receive: &post_receive_url,
             reference_transaction: &ref_txn_url,
+            fence_check: &fence_url,
             client_cert_path: &state.hook_client_paths.cert.to_string_lossy(),
             client_key_path: &state.hook_client_paths.key.to_string_lossy(),
             ca_cert_path: &state.hook_client_paths.ca.to_string_lossy(),
@@ -138,6 +173,10 @@ pub async fn handler(
         },
     )
     .await;
+
+    if let Some(task) = renew_task {
+        task.abort();
+    }
 
     // Released on every path out of the push, including a git-level failure —
     // the lease guards the repository, not the outcome. A missed release (this

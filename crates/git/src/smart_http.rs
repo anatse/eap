@@ -69,7 +69,12 @@ pub struct HookCallbacks<'a> {
     /// `reference-transaction` → mirrors committed refs into the `REF`
     /// read-model (PFIX-3). Observation only; never gates a push.
     pub reference_transaction: &'a str,
-    /// mTLS client credentials the hook scripts present to the two URLs
+    /// `pre-receive` → the write-lease fencing check (cross-architecture
+    /// review Finding 4, 2026-07-29). Unlike the two above, a non-2xx
+    /// response here makes the hook script veto the entire push — see
+    /// `git_binary`'s `PRE_RECEIVE_HOOK` doc.
+    pub fence_check: &'a str,
+    /// mTLS client credentials the hook scripts present to the URLs
     /// above (cross-architecture review Finding 1, 2026-07-28 — these
     /// endpoints used to accept unauthenticated callers). File paths, not
     /// PEM contents: the consumer is `curl` inside a POSIX shell script,
@@ -123,6 +128,7 @@ pub async fn serve_smart_http(
     cmd.env("GIT_CONFIG_VALUE_0", "true");
     cmd.env("APP_INTERNAL_CALLBACK_URL", callbacks.post_receive);
     cmd.env("APP_INTERNAL_REF_CALLBACK_URL", callbacks.reference_transaction);
+    cmd.env("APP_INTERNAL_FENCE_URL", callbacks.fence_check);
     cmd.env("APP_INTERNAL_CLIENT_CERT", callbacks.client_cert_path);
     cmd.env("APP_INTERNAL_CLIENT_KEY", callbacks.client_key_path);
     cmd.env("APP_INTERNAL_CA_CERT", callbacks.ca_cert_path);
@@ -232,6 +238,7 @@ mod tests {
         HookCallbacks {
             post_receive: "http://127.0.0.1:0/unused",
             reference_transaction: "http://127.0.0.1:0/unused",
+            fence_check: "http://127.0.0.1:0/unused",
             client_cert_path: "/unused",
             client_key_path: "/unused",
             ca_cert_path: "/unused",

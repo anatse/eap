@@ -108,6 +108,8 @@ The narrow statement — *reads take no lease* — is true and correctly impleme
 
 ### Finding 4 — The write lease has no renewal, so a push longer than 300s silently loses its exclusivity
 
+**RESOLVED 2026-07-29 (Sonnet 5 session).** User's call: renewal + fencing (the recommended option). A heartbeat (`lease::RENEW_INTERVAL` = 60s, well under the 300s TTL) renews the lease from `git_http::handler` for as long as `serve_smart_http` runs. Fencing is real, not just a check that logs and continues: a new `pre-receive` hook (`crates/git::git_binary::PRE_RECEIVE_HOOK`) calls back to `hooks::fence_check` before git applies any ref update, and — unlike `reference-transaction`, which cannot reject — a non-200 response makes the hook `exit 1`, vetoing the entire push atomically. Verified end-to-end over the real internal mTLS listener (`fence_check_reflects_real_lease_state_and_rejects_once_the_lease_is_taken_over`: 409 with no lease, 200 while held, 409 again the instant another node takes over) and by breaking (forced the handler to always return 200, watched the right assertion fail, reverted). Full writeup in `tasks/phase-1-context.md`.
+
 **Severity: medium-high. Blast radius: P1-10, which is a *gate on clustering* precisely because a failure here loses ref updates silently.**
 
 **Evidence.** `apps/server/src/lease.rs:46` sets `LEASE_TTL = 300s`. The handle is claimed once at `git_http.rs:92` and released at `git_http.rs:141`, spanning the entire `serve_smart_http` call — the whole push, including pack transfer and `receive-pack` execution. **There is no heartbeat, no renewal, and no check on release that the lease was still held.** `try_acquire` (`lease.rs:73-102`) lets any other node take over the moment `expires_at < now()`.
