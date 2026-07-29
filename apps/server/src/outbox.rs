@@ -18,6 +18,15 @@
 //! in `tasks/phase-fix-context.md` — narrower than at-most-once, and
 //! visible (an unsent-but-actually-published row is still just a row),
 //! not hidden.
+//!
+//! **Cross-architecture review Finding 5 (2026-07-28), resolved
+//! 2026-07-29:** `outbox` was keyed only by the global `id` surrogate,
+//! unlike every other hot table on this write path (`job_lease`'s
+//! `(repo_id, job_kind)`, `ref`'s `(repo_id, name)`) — a §4.12 shard-key
+//! violation. `db/changelogs/0009-outbox-shard-key.sql` makes the primary
+//! key `(repo_id, id)`; `drain_once`'s per-row `UPDATE` now binds both
+//! columns to match, rather than leaning on a UUID's incidental global
+//! uniqueness.
 
 use crate::events::{EventProducer, RepositoryUpdated};
 use sqlx::PgPool;
@@ -63,7 +72,11 @@ pub async fn drain_once(pool: &PgPool, producer: &EventProducer, limit: i64) -> 
             tracing::warn!(error = %e, outbox_id = %id, "outbox relay: publish failed, will retry next drain");
             continue;
         }
-        sqlx::query("UPDATE outbox SET sent_at = now() WHERE id = $1").bind(id).execute(pool).await?;
+        sqlx::query("UPDATE outbox SET sent_at = now() WHERE repo_id = $1 AND id = $2")
+            .bind(repo_id)
+            .bind(id)
+            .execute(pool)
+            .await?;
         sent += 1;
     }
     Ok(sent)

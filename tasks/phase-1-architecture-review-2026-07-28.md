@@ -128,6 +128,8 @@ So: a push that takes longer than five minutes — a large monorepo, a slow clie
 
 ### Finding 5 — `outbox` is the one hot write-path table not lead-keyed by `repo_id`, contradicting §4.12 and its own sibling tables
 
+**RESOLVED 2026-07-29 (Sonnet 5 session).** `db/changelogs/0009-outbox-shard-key.sql` makes the primary key `(repo_id, id)`, `repo_id` leading, matching `job_lease`/`ref`. Applied for real against the shared dev Postgres (table was empty everywhere, so a plain `ALTER TABLE` sufficed); confirmed the resulting constraint shape with `psql \d outbox`. `outbox::drain_once`'s `UPDATE` now binds both columns. Verified via the two existing real-Postgres/real-Redpanda integration tests that exercise this code path end to end, both green against the new schema. Full writeup in `tasks/phase-1-context.md`.
+
 **Severity: low-medium. Blast radius: P3-T9's shard-readiness audit, which is specified to *confirm* this invariant already holds.**
 
 **Evidence.** `db/changelogs/0003-outbox.sql:14-16`:
