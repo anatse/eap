@@ -4,14 +4,17 @@
 //! today (`LocalFilesystemRepositoryStorage`); CephFS/NFS parity is P1-10.
 //!
 //! `BlobStore` (the *other* trait `ARCHITECTURE.md` §4.9 puts in this same
-//! crate, for cold/large/write-once objects over OpenDAL/S3) is P1-9's
-//! job, not this one — P1-1 only extracts what Phase 0 actually needed:
-//! resolving a repo id to its on-disk bare-repo directory. Nothing in
-//! Phase 0 called `open_pack`/`read_object_range`/`write_object`/
-//! `list_objects` yet (they're unexercised until gitoxide plumbing or the
-//! fork decorator, P1-8, needs them) — implemented for real here anyway
+//! crate, for cold/large/write-once objects over OpenDAL/S3) is [`blob`] —
+//! P1-1 only extracted what Phase 0 actually needed: resolving a repo id
+//! to its on-disk bare-repo directory. Nothing in Phase 0 called
+//! `open_pack`/`read_object_range`/`write_object`/`list_objects` until the
+//! fork decorator (P1-8) needed them — implemented for real here anyway
 //! (not stubbed) since they're cheap, straightforward filesystem
 //! operations, not a genuine unknown worth deferring.
+
+pub mod blob;
+
+pub use blob::{BlobStore, BlobStoreConfig, ByteStream, ObjectMeta, OpenDalBlobStore, S3Config};
 
 use async_trait::async_trait;
 use bytes::Bytes;
