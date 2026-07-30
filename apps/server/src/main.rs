@@ -771,11 +771,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "mallory holds no binding anywhere in the source's org tree");
 
+        // Finding 5 (2026-07-30 review): forking an org-scoped source now
+        // requires naming a destination org_id (`forking_an_org_scoped_repository_requires_naming_a_destination_org`
+        // covers that gate directly) -- supplied here so this test's own
+        // assertion stays isolated to the read-permission question it's
+        // actually about.
         let (status, fork) = post_json_as(
             &app,
             Some(&alice),
             &format!("/repos/{source_id}/fork"),
-            serde_json::json!({ "path": format!("alices-fork-{suffix}") }),
+            serde_json::json!({ "path": format!("alices-fork-{suffix}"), "org_id": org_id }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "alice is the source's org's Owner, so she holds read and may fork it");
@@ -1700,6 +1705,88 @@ mod tests {
 
         let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
         assert!(listed_after.as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    /// Finding 4 (2026-07-30 review), user's call: forbid at the edge. An
+    /// org-less repo is `AllowedUnscoped` for `admin` too (any authenticated
+    /// caller), so a branch-protection rule there would bind nobody -- the
+    /// admin API must refuse to create one rather than silently accept a
+    /// rule that enforces nothing. Also proves `alice`, an ordinary
+    /// authenticated caller with no special standing, would otherwise have
+    /// passed the (unconditional-on-org-less) admin check -- the exact
+    /// mechanism the finding names.
+    #[tokio::test]
+    async fn branch_protection_cannot_be_configured_on_an_org_less_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("orgless-{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "sanity: org-less repo creation itself must still work");
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/branch-protection"),
+            serde_json::json!({ "pattern": "main" }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "an org-less repo's admin check is AllowedUnscoped for everyone -- a rule here would bind nobody, so \
+             creation must be refused outright, not silently accepted"
+        );
+    }
+
+    /// Finding 5 (2026-07-30 review), user's call: forbid at the edge, same
+    /// call as Finding 4. Forking an org-scoped repo with no destination
+    /// `org_id` would land the fork -- a real ref/object share, not an
+    /// empty shell -- in the org-less space, which is `read`/`write` for
+    /// any authenticated caller: strictly wider than the source's own
+    /// audience, with one authenticated POST and no other privilege.
+    #[tokio::test]
+    async fn forking_an_org_scoped_repository_requires_naming_a_destination_org() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+        )
+        .await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        let db_pool = state.db_pool.clone();
+        let app = build_app(state);
+        let alice = authenticated_as(&db_pool, "alice").await;
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/fork"),
+            serde_json::json!({ "path": format!("fork-{}", Uuid::new_v4().simple()) }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "alice can read the org-scoped source, but forking it with no destination org_id would republish its \
+             full history into the org-less, read/write-for-anyone space -- must be refused"
+        );
     }
 
     async fn delete_rule_as(app: &Router, auth: &str, repo_id: &str, rule_id: &str) -> StatusCode {

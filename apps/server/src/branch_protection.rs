@@ -127,6 +127,29 @@ pub async fn create_rule(
         return error_response(Error::InvalidInput("pattern must not be empty".to_string()));
     }
 
+    // Finding 4 (2026-07-30 review), user's call: forbid at the edge,
+    // matching Finding 5's fix and the earlier review's Finding-8
+    // precedent. `CasbinAuthorizer::enforce` returns
+    // `Ok(Decision::AllowedUnscoped)` -- not an error -- for any org-less
+    // repo, so the `admin` check above (`.is_ok()`, in `hooks::
+    // branch_protection_check`) is true for every authenticated caller on
+    // one, and this repo's rules would bind nobody: a working admin API
+    // that silently enforces nothing. Refusing to create a rule here at
+    // all is cheaper and more honest than evaluating rules against an
+    // "admin" nobody holds.
+    match state.metadata.get_repository(repo_id).await {
+        Ok(repository) if repository.org_id.is_none() => {
+            return error_response(Error::InvalidInput(
+                "branch protection cannot be configured on a repository with no organization -- \
+                 org-less repositories have no admin distinct from any other authenticated caller, \
+                 so a rule here would bind nobody"
+                    .to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return error_response(e),
+    }
+
     match state
         .branch_protection
         .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push)

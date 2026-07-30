@@ -176,6 +176,26 @@ pub async fn fork_repo(
         Ok(repository) => repository,
         Err(e) => return error_response(e),
     };
+    // Finding 5 (2026-07-30 review), user's call: forbid at the edge,
+    // matching the earlier review's Finding-8 precedent ("forbid the
+    // operation rather than invent a governance rule"). An org-scoped
+    // source repo forked with no destination org_id landed in the
+    // org-less, `AllowedUnscoped` space -- read *and* write for any
+    // authenticated caller -- republishing its full history (fork seeding
+    // is a real ref/object share, not an empty shell) into a strictly
+    // wider audience than the source ever had, with one authenticated POST
+    // and no other privilege. A fork of an already org-less repo is
+    // unaffected: it was already in the open space, so forking it there
+    // again changes nothing about who can already reach its content.
+    if source.org_id.is_some() && req.org_id.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "forking an org-scoped repository requires naming a destination org_id -- forking into the \
+             unscoped space would make this repository's full history readable and writable by any \
+             authenticated caller, wider than the source's own audience",
+        )
+            .into_response();
+    }
     // A fork of a fork still belongs to the *original* network -- forking
     // an already-forked repo must not create a chain of alternates several
     // levels deep, just one more fork pointing directly at the one real
