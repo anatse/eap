@@ -239,6 +239,14 @@ pub async fn branch_protection_check(
     let repo_id = RepoId::new(repo_id_uuid);
     let pusher_subject =
         headers.get("x-pusher-subject").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    // Finding 1 (2026-07-30 review): `pre-receive`'s own environment has
+    // these two set for a real push with incoming objects; forwarded here
+    // so `merge_base` below can see objects `receive-pack` has quarantined
+    // and not yet migrated into this repo's permanent object store.
+    let quarantine_object_directory =
+        headers.get("x-git-quarantine-path").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    let quarantine_alternate_object_directories =
+        headers.get("x-git-alternate-object-directories").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
 
     let text = String::from_utf8_lossy(&body);
     let updates: Vec<(String, String, String)> = text
@@ -275,7 +283,11 @@ pub async fn branch_protection_check(
         } else {
             match (Oid::new(old.clone()), Oid::new(new.clone())) {
                 (Ok(old_oid), Ok(new_oid)) => {
-                    match state.git_backend.merge_base(repo_id, old_oid.clone(), new_oid).await {
+                    let quarantine = quarantine_object_directory.map(|object_directory| git::QuarantineObjectDirs {
+                        object_directory: object_directory.to_string(),
+                        alternate_object_directories: quarantine_alternate_object_directories.map(str::to_string),
+                    });
+                    match state.git_backend.merge_base(repo_id, old_oid.clone(), new_oid, quarantine).await {
                         Ok(base) => base == old_oid,
                         Err(_) => false,
                     }

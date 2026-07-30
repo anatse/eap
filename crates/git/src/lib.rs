@@ -81,6 +81,22 @@ pub struct PushReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefSpec(pub String);
 
+/// `receive-pack` quarantines a push's incoming objects in a temp directory
+/// until `pre-receive` returns, invisible to any process opening the repo
+/// by path — including the long-running server process `merge_base` runs
+/// in (Finding 1, 2026-07-30 cross-architecture review). `pre-receive`'s
+/// own environment has `GIT_OBJECT_DIRECTORY` pointing at that quarantine
+/// directory (whose own `objects/info/alternates` git writes to point back
+/// at the real store) and `GIT_ALTERNATE_OBJECT_DIRECTORIES` alongside it;
+/// forwarding both, captured from the hook's real environment, is what
+/// lets `merge_base` resolve objects that haven't landed in the repo's
+/// permanent `objects/` directory yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineObjectDirs {
+    pub object_directory: String,
+    pub alternate_object_directories: Option<String>,
+}
+
 #[async_trait]
 pub trait GitBackend: Send + Sync {
     async fn create_repo(&self, id: RepoId) -> Result<()>;
@@ -105,12 +121,20 @@ pub trait GitBackend: Send + Sync {
 
     /// Not yet implemented — Phase 2 review-service.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
-    /// The best common ancestor of `a` and `b`, via `gix`. Implemented for
-    /// P1-7 (branch protection's fast-forward detection needs it sooner
-    /// than Phase 2 review-service, its originally-guessed first owner);
-    /// errors, including "no common ancestor," are not specially
-    /// distinguished — see the impl's doc.
-    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>;
+    /// The best common ancestor of `a` and `b`. Implemented for P1-7
+    /// (branch protection's fast-forward detection needs it sooner than
+    /// Phase 2 review-service, its originally-guessed first owner); errors,
+    /// including "no common ancestor," are not specially distinguished —
+    /// see the impl's doc.
+    ///
+    /// `quarantine`, when given, is `pre-receive`'s own
+    /// `GIT_OBJECT_DIRECTORY`/`GIT_ALTERNATE_OBJECT_DIRECTORIES` forwarded
+    /// from the hook that is about to veto or allow the push those objects
+    /// belong to (Finding 1, 2026-07-30 review) — pass `None` for any
+    /// ancestry query against objects already committed to the repo's
+    /// permanent object store (every caller except the branch-protection
+    /// hook check).
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid, quarantine: Option<QuarantineObjectDirs>) -> Result<Oid>;
     /// Not yet implemented — P2-T1a ("git binary at launch", §6).
     async fn merge_trees(
         &self,

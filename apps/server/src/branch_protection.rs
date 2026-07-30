@@ -133,6 +133,17 @@ pub async fn create_rule(
         .await
     {
         Ok(rule) => {
+            // Finding 10 (2026-07-30 review): mark this repo as protected on
+            // disk, best-effort. If this write fails, `pre-receive` won't
+            // know to fail closed on an unreachable check for THIS rule --
+            // logged loudly rather than surfaced as a 500, since the rule
+            // itself is already durably created in Postgres and returning
+            // an error here would falsely suggest it wasn't.
+            if let Err(e) = tokio::fs::write(state.storage.repo_dir(repo_id).join(storage::BRANCH_PROTECTION_MARKER_FILE), b"1")
+                .await
+            {
+                tracing::error!(error = %e, repo_id = %repo_id, "failed to write the branch-protection marker file -- pre-receive will fail OPEN on an unreachable check for this repo until this is fixed");
+            }
             // Worth an INFO line even before the P1-13 audit service exists
             // — same reasoning as role_bindings.rs: this is an event that
             // changes what's allowed to happen to a repository.
@@ -160,6 +171,25 @@ pub async fn delete_rule(
 
     match state.branch_protection.delete_rule(repo_id, rule_id).await {
         Ok(()) => {
+            // Finding 10: once the last rule is gone, this repo is no
+            // longer protected -- an unreachable check should go back to
+            // failing open for it. Leaving a stale marker is the safe
+            // failure direction (over-cautious, not under-), so only remove
+            // it when `list_rules` confirms none remain, and only warn (not
+            // fail the request) if the removal itself has trouble.
+            match state.branch_protection.list_rules(repo_id).await {
+                Ok(rules) if rules.is_empty() => {
+                    if let Err(e) =
+                        tokio::fs::remove_file(state.storage.repo_dir(repo_id).join(storage::BRANCH_PROTECTION_MARKER_FILE)).await
+                    {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(error = %e, repo_id = %repo_id, "failed to remove the branch-protection marker file after the last rule was deleted -- pre-receive will keep failing closed on an unreachable check for this repo");
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, repo_id = %repo_id, "failed to re-check remaining branch-protection rules after a delete"),
+            }
             tracing::info!(actor = %claims.subject, repo_id = %repo_id, rule_id = %rule_id, "branch protection rule deleted");
             StatusCode::NO_CONTENT.into_response()
         }

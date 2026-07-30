@@ -118,6 +118,20 @@ impl RepositoryStorage for LocalFilesystemRepositoryStorage {
 /// needs is recorded by this crate itself, not fetched from Postgres.
 pub const FORK_NETWORK_MARKER_FILE: &str = ".fork_network_id";
 
+/// Written into a repo's own directory whenever it has at least one
+/// `branch_protection` rule, removed once it has none (`apps/server/src/
+/// branch_protection.rs`, Finding 10, 2026-07-30 review). `pre-receive`
+/// reads this file directly, not Postgres — it is what lets the hook fail
+/// **closed** on an unreachable branch-protection check for a repo that
+/// genuinely has rules, while still failing open for the vast majority of
+/// repos that have never configured any (the same "filesystem-local fact,
+/// not fetched from Postgres" reasoning as [`FORK_NETWORK_MARKER_FILE`],
+/// for the same forbidden-edge reason: `crates/git` must never depend on
+/// `metadata`). Without this distinction, "fail closed on unreachable"
+/// would have to apply to every push on every repo, not just the ones an
+/// owner opted into protecting.
+pub const BRANCH_PROTECTION_MARKER_FILE: &str = ".branch_protection_active";
+
 /// A `RepositoryStorage` decorator (`ARCHITECTURE.md` §3.4/§4.6, P1-8):
 /// wraps a single inner storage (the same instance resolves every repo
 /// under one root, fork or not) and, for a repo with a

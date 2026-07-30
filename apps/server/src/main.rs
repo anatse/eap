@@ -1587,6 +1587,22 @@ mod tests {
             "creating a new branch is not a force-push -- feature/* only blocks force-pushes, so dev's push must succeed"
         );
 
+        // Finding 1 (2026-07-30 review): the exact matrix cell that was
+        // broken -- an ordinary FAST-FORWARD (not a creation, not a force)
+        // push by a non-admin to a branch protected only by
+        // `block_force_push`. Before the fix, the server's merge_base
+        // couldn't see receive-pack's quarantined incoming objects, so
+        // this was misclassified as "not fast-forward" and rejected --
+        // meaning a default-configured rule locked out every non-admin
+        // fast-forward push, not just force-pushes.
+        std::fs::write(work.join("seed.txt"), b"c3-ff\n").unwrap();
+        run_git(&["commit", "-am", "c3-ff"], work_dir).await;
+        assert!(
+            try_git_push(work_dir, &dev_url, "feature/x", false).await,
+            "an ordinary fast-forward push to a force-push-only-protected branch must succeed for a non-admin -- \
+             this is the exact matrix cell Finding 1 (2026-07-30 review) found broken"
+        );
+
         run_git(&["commit", "--amend", "-m", "c3-amended"], work_dir).await;
         assert!(
             !try_git_push(work_dir, &dev_url, "feature/x", true).await,

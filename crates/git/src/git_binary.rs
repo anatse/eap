@@ -33,18 +33,39 @@ use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE};
 /// to always make, and made *before* the file lock `receive-pack` is
 /// about to take, so it cannot itself become a source of lock contention.
 ///
-/// **Fails open on unreachability, closed on a real answer.** `curl`'s
-/// `%{http_code}` is empty (a malformed/missing `--cert`, i.e. the
-/// endpoint was never even dialed) or `000` (TLS/connection failure, i.e.
-/// dialed but no response) when no HTTP exchange happened at all —
-/// confirmed by hand against real `curl` runs, not assumed, since the two
-/// failure shapes are easy to conflate. Only those two values are treated
-/// as "couldn't check," matching the same availability-preserving
-/// philosophy `post-receive`/`reference-transaction` already use for a
-/// broken callback. **Any real response that isn't `200`** — `409`
-/// (lease lost), `500` (the check itself failed, e.g. Postgres down) —
-/// rejects the push: an authoritative "not held" or "couldn't verify" is
-/// exactly what fencing exists to act on, not tolerate.
+/// **The fencing check (below) fails open on unreachability, closed on a
+/// real answer.** `curl`'s `%{http_code}` is empty (a malformed/missing
+/// `--cert`, i.e. the endpoint was never even dialed) or `000`
+/// (TLS/connection failure, i.e. dialed but no response) when no HTTP
+/// exchange happened at all — confirmed by hand against real `curl` runs,
+/// not assumed, since the two failure shapes are easy to conflate. Only
+/// those two values are treated as "couldn't check," matching the same
+/// availability-preserving philosophy `post-receive`/`reference-transaction`
+/// already use for a broken callback. **Any real response that isn't
+/// `200`** — `409` (lease lost), `500` (the check itself failed, e.g.
+/// Postgres down) — rejects the push: an authoritative "not held" or
+/// "couldn't verify" is exactly what fencing exists to act on, not
+/// tolerate.
+///
+/// **The branch-protection check (also below) fails closed on
+/// unreachability instead, but only for a repo that actually has rules**
+/// (Finding 10, 2026-07-30 review — deliberately *not* the same policy as
+/// fencing, despite sharing this hook and the mTLS listener). Fencing's
+/// fail-open is safe because the lease renewal heartbeat is a second,
+/// independent mechanism covering the same property for every push
+/// everywhere; branch protection has no second mechanism, and it only ever
+/// applies to refs an owner explicitly opted in, so "don't lock out every
+/// push" is the wrong default for a *protected* repo. It would, however,
+/// be exactly the wrong fix to make an unreachable check block **every**
+/// push on **every** repo regardless of whether it has any rules at all —
+/// the hook script has no way to ask "does this repo have rules?" once the
+/// one endpoint that would answer that is the very thing that's
+/// unreachable. `storage::BRANCH_PROTECTION_MARKER_FILE`
+/// (`.branch_protection_active`, kept in sync by
+/// `apps/server/src/branch_protection.rs`'s create/delete handlers) is the
+/// filesystem-local fact that breaks that circularity — present in this
+/// repo's own directory (readable without any network call) iff it
+/// currently has at least one rule.
 const PRE_RECEIVE_HOOK: &str = r#"#!/bin/sh
 # Installed by the platform at repo-creation time (2026-07-29, Finding 4;
 # extended 2026-07-29, P1-7).
@@ -68,15 +89,40 @@ fi
 # `<old> <new> <ref>` lines git gives pre-receive, one per updated ref --
 # so the server can evaluate each ref against any protection rules for this
 # repo. Only reached if fencing above passed, and only consumes stdin once
-# (nothing after this reads it). Same fail-open-on-unreachable /
-# fail-closed-on-a-real-answer shape as the fence check above, for the same
-# reason -- see that block's comment and this hook's own module doc.
+# (nothing after this reads it).
+#
+# Also forwards GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES --
+# receive-pack's own quarantine-directory env vars, present in this hook's
+# real environment for any push carrying new objects (Finding 1, 2026-07-30
+# review: the server process opening this repo by path cannot otherwise see
+# objects receive-pack hasn't migrated into objects/ yet, so its own
+# fast-forward check saw every non-creation update as "not fast-forward").
+#
+# Unlike the fence check above, an unreachable branch-protection check
+# fails CLOSED (Finding 10, 2026-07-30 review): fencing has the lease
+# renewal heartbeat as an independent backstop covering every push
+# everywhere, but branch protection has no other mechanism at all, and it
+# only ever applies to repositories whose owners opted a ref pattern in --
+# "don't lock out every push" is not the right default for a control this
+# narrowly scoped.
 if [ -n "$APP_INTERNAL_BRANCH_PROTECTION_URL" ]; then
   http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$APP_INTERNAL_BRANCH_PROTECTION_URL" \
     --cert "$APP_INTERNAL_CLIENT_CERT" --key "$APP_INTERNAL_CLIENT_KEY" --cacert "$APP_INTERNAL_CA_CERT" \
-    -H "X-Repo-Id: $repo_id" -H "X-Pusher-Subject: $APP_INTERNAL_PUSHER_SUBJECT" --data-binary @- 2>/dev/null)
+    -H "X-Repo-Id: $repo_id" -H "X-Pusher-Subject: $APP_INTERNAL_PUSHER_SUBJECT" \
+    -H "X-Git-Quarantine-Path: $GIT_OBJECT_DIRECTORY" \
+    -H "X-Git-Alternate-Object-Directories: $GIT_ALTERNATE_OBJECT_DIRECTORIES" \
+    --data-binary @- 2>/dev/null)
   case "$http_code" in
-    200|""|000) ;;
+    200) ;;
+    ""|000)
+      # Unreachable. Fail open UNLESS this repo actually has rules --
+      # see this hook's module doc (Finding 10, 2026-07-30 review) for why
+      # this can't just be an unconditional fail-closed.
+      if [ -f ".branch_protection_active" ]; then
+        echo "error: branch protection is configured for this repository but the enforcement check could not be reached -- rejecting push to be safe" >&2
+        exit 1
+      fi
+      ;;
     *)
       echo "error: push rejected by branch protection -- a ref matches a protected pattern and admin is required" >&2
       exit 1
@@ -360,8 +406,35 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// definite "no," not attempt to guess. `git merge-base`'s own CLI
     /// exits non-zero for the same case, so this matches git's own
     /// semantics rather than inventing new ones.
-    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid> {
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid, quarantine: Option<crate::QuarantineObjectDirs>) -> Result<Oid> {
         let dir = self.storage.repo_dir(id);
+
+        // Finding 1 (2026-07-30 review): during a real push, `a`/`b` (or
+        // their ancestors) may still be sitting in `receive-pack`'s
+        // quarantine directory, not yet migrated into `<dir>/objects` --
+        // `gix::open`'s objects directory is hardwired to `<git_dir>/objects`
+        // with no override hook, so this path shells out to the real `git`
+        // binary with the quarantine env vars `pre-receive` itself sees,
+        // instead of fighting gix's ODB internals for a one-off lookup.
+        if let Some(q) = quarantine {
+            let output = tokio::process::Command::new("git")
+                .args(["--git-dir", ".", "merge-base", a.as_str(), b.as_str()])
+                .current_dir(&dir)
+                .env("GIT_OBJECT_DIRECTORY", &q.object_directory)
+                .envs(q.alternate_object_directories.as_deref().map(|v| ("GIT_ALTERNATE_OBJECT_DIRECTORIES", v)))
+                .output()
+                .await?;
+            return if output.status.success() {
+                Oid::new(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            } else {
+                Err(Error::Other(format!(
+                    "merge-base lookup between {a} and {b} under quarantine {} failed: {}",
+                    q.object_directory,
+                    String::from_utf8_lossy(&output.stderr)
+                )))
+            };
+        }
+
         let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
 
         let a_oid = gix::ObjectId::from_hex(a.as_str().as_bytes())
@@ -607,15 +680,15 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "unrelated"], work.path()).await;
         let c4 = rev_parse(work.path(), "unrelated").await;
 
-        let base_c1_c2 = backend.merge_base(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap()).await.unwrap();
+        let base_c1_c2 = backend.merge_base(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap(), None).await.unwrap();
         assert_eq!(base_c1_c2.as_str(), c1, "c1 is a direct ancestor of c2 — the fast-forward case");
 
-        let base_c2_c3 = backend.merge_base(id, Oid::new(c2.clone()).unwrap(), Oid::new(c3.clone()).unwrap()).await.unwrap();
+        let base_c2_c3 = backend.merge_base(id, Oid::new(c2.clone()).unwrap(), Oid::new(c3.clone()).unwrap(), None).await.unwrap();
         assert_eq!(base_c2_c3.as_str(), c1, "c2 and c3 diverged at c1 — neither is the other's ancestor");
         assert_ne!(base_c2_c3.as_str(), c2, "the merge-base of diverged siblings must not be either sibling");
         assert_ne!(base_c2_c3.as_str(), c3, "the merge-base of diverged siblings must not be either sibling");
 
-        let unrelated = backend.merge_base(id, Oid::new(c1).unwrap(), Oid::new(c4).unwrap()).await;
+        let unrelated = backend.merge_base(id, Oid::new(c1).unwrap(), Oid::new(c4).unwrap(), None).await;
         assert!(unrelated.is_err(), "two commits with no shared history must not produce a merge-base");
     }
 
