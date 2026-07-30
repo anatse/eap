@@ -89,6 +89,15 @@ pub async fn ephemeral_db_pool() -> PgPool {
     let db_url = DB_URL.get_or_init(create_and_migrate).await;
     PgPoolOptions::new()
         .max_connections(5)
+        // P1-10: matches `apps/server::main`'s own tightening (Finding 3,
+        // resolved 2026-07-29) — without it, sqlx's 30s default silently
+        // undid the whole point of a real-outage test. Found by hand: a
+        // P1-10 multi-node outage test using this pool took 100+ real
+        // seconds to fail over even though the application code's own
+        // fallback caching was already correct — the *pool* was still
+        // using sqlx's default, masking how fast production actually
+        // recovers and turning a fast, honest test into a slow, flaky one.
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(db_url)
         .await
         .unwrap_or_else(|e| panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}"))

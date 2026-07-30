@@ -311,7 +311,7 @@ mod tests {
     use base64::Engine as _;
     use common::RepoId;
     use rdkafka::Message;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -1883,6 +1883,598 @@ mod tests {
                 .await
                 .unwrap();
         assert!(after.is_none(), "the write lease must be released when the push finishes, got {after:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // P1-10 — real multi-node concurrency, over a real shared filesystem
+    // (`scripts/setup-shared-fs-mount.sh` — `sshfs`; real NFS/CephFS needs
+    // root this sandbox doesn't have, user's call 2026-07-29).
+    //
+    // Every test below points TWO fully independent nodes' `repo_root` at
+    // the same physical directory under the real mount, each a real
+    // `AppState` + real `axum::serve` on its own socket, sharing one
+    // Postgres pool the way two real cluster members would — not a
+    // simulated foreign-holder string, which is as far as the single-node
+    // tests elsewhere in this file (just above, and
+    // `fence_check_reflects_real_lease_state_and_rejects_once_the_lease_is_taken_over`)
+    // could go on their own.
+    // ------------------------------------------------------------------
+
+    /// A fresh, isolated subdirectory under the real shared-fs mount — the
+    /// same per-test isolation `tempfile::tempdir()` gives everywhere else
+    /// in this file, just rooted on the real mount instead of local NVMe.
+    /// Checked against `/proc/mounts`, not `Path::is_dir()` — found by
+    /// hand (`crates/storage`'s own copy of this exact check): an
+    /// unmounted mountpoint directory still exists on disk and would
+    /// otherwise silently look "mounted."
+    fn shared_fs_repo_root() -> std::path::PathBuf {
+        let mount = std::path::PathBuf::from("/tmp/platform-shared-fs/mount");
+        let mounts = std::fs::read_to_string("/proc/mounts").expect("failed to read /proc/mounts");
+        let is_mounted =
+            mounts.lines().any(|line| line.split_whitespace().nth(1) == Some(mount.to_str().unwrap()));
+        assert!(
+            is_mounted,
+            "shared-fs mount not active at {} -- run ./scripts/setup-shared-fs-mount.sh first",
+            mount.display()
+        );
+        let root = mount.join(format!("test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// One simulated cluster node: a real `AppState` plus a real,
+    /// separately bound `axum::serve` task. `state` is kept (not just the
+    /// socket address) so a test can reach into it directly — its own
+    /// `node_id`, its own `repo_address_cache`, its own `db_pool` handle —
+    /// the way only that node's own process could see its own state.
+    struct TestNode {
+        state: AppState,
+        addr: std::net::SocketAddr,
+    }
+
+    async fn rev_parse(cwd: &str, rev: &str) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    async fn spawn_test_node(repo_root: &std::path::Path, pool: sqlx::PgPool) -> TestNode {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+        )
+        .await;
+        let returned_state = state.clone();
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        TestNode { state: returned_state, addr }
+    }
+
+    /// **(a): the write lease genuinely serialises concurrent pushes to the
+    /// same repository from *different* real nodes, over a real shared
+    /// filesystem** — two racing pushes, neither lost, neither
+    /// interleaved, the repository left `fsck`-clean. Each node pushes its
+    /// own new branch (no git-level ref conflict at all), so any failure
+    /// this test catches is about the lease/shared-filesystem interaction,
+    /// not an ordinary non-fast-forward rejection.
+    #[tokio::test]
+    async fn concurrent_pushes_from_two_real_nodes_to_the_same_repo_over_shared_fs_never_corrupt_it() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+        assert_ne!(node_a.state.node_id, node_b.state.node_id, "two real nodes must have distinct identities");
+
+        let repo_path = format!("racetest-{}", Uuid::new_v4().simple());
+        let (_, bare_repo_path) = create_test_repo(&node_a.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        let url_a = pat_remote_url(&pool, "alice", node_a.addr, &repo_path).await;
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+
+        async fn prepare_and_push(remote_url: String, branch: String) -> (bool, Instant, Instant) {
+            let work_root = tempfile::tempdir().unwrap();
+            let work = work_root.path().join("work");
+            run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+            let work_dir = work.to_str().unwrap();
+            run_git(&["checkout", "main"], work_dir).await;
+            run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+            run_git(&["config", "user.name", "Test"], work_dir).await;
+            run_git(&["checkout", "-b", &branch], work_dir).await;
+            std::fs::write(work.join("seed.txt"), format!("{branch}\n")).unwrap();
+            run_git(&["commit", "-am", &branch], work_dir).await;
+            let start = Instant::now();
+            let ok = try_git_push(work_dir, &remote_url, &branch, false).await;
+            let end = Instant::now();
+            (ok, start, end)
+        }
+
+        let push_a = tokio::spawn(prepare_and_push(url_a, "node-a-branch".to_string()));
+        let push_b = tokio::spawn(prepare_and_push(url_b, "node-b-branch".to_string()));
+        let (ok_a, start_a, end_a) = push_a.await.unwrap();
+        let (ok_b, start_b, end_b) = push_b.await.unwrap();
+        println!("node A push: {start_a:?}..{end_a:?}; node B push: {start_b:?}..{end_b:?}");
+        assert!(ok_a, "node A's push must succeed");
+        assert!(ok_b, "node B's push must succeed");
+
+        let refs = git_for_each_ref(&bare_repo_path).await;
+        assert!(refs.iter().any(|(name, _)| name == "refs/heads/node-a-branch"), "node A's branch must exist");
+        assert!(refs.iter().any(|(name, _)| name == "refs/heads/node-b-branch"), "node B's branch must exist");
+
+        // The real point of this test: the repository itself, on the real
+        // shared filesystem, is not corrupted -- exactly the silent-loss
+        // failure mode a filesystem with weaker-than-local-disk locking
+        // guarantees could produce under two genuinely concurrent writers.
+        let fsck = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare_repo_path)
+            .args(["fsck", "--full", "--strict"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "the repository must be fsck-clean after two real concurrent pushes over the shared fs: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    /// **(a), the direct mechanical proof** — the test above proves the
+    /// *end state* survives two real racing pushes; this proves the
+    /// *mechanism* that's supposed to make that true actually engages
+    /// across two real, distinct node identities, not a same-process
+    /// simulated foreign holder (`push_waits_for_a_write_lease_held_by_another_node`,
+    /// above, is the single-process version of this same proof).
+    ///
+    /// **Verify-by-breaking note, recorded honestly rather than glossed
+    /// over:** the corruption test above was also run with the lease
+    /// acquisition disabled (`git_http.rs`'s `lease::acquire_waiting` call
+    /// short-circuited), three times, against real `sshfs` — every run
+    /// still passed. Different branches means no git-level ref conflict at
+    /// all, and `sshfs`'s SFTP-backed semantics evidently held up without
+    /// our own serialization in this shape of race, on this box. That is a
+    /// real, useful data point about the specific substitute filesystem
+    /// this session is using (`sshfs`, not real NFS/CephFS — see this
+    /// section's own header comment for why), not evidence the lease is
+    /// unnecessary: real NFS's locking semantics are documented as weaker
+    /// than `sshfs`'s in exactly the way `ARCHITECTURE.md` §9's #1 risk
+    /// names, and §3.3's design reasoning (two receive-pack processes must
+    /// never touch the same repository directory concurrently, full stop)
+    /// does not depend on any particular filesystem's forgiveness. This
+    /// test is the one that actually fails if the mechanism itself breaks.
+    #[tokio::test]
+    async fn a_second_real_nodes_push_genuinely_waits_for_the_first_real_nodes_held_lease() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_path = format!("blocktest-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&node_a.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        // Node A holds the lease for real, under its own real node_id --
+        // not a fabricated "foreign-node" string.
+        let node_a_lease = lease::try_acquire(&pool, repo_id.as_uuid(), lease::PUSH, &node_a.state.node_id)
+            .await
+            .unwrap()
+            .expect("the lease should be free before the test starts");
+
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &url_b, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap().to_string();
+        run_git(&["checkout", "main"], &work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], &work_dir).await;
+        run_git(&["config", "user.name", "Test"], &work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"node b\n").unwrap();
+        run_git(&["commit", "-am", "node b"], &work_dir).await;
+
+        let push = tokio::spawn(async move { try_git_push(&work_dir, &url_b, "main", false).await });
+        // 3s, not the 400ms `push_waits_for_a_write_lease_held_by_another_node`
+        // uses on local NVMe -- found by hand that 400ms is too short over
+        // real `sshfs` to distinguish "genuinely blocked" from "just slow":
+        // a real push with the lease bypassed entirely still hadn't
+        // finished at 400ms purely from network-filesystem latency, which
+        // would have made this assertion pass for the wrong reason. A full
+        // clone+commit+push cycle with no lease involved measured ~1.8s
+        // end to end on this box; 3s gives real margin above that while
+        // staying far below the 30s `acquire_waiting` timeout a genuinely
+        // still-waiting push would be nowhere near.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !push.is_finished(),
+            "node B's push completed while node A's real lease was held -- cross-node serialization is not \
+             actually happening, it just looked like it was"
+        );
+
+        lease::release(&pool, &node_a_lease).await.unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(20), push)
+            .await
+            .expect("node B's push should complete once node A's lease is released")
+            .expect("push task panicked");
+        assert!(ok, "node B's push should succeed once it actually gets the lease");
+    }
+
+    /// **(c), part 1: pushes to *different* repositories, from two real
+    /// nodes, over the real shared fs, stay parallel** — the write lease
+    /// is per-repo, so node A pushing repo 1 must never wait on node B
+    /// pushing repo 2. Proven by holding node A's lease on repo 1 for a
+    /// real, deliberately-long window (well past what an unrelated push
+    /// should ever need to wait) and confirming node B's push to repo 2
+    /// still completes quickly regardless.
+    #[tokio::test]
+    async fn pushes_to_different_repos_from_two_real_nodes_stay_parallel_over_shared_fs() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_1_path = format!("paralleltest-1-{}", Uuid::new_v4().simple());
+        let (repo_1_id, _) = create_test_repo(&node_a.state, &repo_1_path).await;
+        let repo_2_path = format!("paralleltest-2-{}", Uuid::new_v4().simple());
+        let (_, bare_repo_2_path) = create_test_repo(&node_b.state, &repo_2_path).await;
+        seed_bare_repo(&bare_repo_2_path).await;
+
+        // Node A holds repo 1's lease for real, for a window well past any
+        // reasonable time an unrelated push to a *different* repo should
+        // ever need to wait.
+        let node_a_lease = lease::try_acquire(&pool, repo_1_id.as_uuid(), lease::PUSH, &node_a.state.node_id)
+            .await
+            .unwrap()
+            .expect("repo 1's lease should be free before the test starts");
+
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_2_path).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &url_b, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap().to_string();
+        run_git(&["checkout", "main"], &work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], &work_dir).await;
+        run_git(&["config", "user.name", "Test"], &work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"repo 2\n").unwrap();
+        run_git(&["commit", "-am", "repo 2"], &work_dir).await;
+
+        let ok = tokio::time::timeout(Duration::from_secs(10), try_git_push(&work_dir, &url_b, "main", false))
+            .await
+            .expect(
+                "node B's push to repo 2 must not wait on node A's unrelated lease on repo 1 -- \
+                 the per-repo write lease has become a global one",
+            );
+        assert!(ok, "node B's push to its own unrelated repo should succeed");
+
+        lease::release(&pool, &node_a_lease).await.unwrap();
+    }
+
+    /// **(c), part 2: reads take no lease at all, from a real second
+    /// node, over the real shared fs.** Generalizes
+    /// `clone_is_not_blocked_by_a_held_write_lease` (below, single-process)
+    /// to two genuinely independent node identities and processes.
+    #[tokio::test]
+    async fn a_clone_from_one_node_is_not_blocked_by_another_real_nodes_held_write_lease() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_path = format!("readtest-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&node_a.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        let node_a_lease = lease::try_acquire(&pool, repo_id.as_uuid(), lease::PUSH, &node_a.state.node_id)
+            .await
+            .unwrap()
+            .expect("the lease should be free before the test starts");
+
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+        let dest = tempfile::tempdir().unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(10), try_git_clone(&url_b, &dest.path().join("cloned")))
+            .await
+            .expect(
+                "a clone from a second real node must not wait on another real node's held write lease -- \
+                 reads are supposed to be fully stateless across every node (§4.3)",
+            );
+        assert!(ok, "the clone itself should succeed");
+
+        lease::release(&pool, &node_a_lease).await.unwrap();
+    }
+
+    /// **(b): close-to-open consistency over the real shared fs mount** —
+    /// once node A's push completes and releases the lease, the *next*
+    /// holder (a genuinely different node, a genuinely different process,
+    /// its own FUSE/SSH client-side state) must see node A's write
+    /// immediately, not a stale pre-write view. This is the one property
+    /// the task's own DoD singles out: *"if the mount cannot satisfy this,
+    /// that is the trigger to reconsider the arbitration model — record
+    /// it, don't work around it."* Two real, separate real `git` client
+    /// processes (a fresh `clone` from node B, not a cached view any
+    /// earlier command in this test might have warmed) is what makes this
+    /// an honest test of the mount's own consistency, not of anything this
+    /// codebase controls.
+    #[tokio::test]
+    async fn a_push_from_one_node_is_immediately_visible_to_the_next_holder_on_another_node_over_shared_fs() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_path = format!("cotest-{}", Uuid::new_v4().simple());
+        let (_, bare_repo_path) = create_test_repo(&node_a.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        // Node A pushes a real commit through its own real HTTP endpoint —
+        // acquires the lease, runs the real receive-pack subprocess over
+        // the shared fs, releases the lease, exactly the real push path.
+        let url_a = pat_remote_url(&pool, "alice", node_a.addr, &repo_path).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &url_a, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["checkout", "main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"written by node a\n").unwrap();
+        run_git(&["commit", "-am", "node a's write"], work_dir).await;
+        assert!(try_git_push(work_dir, &url_a, "main", false).await, "node A's push should succeed");
+        let expected_head = rev_parse(work_dir, "HEAD").await;
+
+        // Immediately — no artificial delay — node B (a different real
+        // process, a different real node identity) clones the SAME
+        // repository through its OWN endpoint. If the shared filesystem
+        // only gives eventual consistency (a stale attribute/data cache
+        // window on the FUSE/SSH client side), this clone could see the
+        // pre-write state.
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+        let dest = tempfile::tempdir().unwrap();
+        let target = dest.path().join("cloned-by-b");
+        assert!(try_git_clone(&url_b, &target).await, "node B's clone should succeed");
+        let observed_head = rev_parse(target.to_str().unwrap(), "HEAD").await;
+
+        assert_eq!(
+            observed_head, expected_head,
+            "node B must see node A's just-completed write immediately -- if this fails, the shared \
+             filesystem does not provide close-to-open consistency, which is the §3.3 trigger to \
+             reconsider the write-arbitration model, not to paper over with a retry"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("seed.txt")).unwrap(),
+            "written by node a\n",
+            "and the actual content must match, not just the ref"
+        );
+    }
+
+    /// **(d), part 1: renewal genuinely defeats a premature takeover
+    /// attempt by a second *real* node.** Finding 4's own tests proved
+    /// renewal and fencing work; this re-proves the specific thing P1-10
+    /// asks for that single-node testing couldn't — that a renewal from
+    /// node A's real identity is what stands between node B (a real,
+    /// distinct node, genuinely trying to take over) and a successful
+    /// takeover, not an artifact of both checks running in the same
+    /// process.
+    #[tokio::test]
+    async fn lease_renewal_from_one_real_node_defeats_a_premature_takeover_by_another_real_node() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+        let repo_id = Uuid::new_v4();
+
+        let handle = lease::try_acquire(&pool, repo_id, lease::PUSH, &node_a.state.node_id)
+            .await
+            .unwrap()
+            .expect("the lease should be free before the test starts");
+
+        // Simulate "about to expire, but node A is genuinely still
+        // working" — a legitimately slow push, not a crash.
+        sqlx::query("UPDATE job_lease SET expires_at = now() + interval '1 second' WHERE repo_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            lease::renew(&pool, &handle).await.unwrap(),
+            "node A's real renewal call should succeed while it's still the real holder"
+        );
+
+        // Node B — a real, distinct node identity — now tries to take
+        // over. It must fail: node A's renewal already pushed the expiry
+        // back out.
+        let takeover = lease::try_acquire(&pool, repo_id, lease::PUSH, &node_b.state.node_id).await.unwrap();
+        assert!(
+            takeover.is_none(),
+            "node B must not be able to take over a lease node A just renewed -- if this fails, renewal from a \
+             real holder isn't actually protecting a legitimately slow push from a real competing node"
+        );
+
+        lease::release(&pool, &handle).await.unwrap();
+    }
+
+    /// **(d), part 2: if node A genuinely stops renewing (a crash, not a
+    /// slow push), a real second node's takeover succeeds, and node A's
+    /// own real `pre-receive` fence check correctly reports the loss** —
+    /// over the real internal mTLS listener, exactly what a real
+    /// `pre-receive` hook would call right before applying any ref update.
+    /// `fence_check_reflects_real_lease_state_and_rejects_once_the_lease_is_taken_over`
+    /// (above) already proves this against a fabricated "impostor-node"
+    /// string in one process; this is the same property with a real
+    /// second node's own real identity and its own real internal listener
+    /// doing the taking-over.
+    #[tokio::test]
+    async fn fencing_on_one_real_node_catches_a_genuine_takeover_by_another_real_node() {
+        let repo_root = shared_fs_repo_root();
+        let (hook_listener_a, hook_tls_a, callback_a) = prepare_hook_listener();
+        let client_paths_a = hook_tls_a.client_paths.clone();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state_a = build_state(
+            &repo_root,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_a.clone(),
+            client_paths_a.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+        )
+        .await;
+        let node_a_id = state_a.node_id.clone();
+        spawn_hook_listener(hook_listener_a, hook_tls_a, state_a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+        let repo_id = Uuid::new_v4();
+
+        lease::try_acquire(&pool, repo_id, lease::PUSH, &node_a_id).await.unwrap().expect("lease should be free");
+
+        // Node A genuinely stops renewing — simulate the TTL having
+        // lapsed with no heartbeat, exactly a crashed node's shape.
+        sqlx::query("UPDATE job_lease SET expires_at = now() - interval '1 second' WHERE repo_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Node B — real, distinct, its own identity — takes over for real.
+        let takeover =
+            lease::try_acquire(&pool, repo_id, lease::PUSH, &node_b.state.node_id).await.unwrap();
+        assert!(takeover.is_some(), "node B's takeover of a genuinely expired lease should succeed");
+
+        // Node A's own real fence-check, over its own real internal mTLS
+        // listener, must now say "not held" -- the exact check its own
+        // pre-receive hook would make before letting any ref update land.
+        let fence_url = format!("{callback_a}/internal/hooks/fence-check");
+        let output = tokio::process::Command::new("curl")
+            .args([
+                "-sS",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "-X",
+                "POST",
+                &fence_url,
+                "--cert",
+                client_paths_a.cert.to_str().unwrap(),
+                "--key",
+                client_paths_a.key.to_str().unwrap(),
+                "--cacert",
+                client_paths_a.ca.to_str().unwrap(),
+                "-H",
+                &format!("X-Repo-Id: {repo_id}"),
+            ])
+            .output()
+            .await
+            .unwrap();
+        let status: i32 = String::from_utf8_lossy(&output.stdout).parse().unwrap();
+        assert_eq!(
+            status, 409,
+            "node A's own fence check must report the lease lost to node B's real takeover, not still say 200"
+        );
+    }
+
+    /// **(e): reads keep serving from *each node's own* cache during a
+    /// real Postgres outage, across two real nodes** — the exact property
+    /// Finding 3 found false and fixed, re-proven here under the
+    /// multi-node conditions that finding's own single-process
+    /// verification could not cover (`tasks/phase-1-context.md`'s Finding
+    /// 3 entry says so explicitly, and this task's DoD names it as the
+    /// thing P1-10 should re-prove for real). `#[ignore]`d: this stops
+    /// the real shared dev Postgres container, which would spuriously
+    /// break every *other* concurrently-running test in a parallel
+    /// `cargo test --workspace` sweep — run in isolation:
+    /// `cargo test -p server -- --ignored --test-threads=1
+    /// each_nodes_reads_keep_serving_from_its_own_cache_during_a_real_postgres_outage`.
+    #[tokio::test]
+    #[ignore]
+    async fn each_nodes_reads_keep_serving_from_its_own_cache_during_a_real_postgres_outage() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node_a = spawn_test_node(&repo_root, pool.clone()).await;
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_path = format!("outagetest-{}", Uuid::new_v4().simple());
+        let (_, bare_repo_path) = create_test_repo(&node_a.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        let url_a = pat_remote_url(&pool, "alice", node_a.addr, &repo_path).await;
+        let url_b = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+
+        // Warm BOTH nodes' own caches with a real successful read via
+        // their OWN endpoints -- `repo_address_cache` is per-`AppState`,
+        // so node B warming its cache is not something node A's read
+        // could ever do on its behalf.
+        let warm_root = tempfile::tempdir().unwrap();
+        assert!(try_git_clone(&url_a, &warm_root.path().join("warm-a")).await, "warm-up clone via node A should succeed");
+        assert!(try_git_clone(&url_b, &warm_root.path().join("warm-b")).await, "warm-up clone via node B should succeed");
+
+        let engine = std::env::var("CONTAINER_ENGINE").unwrap_or_else(|_| "podman".to_string());
+        // `podman compose` resolves `docker-compose.yml` relative to its
+        // own cwd, not this crate's -- `cargo test`'s cwd is the package
+        // directory (`apps/server`), not the workspace root the compose
+        // file actually lives in.
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let stop = tokio::process::Command::new(&engine)
+            .args(["compose", "stop", "postgres"])
+            .current_dir(&workspace_root)
+            .status()
+            .await;
+        assert!(stop.is_ok_and(|s| s.success()), "failed to stop the dev Postgres container -- is the dev stack up?");
+
+        let outage_result = async {
+            let dest_a = tempfile::tempdir().unwrap();
+            let dest_b = tempfile::tempdir().unwrap();
+            // 30s, not a tight bound: the DoD property is "still serves,"
+            // not "serves within N ms" -- the pool's own 5s acquire_timeout
+            // (test_support::ephemeral_db_pool, matching apps/server::main's
+            // production tightening, Finding 3) already bounds the one real
+            // cost, a failed Postgres attempt, before the cache fallback
+            // takes over.
+            let ok_a =
+                tokio::time::timeout(Duration::from_secs(30), try_git_clone(&url_a, &dest_a.path().join("mid-outage-a")))
+                    .await
+                    .unwrap_or(false);
+            let ok_b =
+                tokio::time::timeout(Duration::from_secs(30), try_git_clone(&url_b, &dest_b.path().join("mid-outage-b")))
+                    .await
+                    .unwrap_or(false);
+            (ok_a, ok_b)
+        }
+        .await;
+
+        // Restart unconditionally, even if the assertions below are about
+        // to fail -- never leave the shared dev stack down.
+        let start = tokio::process::Command::new(&engine)
+            .args(["compose", "start", "postgres"])
+            .current_dir(&workspace_root)
+            .status()
+            .await;
+        assert!(start.is_ok_and(|s| s.success()), "failed to restart the dev Postgres container -- fix this by hand before trusting the stack");
+        // Give Postgres a moment to accept connections again before this
+        // test's own connection pool (and every other test's) leans on it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let (ok_a, ok_b) = outage_result;
+        assert!(
+            ok_a,
+            "node A's read must keep serving from its own warmed cache during a real Postgres outage -- \
+             this is the property Finding 3 fixed; a regression here means it silently broke again"
+        );
+        assert!(
+            ok_b,
+            "node B's read must keep serving from its own warmed cache too -- proving this genuinely works \
+             per-node, not just for whichever process happened to run the fix's own original verification"
+        );
     }
 
     /// The other half of the scope decision: **reads never take the lease.**

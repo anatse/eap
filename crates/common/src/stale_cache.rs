@@ -100,6 +100,26 @@ impl<K: Eq + Hash + Clone, V: Clone> StaleWhileErrorCache<K, V> {
         (entry.cached_at.elapsed() < self.ttl).then(|| entry.value.clone())
     }
 
+    /// The last known value regardless of `ttl` — a raw peek, no
+    /// side effects. For callers that need to decide *for themselves*
+    /// whether a given failure warrants falling back (P1-10:
+    /// `auth::PlatformIdentityProvider::authenticate` must fall back on
+    /// "Postgres unreachable" but never on "Postgres definitively
+    /// rejected this credential," a distinction `get_or_refresh`'s
+    /// uniform any-error-falls-back behavior can't express — a stale
+    /// success must never paper over a real, current rejection).
+    pub fn get_stale(&self, key: &K) -> Option<V> {
+        self.entries.lock().unwrap().get(key).map(|entry| entry.value.clone())
+    }
+
+    /// Records `value` as the current answer for `key`, resetting its
+    /// freshness clock — the raw counterpart to [`get_stale`](Self::get_stale)
+    /// for callers doing their own two-tier lookup instead of
+    /// [`get_or_refresh`](Self::get_or_refresh).
+    pub fn insert(&self, key: K, value: V) {
+        self.entries.lock().unwrap().insert(key, Entry { value, cached_at: Instant::now() });
+    }
+
     /// Drops every entry whose `(key, value)` fails `predicate` — scoped
     /// invalidation for callers that know a specific fact changed (e.g.
     /// "every cached org path at or below the org that just moved") rather

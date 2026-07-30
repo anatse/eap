@@ -527,15 +527,37 @@ impl IdentityProvider for KeycloakJwtVerifier {
 /// Holds `keycloak` as an `Arc` (not owned) so `apps/server`'s `main()` can
 /// call `.spawn_periodic_refresh()` on the exact same instance this struct
 /// delegates to, rather than needing two independently-refreshing copies.
-#[derive(Clone)]
 pub struct PlatformIdentityProvider {
     keycloak: Arc<KeycloakJwtVerifier>,
     pat_pool: sqlx::PgPool,
+    /// P1-10: real multi-node testing over a real shared filesystem found
+    /// that "reads keep serving during a Postgres outage" (Finding 3,
+    /// resolved 2026-07-29) was false for every PAT-authenticated request
+    /// — `pat::verify` hits Postgres directly, uncached, so authentication
+    /// itself failed during an outage regardless of how warm
+    /// `repo_address_cache`/`org_path_cache` were. User's call, 2026-07-30:
+    /// add the same kind of fallback here.
+    ///
+    /// **Used via `get_stale`/`insert`, deliberately not
+    /// `get_or_refresh`.** `get_or_refresh` falls back to a stale success
+    /// on *any* refresh error — correct for repo-address/org-path
+    /// resolution, wrong here: a first cut of this used it directly, and
+    /// `a_revoked_pat_is_rejected_immediately_on_git_http` (`apps/server`)
+    /// caught the real bug — revoking a token makes `pat::verify` return a
+    /// perfectly good, current `Error::InvalidInput` answer ("no"), and
+    /// the naive fallback served the *previous, stale, still-valid*
+    /// answer instead, because it couldn't tell "Postgres is unreachable"
+    /// from "Postgres just told me no." `authenticate` below does that
+    /// distinction itself and only falls back on the former. The cache's
+    /// own `ttl` is therefore irrelevant to this field (`get_stale` never
+    /// consults it) — a zero `Duration` is passed at construction purely
+    /// because the constructor requires one.
+    pat_verify_cache: common::StaleWhileErrorCache<String, String>,
 }
 
 impl PlatformIdentityProvider {
     pub fn new(keycloak: Arc<KeycloakJwtVerifier>, pat_pool: sqlx::PgPool) -> Self {
-        Self { keycloak, pat_pool }
+        Self { keycloak, pat_pool, pat_verify_cache: common::StaleWhileErrorCache::new(Duration::ZERO) }
     }
 
     /// Exposes the inner Keycloak verifier so `main()` can start its
@@ -562,8 +584,31 @@ impl IdentityProvider for PlatformIdentityProvider {
     /// avoids a second, redundant identity claim that could disagree with
     /// the token's real owner.
     async fn authenticate(&self, creds: Credentials) -> Result<Claims> {
-        let subject = pat::verify(&self.pat_pool, &creds.secret).await?;
-        Ok(Claims::from_subject(subject))
+        // P1-10: always attempts a real Postgres verification first — see
+        // `pat_verify_cache`'s own doc for why this deliberately does not
+        // go through `StaleWhileErrorCache::get_or_refresh`'s uniform
+        // any-error-falls-back behavior. `pat::verify` maps a genuine
+        // connectivity failure to `Error::Other`/`Error::Io` and a
+        // definitive answer (unknown id, revoked, expired, wrong secret)
+        // to `Error::InvalidInput` — only the former may fall back to a
+        // stale success; the latter must reject for real, every time,
+        // exactly matching `a_revoked_pat_is_rejected_immediately_on_git_http`'s
+        // (`apps/server`) contract, which a naive fallback broke (found by
+        // running it, not by reasoning about the design in advance).
+        match pat::verify(&self.pat_pool, &creds.secret).await {
+            Ok(subject) => {
+                self.pat_verify_cache.insert(creds.secret, subject.clone());
+                Ok(Claims::from_subject(subject))
+            }
+            Err(e @ (Error::Other(_) | Error::Io(_))) => match self.pat_verify_cache.get_stale(&creds.secret) {
+                Some(subject) => {
+                    tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
+                    Ok(Claims::from_subject(subject))
+                }
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     }
 
     async fn refresh(&self, _token: &RefreshToken) -> Result<Claims> {
@@ -612,6 +657,69 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    /// P1-10's real end-to-end multi-node Postgres-outage test found this
+    /// gap for real: `pat::verify` hits Postgres directly, uncached, so
+    /// even a warmed `repo_address_cache`/`org_path_cache` (Finding 3)
+    /// couldn't save a read once the *authentication* step itself started
+    /// failing. `pool.close()` simulates "Postgres unreachable" without
+    /// needing real container control — subsequent queries against a
+    /// closed pool fail the same way a genuinely down Postgres does
+    /// (`Error::Other`, not a hang, since `test_support::ephemeral_db_pool`
+    /// now carries the same 5s `acquire_timeout` tightening
+    /// `apps/server::main`'s production pool does).
+    #[tokio::test]
+    async fn authenticate_falls_back_to_the_last_verified_answer_when_postgres_is_unreachable() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let issued = pat::create(&pool, &subject, "test token", None).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone());
+        // Warm the fallback cache with a real, successful verification.
+        provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token.clone() })
+            .await
+            .expect("should authenticate before the outage");
+
+        pool.close().await;
+
+        let claims = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .expect("should fall back to the cached answer once Postgres is unreachable");
+        assert_eq!(claims.subject, subject);
+    }
+
+    /// The other half of the same fix, pinned directly: a warm cache entry
+    /// must never let a *revoked* token keep authenticating — the bug the
+    /// first cut of this fix actually shipped (a naive
+    /// `StaleWhileErrorCache::get_or_refresh` falls back on *any* error,
+    /// including the perfectly good, current "this token is revoked"
+    /// answer, not just "Postgres is unreachable"). Found by
+    /// `a_revoked_pat_is_rejected_immediately_on_git_http` (`apps/server`)
+    /// failing for real, not by inspecting the code.
+    #[tokio::test]
+    async fn a_warm_cache_entry_does_not_let_a_revoked_pat_keep_authenticating() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let issued = pat::create(&pool, "someone", "test token", None).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone());
+        provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token.clone() })
+            .await
+            .expect("should authenticate before revocation, warming the fallback cache");
+
+        pat::revoke(&pool, issued.id).await.unwrap();
+
+        let err = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "a warm cache entry must never paper over a real, current revocation, got {err:?}"
+        );
     }
 
     #[tokio::test]
