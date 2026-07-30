@@ -33,6 +33,7 @@
 //! shape `create_repo` already has for the non-fork case.
 
 use crate::authn;
+use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -211,6 +212,31 @@ pub async fn fork_repo(
     if let Err(e) = state.git_backend.create_repo_as_fork(fork_id, network_root).await {
         tracing::error!(error = %e, fork_id = %fork_id, source_id = %source_id, "failed to create fork on disk");
         return (StatusCode::INTERNAL_SERVER_ERROR, "failed to initialize fork").into_response();
+    }
+
+    // Finding 7 (2026-07-30 review): `create_repo_as_fork` seeds the fork's
+    // refs by shelling `git update-ref` out from this server process, not
+    // from the CGI subprocess `serve_smart_http` sets
+    // `APP_INTERNAL_REF_CALLBACK_URL` on -- so the `reference-transaction`
+    // hook it installed exits 0 and mirrors nothing, leaving a fresh fork
+    // with a full ref set on disk and zero rows in `REF` until the first
+    // real push. `GitBackend::list_refs` is the source of truth here (the
+    // fork's own directory, already written above), so this reconciles the
+    // read-model directly rather than threading the callback env vars
+    // through a non-CGI subprocess -- keeps `crates/git` unaware of the
+    // read-model, matching every other boundary in this file. Logged, not
+    // fatal: the fork itself is real and complete on disk either way, and
+    // `refs::reconcile` can be re-run for any repo at any time.
+    match state.git_backend.list_refs(fork_id).await {
+        Ok(refs) => {
+            let truth: Vec<(String, String)> = refs.into_iter().map(|r| (r.name, r.target.to_string())).collect();
+            if let Err(e) = refs::reconcile(&state.db_pool, fork_id.as_uuid(), &truth).await {
+                tracing::error!(error = %e, fork_id = %fork_id, "failed to mirror a fresh fork's seeded refs into the REF read-model");
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, fork_id = %fork_id, "failed to list a fresh fork's refs for REF read-model reconciliation");
+        }
     }
 
     let disk_path = state.storage.repo_dir(fork_id).to_string_lossy().to_string();

@@ -1243,6 +1243,71 @@ mod tests {
         assert!(!source_main.1.is_empty());
     }
 
+    /// Finding 7 (2026-07-30 review): `create_repo_as_fork` seeds a fresh
+    /// fork's refs by shelling `git update-ref` out from this server
+    /// process, not from the CGI subprocess the `reference-transaction`
+    /// hook's callback env var is only ever set on -- so before the fix, a
+    /// fresh fork had a full ref set on disk and zero rows in `REF` until
+    /// the first real push. Uses a source with more than one ref (a branch
+    /// and a tag, not just `main`) so a reconciliation that only copied the
+    /// first ref would still fail this.
+    #[tokio::test]
+    async fn a_fresh_forks_seeded_refs_are_mirrored_into_the_read_model_matching_git() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let source_path = format!("reffork-src-{}", Uuid::new_v4().simple());
+        let (source_id, source_bare_path) = create_test_repo(&state, &source_path).await;
+        seed_bare_repo(&source_bare_path).await;
+
+        // Give the source more than just `main` before forking -- clone,
+        // add a branch and a tag, push both straight to the bare repo
+        // (no HTTP needed for the source side of this test).
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", source_bare_path.to_str().unwrap(), work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["checkout", "main"], work_dir).await;
+        run_git(&["checkout", "-b", "feature"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"feature\n").unwrap();
+        run_git(&["commit", "-am", "feature commit"], work_dir).await;
+        run_git(&["tag", "v1"], work_dir).await;
+        run_git(&["push", source_bare_path.to_str().unwrap(), "feature", "v1"], work_dir).await;
+
+        let alice_header = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let fork_path = format!("reffork-fork-{}", Uuid::new_v4().simple());
+        let fork_resp = reqwest::Client::new()
+            .post(format!("http://{addr}/repos/{source_id}/fork"))
+            .header("authorization", &alice_header)
+            .json(&serde_json::json!({ "path": fork_path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), reqwest::StatusCode::CREATED);
+        let fork_json: serde_json::Value = fork_resp.json().await.unwrap();
+        let fork_id = RepoId::new(Uuid::parse_str(fork_json["id"].as_str().unwrap()).unwrap());
+        let fork_bare_path = std::path::PathBuf::from(fork_json["disk_path"].as_str().unwrap());
+
+        let on_disk = git_for_each_ref(&fork_bare_path).await;
+        assert!(
+            on_disk.len() >= 3,
+            "sanity: the fork's own directory must really have all three seeded refs (main, feature, v1), got {on_disk:?}"
+        );
+        assert_eq!(
+            mirrored_refs(&pool, fork_id).await,
+            on_disk,
+            "a fresh fork's REF read-model rows must match git for-each-ref on the fork's own directory, \
+             not be empty until the first push"
+        );
+    }
+
     /// The other half of the DoD, verbatim: "revoked PAT rejected
     /// immediately." Clones once to prove the PAT was genuinely valid (not
     /// just malformed in a way that always fails), revokes it, then proves
