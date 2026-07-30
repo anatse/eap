@@ -22,6 +22,12 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+# Finding 3 (2026-07-30 review): keys `PlatformIdentityProvider`'s PAT
+# verification cache on a hash of the presented secret rather than the
+# plaintext credential itself. Already in the dependency tree transitively
+# (jsonwebtoken's aws_lc_rs backend); added directly since this is a real,
+# intentional use, not an incidental one.
+sha2 = "0.10.9"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
 tokio = { version = "1.53.1", features = ["sync", "time", "rt"] }
 tracing = "0.1.44"

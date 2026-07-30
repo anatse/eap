@@ -67,6 +67,31 @@ pub async fn create(pool: &PgPool, subject: &str, name: &str, expires_at: Option
     Ok(IssuedToken { id, token: format!("{TOKEN_PREFIX}_{id}_{secret}") })
 }
 
+/// Classifies a failure to reach `personal_access_token` as
+/// [`Error::Unavailable`] (a connection-level failure — Postgres itself may
+/// be perfectly healthy, e.g. a saturated pool under ordinary load) versus
+/// [`Error::Other`] (Postgres was reached and something else went wrong,
+/// e.g. a protocol/decode error). Finding 2 (2026-07-30 review): this
+/// distinction is what `auth::PlatformIdentityProvider::authenticate`'s
+/// stale-answer fallback keys on — only the former may serve a cached
+/// success instead of propagating the error. `PoolTimedOut`/`PoolClosed`
+/// are included even though the pool being saturated doesn't strictly mean
+/// Postgres is down: from a caller's point of view "I could not get an
+/// answer in time" is unavailability, and treating it as anything else
+/// would defeat the whole point of adding a fallback for outages, which
+/// manifest as exactly this from the pool's perspective too.
+fn lookup_error(e: sqlx::Error) -> Error {
+    let unavailable = matches!(
+        e,
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed | sqlx::Error::Tls(_)
+    );
+    if unavailable {
+        Error::Unavailable(format!("failed to look up PAT: {e}"))
+    } else {
+        Error::Other(format!("failed to look up PAT: {e}"))
+    }
+}
+
 /// Parses `pat_<id>_<secret>`, looks up that row, and verifies the secret
 /// against its stored hash. Rejects (as [`Error::InvalidInput`], the same
 /// variant every other auth failure in this crate uses — deliberately not
@@ -74,6 +99,13 @@ pub async fn create(pool: &PgPool, subject: &str, name: &str, expires_at: Option
 /// "unknown id" in the error a caller sees, to avoid handing an attacker a
 /// free oracle for which of those is true) if the token doesn't parse, the
 /// row doesn't exist, it's revoked, it's expired, or the secret is wrong.
+///
+/// The lookup itself can also fail with [`Error::Unavailable`] (a
+/// connection-level failure — see [`lookup_error`]) or [`Error::Other`]
+/// (Postgres was reached but something else went wrong, including a
+/// corrupt stored hash) — both real failures, but only the former is a
+/// candidate for `auth::PlatformIdentityProvider::authenticate`'s
+/// stale-answer fallback (Finding 2, 2026-07-30 review).
 ///
 /// Returns the owning `subject` on success — the caller maps that onto
 /// `Claims`, matching every other identity path's shape.
@@ -86,7 +118,7 @@ pub async fn verify(pool: &PgPool, presented: &str) -> Result<String> {
     .bind(id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| Error::Other(format!("failed to look up PAT: {e}")))?;
+    .map_err(lookup_error)?;
 
     let (subject, token_hash, expires_at, revoked_at) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;

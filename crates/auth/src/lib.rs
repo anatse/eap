@@ -42,6 +42,21 @@
 pub mod authz;
 pub mod pat;
 
+/// SHA-256 of the presented secret, hex-encoded — the cache key
+/// `PlatformIdentityProvider::pat_verify_cache` uses instead of the
+/// plaintext token (Finding 3, 2026-07-30 review; see that field's own
+/// doc). Not a security boundary against a determined attacker with heap
+/// access to a live process — the *verified* subject is still recoverable
+/// from a hit — but it does mean a core dump, heap inspection, or future
+/// debug/diagnostic dump no longer hands over every PAT the node has ever
+/// successfully verified in plaintext.
+fn pat_cache_key(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 use async_trait::async_trait;
 use common::{Error, Result};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
@@ -334,6 +349,15 @@ pub const DEFAULT_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// at all if refreshing has been failing continuously for that long.
 pub const DEFAULT_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Same ceiling, same order of magnitude, for
+/// `PlatformIdentityProvider::pat_verify_cache` (Finding 3, 2026-07-30
+/// review, user's call: match `KeycloakJwtVerifier::max_staleness`'s
+/// existing precedent rather than invent a different bound). Past this
+/// long without a real Postgres answer, a cached PAT verification stops
+/// being served — the same "an old answer is fine during a short outage,
+/// not forever" reasoning, applied to a credential rather than a key set.
+pub const DEFAULT_PAT_CACHE_MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl KeycloakJwtVerifier {
     /// Fetches the realm's JWKS and derives `expected_iss` from `jwks_url`
     /// (Keycloak's certs endpoint is always `<issuer>/protocol/openid-connect/certs`,
@@ -531,14 +555,14 @@ pub struct PlatformIdentityProvider {
     keycloak: Arc<KeycloakJwtVerifier>,
     pat_pool: sqlx::PgPool,
     /// P1-10: real multi-node testing over a real shared filesystem found
-    /// that "reads keep serving during a Postgres outage" (Finding 3,
-    /// resolved 2026-07-29) was false for every PAT-authenticated request
-    /// — `pat::verify` hits Postgres directly, uncached, so authentication
-    /// itself failed during an outage regardless of how warm
-    /// `repo_address_cache`/`org_path_cache` were. User's call, 2026-07-30:
-    /// add the same kind of fallback here.
+    /// that "reads keep serving during a Postgres outage" (Finding 3 of the
+    /// 2026-07-28 review, resolved 2026-07-29) was false for every
+    /// PAT-authenticated request — `pat::verify` hits Postgres directly,
+    /// uncached, so authentication itself failed during an outage
+    /// regardless of how warm `repo_address_cache`/`org_path_cache` were.
+    /// User's call, 2026-07-30: add the same kind of fallback here.
     ///
-    /// **Used via `get_stale`/`insert`, deliberately not
+    /// **Used via `get_stale_within`/`insert`, deliberately not
     /// `get_or_refresh`.** `get_or_refresh` falls back to a stale success
     /// on *any* refresh error — correct for repo-address/org-path
     /// resolution, wrong here: a first cut of this used it directly, and
@@ -548,16 +572,48 @@ pub struct PlatformIdentityProvider {
     /// the naive fallback served the *previous, stale, still-valid*
     /// answer instead, because it couldn't tell "Postgres is unreachable"
     /// from "Postgres just told me no." `authenticate` below does that
-    /// distinction itself and only falls back on the former. The cache's
-    /// own `ttl` is therefore irrelevant to this field (`get_stale` never
-    /// consults it) — a zero `Duration` is passed at construction purely
-    /// because the constructor requires one.
+    /// distinction itself and only falls back on
+    /// [`common::Error::Unavailable`] (Finding 2, 2026-07-30 review — a
+    /// second cut of this same distinction: the first only checked the
+    /// error *shape* `Error::Other`/`Error::Io`, which also covered a
+    /// merely-saturated connection pool with Postgres fully healthy, and a
+    /// corrupt stored hash, which is a real answer, not unavailability;
+    /// `pat::lookup_error` now does the real classification at the source).
+    ///
+    /// **Keyed on a SHA-256 hash of the secret, not the plaintext token**
+    /// (Finding 3, 2026-07-30 review) — this cache has no expiry on
+    /// successful entries (see `get_stale_within` below) and would
+    /// otherwise be a long-lived plaintext-credential store for the life of
+    /// the process. The cache's own `ttl` is irrelevant to this field
+    /// (`get_stale_within` never consults it, only `cached_at` against
+    /// `pat_cache_max_staleness`) — a zero `Duration` is passed at
+    /// construction purely because the constructor requires one.
     pat_verify_cache: common::StaleWhileErrorCache<String, String>,
+    /// How long a cached PAT verification may be served without a fresh
+    /// Postgres answer before the fallback stops trusting it — see
+    /// [`DEFAULT_PAT_CACHE_MAX_STALENESS`]. Without this, a PAT that
+    /// authenticated once could keep authenticating during any qualifying
+    /// failure for the life of the process, including after real
+    /// revocation, expiry, or deletion (Finding 3, 2026-07-30 review).
+    pat_cache_max_staleness: Duration,
 }
 
 impl PlatformIdentityProvider {
     pub fn new(keycloak: Arc<KeycloakJwtVerifier>, pat_pool: sqlx::PgPool) -> Self {
-        Self { keycloak, pat_pool, pat_verify_cache: common::StaleWhileErrorCache::new(Duration::ZERO) }
+        Self {
+            keycloak,
+            pat_pool,
+            pat_verify_cache: common::StaleWhileErrorCache::new(Duration::ZERO),
+            pat_cache_max_staleness: DEFAULT_PAT_CACHE_MAX_STALENESS,
+        }
+    }
+
+    /// Test-only override so a staleness-ceiling test doesn't have to wait
+    /// out the real 24h bound.
+    #[cfg(test)]
+    fn with_pat_cache_max_staleness(mut self, max_staleness: Duration) -> Self {
+        self.pat_cache_max_staleness = max_staleness;
+        self
     }
 
     /// Exposes the inner Keycloak verifier so `main()` can start its
@@ -587,26 +643,34 @@ impl IdentityProvider for PlatformIdentityProvider {
         // P1-10: always attempts a real Postgres verification first — see
         // `pat_verify_cache`'s own doc for why this deliberately does not
         // go through `StaleWhileErrorCache::get_or_refresh`'s uniform
-        // any-error-falls-back behavior. `pat::verify` maps a genuine
-        // connectivity failure to `Error::Other`/`Error::Io` and a
-        // definitive answer (unknown id, revoked, expired, wrong secret)
-        // to `Error::InvalidInput` — only the former may fall back to a
-        // stale success; the latter must reject for real, every time,
-        // exactly matching `a_revoked_pat_is_rejected_immediately_on_git_http`'s
-        // (`apps/server`) contract, which a naive fallback broke (found by
-        // running it, not by reasoning about the design in advance).
+        // any-error-falls-back behavior. `pat::lookup_error` maps a genuine
+        // connection-level failure to `Error::Unavailable` and everything
+        // else — including a definitive answer (unknown id, revoked,
+        // expired, wrong secret: `Error::InvalidInput`) or a real answer
+        // that happens to be a different kind of error (a corrupt stored
+        // hash: `Error::Other`) — to something else. Only `Unavailable` may
+        // fall back to a stale success; every other outcome must reject or
+        // succeed for real, exactly matching
+        // `a_revoked_pat_is_rejected_immediately_on_git_http`'s
+        // (`apps/server`) contract, which a naive fallback broke once
+        // already (found by running it, not by reasoning about the design
+        // in advance — see this field's own doc for the second time this
+        // happened, one classification layer down).
+        let cache_key = pat_cache_key(&creds.secret);
         match pat::verify(&self.pat_pool, &creds.secret).await {
             Ok(subject) => {
-                self.pat_verify_cache.insert(creds.secret, subject.clone());
+                self.pat_verify_cache.insert(cache_key, subject.clone());
                 Ok(Claims::from_subject(subject))
             }
-            Err(e @ (Error::Other(_) | Error::Io(_))) => match self.pat_verify_cache.get_stale(&creds.secret) {
-                Some(subject) => {
-                    tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
-                    Ok(Claims::from_subject(subject))
+            Err(e @ Error::Unavailable(_)) => {
+                match self.pat_verify_cache.get_stale_within(&cache_key, self.pat_cache_max_staleness) {
+                    Some(subject) => {
+                        tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
+                        Ok(Claims::from_subject(subject))
+                    }
+                    None => Err(e),
                 }
-                None => Err(e),
-            },
+            }
             Err(e) => Err(e),
         }
     }
@@ -719,6 +783,72 @@ mod tests {
         assert!(
             matches!(err, Error::InvalidInput(_)),
             "a warm cache entry must never paper over a real, current revocation, got {err:?}"
+        );
+    }
+
+    /// Finding 2 (2026-07-30 review)'s exact exploit scenario, pinned
+    /// directly: the first cut of the fallback classified by error *shape*
+    /// (`Error::Other`/`Error::Io`), which also covered a corrupt stored
+    /// hash — Postgres answered perfectly (this is not a connectivity
+    /// failure), but `pat::verify` can no longer parse the row it got back.
+    /// A warm cache entry must not paper over that either; only
+    /// `Error::Unavailable` (a real connection-level failure — see
+    /// `pat::lookup_error`) may fall back.
+    #[tokio::test]
+    async fn a_warm_cache_entry_does_not_survive_a_lookup_failure_that_is_not_connectivity_related() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let issued = pat::create(&pool, "someone", "test token", None).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone());
+        provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token.clone() })
+            .await
+            .expect("should authenticate before corruption, warming the fallback cache");
+
+        sqlx::query("UPDATE personal_access_token SET token_hash = 'not-a-real-hash' WHERE id = $1")
+            .bind(issued.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let err = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Other(_)),
+            "a corrupt stored hash is a real answer, not unavailability -- a warm cache entry must not paper over it, got {err:?}"
+        );
+    }
+
+    /// Finding 3 (2026-07-30 review)'s decision half, pinned directly:
+    /// without a staleness ceiling, a PAT that authenticated once could
+    /// keep authenticating during any qualifying failure for the life of
+    /// the process. `with_pat_cache_max_staleness` avoids waiting out the
+    /// real 24h default.
+    #[tokio::test]
+    async fn the_pat_fallback_stops_serving_once_the_cached_answer_exceeds_the_staleness_ceiling() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let issued = pat::create(&pool, &subject, "test token", None).await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())
+            .with_pat_cache_max_staleness(Duration::from_millis(20));
+        provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token.clone() })
+            .await
+            .expect("should authenticate before the outage, warming the fallback cache");
+
+        tokio::time::sleep(Duration::from_millis(40)).await; // exceed the ceiling
+        pool.close().await;
+
+        let err = provider
+            .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unavailable(_)),
+            "a cached answer older than the staleness ceiling must not be served, even during a real outage, got {err:?}"
         );
     }
 

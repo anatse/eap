@@ -112,6 +112,21 @@ impl<K: Eq + Hash + Clone, V: Clone> StaleWhileErrorCache<K, V> {
         self.entries.lock().unwrap().get(key).map(|entry| entry.value.clone())
     }
 
+    /// Like [`get_stale`](Self::get_stale), but `None` once the entry is
+    /// older than `max_staleness` — the same ceiling
+    /// `auth::KeycloakJwtVerifier::max_staleness` already applies to its own
+    /// cached JWKS (Finding 3, 2026-07-30 review, applied to
+    /// `auth::PlatformIdentityProvider::authenticate`'s PAT fallback for the
+    /// same reason): an old answer is fine during a short outage, but past
+    /// some bound, "we haven't verified this against the real backend in a
+    /// long time" should fail closed rather than keep serving a success
+    /// forever.
+    pub fn get_stale_within(&self, key: &K, max_staleness: Duration) -> Option<V> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(key)?;
+        (entry.cached_at.elapsed() < max_staleness).then(|| entry.value.clone())
+    }
+
     /// Records `value` as the current answer for `key`, resetting its
     /// freshness clock — the raw counterpart to [`get_stale`](Self::get_stale)
     /// for callers doing their own two-tier lookup instead of

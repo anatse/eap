@@ -38,6 +38,20 @@ pub enum Error {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// A backend genuinely could not be reached — a connection-level
+    /// failure (timeout, closed pool, TLS handshake failure, transport I/O)
+    /// as opposed to a backend that responded with a real, current answer
+    /// that happens to be an error (e.g. [`Error::InvalidInput`] for a
+    /// rejected credential). Added for Finding 2 (2026-07-30 review):
+    /// `auth::PlatformIdentityProvider::authenticate`'s stale-answer
+    /// fallback must fire only on this variant, never on
+    /// [`Error::Other`] — the previous, broader classification also caught
+    /// a saturated connection pool (Postgres up and healthy) and a corrupt
+    /// stored hash (Postgres gave a definitive, current answer), either of
+    /// which could let a revoked token keep authenticating.
+    #[error("backend unavailable: {0}")]
+    Unavailable(String),
+
     #[error("{0}")]
     Other(String),
 }
