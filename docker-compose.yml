@@ -123,6 +123,36 @@ services:
       timeout: 5s
       retries: 10
 
+  # Phase 1 (P1-11, ARCHITECTURE.md §4.10): dev KMS for SecretStore's
+  # KMS-envelope impl. Dev-mode only (in-memory storage, auto-unsealed,
+  # fixed root token) -- never the target for a real deployment, where
+  # SecretStore's other impl (real Vault, or a cloud KMS) is what's
+  # actually used. Chosen over a LocalStack KMS or a static dev KEK file
+  # (see tasks/phase-1-context.md) because it dual-purposes as the target
+  # for `SecretStore`'s eventual real-Vault implementation -- the same
+  # Transit engine, just not in dev mode.
+  #
+  # The `transit` secrets engine and the KEK itself are NOT auto-created by
+  # dev mode -- provisioned by ./scripts/init-vault-transit.sh, same
+  # deliberate separate-step convention as scripts/migrate.sh and
+  # scripts/init-minio-bucket.sh.
+  vault:
+    image: docker.io/hashicorp/vault:1.18
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: platform-dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "8200:8200"
+    healthcheck:
+      # Dev mode is always unsealed and initialized, so a plain `vault
+      # status` succeeding (exit 0) is a sufficient liveness signal --
+      # unlike a real Vault deployment, no seal/init dance to wait out.
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
   redpanda_data:

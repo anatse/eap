@@ -36,16 +36,17 @@ will be shaped by what earlier ones actually teach).
 ## Running the dev stack
 
 Real infrastructure from day 0 — Postgres, Redpanda (Kafka protocol),
-Keycloak, MinIO — via Docker or Podman compose:
+Keycloak, MinIO, Vault (dev-mode KMS) — via Docker or Podman compose:
 
 ```bash
 docker compose up -d                    # or: podman compose up -d
-docker compose ps                       # wait for all four to report healthy
+docker compose ps                       # wait for all five to report healthy
 ./scripts/migrate.sh                    # applies db/changelogs/ via Liquibase
 ./scripts/init-minio-bucket.sh          # P1-9: bucket the BlobStore contract tests need
 ./scripts/setup-shared-fs-mount.sh      # P1-10: real network-transported FS the RepositoryStorage/multi-node tests need
+./scripts/init-vault-transit.sh         # P1-11: Transit engine + KEK the SecretStore contract tests need
 cargo test --workspace                  # drives the real git/curl/Kafka clients
 cargo run --bin server                  # starts the server (default: 0.0.0.0:8080)
 ```
 
-The last two setup scripts are required, not optional — the P1-9/P1-10 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
+The last three setup scripts are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.

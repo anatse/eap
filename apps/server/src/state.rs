@@ -11,6 +11,7 @@ use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{BranchProtectionRepository, MetadataRepository, OrganizationRepository, RoleBindingRepository};
+use secrets::SecretStore;
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
@@ -92,4 +93,17 @@ pub struct AppState {
     /// extractor), and every clone must share the one real cache, not get
     /// its own empty one.
     pub repo_address_cache: Arc<common::StaleWhileErrorCache<String, RepoId>>,
+    /// P1-11 (`ARCHITECTURE.md` §4.10) — the KMS-envelope `SecretStore`.
+    /// No handler consumes this yet (no REST route, no mirror/webhook
+    /// credential path exists to call it from), matching P1-9's own
+    /// "crate is real and tested, nothing wires it into a route yet"
+    /// precedent for `BlobStore` — wired into `AppState` now so the first
+    /// real consumer (P1-14's webhook HMAC secret, or Phase 6 CI
+    /// credentials) doesn't also have to touch the composition root.
+    /// `#[allow(dead_code)]`: `apps/server`'s own tests exercise it
+    /// directly (`resolving_a_secret_through_app_state_publishes_a_real_secret_decrypted_event`),
+    /// but nothing in the non-test binary reads the field yet, which
+    /// `cargo build` (without `--tests`) would otherwise warn on.
+    #[allow(dead_code)]
+    pub secret_store: Arc<dyn SecretStore>,
 }

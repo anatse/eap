@@ -3,7 +3,13 @@
 //! `RepositoryUpdated`, published once per updated ref that a repo's
 //! `post-receive` hook reports back to us. P1-6 adds `PolicyChanged`
 //! (`ARCHITECTURE.md` §4.4a) — the signal every node's authorization cache
-//! (`apps/server/src/policy_relay.rs`) listens for.
+//! (`apps/server/src/policy_relay.rs`) listens for. P1-11 adds
+//! `SecretDecrypted` (§4.10) — published by
+//! `apps/server/src/secrets_audit.rs`'s `KafkaAuditSink`, the real
+//! implementation of `secrets::SecretAuditSink` wired into
+//! `KmsEnvelopeSecretStore`. No consumer exists yet for it, same as
+//! `PolicyChanged` shipped ahead of `policy_relay`/P1-12's DLQ wrapper —
+//! P1-13's audit service is the intended eventual consumer.
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -20,6 +26,11 @@ pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
 /// way to get that for free rather than reasoning about partition
 /// assignment for a low-volume control-plane topic.
 pub const POLICY_CHANGED_TOPIC: &str = "policy-changed";
+/// P1-11. One partition, same reasoning as `POLICY_CHANGED_TOPIC`: an
+/// audit-trail signal needs no per-key ordering to preserve, only "never
+/// reorders relative to itself" — the audit consumer (P1-13) will care
+/// about completeness, not ordering across different secrets.
+pub const SECRET_DECRYPTED_TOPIC: &str = "secret-decrypted";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryUpdated {
@@ -50,6 +61,27 @@ pub struct PolicyChanged {
     pub org_path: String,
 }
 
+/// A `SecretStore::resolve` call actually decrypted a secret (§4.10: "every
+/// resolve is a distinct, audited capability"). `secret_id` only —
+/// deliberately no plaintext, no hint at what the secret is for, and no
+/// subject/caller identity yet (`secrets::SecretAuditSink::record_decrypt`
+/// doesn't carry one — nothing calls `SecretStore::resolve` from an
+/// authenticated request path yet, since no consumer exists; whichever
+/// task adds the first real caller should thread the caller's identity
+/// through at that point, not invent one here ahead of a need).
+///
+/// **Deliberately not outbox-backed**, same reasoning as `PolicyChanged`:
+/// a lost `SecretDecrypted` costs audit-trail completeness for that one
+/// decrypt, not a silently-missed ref update with no other record — and
+/// P1-13's own DoD ("build fails if a new domain event ships without an
+/// audit handler") is a static completeness gate, not a delivery-guarantee
+/// mechanism. If P1-13 decides audit events need outbox-level durability,
+/// that's its call to make, not retrofitted here ahead of that design.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretDecrypted {
+    pub secret_id: String,
+}
+
 #[derive(Clone)]
 pub struct EventProducer {
     producer: FutureProducer,
@@ -73,6 +105,7 @@ impl EventProducer {
 
         Self::ensure_topic_exists(brokers, REPOSITORY_UPDATED_TOPIC).await?;
         Self::ensure_topic_exists(brokers, POLICY_CHANGED_TOPIC).await?;
+        Self::ensure_topic_exists(brokers, SECRET_DECRYPTED_TOPIC).await?;
 
         Ok(Self { producer })
     }
@@ -130,6 +163,20 @@ impl EventProducer {
         self.producer
             .send(
                 FutureRecord::to(POLICY_CHANGED_TOPIC).key(&event.org_path).payload(&payload),
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|(e, _)| e.to_string())?;
+        Ok(())
+    }
+
+    /// Publishes a `SecretDecrypted`, keyed by `secret_id` — same per-key
+    /// ordering reasoning as the other two `publish_*` methods.
+    pub async fn publish_secret_decrypted(&self, event: &SecretDecrypted) -> Result<(), String> {
+        let payload = serde_json::to_vec(event).map_err(|e| e.to_string())?;
+        self.producer
+            .send(
+                FutureRecord::to(SECRET_DECRYPTED_TOPIC).key(&event.secret_id).payload(&payload),
                 Duration::from_secs(5),
             )
             .await

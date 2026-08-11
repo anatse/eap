@@ -56,7 +56,7 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Start dev stack (Postgres, Redpanda, Keycloak, MinIO)
+      - name: Start dev stack (Postgres, Redpanda, Keycloak, MinIO, Vault)
         run: docker compose up -d
 
       - name: Wait for dev stack to report healthy
@@ -89,6 +89,9 @@ jobs:
 
       - name: Provision shared-filesystem mount for RepositoryStorage contract tests (P1-10)
         run: ./scripts/setup-shared-fs-mount.sh
+
+      - name: Provision Vault Transit KEK for SecretStore contract tests (P1-11)
+        run: ./scripts/init-vault-transit.sh
 
       - name: cargo build --workspace
         run: cargo build --workspace --all-targets

@@ -31,6 +31,14 @@ pub struct AppConfig {
     /// — without that scope applied, Keycloak's default `aud` is its own
     /// built-in `"account"`, not this.
     pub keycloak_expected_audience: String,
+    /// P1-11 (`ARCHITECTURE.md` §4.10): the dev KMS `SecretStore`'s
+    /// KMS-envelope implementation wraps every data-encryption-key under.
+    /// Default matches `docker-compose.yml`'s `vault` service (dev-mode,
+    /// fixed root token — never a real deployment's credential).
+    pub vault_addr: String,
+    pub vault_token: String,
+    /// The Transit key name `scripts/init-vault-transit.sh` creates.
+    pub vault_transit_key_name: String,
 }
 
 impl Default for AppConfig {
@@ -43,6 +51,9 @@ impl Default for AppConfig {
             keycloak_jwks_url:
                 "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs".to_string(),
             keycloak_expected_audience: "platform-api".to_string(),
+            vault_addr: "http://127.0.0.1:8200".to_string(),
+            vault_token: "platform-dev-root-token".to_string(),
+            vault_transit_key_name: "platform-secrets-kek".to_string(),
         }
     }
 }
@@ -75,6 +86,9 @@ mod tests {
             "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs"
         );
         assert_eq!(cfg.keycloak_expected_audience, "platform-api");
+        assert_eq!(cfg.vault_addr, "http://127.0.0.1:8200");
+        assert_eq!(cfg.vault_token, "platform-dev-root-token");
+        assert_eq!(cfg.vault_transit_key_name, "platform-secrets-kek");
     }
 
     #[test]

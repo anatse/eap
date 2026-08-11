@@ -25,6 +25,7 @@ mod policy_relay;
 mod refs;
 mod repos;
 mod role_bindings;
+mod secrets_audit;
 mod state;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -58,6 +59,7 @@ async fn build_state(
     callback_base_url: String,
     hook_client_paths: internal_tls::HookClientPaths,
     identity_provider: Arc<PlatformIdentityProvider>,
+    vault_config: secrets::VaultTransitConfig,
 ) -> AppState {
     let metadata: Arc<dyn MetadataRepository> = Arc::new(PostgresMetadataRepository::new(db_pool.clone()));
     let organizations: Arc<dyn OrganizationRepository> =
@@ -75,6 +77,16 @@ async fn build_state(
             .await
             .expect("failed to build the authorization engine"),
     );
+    // P1-11: the audit sink is the real Kafka-backed implementation
+    // (`secrets_audit::KafkaAuditSink`), wrapping the same `EventProducer`
+    // every other domain event goes through — cloned, not moved, since
+    // `event_producer` is also stored on `AppState` below for the outbox
+    // relay.
+    let secret_store: Arc<dyn secrets::SecretStore> = Arc::new(secrets::KmsEnvelopeSecretStore::new(
+        db_pool.clone(),
+        vault_config,
+        Arc::new(secrets_audit::KafkaAuditSink::new(event_producer.clone())),
+    ));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -103,6 +115,7 @@ async fn build_state(
         callback_base_url,
         hook_client_paths,
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
+        secret_store,
     }
 }
 
@@ -202,6 +215,11 @@ async fn main() {
         format!("https://{internal_addr}"),
         hook_tls.client_paths.clone(),
         identity_provider,
+        secrets::VaultTransitConfig {
+            addr: cfg.vault_addr.clone(),
+            token: cfg.vault_token.clone(),
+            key_name: cfg.vault_transit_key_name.clone(),
+        },
     ).await;
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
@@ -328,6 +346,20 @@ mod tests {
     /// without needing a new crate (`serial_test` et al.) for one gotcha.
     static OUTBOX_DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// P1-11: every `build_state` call site needs a `VaultTransitConfig` —
+    /// none of these tests exercise `SecretStore` directly (that's
+    /// `crates/secrets`'s own test suite, against the same real dev-mode
+    /// Vault), so this just points at the real dev Vault the same way
+    /// every other test call site points at the real dev Postgres/Kafka,
+    /// with no test-specific override needed.
+    fn test_vault_config() -> secrets::VaultTransitConfig {
+        secrets::VaultTransitConfig {
+            addr: "http://127.0.0.1:8200".to_string(),
+            token: "platform-dev-root-token".to_string(),
+            key_name: "platform-secrets-kek".to_string(),
+        }
+    }
+
     /// One entry per (method, path) `build_app` registers behind
     /// `authn::authenticate`, excluding `/healthz` (deliberately open) and
     /// the git Smart HTTP wildcard route (its own dedicated auth test below
@@ -453,7 +485,9 @@ mod tests {
             // isn't needed; see `HookClientPaths::unused`'s doc.
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        )
+        
+        test_vault_config(),
+    )
         .await
     }
 
@@ -1001,7 +1035,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
             internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("clonetest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
 
@@ -1103,7 +1139,9 @@ mod tests {
             // hook listener needed.
             internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("pattest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
 
@@ -1325,7 +1363,9 @@ mod tests {
             format!("http://127.0.0.1:{}", addr.port()),
             internal_tls::HookClientPaths::unused(), // clone-only test, no push
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
         let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -1395,7 +1435,9 @@ mod tests {
             callback_base_url.clone(),
             client_paths.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         spawn_hook_listener(hook_listener, hook_tls, state);
         // The listener is spawned but not necessarily accepting yet — give
@@ -1484,7 +1526,9 @@ mod tests {
             callback_base_url.clone(),
             client_paths.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         let node_id = state.node_id.clone();
         spawn_hook_listener(hook_listener, hook_tls, state);
@@ -1588,7 +1632,9 @@ mod tests {
             callback_base_url,
             hook_tls.client_paths.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
         seed_bare_repo(&bare_repo_path).await;
@@ -1827,7 +1873,9 @@ mod tests {
             callback_base_url,
             hook_tls.client_paths.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
         seed_bare_repo(&bare_repo_path).await;
@@ -1894,7 +1942,9 @@ mod tests {
             callback_base_url,
             hook_tls.client_paths.clone(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("reftest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -1972,7 +2022,9 @@ mod tests {
             format!("http://127.0.0.1:{}", addr.port()),
             internal_tls::HookClientPaths::unused(), // about lease timing, not hook outcomes
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("leasetest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -2147,7 +2199,9 @@ mod tests {
             format!("http://127.0.0.1:{}", addr.port()),
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         let returned_state = state.clone();
         let app = build_app(state);
@@ -2521,7 +2575,9 @@ mod tests {
             callback_a.clone(),
             client_paths_a.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
-        )
+        
+        test_vault_config(),
+    )
         .await;
         let node_a_id = state_a.node_id.clone();
         spawn_hook_listener(hook_listener_a, hook_tls_a, state_a);
@@ -2729,7 +2785,9 @@ mod tests {
             format!("http://127.0.0.1:{}", addr.port()),
             internal_tls::HookClientPaths::unused(), // clone-only test, no push
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("leaseread-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -2815,7 +2873,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(), // unused: hook not installed here
             internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("pushtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
 
@@ -2969,7 +3029,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(), // unused: no push happens here
             internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
-        ).await);
+        
+        test_vault_config(),
+    ).await);
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
         //    for a plain JSON API call.
@@ -3101,7 +3163,9 @@ mod tests {
             callback_base_url,
             hook_tls.client_paths.clone(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
         let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
         let db_pool = state.db_pool.clone();
@@ -3117,7 +3181,7 @@ mod tests {
         // Subscribe *before* pushing, then do one throwaway poll so the
         // consumer group actually completes its join/rebalance before we
         // publish — otherwise the real message can race that setup.
-        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()));
+        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()), crate::events::REPOSITORY_UPDATED_TOPIC);
         let _ = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
 
         // clone -> commit -> push (same shape as the P0-3 push test).
@@ -3147,6 +3211,54 @@ mod tests {
         // than assuming it's the very next message.
         let event = recv_event_for_repo(&consumer, repo_id.as_uuid()).await;
         assert_eq!(event.r#ref, "refs/heads/main");
+    }
+
+    /// P1-11's audit DoD, proven end-to-end through the real composition
+    /// root -- not just `crates/secrets`'s own unit-level
+    /// `RecordingAuditSink` test. `AppState.secret_store` is wired with
+    /// `secrets_audit::KafkaAuditSink`, so a real `resolve()` call here
+    /// must produce a real message on the real `secret-decrypted` topic,
+    /// with no relay/outbox step in between (unlike `RepositoryUpdated`,
+    /// this path publishes directly -- see `events::SecretDecrypted`'s doc
+    /// for why).
+    #[tokio::test]
+    async fn resolving_a_secret_through_app_state_publishes_a_real_secret_decrypted_event() {
+        let repo_root = tempfile::tempdir().unwrap();
+        // No live Keycloak needed -- this test never authenticates a
+        // request, it drives `state.secret_store` directly.
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            "https://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+        )
+        .await;
+
+        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()), crate::events::SECRET_DECRYPTED_TOPIC);
+        let _ = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
+
+        let id = state.secret_store.put_secret(b"webhook-signing-key-material").await.unwrap();
+        // put_secret must not itself be treated as a decrypt.
+        let resolved = state.secret_store.resolve(id).await.unwrap();
+        assert_eq!(resolved.as_bytes(), b"webhook-signing-key-material");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, consumer.recv())
+                .await
+                .expect("timed out waiting for the SecretDecrypted event")
+                .expect("consumer error receiving message");
+            let event: crate::events::SecretDecrypted =
+                serde_json::from_slice(msg.payload().expect("event message should have a payload")).expect("event payload should be valid JSON");
+            if event.secret_id == id.to_string() {
+                break;
+            }
+        }
     }
 
     /// Polls `drain_once` (global, exactly as the real relay would) until
@@ -3231,7 +3343,7 @@ mod tests {
 
         // "Redpanda is back": drain again with a real producer against the
         // real dev broker — the same row now delivers.
-        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()));
+        let consumer = test_kafka_consumer(&format!("test-{}", Uuid::new_v4()), crate::events::REPOSITORY_UPDATED_TOPIC);
         let _ = tokio::time::timeout(Duration::from_secs(2), consumer.recv()).await;
         let real_producer =
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer");
@@ -3255,7 +3367,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(), // unused: no push in this test
             internal_tls::HookClientPaths::unused(),
             real_test_jwt_verifier().await,
-        ).await;
+        
+        test_vault_config(),
+    ).await;
         let repo_path = format!("authtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
 
@@ -3304,7 +3418,7 @@ mod tests {
     /// Builds a Kafka consumer subscribed to the `RepositoryUpdated`
     /// topic, panicking with an explicit pointer to
     /// `IMPLEMENTATION_PRINCIPLES.md` §1 if Redpanda isn't reachable.
-    fn test_kafka_consumer(group_id: &str) -> rdkafka::consumer::StreamConsumer {
+    fn test_kafka_consumer(group_id: &str, topic: &str) -> rdkafka::consumer::StreamConsumer {
         use rdkafka::consumer::Consumer;
         let consumer: rdkafka::consumer::StreamConsumer = rdkafka::ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:9092")
@@ -3328,9 +3442,7 @@ mod tests {
                      Run: podman compose up -d   (or: docker compose up -d)"
                 )
             });
-        consumer
-            .subscribe(&[crate::events::REPOSITORY_UPDATED_TOPIC])
-            .expect("failed to subscribe to repository-updated topic");
+        consumer.subscribe(&[topic]).unwrap_or_else(|e| panic!("failed to subscribe to {topic}: {e}"));
         consumer
     }
 
@@ -3358,7 +3470,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(),
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        ).await
+        
+        test_vault_config(),
+    ).await
     }
 
     /// Fetches a real `KeycloakJwtVerifier` from the live Keycloak JWKS
@@ -3400,7 +3514,9 @@ mod tests {
             "http://127.0.0.1:0".to_string(),
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        ).await
+        
+        test_vault_config(),
+    ).await
     }
 
     /// Mints a real PAT for `subject` straight into the test's ephemeral
@@ -3681,7 +3797,9 @@ mod tests {
                     Arc::new(KeycloakJwtVerifier::empty_for_test()),
                     db_pool.clone(),
                 )),
-            ).await);
+            
+        test_vault_config(),
+    ).await);
             let auth = authenticated_as(&db_pool, "openapi-caller").await;
 
             // Success: 201, and the JSON body has every property the spec's
