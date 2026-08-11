@@ -135,7 +135,12 @@ pub trait GitBackend: Send + Sync {
     /// permanent object store (every caller except the branch-protection
     /// hook check).
     async fn merge_base(&self, id: RepoId, a: Oid, b: Oid, quarantine: Option<QuarantineObjectDirs>) -> Result<Oid>;
-    /// Not yet implemented — P2-T1a ("git binary at launch", §6).
+    /// Implemented for P2-0 ("git binary at launch", §6) — `git merge-tree
+    /// --write-tree`, no checkout/index/working-tree involved. Only
+    /// [`MergeStrategy::Ort`] is supported by this backend; `Recursive`
+    /// returns a real `Error::NotImplemented` rather than being silently
+    /// downgraded (`git merge-tree`'s modern mode has no selectable legacy
+    /// strategy).
     async fn merge_trees(
         &self,
         id: RepoId,
@@ -144,7 +149,9 @@ pub trait GitBackend: Send + Sync {
         theirs: Oid,
         strategy: MergeStrategy,
     ) -> Result<MergeResult>;
-    /// Not yet implemented — Phase 2 review-service.
+    /// Implemented for P2-0 — `git commit-tree`, given an already-resolved
+    /// tree (e.g. from `merge_trees`) and parent list; does not touch any
+    /// ref itself, callers use `update_ref` separately.
     async fn create_commit(
         &self,
         id: RepoId,

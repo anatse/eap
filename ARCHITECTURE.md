@@ -369,8 +369,13 @@ pub trait GitBackend: Send + Sync {
     // receive-pack has quarantined and not yet migrated into the repo's
     // permanent object store (Finding 1, 2026-07-30 review — §4.4a's P1-7 block)
     async fn merge_base(&self, id: RepoId, a: Oid, b: Oid, quarantine: Option<QuarantineObjectDirs>) -> Result<Oid>;
-    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>; // not yet implemented — P2-T1a (git binary at launch, §6)
-    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>; // not yet implemented — Phase 2 review-service
+    // implemented, P2-0 (git binary at launch, §6) — `git merge-tree --write-tree`, no
+    // checkout/index/working-tree. Only MergeStrategy::Ort is supported (the modern
+    // --write-tree mode has no selectable legacy "recursive" strategy); Recursive is a
+    // real NotImplemented, not silently downgraded.
+    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>;
+    // implemented, P2-0 — `git commit-tree`; does not touch any ref itself.
+    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>;
 
     // Client-side operations (fork-sync + mirror-service). gitoxide's client fetch is mature
     // (cargo ships it); client push may ride the git binary until gitoxide's is proven (§6).

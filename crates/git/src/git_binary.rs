@@ -449,26 +449,119 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Oid::new(base.to_string())
     }
 
-    async fn merge_trees(
-        &self,
-        _id: RepoId,
-        _base: Oid,
-        _ours: Oid,
-        _theirs: Oid,
-        _strategy: MergeStrategy,
-    ) -> Result<MergeResult> {
-        Err(Error::NotImplemented("GitBackend::merge_trees — P2-T1a (git binary at launch, §6)"))
+    /// Implemented for P2-0 (`ARCHITECTURE.md` §6: "launch merge on the
+    /// `git` binary"). `git merge-tree --write-tree` performs a real merge
+    /// (three-way content merge, rename detection, directory/file conflict
+    /// handling — the same machinery `git merge` itself uses) without
+    /// touching an index or working tree, which is exactly what a bare
+    /// repo and a stateless server process need: no checkout, no branch,
+    /// just three tree-ish inputs in and a tree object out.
+    ///
+    /// **Only [`MergeStrategy::Ort`] is supported.** `git merge-tree`'s
+    /// modern `--write-tree` mode has no selectable legacy "recursive"
+    /// strategy — `ort` (the default `git merge` strategy since git 2.34,
+    /// recursive's successor) is the only algorithm this git-binary path
+    /// can invoke this way. Requesting `Recursive` is a real, honest
+    /// `NotImplemented`, not silently downgraded to `Ort`.
+    async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult> {
+        if strategy != MergeStrategy::Ort {
+            return Err(Error::NotImplemented(
+                "GitBackend::merge_trees — only MergeStrategy::Ort is supported by the git-binary backend (`git merge-tree --write-tree` has no selectable legacy 'recursive' mode)",
+            ));
+        }
+
+        let dir = self.storage.repo_dir(id);
+        // `--no-messages`: the human-readable "Auto-merging"/"CONFLICT"
+        // lines are locale-dependent (confirmed by hand: they come back in
+        // Russian on this box under the ambient locale) and this code only
+        // needs the machine-parseable tree oid + conflict path list.
+        // `--name-only`: one entry per conflicted path, deduplicated
+        // across its 1/2/3 merge stages — `MergeResult::conflicts` is
+        // `Vec<String>` of paths, not per-stage blob detail.
+        // `-z`: NUL-separated, so a path containing a tab or newline can't
+        // be misparsed the way a plain-text line-oriented parse could be.
+        let output = tokio::process::Command::new("git")
+            .args([
+                "--git-dir",
+                ".",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "--name-only",
+                "-z",
+                &format!("--merge-base={base}"),
+                ours.as_str(),
+                theirs.as_str(),
+            ])
+            .current_dir(&dir)
+            .output()
+            .await?;
+
+        // Confirmed by hand against real git 2.55: exit 0 is a clean
+        // merge, exit 1 means real conflicts were found (and a real tree,
+        // with conflict markers embedded, was still written and printed
+        // first) -- both are legitimate outcomes of a merge attempt, not
+        // errors. Any other exit (128 for a bad/missing oid, confirmed by
+        // hand) is a genuine failure this call cannot recover a tree from.
+        match output.status.code() {
+            Some(0) | Some(1) => {}
+            _ => {
+                return Err(Error::Other(format!(
+                    "git merge-tree between {ours} and {theirs} (base {base}) failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )))
+            }
+        }
+
+        let mut parts = output.stdout.split(|&b| b == 0);
+        let tree_hex = parts.next().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+        let tree = Oid::new(tree_hex)?;
+
+        let conflicts = parts.filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+
+        Ok(MergeResult { tree, conflicts })
     }
 
-    async fn create_commit(
-        &self,
-        _id: RepoId,
-        _tree: Oid,
-        _parents: &[Oid],
-        _author: Signature,
-        _message: &str,
-    ) -> Result<Oid> {
-        Err(Error::NotImplemented("GitBackend::create_commit — Phase 2 review-service"))
+    /// Implemented for P2-0. `git commit-tree` creates a real commit
+    /// object from an already-existing tree and parent list without
+    /// touching any ref, index, or working tree -- the caller (the merge
+    /// executor, or any future direct-commit path) decides separately
+    /// whether and where to point a ref at the result via `update_ref`.
+    async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid> {
+        let dir = self.storage.repo_dir(id);
+        let mut args: Vec<String> = vec!["--git-dir".to_string(), ".".to_string(), "commit-tree".to_string(), tree.as_str().to_string()];
+        for parent in parents {
+            args.push("-p".to_string());
+            args.push(parent.as_str().to_string());
+        }
+        args.push("-m".to_string());
+        args.push(message.to_string());
+
+        let output = tokio::process::Command::new("git")
+            .args(&args)
+            .current_dir(&dir)
+            // `commit-tree` reads author/committer from these env vars
+            // (or config/GECOS if unset) -- setting all four explicitly
+            // is what makes the resulting commit's identity exactly the
+            // `Signature` the caller asked for, not whatever `user.name`/
+            // `user.email` happen to be configured for this bare repo (a
+            // bare repo installed by `create_repo` has none set at all).
+            .env("GIT_AUTHOR_NAME", &author.name)
+            .env("GIT_AUTHOR_EMAIL", &author.email)
+            .env("GIT_COMMITTER_NAME", &author.name)
+            .env("GIT_COMMITTER_EMAIL", &author.email)
+            .output()
+            .await?;
+
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git commit-tree (tree {tree}, {} parent(s)) failed: {}",
+                parents.len(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        Oid::new(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     async fn fetch_from_remote(
@@ -911,5 +1004,221 @@ mod tests {
             small_fork_creation_time < Duration::from_secs(2) && large_fork_creation_time < Duration::from_secs(2),
             "fork creation should be fast regardless of parent size: small={small_fork_creation_time:?}, large={large_fork_creation_time:?}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // P2-0: merge_trees / create_commit
+    // ------------------------------------------------------------------
+
+    /// Runs `scripts/bench/generate_merge_corpus.sh` with `bare_path`
+    /// (which must not already exist -- `create_repo` is deliberately
+    /// *not* called first, since the script does its own `git init
+    /// --bare`) as the target, so this test exercises the exact same
+    /// corpus P2-1's gitoxide bench will run against, rather than a
+    /// second, independently hand-rolled one in Rust that might not
+    /// stress the same cases. The script self-checks the crisscross
+    /// scenario's own construction (`git merge-base --all` must return
+    /// exactly two) and exits non-zero if it doesn't hold.
+    async fn build_merge_corpus(bare_path: &std::path::Path) {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bench/generate_merge_corpus.sh");
+        let output = tokio::process::Command::new("sh")
+            .arg(&script)
+            .arg(bare_path)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", script.display()));
+        assert!(
+            output.status.success(),
+            "generate_merge_corpus.sh failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn scenario_oids(bare_path: &std::path::Path, scenario: &str) -> (Oid, Oid, Oid) {
+        let base = rev_parse(bare_path, &format!("{scenario}-base")).await;
+        let ours = rev_parse(bare_path, &format!("{scenario}-ours")).await;
+        let theirs = rev_parse(bare_path, &format!("{scenario}-theirs")).await;
+        (Oid::new(base).unwrap(), Oid::new(ours).unwrap(), Oid::new(theirs).unwrap())
+    }
+
+    #[tokio::test]
+    async fn merge_trees_produces_a_clean_merge_matching_reference_git() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
+
+        let result = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
+        assert!(result.conflicts.is_empty(), "disjoint-file changes must not conflict: {:?}", result.conflicts);
+
+        // The resulting tree must actually contain both sides' additions
+        // -- not just "no conflicts reported", but the real merged content.
+        let ls_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "ls-tree", "--name-only", "-r", result.tree.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let names = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(names.contains("shared.txt") && names.contains("ours.txt") && names.contains("theirs.txt"), "merged tree should contain all three files, got: {names}");
+
+        // fsck-clean, the DoD's own wording -- a merge commit pointing at
+        // this tree, reachable from a real ref, must pass a real fsck.
+        let commit = backend
+            .create_commit(id, result.tree, &[ours, theirs], Signature { name: "Test".into(), email: "test@example.com".into() }, "merge clean")
+            .await
+            .unwrap();
+        run_git(&["update-ref", "refs/heads/clean-merged", commit.as_str()], &bare_path).await;
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    #[tokio::test]
+    async fn merge_trees_reports_conflicts_without_corrupting_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let (base, ours, theirs) = scenario_oids(&bare_path, "conflict").await;
+
+        let result = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
+        assert_eq!(result.conflicts, vec!["f.txt".to_string()], "both sides changed the same line of f.txt");
+
+        // A real tree (with conflict markers embedded) is still produced
+        // -- git merge-tree's own contract. Confirm it's a genuine,
+        // readable tree object (`cat-file -t`/`-p`, not `update-ref` --
+        // a ref must point at a commit-ish, not a bare tree, so that's
+        // not a meaningful check here).
+        let obj_type = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-t", result.tree.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&obj_type.stdout).trim(), "tree");
+        run_git(&["cat-file", "-p", result.tree.as_str()], &bare_path).await;
+
+        // And wrapping it in a real commit + fsck is the actually
+        // meaningful "not corrupted" proof, the DoD's own wording.
+        let commit = backend
+            .create_commit(id, result.tree, &[ours, theirs], Signature { name: "Test".into(), email: "test@example.com".into() }, "conflicted merge, kept for inspection")
+            .await
+            .unwrap();
+        run_git(&["update-ref", "refs/heads/conflict-merged", commit.as_str()], &bare_path).await;
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    #[tokio::test]
+    async fn merge_trees_handles_a_crisscross_history_via_virtual_merge_base_consolidation() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let ours = Oid::new(rev_parse(&bare_path, "crisscross-ours").await).unwrap();
+        let theirs = Oid::new(rev_parse(&bare_path, "crisscross-theirs").await).unwrap();
+
+        // The realistic usage pattern: a caller doesn't hand-pick a base
+        // for a crisscross history, it asks `merge_base` (which the
+        // corpus script's own self-check already confirmed has *two*
+        // valid candidates here) and merges against whatever comes back.
+        let base = backend.merge_base(id, ours.clone(), theirs.clone(), None).await.expect("merge_base must resolve a virtual base even with two real merge-bases");
+
+        let result = backend.merge_trees(id, base, ours, theirs, MergeStrategy::Ort).await.unwrap();
+        assert!(result.conflicts.is_empty(), "the crisscross scenario's two sides touch different files, so this should merge cleanly: {:?}", result.conflicts);
+    }
+
+    #[tokio::test]
+    async fn merge_trees_rejects_the_recursive_strategy_honestly() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
+        let err = backend.merge_trees(id, base, ours, theirs, MergeStrategy::Recursive).await.unwrap_err();
+        assert!(matches!(err, Error::NotImplemented(_)), "Recursive must be a real, honest NotImplemented, not silently downgraded to Ort, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn create_commit_produces_a_real_commit_with_the_given_signature_and_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"c1\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let parent1 = rev_parse(work.path(), "main").await;
+        let tree = tree_of(work.path(), "main").await;
+
+        std::fs::write(work.path().join("g.txt"), b"other\n").unwrap();
+        run_git(&["checkout", "--orphan", "other"], work.path()).await;
+        run_git(&["add", "g.txt"], work.path()).await;
+        run_git(&["commit", "-m", "other root"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "other"], work.path()).await;
+        let parent2 = rev_parse(work.path(), "other").await;
+
+        let signature = Signature { name: "Real Author".to_string(), email: "author@example.com".to_string() };
+        let commit = backend
+            .create_commit(id, Oid::new(tree.clone()).unwrap(), &[Oid::new(parent1.clone()).unwrap(), Oid::new(parent2.clone()).unwrap()], signature, "a real merge-shaped commit")
+            .await
+            .unwrap();
+
+        let show = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-p", commit.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&show.stdout);
+        assert!(body.contains(&format!("tree {tree}")), "commit should point at the requested tree: {body}");
+        assert!(body.contains(&format!("parent {parent1}")), "commit should list the first requested parent: {body}");
+        assert!(body.contains(&format!("parent {parent2}")), "commit should list the second requested parent: {body}");
+        // Checked as distinct `author`/`committer` lines, not a bare
+        // substring match -- a substring check can't tell "only the
+        // committer field was set correctly" from "both were," which is
+        // exactly the class of bug a broken `GIT_AUTHOR_*` env var (while
+        // `GIT_COMMITTER_*` stayed correct) would produce and a plain
+        // `contains` would miss (caught by deliberately breaking just
+        // `GIT_AUTHOR_NAME` and confirming this exact assertion is what
+        // catches it, then reverting).
+        assert!(
+            body.lines().any(|l| l.starts_with("author Real Author <author@example.com>")),
+            "commit's author line should carry the requested identity, not GECOS/config defaults: {body}"
+        );
+        assert!(
+            body.lines().any(|l| l.starts_with("committer Real Author <author@example.com>")),
+            "commit's committer line should carry the requested identity, not GECOS/config defaults: {body}"
+        );
+        assert!(body.contains("a real merge-shaped commit"), "commit message should be exactly what was requested: {body}");
+    }
+
+    async fn tree_of(cwd: &std::path::Path, rev: &str) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(["rev-parse", &format!("{rev}^{{tree}}")])
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 }
