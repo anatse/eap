@@ -8,9 +8,13 @@
 //! - `bench-storage` (PFIX-5, `tasks/phase-fix-architecture-alignment.md`):
 //!   the large-repo `gix`-vs-`git` storage/plumbing bench for
 //!   `ARCHITECTURE.md` §9's #1-ranked risk — see `bench_storage.rs`.
+//! - `bench-merge` (P2-1, `tasks/phase-2-review-cicd.md`): the gitoxide-
+//!   vs-`git`-binary merge-readiness bench §6 names as the trigger for
+//!   migrating merge execution — see `bench_merge.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
+mod bench_merge;
 mod bench_storage;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
@@ -21,9 +25,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("bench-storage") => bench_storage::run(&args[1..]),
+        Some("bench-merge") => bench_merge::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps` or `bench-storage`)");
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, or `bench-merge`)");
             ExitCode::FAILURE
         }
     }

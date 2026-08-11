@@ -11,4 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 cargo_metadata = "0.20"
-gix = "0.86.0"
+# P2-1: `merge` is not a default gix feature (it pulls in gix-merge, the
+# tree-editor, and blob-diff machinery) -- needed for `bench-merge`'s
+# gitoxide-vs-git-binary merge-readiness comparison.
+gix = { version = "0.86.0", features = ["merge"] }
