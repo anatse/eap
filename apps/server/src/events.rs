@@ -32,6 +32,21 @@ pub const POLICY_CHANGED_TOPIC: &str = "policy-changed";
 /// about completeness, not ordering across different secrets.
 pub const SECRET_DECRYPTED_TOPIC: &str = "secret-decrypted";
 
+/// P1-13: the single source of truth for "every domain event topic that
+/// exists" — used both by [`EventProducer::new`] (topic provisioning) and
+/// by `audit::spawn_consumer` (subscription list), so the two can't
+/// silently drift apart the way two independently hand-typed lists did
+/// before Finding 6's `GATED_ROUTES` fix (2026-07-29 review). This is the
+/// completeness gate's actual mechanism: `audit`'s own completeness test
+/// asserts every topic named here produces an `audit_event` row, so a
+/// topic added here with no working audit handler fails a test, and a
+/// topic *never* added here is the one gap this list structurally cannot
+/// catch (same honest limit `GATED_ROUTES`'s own doc names) — adding a
+/// new domain event topic and forgetting to list it here is a mistake
+/// this mechanism cannot see, only a mistake in *using* an already-listed
+/// topic.
+pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[REPOSITORY_UPDATED_TOPIC, POLICY_CHANGED_TOPIC, SECRET_DECRYPTED_TOPIC];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryUpdated {
     pub repo: String,
@@ -103,9 +118,9 @@ impl EventProducer {
             .create()
             .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
 
-        Self::ensure_topic_exists(brokers, REPOSITORY_UPDATED_TOPIC).await?;
-        Self::ensure_topic_exists(brokers, POLICY_CHANGED_TOPIC).await?;
-        Self::ensure_topic_exists(brokers, SECRET_DECRYPTED_TOPIC).await?;
+        for topic in ALL_DOMAIN_EVENT_TOPICS {
+            Self::ensure_topic_exists(brokers, topic).await?;
+        }
 
         Ok(Self { producer })
     }

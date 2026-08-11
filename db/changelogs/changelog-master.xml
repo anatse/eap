@@ -24,4 +24,5 @@
     <include file="0010-branch-protection.sql" relativeToChangelogFile="true"/>
     <include file="0011-repository-fork-lineage.sql" relativeToChangelogFile="true"/>
     <include file="0012-secret.sql" relativeToChangelogFile="true"/>
+    <include file="0013-audit-event.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

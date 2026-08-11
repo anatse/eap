@@ -80,7 +80,7 @@ pub fn spawn_consumer(brokers: &str, node_id: &str, authorizer: Arc<dyn Authoriz
     let brokers = brokers.to_string();
     let dlq_topic = format!("{POLICY_CHANGED_TOPIC}.dlq");
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, dlq_topic, MAX_RETRIES, move |payload| {
+        run_with_dlq(consumer, &brokers, dlq_topic, MAX_RETRIES, move |_topic, payload| {
             let authorizer = authorizer.clone();
             async move {
                 let event: PolicyChanged = match serde_json::from_slice(&payload) {

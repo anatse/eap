@@ -41,6 +41,12 @@ pub enum HandlerOutcome {
 /// DoD's own "offset not wedged" requirement) — auto-commit on a timer
 /// would risk advancing past a message that's still mid-retry, silently
 /// losing it instead of dead-lettering it.
+/// `handler` receives the source topic alongside the payload — a single
+/// `consumer` may be subscribed to more than one topic (`Consumer::subscribe`
+/// accepts a list), which P1-13's audit consumer needs (one consumer, every
+/// domain-event topic, dispatching on which topic a message actually came
+/// from). Consumers that only ever see one topic (`policy_relay`) simply
+/// ignore the parameter.
 pub async fn run_with_dlq<F, Fut>(
     consumer: StreamConsumer,
     brokers: &str,
@@ -48,7 +54,7 @@ pub async fn run_with_dlq<F, Fut>(
     max_retries: u32,
     mut handler: F,
 ) where
-    F: FnMut(Vec<u8>) -> Fut,
+    F: FnMut(String, Vec<u8>) -> Fut,
     Fut: Future<Output = HandlerOutcome>,
 {
     ensure_topic_exists(brokers, &dlq_topic)
@@ -72,20 +78,21 @@ pub async fn run_with_dlq<F, Fut>(
                 continue;
             }
         };
+        let source_topic = message.topic().to_string();
         let payload = message.payload().map(|p| p.to_vec()).unwrap_or_default();
         let original_offset = message.offset();
 
         let mut attempt = 0u32;
         loop {
-            match handler(payload.clone()).await {
+            match handler(source_topic.clone(), payload.clone()).await {
                 HandlerOutcome::Handled => break,
                 HandlerOutcome::Poison(reason) => {
-                    dead_letter(&producer, &dlq_topic, &payload, &reason, original_offset).await;
+                    dead_letter(&producer, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
                     break;
                 }
                 HandlerOutcome::Retry(reason) => {
                     if attempt >= max_retries {
-                        dead_letter(&producer, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), original_offset).await;
+                        dead_letter(&producer, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), &source_topic, original_offset).await;
                         break;
                     }
                     attempt += 1;
@@ -111,12 +118,17 @@ pub async fn run_with_dlq<F, Fut>(
 /// failure reason and original offset" — attached as headers, not folded
 /// into the payload, so a consumer of the DLQ topic can still deserialize
 /// the original payload type unmodified when replaying it after a fix.
-async fn dead_letter(producer: &FutureProducer, dlq_topic: &str, payload: &[u8], reason: &str, original_offset: i64) {
-    tracing::error!(dlq_topic = %dlq_topic, reason = %reason, original_offset, "dead-lettering message");
+/// `source_topic` is also attached — needed once a `dlq_topic` can receive
+/// dead letters from more than one source topic (a multi-topic consumer
+/// sharing one DLQ, e.g. the audit consumer), so a reason/offset pair
+/// alone wouldn't say which original topic it came from.
+async fn dead_letter(producer: &FutureProducer, dlq_topic: &str, payload: &[u8], reason: &str, source_topic: &str, original_offset: i64) {
+    tracing::error!(dlq_topic = %dlq_topic, reason = %reason, source_topic, original_offset, "dead-lettering message");
     let offset_str = original_offset.to_string();
     let headers = rdkafka::message::OwnedHeaders::new()
         .insert(rdkafka::message::Header { key: "dlq-reason", value: Some(reason) })
-        .insert(rdkafka::message::Header { key: "dlq-original-offset", value: Some(&offset_str) });
+        .insert(rdkafka::message::Header { key: "dlq-original-offset", value: Some(&offset_str) })
+        .insert(rdkafka::message::Header { key: "dlq-source-topic", value: Some(source_topic) });
     let record: FutureRecord<'_, (), [u8]> = FutureRecord::to(dlq_topic).payload(payload).headers(headers);
     if let Err((e, _)) = producer.send(record, Duration::from_secs(5)).await {
         tracing::error!(
@@ -201,7 +213,7 @@ mod tests {
         let handled: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let handled_clone = handled.clone();
         tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic.clone(), 2, move |payload| {
+            run_with_dlq(consumer, BROKERS, dlq_topic.clone(), 2, move |_topic, payload| {
                 let handled = handled_clone.clone();
                 async move {
                     match std::str::from_utf8(&payload).ok().and_then(|s| s.parse::<u32>().ok()) {
@@ -319,7 +331,7 @@ mod tests {
         let attempts_clone = attempts.clone();
         let max_retries = 2u32;
         tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic, max_retries, move |_payload| {
+            run_with_dlq(consumer, BROKERS, dlq_topic, max_retries, move |_topic, _payload| {
                 attempts_clone.fetch_add(1, Ordering::SeqCst);
                 async move { HandlerOutcome::Retry("always fails".to_string()) }
             })

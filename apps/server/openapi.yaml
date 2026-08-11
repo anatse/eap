@@ -526,6 +526,52 @@ paths:
           description: Authenticated, but lacks `grant` on this org.
         "404":
           description: No such binding in this org.
+  /audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: Paginated audit trail — every domain event, newest first (P1-13).
+      description: >
+        Requires authentication only — there is no platform-wide admin
+        concept in this system yet (ARCHITECTURE.md §4.4a deliberately
+        defers "a platform-superuser authority parallel to the org tree"),
+        and audit events aren't scoped to a single repo or org. Keyset
+        paginated on `occurred_at`: pass the last row's `occurred_at` back
+        as `before` for the next page.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: Return only rows strictly older than this timestamp.
+        - name: event_type
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Filter to one event type (a domain-event topic name, e.g. `repository-updated`).
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+      responses:
+        "200":
+          description: The events, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditEventResponse"
+        "401":
+          description: Missing or invalid credentials.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -784,3 +830,19 @@ components:
           type: boolean
         block_force_push:
           type: boolean
+    AuditEventResponse:
+      type: object
+      required: [id, event_type, payload, occurred_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+          description: The domain-event topic name this row was mirrored from (e.g. `repository-updated`).
+        payload:
+          type: object
+          description: The original event's JSON payload, verbatim.
+        occurred_at:
+          type: string
+          format: date-time

@@ -10,6 +10,7 @@
 //! handler depends on the trait objects in [`state::AppState`], never a
 //! concrete type directly.
 
+mod audit;
 mod authn;
 mod branch_protection;
 mod config;
@@ -233,6 +234,9 @@ async fn main() {
     // calls on this process's own cache. One consumer per process, same
     // "runs until the process exits" shape as the outbox relay above.
     policy_relay::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.authorizer.clone());
+    // P1-13: mirrors every domain event onto `audit_event`. One
+    // process-lifetime task, same shape as the two consumers above.
+    audit::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone());
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -281,6 +285,8 @@ fn build_app(state: AppState) -> Router {
             get(role_bindings::list_bindings).post(role_bindings::create_binding),
         )
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
+        // P1-13: paginated audit-event query API (`audit.rs`).
+        .route("/audit-events", get(audit::list_audit_events))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -410,6 +416,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
+        RouteSpec { method: "GET", path: "/audit-events", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -3712,6 +3719,52 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// P1-13's REST half: `GET /audit-events` requires authentication
+    /// (the GATED_ROUTES sweep already covers the 401 case generically),
+    /// paginates newest-first via the `before` cursor, and `event_type`
+    /// filters correctly. Rows are inserted directly against
+    /// `state.db_pool` rather than driven through Kafka -- the consumer
+    /// side (topic -> row, poison handling, completeness) is
+    /// `audit.rs`'s own test module's job; this test is purely the query
+    /// API's contract.
+    #[tokio::test]
+    async fn audit_events_query_api_requires_auth_and_paginates_newest_first() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let event_type = format!("test-event-{}", Uuid::new_v4().simple());
+
+        // Three rows, strictly increasing timestamps, so "newest first"
+        // and the `before` cursor both have an unambiguous real order to
+        // prove against.
+        let base = chrono::Utc::now() - chrono::Duration::seconds(10);
+        for i in 0..3i64 {
+            sqlx::query("INSERT INTO audit_event (event_type, payload, occurred_at) VALUES ($1, $2, $3)")
+                .bind(&event_type)
+                .bind(serde_json::json!({ "seq": i }))
+                .bind(base + chrono::Duration::seconds(i))
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+        }
+
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/audit-events?event_type={event_type}&limit=2")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "unexpected page: {body}");
+        assert_eq!(rows[0]["payload"]["seq"], 2, "newest (seq=2) should come first");
+        assert_eq!(rows[1]["payload"]["seq"], 1);
+
+        let cursor = rows[1]["occurred_at"].as_str().unwrap();
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/audit-events?event_type={event_type}&before={cursor}&limit=2")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "second page should have exactly the one remaining (oldest) row: {body}");
+        assert_eq!(rows[0]["payload"]["seq"], 0);
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
