@@ -340,6 +340,14 @@ mod tests {
 
         let mmap = storage.open_pack(id, "pack-a.pack").await.unwrap();
         assert_eq!(&mmap[..4], b"PACK");
+        drop(mmap);
+
+        // Finding 11 (2026-07-30 review): this test writes straight into
+        // the shared mount root (not a per-run scratch subdirectory), and
+        // every `cargo test` run permanently accumulated a real bare-repo
+        // directory there. Best-effort, not asserted -- cleanup failing
+        // must never fail a test whose real assertions already passed.
+        let _ = tokio::fs::remove_dir_all(storage.repo_dir(id)).await;
     }
 
     /// P1-10's other DoD line: latency vs local NVMe, measured and
@@ -362,17 +370,30 @@ mod tests {
         let shared = LocalFilesystemRepositoryStorage::new(shared_fs_mount_or_skip());
 
         let local_write = measure_latency(&local, "local NVMe").await;
-        let shared_write = measure_latency(&shared, "shared fs (sshfs)").await;
+        let (shared_write, shared_id) = measure_latency_and_id(&shared, "shared fs (sshfs)").await;
         println!(
             "write_object, N=100, ~4KiB objects: local NVMe {local_write:?}/op, shared fs {shared_write:?}/op ({:.1}x)",
             shared_write.as_secs_f64() / local_write.as_secs_f64().max(1e-9)
         );
+
+        // Finding 11 (2026-07-30 review): only the shared instance writes
+        // into the real mount (`local`'s tempdir cleans itself up) --
+        // best-effort, not asserted, same reasoning as the contract-suite
+        // test above.
+        let _ = tokio::fs::remove_dir_all(shared.repo_dir(shared_id)).await;
     }
 
     /// One repo id, `n` sequential `write_object` calls of a real
     /// ~4KiB payload (a realistic small-loose-object size, not a
     /// single byte) — average per-call latency.
     async fn measure_latency(storage: &LocalFilesystemRepositoryStorage, label: &str) -> Duration {
+        measure_latency_and_id(storage, label).await.0
+    }
+
+    /// Same as [`measure_latency`], also returning the repo id used, so a
+    /// caller writing into a shared, non-self-cleaning mount can remove
+    /// exactly what it wrote afterward.
+    async fn measure_latency_and_id(storage: &LocalFilesystemRepositoryStorage, label: &str) -> (Duration, RepoId) {
         let id = repo_id();
         let payload = vec![0x5Au8; 4096];
         let n = 100;
@@ -382,7 +403,7 @@ mod tests {
         }
         let elapsed = start.elapsed();
         println!("{label}: {n} writes in {elapsed:?}");
-        elapsed / n
+        (elapsed / n, id)
     }
 
     /// Resolves the real shared-fs mount `scripts/setup-shared-fs-mount.sh`

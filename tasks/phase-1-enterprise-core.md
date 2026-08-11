@@ -2,7 +2,7 @@
 
 **Goal:** Turn the single-node spine from Phase 0 into something an enterprise can actually run: real authorization (not "any valid token can push"), hierarchical orgs, storage breadth (blob store + shared filesystem + forks), secrets at rest, branch protection, and the audit/webhook backbone with proper dead-lettering. Every slice still talks to the real stack; this phase is where the architecture's trait boundaries stop being a compass and become code, because it's where the *second implementations* first appear.
 
-**Stack (unchanged from Phase 0, plus two additions this phase needs):** Postgres, Redpanda, Keycloak, MinIO — already up via `podman compose up`. Phase 1 adds an **NFS/CephFS mount** (P1-10) and a **dev KMS** for `SecretStore` (P1-11) to the compose stack. See the context log for the chosen dev-KMS.
+**Stack (unchanged from Phase 0, plus two additions this phase needs):** Postgres, Redpanda, Keycloak, MinIO — already up via `podman compose up`. Phase 1 adds a **dev KMS** for `SecretStore` (P1-11) to the compose stack. **Correction, 2026-07-30 (Finding 9, cross-architecture review):** P1-10 does *not* add an NFS/CephFS mount to the compose stack — real NFS/CephFS needed root this sandbox doesn't have, so `sshfs` was substituted (`scripts/setup-shared-fs-mount.sh`, an unprivileged setup/teardown script, not a compose service). See the context log for the chosen dev-KMS and P1-10's full sshfs-substitution writeup.
 
 **Status legend:** `TODO` → `DOING` → `TESTING` → `TESTED` → `DONE` · `BLOCKED`
 (`TESTING` = writing/running the behavior test; `TESTED` = test green; `DONE` = committed. See `IMPLEMENTATION_PRINCIPLES.md` §5.)
@@ -42,7 +42,7 @@
 
 - An org admin can provision a hierarchical org, onboard users via Keycloak, set branch protection, fork a repo, and see every privileged action in the audit log — demonstrated end-to-end.
 - Authorization is real: an unauthorized principal is rejected on clone/push and on the REST API; the Phase-0 "any valid token can do anything" posture is gone.
-- `BlobStore` swappable via config across the MinIO backend; shared `RepositoryStorage` validated on NFS/CephFS with latency measured against local NVMe.
+- `BlobStore` swappable via config across the MinIO backend; shared `RepositoryStorage` validated on NFS/CephFS with latency measured against local NVMe. **Not yet met as literally stated (Finding 9, 2026-07-30 review; user's call: carry forward explicitly rather than consider satisfied by the substitute).** P1-10 validated the contract suite and the write-lease's serialization/consistency/renewal/read-availability properties over `sshfs` — a real, unprivileged, network-transported, FUSE-mediated filesystem, not a local directory — because real NFS/CephFS needed root this sandbox doesn't have. `sshfs` is not NFS and does not claim its specific close-to-open consistency protocol. Validating on real NFS/CephFS remains an open item.
 - Secrets never appear as plaintext in Postgres (DB-inspection test); every decrypt is audited; security-review note recorded.
 - Every bus consumer has a dead-letter path; a poison message never wedges a consumer group.
 - **Phase 0 regression suite still green** — the P0-0..P0-7 tests remain the baseline gate and must pass unchanged.

@@ -352,7 +352,7 @@ These are the traits that the compiler uses to enforce §2's decoupling rules �
 #[async_trait]
 pub trait GitBackend: Send + Sync {
     async fn create_repo(&self, id: RepoId) -> Result<()>;
-    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>; // not yet implemented — P1-8
+    async fn create_repo_as_fork(&self, id: RepoId, network_root: RepoId) -> Result<()>; // implemented, P1-8 — objects/info/alternates + ref seeding, see §4.6
     async fn list_refs(&self, id: RepoId) -> Result<Vec<Ref>>;
     // Idempotent: if `name` is already at `new`, returns Ok(()) rather than a CAS-conflict
     // error — absorbs duplicate delivery from stateless, non-sticky routing (§4.3) without
@@ -363,7 +363,12 @@ pub trait GitBackend: Send + Sync {
 
     // Review & merge primitives — still pure git plumbing, no policy, used by review-service.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>; // not yet implemented — Phase 2 review-service
-    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid) -> Result<Oid>; // not yet implemented — Phase 2 review-service
+    // implemented, P1-7 (ahead of its originally-guessed Phase 2 owner) — real gix ancestry;
+    // `quarantine`, when given, is pre-receive's own GIT_OBJECT_DIRECTORY/
+    // GIT_ALTERNATE_OBJECT_DIRECTORIES, forwarded so this can resolve objects
+    // receive-pack has quarantined and not yet migrated into the repo's
+    // permanent object store (Finding 1, 2026-07-30 review — §4.4a's P1-7 block)
+    async fn merge_base(&self, id: RepoId, a: Oid, b: Oid, quarantine: Option<QuarantineObjectDirs>) -> Result<Oid>;
     async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>; // not yet implemented — P2-T1a (git binary at launch, §6)
     async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>; // not yet implemented — Phase 2 review-service
 
@@ -405,20 +410,30 @@ pub trait BlobStore: Send + Sync {
 
 // crates/storage/src/lib.rs — forks need no new trait; a decorator over RepositoryStorage,
 // mirroring git's own objects/info/alternates: read misses fall through to the network root.
-pub struct ForkAwareRepositoryStorage<S> { local: S, network_root: Option<S> }
+//
+// Real shape (P1-8, corrected 2026-07-30 — Finding 8, cross-architecture review): ONE inner
+// storage instance, not two — every repo (fork or not) resolves through the same `inner`, and
+// fork-ness is a marker FILE in the repo's own directory, not a second storage handle. This is
+// what lets `apps/server`'s composition root wrap `AppState.storage` once, unconditionally, for
+// every repository, without ever asking "is this repo a fork" itself — a non-fork repo simply
+// has no marker, so the fallback path never triggers. See §4.6 for the full reasoning.
+pub struct ForkAwareRepositoryStorage<S> { inner: S }
 
 #[async_trait]
 impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
     async fn read_object_range(&self, id: RepoId, key: &str, r: Range<u64>) -> Result<Bytes> {
-        match self.local.read_object_range(id, key, r.clone()).await {
+        match self.inner.read_object_range(id, key, r.clone()).await {
             Ok(bytes) => Ok(bytes),
-            Err(_) if self.network_root.is_some() => {
-                self.network_root.as_ref().unwrap().read_object_range(id, key, r).await // like git alternates
-            }
-            Err(e) => Err(e),
+            Err(e) => match self.fork_network_of(id).await {
+                Some(network_root) => self.inner.read_object_range(network_root, key, r).await, // like git alternates
+                None => Err(e),
+            },
         }
     }
-    // write_object always targets `local` — a fork never writes into the network root's store.
+    // write_object never redirects — a fork must only ever write new objects into its own
+    // store, exactly git's own objects/info/alternates idea; repo_dir doesn't redirect either.
+    // fork_network_of reads storage::FORK_NETWORK_MARKER_FILE from the repo's own directory —
+    // filesystem-local, never queries metadata/Postgres (§4.1's forbidden edge).
 }
 
 // crates/auth/src/lib.rs — knows: credentials, claims. Nothing about git or storage.
@@ -451,6 +466,13 @@ pub trait MetadataRepository: Send + Sync {
     async fn get_repository(&self, id: RepoId) -> Result<Repository>;
     async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>>;
     async fn cas_update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
+    // Added P1-8 (missing from this sketch until Finding 8, 2026-07-30 review). Separate
+    // methods rather than parameters bolted onto create_repository/get_repository — every
+    // existing non-fork call site would otherwise need touching for a feature that's optional
+    // per repository. list_fork_network matches `id = network_id OR fork_network_id =
+    // network_id`, not a recursive walk up fork_parent_id chains — see §4.6.
+    async fn create_fork_repository(&self, id: RepoId, path: RepoPath, org_id: Option<Uuid>, disk_path: &str, fork_parent_id: RepoId, fork_network_id: RepoId) -> Result<Repository>;
+    async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>>;
 }
 
 // crates/secrets/src/lib.rs — knows: opaque ciphertext handles. Never what a
@@ -1230,12 +1252,13 @@ Each phase is shippable on its own — Phase 0 is already a usable single-node G
 
 - **[#1] Serving git objects at acceptable latency — the storage-physics risk (§4.9).** Bigger than merge. Git's hot path is thousands of small random reads plus mmap'd packs, which is why `RepositoryStorage` is filesystem-backed, not S3. The residual risks: (a) bridging gitoxide's object database onto the `RepositoryStorage` trait cleanly, and (b) shared-filesystem (CephFS/NFS) performance and correctness under the concurrent, multi-node access §4.3 assumes. Both are load-bearing and must be exercised with realistic repo sizes — not discovered when a customer clones a 10GB monorepo. If shared-FS latency disappoints, the fallback is repo-affinity-to-node with local NVMe (reintroducing a routing constraint the stateless model avoided) — a known, costed retreat, but one to decide deliberately.
   - **Status as of 2026-07-27 (PFIX-5) — partially measured; the risk is smaller and better-characterised, but does not close.** What is now measured on a 50k-commit / 1.45 GiB repo (§6's gate outcome): gitoxide itself reads at this scale with no memory pathology — 1.9 MiB owned heap for a full-history walk, ~5x leaner than the `git` binary, at wall-clock parity. That retires the *precondition* to (a): "is gix even viable here" is answered yes.
-  - **Still open, and not to be mistaken for measured:** **(a)** the bridge itself was never exercised — the bench drove `gix` against the repo directory, not `RepositoryStorage::open_pack`/`read_object_range`. Note that `read_object_range`'s owned-`Bytes` return is exactly the shape that could reintroduce the copying cost the measurement just showed absent, so the bridge's cost is genuinely unknown, not assumed-fine. **(b)** shared-filesystem behaviour is entirely unmeasured (local NVMe only) — that is P1-10. Also unmeasured: clone/fetch pack generation (the highest-volume hot path), `merge-base`, blob delta-chain resolution, and ref listing at realistic ref counts — the PFIX-5 corpus structurally cannot exercise the first three.
+  - **Still open, and not to be mistaken for measured:** **(a)** the bridge itself was never exercised — the bench drove `gix` against the repo directory, not `RepositoryStorage::open_pack`/`read_object_range`. Note that `read_object_range`'s owned-`Bytes` return is exactly the shape that could reintroduce the copying cost the measurement just showed absent, so the bridge's cost is genuinely unknown, not assumed-fine — **still true after P1-10** (below), whose shared-FS tests drive `write_object`/`read_object_range` directly, never through `gix`. Also unmeasured: clone/fetch pack generation (the highest-volume hot path), `merge-base`, blob delta-chain resolution, and ref listing at realistic ref counts — the PFIX-5 corpus structurally cannot exercise the first three.
+  - **Update, 2026-07-30 (P1-10; correction to "(b)" above, per Finding 9 of the 2026-07-30 review).** Shared-filesystem behaviour is no longer entirely unmeasured, but what was measured needs its qualifier stated precisely: real NFS/CephFS was unreachable without root in the sandbox this ran in (confirmed by hand, not assumed), so P1-10 substituted a real, unprivileged, FUSE-mediated, network-transported filesystem (`sshfs`) — genuinely real latency and caching behavior, but not NFS's specific close-to-open consistency protocol. Measured on `sshfs`: `RepositoryStorage`'s contract suite passes over the real mount; two real nodes' concurrent pushes to the same repo, over the real lease, do not corrupt it; a lease genuinely serializes concurrent writers; a lease-holder's writes are visible to the next holder; reads (clone) are not blocked by a held write lease and keep serving through a real Postgres outage. **Still open:** validation on real NFS/CephFS specifically — see the Phase 1 exit criteria below, carried forward explicitly rather than considered satisfied by the substitute.
 - **[#2] gitoxide server-side / merge maturity — de-risked by the two-layer split (§6).** The former "sole engine on its least-mature surface" risk is gone: launch transport and merge ride the `git` binary (complete, correct), and gitoxide is adopted in-process incrementally behind `GitBackend` as P0-T2/P2-T1a prove each surface ready. The residual risk is now *upside timing* — how fast gitoxide can be promoted — not "can we ship." No single spike outcome can stall the launch, because launch never depended on gitoxide's weakest area.
 - **No built-in identity provider for standalone/dev installs** — delegating all enterprise AuthN to Keycloak (point 4) is correct for the target deployment, but a install with no Keycloak in front (evaluation, small team, CI sandbox) needs *some* login path. Phase 0's local-password dev path covers this; it must stay clearly labeled non-enterprise so it doesn't quietly become a second supported auth mode.
 - **[#1b] Write serialisation under cluster load — restated 2026-07-28.** The original wording here (load-test the Postgres `UPDATE ... WHERE old_oid = $1` ref CAS) described a mechanism that never existed in the code: while transport rides the `git` binary, `receive-pack` writes refs itself (§3.3). The corrected design serialises writers with a **Postgres lease on `repo_id`** rather than arbitrating a race — so the residual risks are these, and they are different in kind:
   - **Lease throughput and latency on the write path.** One short transaction per push against a single write primary (§4.12). Reads take no lease, so the ceiling is push-rate, not request-rate — but it *is* a ceiling, and it needs load testing under monorepo-scale push traffic before Phase 3. **Postgres unavailability now rejects pushes** (reads unaffected); that is an accepted, deliberate cost, not an oversight.
-  - **Lease correctness — a gate on clustering, and P1-10 owns it.** Two things must hold and neither is assumed: that the lease genuinely serialises concurrent pushes from different nodes to the same repository, and that a lease-holder's writes are visible to the next holder (close-to-open consistency on the shared filesystem). A bug here loses ref updates *silently*, which is why P1-10 gates clustering rather than measuring it.
+  - **Lease correctness — a gate on clustering, and P1-10 owns it.** Two things must hold and neither is assumed: that the lease genuinely serialises concurrent pushes from different nodes to the same repository, and that a lease-holder's writes are visible to the next holder (close-to-open consistency on the shared filesystem). A bug here loses ref updates *silently*, which is why P1-10 gates clustering rather than measuring it. **Update, 2026-07-30 (P1-10; Finding 9 of the 2026-07-30 review):** both proved true, over the real (if `sshfs`-substituted — see risk #1's status block above) shared filesystem, including the inconvenient result that a corruption test also passed with the lease deliberately bypassed — recorded rather than read as "the lease is unnecessary," since the test's real job is catching corruption when it happens, not manufacturing it on demand.
   - **What is deliberately no longer a risk:** cross-node atomicity of `O_CREAT|O_EXCL`. We stopped depending on it precisely because it is unreliable on NFS and absent on S3-as-filesystem mounts. Shared-filesystem deployments that do depend on it (Bitbucket DC, Gitea-on-NFS) carry that fragility; GitHub and GitLab avoid it by electing a single writer per repository — the same idea this design adopts, minus their local-disk replication, which does not scale to thousands of nodes holding large repositories.
 - **Advisory-lock scope vs. connection pooling** — `pg_try_advisory_xact_lock` (§4.3) is the right choice specifically *because* it's safe under PgBouncer transaction-mode pooling; a naive session-scoped `pg_advisory_lock` would silently misbehave under that same pooling (the lock's session can be handed to a different client mid-hold). Worth a explicit integration test in Phase 1 that exercises the claim-and-lease pattern against the actual pooled connection setup, not just against a direct Postgres connection in dev.
 - **Kafka at-least-once delivery** — any consumer that *acts* on an event, not just re-displays state, needs its own idempotency boundary (§4.2); the commit/branch indexer (§4.8) gets this for free via upsert-by-SHA, but this needs deliberate attention wherever a future consumer's action isn't naturally idempotent.

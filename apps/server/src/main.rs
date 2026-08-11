@@ -2075,7 +2075,34 @@ mod tests {
     /// hand (`crates/storage`'s own copy of this exact check): an
     /// unmounted mountpoint directory still exists on disk and would
     /// otherwise silently look "mounted."
-    fn shared_fs_repo_root() -> std::path::PathBuf {
+    /// Finding 11 (2026-07-30 review): `shared_fs_repo_root()` used to
+    /// return a bare `PathBuf` with no cleanup, and every multi-node test
+    /// below calls it once per run -- each `cargo test` permanently
+    /// accumulated real bare repositories on the very filesystem §9's #1
+    /// risk is about. `Deref<Target = Path>` means every existing call
+    /// site (`&repo_root` passed to `spawn_test_node`'s `&Path` parameter)
+    /// keeps compiling unchanged; the cleanup is now automatic on scope
+    /// exit instead of relying on every test remembering to do it.
+    struct SharedFsRoot(std::path::PathBuf);
+
+    impl std::ops::Deref for SharedFsRoot {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for SharedFsRoot {
+        fn drop(&mut self) {
+            // Best-effort and silent: a real bare repo can be actively
+            // mmap'd (open_pack) by a task this guard doesn't wait on, and
+            // cleanup failing must never fail the test whose real
+            // assertions already ran and passed.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn shared_fs_repo_root() -> SharedFsRoot {
         let mount = std::path::PathBuf::from("/tmp/platform-shared-fs/mount");
         let mounts = std::fs::read_to_string("/proc/mounts").expect("failed to read /proc/mounts");
         let is_mounted =
@@ -2087,7 +2114,7 @@ mod tests {
         );
         let root = mount.join(format!("test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        root
+        SharedFsRoot(root)
     }
 
     /// One simulated cluster node: a real `AppState` plus a real,
@@ -2551,6 +2578,36 @@ mod tests {
         );
     }
 
+    /// Finding 11 (2026-07-30 review): restarts the dev Postgres container
+    /// on `drop`, which runs during a panicking unwind as well as a normal
+    /// return -- unlike the `tokio::time::timeout(...).unwrap_or(false)`
+    /// pattern the outage probe below uses, which only absorbs a
+    /// *timeout*, not a panic inside the probed future. `Drop::drop` is
+    /// synchronous, so this shells out via `std::process::Command`
+    /// (blocking), not the `tokio::process` used everywhere else in this
+    /// file -- acceptable here since nothing else needs this test's
+    /// single-threaded runtime at the exact moment a `Drop` impl runs.
+    struct PostgresRestartGuard<'a> {
+        engine: &'a str,
+        workspace_root: &'a std::path::Path,
+    }
+
+    impl Drop for PostgresRestartGuard<'_> {
+        fn drop(&mut self) {
+            let status = std::process::Command::new(self.engine)
+                .args(["compose", "start", "postgres"])
+                .current_dir(self.workspace_root)
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                other => eprintln!(
+                    "CRITICAL: failed to restart the dev Postgres container after a test stopped it ({other:?}) \
+                     -- fix this by hand before trusting the stack"
+                ),
+            }
+        }
+    }
+
     /// **(e): reads keep serving from *each node's own* cache during a
     /// real Postgres outage, across two real nodes** — the exact property
     /// Finding 3 found false and fixed, re-proven here under the
@@ -2599,6 +2656,19 @@ mod tests {
             .await;
         assert!(stop.is_ok_and(|s| s.success()), "failed to stop the dev Postgres container -- is the dev stack up?");
 
+        // Finding 11 (2026-07-30 review): the previous shape restarted
+        // Postgres with an explicit command placed *after* the outage
+        // probes, reasoning "unconditionally, even if the assertions below
+        // are about to fail." True for an assertion failure, but
+        // `tokio::time::timeout(...).unwrap_or(false)` only absorbs a
+        // *timeout* -- a panic inside the probed future (e.g.
+        // `tempfile::tempdir().unwrap()`, or `try_git_clone`'s own
+        // `.expect("failed to spawn git clone")`) unwinds straight past
+        // that explicit restart, leaving the shared dev Postgres stopped
+        // for every other test. A `Drop` guard is strictly stronger:
+        // `drop` runs on unwind too, not just on a normal return.
+        let _pg_restart_guard = PostgresRestartGuard { engine: &engine, workspace_root: &workspace_root };
+
         let outage_result = async {
             let dest_a = tempfile::tempdir().unwrap();
             let dest_b = tempfile::tempdir().unwrap();
@@ -2620,16 +2690,14 @@ mod tests {
         }
         .await;
 
-        // Restart unconditionally, even if the assertions below are about
-        // to fail -- never leave the shared dev stack down.
-        let start = tokio::process::Command::new(&engine)
-            .args(["compose", "start", "postgres"])
-            .current_dir(&workspace_root)
-            .status()
-            .await;
-        assert!(start.is_ok_and(|s| s.success()), "failed to restart the dev Postgres container -- fix this by hand before trusting the stack");
-        // Give Postgres a moment to accept connections again before this
-        // test's own connection pool (and every other test's) leans on it.
+        // The guard's `Drop` restarts Postgres, but `drop` is synchronous
+        // and cannot itself sleep -- give it a moment to accept connections
+        // again here, on the still-live happy path, before this test's own
+        // connection pool (and every other test's) leans on it. If a panic
+        // happened above, this line never runs, but the restart itself
+        // still did (via `drop` during unwind) -- the sleep is a courtesy
+        // to the *next* test, not a correctness requirement of this one.
+        drop(_pg_restart_guard);
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         let (ok_a, ok_b) = outage_result;
