@@ -19,14 +19,22 @@ chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 figment = { version = "0.10.19", features = ["env"] }
 git = { workspace = true }
+# P1-14: HMAC-SHA256 webhook signing (ARCHITECTURE.md §4.2a: "hmac + sha2
+# crates, same shape as a GitHub/GitLab webhook").
+hmac = "0.13.0"
 metadata = { workspace = true }
 rcgen = "0.14.8"
 rdkafka = { version = "0.39.0", features = ["tokio"] }
+# P1-14: real outbound HTTP delivery for webhooks -- promoted from
+# dev-only (it was already a test dependency for driving real HTTP
+# requests against the test server).
+reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring"] }
 rustls-pki-types = "1.15.1"
 secrets = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+sha2 = "0.11.0"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "macros", "chrono"] }
 storage = { workspace = true }
 tempfile = "3.27.0"
@@ -40,7 +48,6 @@ uuid = { version = "1.24.0", features = ["serde", "v4"] }
 figment = { version = "0.10.19", features = ["test"] }
 gix = "0.86.0"
 openapiv3 = "2.2.0"
-reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 serde_json = "1.0.151"
 serde_yaml = "0.9.34"
 test-support = { workspace = true }

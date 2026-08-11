@@ -50,3 +50,25 @@ cargo run --bin server                  # starts the server (default: 0.0.0.0:80
 ```
 
 The last three setup scripts are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
+
+## Trying out webhook delivery (P1-14)
+
+`scripts/webhook-receiver-example.py` is a minimal reference receiver — it
+verifies the `X-Hub-Signature-256: sha256=<hex>` HMAC signature every
+delivery carries (the same header GitHub/GitLab use) before trusting the
+body, which is the one thing a real Jenkins/ArgoCD/custom receiver must
+also do:
+
+```bash
+python3 scripts/webhook-receiver-example.py my-webhook-secret 9000  # starts listening on :9000
+
+curl -X POST http://127.0.0.1:8080/repos/<repo-id>/webhooks \
+  -H "Authorization: Bearer <token>" -H "content-type: application/json" \
+  -d '{"url": "http://127.0.0.1:9000/webhook", "secret": "my-webhook-secret"}'
+
+git push   # the receiver prints "verified delivery: {...}"
+```
+
+`GET /repos/<repo-id>/webhooks/<webhook-id>/deliveries` is the admin-visible
+delivery log — `status` moves `pending` → `delivered`, or `pending` →
+`dead_lettered` once the bounded retry (P1-12's `dlq::run_with_dlq`) gives up.

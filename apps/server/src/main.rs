@@ -29,6 +29,7 @@ mod repos;
 mod role_bindings;
 mod secrets_audit;
 mod state;
+mod webhooks;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
 use axum::{
@@ -237,6 +238,15 @@ async fn main() {
     // P1-13: mirrors every domain event onto `audit_event`. One
     // process-lifetime task, same shape as the two consumers above.
     audit::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone());
+    // P1-14: delivers signed webhooks on RepositoryUpdated. A fresh
+    // reqwest::Client (connection-pooling, not per-request) dedicated to
+    // outbound webhook delivery.
+    webhooks::spawn_consumer(
+        &cfg.kafka_brokers,
+        state.db_pool.clone(),
+        state.secret_store.clone(),
+        reqwest::Client::new(),
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -287,6 +297,13 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
+        // P1-14: webhook admin CRUD + delivery log (`webhooks.rs`).
+        .route(
+            "/repos/{id}/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route("/repos/{id}/webhooks/{webhook_id}", axum::routing::delete(webhooks::delete_webhook))
+        .route("/repos/{id}/webhooks/{webhook_id}/deliveries", get(webhooks::list_deliveries))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -417,6 +434,10 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/webhooks/{webhook_id}/deliveries", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -425,6 +446,7 @@ mod tests {
         path.replace("{id}", &id.to_string())
             .replace("{binding_id}", &id.to_string())
             .replace("{rule_id}", &id.to_string())
+            .replace("{webhook_id}", &id.to_string())
     }
 
     #[tokio::test]
@@ -3267,6 +3289,269 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A tiny real local HTTP receiver for P1-14's webhook tests.
+    /// Verifies the HMAC-SHA256 signature itself, using only the secret —
+    /// the same thing a real Jenkins/ArgoCD endpoint would do, never
+    /// touching this process's internal state — and fails the first
+    /// `fail_first_n` requests with a real `500` before succeeding, so
+    /// the DoD's "receiver fails N times then recovers" scenario is real
+    /// HTTP behavior, not simulated.
+    struct WebhookReceiver {
+        addr: std::net::SocketAddr,
+        /// One entry per request received, in order: whether that
+        /// request's signature verified against the known secret.
+        signature_checks: Arc<tokio::sync::Mutex<Vec<bool>>>,
+    }
+
+    fn spawn_webhook_receiver(secret: &'static str, fail_first_n: usize) -> WebhookReceiver {
+        use axum::{body::Bytes, http::HeaderMap, routing::post};
+
+        let signature_checks: Arc<tokio::sync::Mutex<Vec<bool>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_for_handler = signature_checks.clone();
+
+        let handler = move |headers: HeaderMap, body: Bytes| {
+            let checks = checks_for_handler.clone();
+            let call_count = call_count.clone();
+            async move {
+                let sig_header = headers.get("X-Hub-Signature-256").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+                hmac::Mac::update(&mut mac, &body);
+                let expected =
+                    format!("sha256={}", hmac::Mac::finalize(mac).into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+                checks.lock().await.push(sig_header == expected);
+
+                let n = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < fail_first_n {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::OK
+                }
+            }
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind webhook receiver");
+        listener.set_nonblocking(true).expect("failed to set webhook receiver non-blocking");
+        let addr = listener.local_addr().unwrap();
+        let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let app = Router::new().route("/webhook", post(handler));
+        tokio::spawn(async move {
+            axum::serve(tokio_listener, app).await.unwrap();
+        });
+        WebhookReceiver { addr, signature_checks }
+    }
+
+    /// Sets up a repo, a real internal hook listener, and a registered
+    /// webhook pointing at `receiver`; returns everything a caller needs
+    /// to drive a real push through it. Shared by both chaos-test
+    /// variants below so the only difference between them is the
+    /// receiver's own failure pattern.
+    async fn webhook_test_fixture(receiver: &WebhookReceiver, secret: &str) -> (AppState, RepoId, String) {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+        )
+        .await;
+        // Leaks `repo_root`'s tempdir path intentionally for the life of
+        // the test process -- `TempDir` would delete it on drop at the
+        // end of this function, before the git push below ever runs.
+        std::mem::forget(repo_root);
+
+        let repo_path = format!("webhooktest-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+        let webhook_url = format!("http://{}/webhook", receiver.addr);
+        let (status, _body) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": webhook_url, "secret": secret }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "webhook registration should succeed");
+
+        (state, repo_id, alice)
+    }
+
+    /// Drives one real `git clone` + commit + `push` (PAT auth, embedded
+    /// in the remote URL) against `state`/`repo_id`, then drains the
+    /// outbox so the resulting `RepositoryUpdated` actually reaches Kafka
+    /// — same two-step shape `git_push_publishes_repository_updated_event`
+    /// already established, reused here rather than re-invented.
+    async fn push_and_drain_to_kafka(state: &AppState, repo_id: RepoId, listener: tokio::net::TcpListener) {
+        let bound_addr = listener.local_addr().unwrap();
+        let app = build_app(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let issued = auth::pat::create(&state.db_pool, "alice", "webhook test", None).await.unwrap();
+        let repo_path_row: (String,) = sqlx::query_as("SELECT path FROM repository WHERE id = $1").bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        let remote_url = format!("http://git:{}@127.0.0.1:{}/{}.git", issued.token, bound_addr.port(), repo_path_row.0);
+
+        let clone_root = tempfile::tempdir().unwrap();
+        let work = clone_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], ".").await;
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], work.to_str().unwrap()).await;
+        std::fs::write(work.join("f.txt"), b"webhook test\n").unwrap();
+        run_git(&["add", "f.txt"], work.to_str().unwrap()).await;
+        run_git(&["commit", "-m", "trigger webhook"], work.to_str().unwrap()).await;
+        run_git(&["push", "origin", "main"], work.to_str().unwrap()).await;
+
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+    }
+
+    /// P1-14's chaos-test DoD, verbatim: "receiver fails N times then
+    /// recovers -> correct backoff/retry count." A real receiver 500s
+    /// twice, then 200s; asserts the delivery log shows `delivered` with
+    /// exactly 3 attempts, and that all 3 real HTTP requests the receiver
+    /// actually saw carried a valid HMAC-SHA256 signature (verified
+    /// receiver-side, from the secret alone).
+    #[tokio::test]
+    async fn webhook_delivery_recovers_after_receiver_failures_with_correct_retry_count() {
+        let secret = "chaos-recovery-secret";
+        let receiver = spawn_webhook_receiver(secret, 2);
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
+
+        webhooks::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), state.secret_store.clone(), reqwest::Client::new());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let app = build_app(state.clone());
+        let (status, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        assert_eq!(status, StatusCode::OK);
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let delivery = loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "delivered" {
+                    break row.clone();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(delivery["attempt_count"], 3, "2 failures + 1 success = 3 attempts");
+        assert!(delivery["delivered_at"].is_string());
+
+        let checks = receiver.signature_checks.lock().await;
+        assert_eq!(checks.len(), 3, "the receiver should have seen exactly 3 real HTTP requests");
+        assert!(checks.iter().all(|valid| *valid), "every request's HMAC signature should have verified: {checks:?}");
+    }
+
+    /// P1-14's other chaos-test half: "or correct dead-letter after max
+    /// attempts." A receiver that always fails must produce a
+    /// `dead_lettered` row, not an infinitely-retried one.
+    #[tokio::test]
+    async fn webhook_delivery_dead_letters_after_exhausting_retries_when_receiver_always_fails() {
+        let secret = "chaos-dead-letter-secret";
+        let receiver = spawn_webhook_receiver(secret, usize::MAX); // never succeeds
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
+
+        webhooks::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), state.secret_store.clone(), reqwest::Client::new());
+
+        // Subscribed *before* the push, exactly like every other test in
+        // this workspace that asserts on a specific Kafka message --
+        // `test_kafka_consumer` uses "latest", so a consumer created
+        // after the dead-letter has already been published would simply
+        // never see it (this failed for exactly that reason on the first
+        // cut of this test, before this comment/ordering existed).
+        let dlq_consumer = test_kafka_consumer(&format!("webhook-dlq-check-{}", Uuid::new_v4()), "webhook-deliveries.dlq");
+        let _ = tokio::time::timeout(Duration::from_secs(2), dlq_consumer.recv()).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let app = build_app(state.clone());
+        let (_, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let delivery = loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "dead_lettered" {
+                    break row.clone();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'dead_lettered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert!(delivery["last_error"].is_string(), "a dead-lettered row should record why");
+        assert!(delivery["delivered_at"].is_null());
+
+        // The underlying Kafka message itself is dead-lettered too, not
+        // just the row in `webhook_delivery` -- the two are meant to move
+        // together (see `webhooks::deliver`'s own doc).
+        let msg = tokio::time::timeout(Duration::from_secs(10), dlq_consumer.recv())
+            .await
+            .expect("timed out waiting for the dead-lettered Kafka message")
+            .expect("consumer error");
+        assert!(msg.payload().is_some());
+    }
+
+    fn cfg_kafka_brokers() -> String {
+        "127.0.0.1:9092".to_string()
+    }
+
+    /// Cross-tenant guard on the delivery log: reading repo A's admin
+    /// mustn't be able to read repo B's webhook deliveries just by
+    /// guessing a `webhook_id` and pairing it with their own `{id}` in
+    /// the URL -- the same cross-tenant hole
+    /// `role_bindings::delete_binding`/`branch_protection::delete_rule`
+    /// already close for their own resources, closed here too.
+    #[tokio::test]
+    async fn webhook_deliveries_are_not_readable_through_a_mismatched_repo_id() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+
+        let (_, repo_a) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("wha-{}", Uuid::new_v4().simple()) })).await;
+        let (_, repo_b) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("whb-{}", Uuid::new_v4().simple()) })).await;
+        let repo_a_id = repo_a["id"].as_str().unwrap();
+        let repo_b_id = repo_b["id"].as_str().unwrap();
+
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_a_id}/webhooks"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "secret": "s" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let webhook_id = webhook["id"].as_str().unwrap();
+
+        // Alice is admin on both repos (both org-less), so this is purely
+        // the URL-pairing check, not an authorization gap.
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b_id}/webhooks/{webhook_id}/deliveries")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a webhook_id that belongs to a different repo must not be readable through it");
+
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a_id}/webhooks/{webhook_id}/deliveries")).await;
+        assert_eq!(status, StatusCode::OK, "the correct (repo, webhook) pairing should still work");
     }
 
     /// Polls `drain_once` (global, exactly as the real relay would) until

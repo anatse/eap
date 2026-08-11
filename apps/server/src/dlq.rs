@@ -47,6 +47,15 @@ pub enum HandlerOutcome {
 /// domain-event topic, dispatching on which topic a message actually came
 /// from). Consumers that only ever see one topic (`policy_relay`) simply
 /// ignore the parameter.
+///
+/// `handler` also receives the current 0-indexed attempt number. Most
+/// handlers ignore it (retry logic is this wrapper's job, not theirs); it
+/// exists for a handler that itself needs to know "is this my last
+/// chance" — P1-14's webhook delivery, which records a `dead_lettered`
+/// status in its own admin-visible delivery log on the same attempt this
+/// wrapper is about to give up on, not react to it after the fact from
+/// outside. A handler can compare `attempt` against its own known
+/// `max_retries` (the same value it passed to this function) to tell.
 pub async fn run_with_dlq<F, Fut>(
     consumer: StreamConsumer,
     brokers: &str,
@@ -54,7 +63,7 @@ pub async fn run_with_dlq<F, Fut>(
     max_retries: u32,
     mut handler: F,
 ) where
-    F: FnMut(String, Vec<u8>) -> Fut,
+    F: FnMut(String, Vec<u8>, u32) -> Fut,
     Fut: Future<Output = HandlerOutcome>,
 {
     ensure_topic_exists(brokers, &dlq_topic)
@@ -84,7 +93,7 @@ pub async fn run_with_dlq<F, Fut>(
 
         let mut attempt = 0u32;
         loop {
-            match handler(source_topic.clone(), payload.clone()).await {
+            match handler(source_topic.clone(), payload.clone(), attempt).await {
                 HandlerOutcome::Handled => break,
                 HandlerOutcome::Poison(reason) => {
                     dead_letter(&producer, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
@@ -213,7 +222,7 @@ mod tests {
         let handled: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let handled_clone = handled.clone();
         tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic.clone(), 2, move |_topic, payload| {
+            run_with_dlq(consumer, BROKERS, dlq_topic.clone(), 2, move |_topic, payload, _attempt| {
                 let handled = handled_clone.clone();
                 async move {
                     match std::str::from_utf8(&payload).ok().and_then(|s| s.parse::<u32>().ok()) {
@@ -331,7 +340,7 @@ mod tests {
         let attempts_clone = attempts.clone();
         let max_retries = 2u32;
         tokio::spawn(async move {
-            run_with_dlq(consumer, BROKERS, dlq_topic, max_retries, move |_topic, _payload| {
+            run_with_dlq(consumer, BROKERS, dlq_topic, max_retries, move |_topic, _payload, _attempt| {
                 attempts_clone.fetch_add(1, Ordering::SeqCst);
                 async move { HandlerOutcome::Retry("always fails".to_string()) }
             })

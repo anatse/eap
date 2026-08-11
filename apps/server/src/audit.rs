@@ -74,7 +74,7 @@ pub fn spawn_consumer(brokers: &str, db_pool: PgPool) -> tokio::task::JoinHandle
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, AUDIT_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload| {
+        run_with_dlq(consumer, &brokers, AUDIT_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let db_pool = db_pool.clone();
             async move {
                 // Not deserialized into a specific event struct — see the

@@ -572,6 +572,151 @@ paths:
                   $ref: "#/components/schemas/AuditEventResponse"
         "401":
           description: Missing or invalid credentials.
+  /repos/{id}/webhooks:
+    get:
+      operationId: listWebhooks
+      summary: List a repository's registered webhooks (P1-14).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The webhooks (never the signing secret).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WebhookConfigResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    post:
+      operationId: createWebhook
+      summary: Register a webhook.
+      description: >
+        Requires `admin` on the repository. `secret` is the raw HMAC
+        signing key, accepted exactly once and stored only as a
+        SecretStore ciphertext handle (P1-11) from that point on — every
+        outbound delivery signs its body with it
+        (`X-Hub-Signature-256: sha256=<hex>`, GitHub/GitLab's own shape).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWebhookRequest"
+      responses:
+        "201":
+          description: Webhook registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty url or secret.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/webhooks/{webhook_id}:
+    delete:
+      operationId: deleteWebhook
+      summary: Remove a webhook.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/deliveries:
+    get:
+      operationId: listWebhookDeliveries
+      summary: A webhook's admin-visible delivery log, newest first.
+      description: >
+        Keyset paginated on `created_at`, same shape as `GET
+        /audit-events`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+      responses:
+        "200":
+          description: The delivery attempts, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WebhookDeliveryResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -844,5 +989,59 @@ components:
           type: object
           description: The original event's JSON payload, verbatim.
         occurred_at:
+          type: string
+          format: date-time
+    CreateWebhookRequest:
+      type: object
+      required: [url, secret]
+      properties:
+        url:
+          type: string
+        secret:
+          type: string
+          description: The raw HMAC signing key, accepted exactly once — never stored or returned in plaintext.
+    WebhookConfigResponse:
+      type: object
+      required: [id, repo_id, url, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        url:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    WebhookDeliveryResponse:
+      type: object
+      required: [id, repo, ref_name, old_oid, new_oid, status, attempt_count, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo:
+          type: string
+        ref_name:
+          type: string
+        old_oid:
+          type: string
+        new_oid:
+          type: string
+        status:
+          type: string
+          enum: [pending, delivered, dead_lettered]
+        attempt_count:
+          type: integer
+        last_error:
+          type: string
+          nullable: true
+        delivered_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
           type: string
           format: date-time
