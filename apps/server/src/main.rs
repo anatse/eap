@@ -3517,6 +3517,180 @@ mod tests {
         "127.0.0.1:9092".to_string()
     }
 
+    async fn try_git(args: &[&str], cwd: &str) -> bool {
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .await
+            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"))
+            .success()
+    }
+
+    /// **The Phase 1 exit criteria's own words, made real and literal:**
+    /// "An org admin can provision a hierarchical org, onboard users via
+    /// Keycloak, set branch protection, fork a repo, and see every
+    /// privileged action in the audit log — demonstrated end-to-end."
+    /// One continuous flow, entirely through the real REST API and real
+    /// `git` — the per-task fixtures (`create_test_repo_in_new_org` and
+    /// friends) exist elsewhere precisely to *skip* this ceremony; this
+    /// test's whole point is not skipping it.
+    ///
+    /// **What "see every privileged action in the audit log" turns out
+    /// to mean, proven rather than assumed — a real, named gap, not a
+    /// silent one.** Only `RepositoryUpdated` (a real push) reaches
+    /// `audit_event` today. Org creation, the role grant, the
+    /// branch-protection rule, and the fork are REST/DB writes with no
+    /// domain event published behind any of them — P1-13's own
+    /// context-log entry already named this (none of the three domain
+    /// events that exist carry actor identity, and only three exist at
+    /// all). This test proves the one push in the flow *is* correctly
+    /// audited, and does not pretend the other four actions are, which
+    /// a test that only checked "something showed up" could have hidden.
+    #[tokio::test]
+    async fn admin_journey_provision_org_onboard_protect_fork_and_audit() {
+        let owner_token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            real_test_jwt_verifier().await,
+            test_vault_config(),
+        )
+        .await;
+        std::mem::forget(repo_root); // outlives this fn; the git push below needs it on disk
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        audit::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_app(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        // 1. Provision a hierarchical org, the owner onboarded via a
+        // real Keycloak JWT -- a root org needs only authentication
+        // (ARCHITECTURE.md §4.4a's own bootstrap note) and auto-grants
+        // its creator Owner.
+        let org_resp = http
+            .post(format!("http://{addr}/orgs"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(org_resp.status(), reqwest::StatusCode::CREATED, "org creation should succeed");
+        let org: serde_json::Value = org_resp.json().await.unwrap();
+        let org_id = org["id"].as_str().unwrap();
+
+        // 2. A repository inside that org.
+        let repo_path = format!("journey-{suffix}");
+        let repo_resp = http
+            .post(format!("http://{addr}/repos"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "path": repo_path, "org_id": org_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(repo_resp.status(), reqwest::StatusCode::CREATED, "repo creation should succeed");
+        let repo: serde_json::Value = repo_resp.json().await.unwrap();
+        let repo_id = repo["id"].as_str().unwrap();
+
+        // 3. Branch protection: main is fully locked (block_direct_push).
+        let bp_resp = http
+            .post(format!("http://{addr}/repos/{repo_id}/branch-protection"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "pattern": "main", "block_direct_push": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bp_resp.status(), reqwest::StatusCode::CREATED, "branch protection should be set");
+
+        // 4. Onboard a second user (PAT, P1-3's own onboarding path for
+        // clients that can't do an OIDC redirect) with write, not admin.
+        let rb_resp = http
+            .post(format!("http://{addr}/orgs/{org_id}/role-bindings"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "subject": "alice", "role": "developer" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rb_resp.status(), reqwest::StatusCode::CREATED, "granting alice a role should succeed");
+
+        let org_path_row: (String,) =
+            sqlx::query_as("SELECT path::text FROM organization WHERE id = $1").bind(Uuid::parse_str(org_id).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        let address = format!("{}/{repo_path}", org_path_row.0.replace('.', "/"));
+
+        let alice_pat = auth::pat::create(&state.db_pool, "alice", "journey", None).await.unwrap();
+        let alice_url = format!("http://git:{}@{addr}/{address}.git", alice_pat.token);
+
+        let clone_root = tempfile::tempdir().unwrap();
+        let work = clone_root.path().join("work");
+        assert!(try_git(&["clone", &alice_url, work.to_str().unwrap()], ".").await, "alice (developer) should be able to clone");
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"admin journey\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+
+        // 5. Alice (developer, non-admin) cannot create `main` on a
+        // fully-locked branch -- real branch protection, over real HTTP.
+        assert!(!try_git(&["push", "origin", "main"], work_dir).await, "alice (developer, non-admin) must not be able to push to the fully-protected main");
+
+        // The owner (admin) pushes the same local commit and succeeds.
+        let owner_push_url = format!("http://{addr}/{address}.git");
+        run_git_authed(&["push", &owner_push_url, "main"], work_dir, &owner_token).await;
+
+        // 6. Fork the repo (owner holds `read` on the source and `admin`
+        // on the target org).
+        let fork_resp = http
+            .post(format!("http://{addr}/repos/{repo_id}/fork"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "path": format!("journey-fork-{suffix}"), "org_id": org_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), reqwest::StatusCode::CREATED, "fork should succeed");
+
+        // 7. See the real, privileged action that *is* audited today:
+        // the owner's push. (Org creation / the role grant / branch
+        // protection / the fork are not -- see this test's own doc.)
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, Uuid::parse_str(repo_id).unwrap()).await;
+        drop(_outbox_guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let audit_resp = http
+                .get(format!("http://{addr}/audit-events?event_type=repository-updated&limit=200"))
+                .bearer_auth(&owner_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(audit_resp.status(), reqwest::StatusCode::OK);
+            let rows: serde_json::Value = audit_resp.json().await.unwrap();
+            let found = rows.as_array().unwrap().iter().any(|r| r["payload"]["repo"] == repo_id && r["payload"]["ref"] == "refs/heads/main");
+            if found {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the owner's push never showed up in the audit log: {rows}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// Cross-tenant guard on the delivery log: reading repo A's admin
     /// mustn't be able to read repo B's webhook deliveries just by
     /// guessing a `webhook_id` and pairing it with their own `{id}` in
