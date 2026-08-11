@@ -15,12 +15,11 @@
 //! every other node's cache silently stale — exactly the bug this exists to
 //! prevent.
 
+use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{EventProducer, PolicyChanged, POLICY_CHANGED_TOPIC};
 use auth::authz::Authorizer;
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::Message;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Invalidates **this node's** cache first (synchronous — so the very next
 /// decision on this process is correct regardless of what Kafka does next),
@@ -41,10 +40,26 @@ pub async fn notify_policy_changed(authorizer: &dyn Authorizer, producer: &Event
     }
 }
 
+/// How many times a transient `invalidate` failure (see the handler below)
+/// is retried before this node gives up and dead-letters the event. Small
+/// on purpose: an in-memory cache write essentially never fails
+/// transiently, so this bound exists for the DLQ wrapper's general
+/// contract, not because real retries are expected to matter here.
+const MAX_RETRIES: u32 = 3;
+
 /// Spawns the background consumer loop, for the life of the process — the
 /// same shape as `outbox::spawn_relay`. `node_id` becomes (part of) the
 /// consumer group id; see the module doc for why it must be unique per
 /// process rather than shared.
+///
+/// **P1-12 (`ARCHITECTURE.md` §4.2), retrofitted onto `dlq::run_with_dlq`
+/// — the 2026-07-29 review's Finding 10.** Before this, a malformed
+/// `PolicyChanged` payload was a silent `continue`: low-severity (a
+/// dropped invalidation only costs staleness up to the memo TTL, §4.4a)
+/// and self-healing, but exactly the un-dead-lettered poison-message gap
+/// P1-12 exists to close everywhere. Now a malformed payload is
+/// classified [`HandlerOutcome::Poison`] and dead-lettered onto
+/// `policy-changed.dlq` instead of vanishing with only a log line.
 pub fn spawn_consumer(brokers: &str, node_id: &str, authorizer: Arc<dyn Authorizer>) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -54,35 +69,30 @@ pub fn spawn_consumer(brokers: &str, node_id: &str, authorizer: Arc<dyn Authoriz
         // replaying historical `PolicyChanged` events would only be a
         // harmless pile of redundant reloads, not a correctness need.
         .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "true")
+        // `run_with_dlq` commits explicitly, exactly once per message,
+        // only after that message is handled or dead-lettered — see its
+        // own doc for why auto-commit-on-a-timer isn't safe here.
+        .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the PolicyChanged consumer: {e}"));
     consumer.subscribe(&[POLICY_CHANGED_TOPIC]).expect("failed to subscribe to the policy-changed topic");
 
+    let brokers = brokers.to_string();
+    let dlq_topic = format!("{POLICY_CHANGED_TOPIC}.dlq");
     tokio::spawn(async move {
-        loop {
-            match consumer.recv().await {
-                Ok(message) => {
-                    let Some(payload) = message.payload() else { continue };
-                    match serde_json::from_slice::<PolicyChanged>(payload) {
-                        Ok(event) => {
-                            if let Err(e) = authorizer.invalidate(&event.org_path).await {
-                                tracing::error!(
-                                    error = %e, org_path = %event.org_path,
-                                    "failed to invalidate this node's cache on a received PolicyChanged"
-                                );
-                            }
-                        }
-                        Err(e) => tracing::error!(error = %e, "malformed PolicyChanged payload, skipping"),
-                    }
-                }
-                Err(e) => {
-                    // A broker hiccup shouldn't turn into a tight,
-                    // log-spamming loop while it recovers.
-                    tracing::error!(error = %e, "PolicyChanged consumer recv error");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+        run_with_dlq(consumer, &brokers, dlq_topic, MAX_RETRIES, move |payload| {
+            let authorizer = authorizer.clone();
+            async move {
+                let event: PolicyChanged = match serde_json::from_slice(&payload) {
+                    Ok(event) => event,
+                    Err(e) => return HandlerOutcome::Poison(format!("malformed PolicyChanged payload: {e}")),
+                };
+                match authorizer.invalidate(&event.org_path).await {
+                    Ok(()) => HandlerOutcome::Handled,
+                    Err(e) => HandlerOutcome::Retry(format!("failed to invalidate cache for org_path {}: {e}", event.org_path)),
                 }
             }
-        }
+        })
+        .await;
     })
 }

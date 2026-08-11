@@ -13,6 +13,7 @@
 mod authn;
 mod branch_protection;
 mod config;
+mod dlq;
 mod events;
 mod git_http;
 mod hooks;
