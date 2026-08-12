@@ -13,6 +13,7 @@ level above `cargo test`.
 ./demo/scenario.sh          # P1: admin journey, prints PASS/FAIL per step
 ./demo/scenario_mr.sh       # P2-4: Merge Request lifecycle, same shape
 ./demo/scenario_reviews.sh  # P2-5: reviews + CODEOWNERS routing, same shape
+./demo/scenario_indexer.sh  # P2-6: commit/branch indexer, checked via Postgres (no REST route)
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -83,6 +84,28 @@ P2-5's reviewer tracking + CODEOWNERS routing, over real HTTP:
 3. Submitting a review, then changing it: the resubmission updates the
    same row (same `id`) rather than creating a second one.
 4. `GET .../reviews` shows exactly one row, reflecting the latest state.
+
+## What `scenario_indexer.sh` checks
+
+P2-6's commit/branch indexer — no REST route (this task's own DoD stops
+at the read-model itself), so this pushes two real commits over real
+Smart HTTP and then queries `commit_index`/`branch_metadata` in Postgres
+directly:
+
+1. Two real commits pushed to `main`.
+2. Polls `commit_index` for the second commit — **on a long-running dev
+   box, this can take a few minutes**, not because indexing is slow, but
+   because `indexer::spawn_consumer`'s consumer group is fresh and
+   `auto.offset.reset=earliest` (the correct choice for a real
+   deployment — a freshly started indexer must backfill full history).
+   It has to work through every `RepositoryUpdated` this session's other
+   demo/test runs ever published before reaching the new one — confirmed
+   live, once: 285 historical messages correctly retried and
+   dead-lettered (their repos' temp directories long gone), zero panics,
+   before the fresh commit landed.
+3. Both commits indexed, with the real parent link between them.
+4. `refs/heads/main` recorded as the real default branch (`resolve_head`,
+   not a hardcoded flag).
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
