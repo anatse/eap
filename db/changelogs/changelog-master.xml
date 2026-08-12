@@ -28,4 +28,5 @@
     <include file="0014-webhook.sql" relativeToChangelogFile="true"/>
     <include file="0015-merge-request.sql" relativeToChangelogFile="true"/>
     <include file="0016-mr-review-and-required-approvals.sql" relativeToChangelogFile="true"/>
+    <include file="0017-commit-index-and-branch-metadata.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

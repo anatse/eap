@@ -17,6 +17,7 @@ use std::future::Future;
 use std::time::Duration;
 
 /// What a per-message handler reports back.
+#[derive(Debug)]
 pub enum HandlerOutcome {
     /// Fully handled — safe to commit past this message.
     Handled,

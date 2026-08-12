@@ -7,8 +7,8 @@
 //! for why and which task owns each.
 
 use crate::{
-    ChangeKind, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend, MergeResult, MergeStrategy,
-    PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials, Signature, TreeDiff,
+    ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend, MergeResult,
+    MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials, Signature, TreeDiff,
 };
 use crate::Ref;
 use async_trait::async_trait;
@@ -622,6 +622,56 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {path:?} in {commit_or_tree}: {e}")))?;
         Ok(Some(object.data.clone()))
+    }
+
+    async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let include_id = gix::ObjectId::from_hex(include.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {include}: {e}")))?;
+        let mut walk = repo.rev_walk([include_id]);
+        if let Some(exclude) = &exclude {
+            let exclude_id = gix::ObjectId::from_hex(exclude.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {exclude}: {e}")))?;
+            walk = walk.with_hidden([exclude_id]);
+        }
+
+        let mut commits = Vec::new();
+        for info in walk.all().map_err(|e| Error::Other(format!("failed to start the commit walk from {include}: {e}")))? {
+            let info = info.map_err(|e| Error::Other(format!("commit walk from {include} failed: {e}")))?;
+            let commit = info.object().map_err(|e| Error::Other(format!("failed to load commit {}: {e}", info.id)))?;
+
+            let author = commit.author().map_err(|e| Error::Other(format!("commit {} has a malformed author: {e}", info.id)))?;
+            let committer = commit.committer().map_err(|e| Error::Other(format!("commit {} has a malformed committer: {e}", info.id)))?;
+            let author_time = author.time().map_err(|e| Error::Other(format!("commit {} has a malformed author timestamp: {e}", info.id)))?;
+            let committer_time = committer.time().map_err(|e| Error::Other(format!("commit {} has a malformed committer timestamp: {e}", info.id)))?;
+            let message = commit.message_raw_sloppy().to_string();
+
+            let parents: Vec<Oid> = info.parent_ids().map(|id| Oid::new(id.to_string())).collect::<Result<Vec<_>>>()?;
+
+            commits.push(CommitInfo {
+                oid: Oid::new(info.id.to_string())?,
+                parents,
+                author: Signature { name: author.name.to_string(), email: author.email.to_string() },
+                author_time: chrono::DateTime::from_timestamp(author_time.seconds, 0)
+                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range author timestamp", info.id)))?,
+                committer: Signature { name: committer.name.to_string(), email: committer.email.to_string() },
+                committer_time: chrono::DateTime::from_timestamp(committer_time.seconds, 0)
+                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range committer timestamp", info.id)))?,
+                message,
+            });
+        }
+
+        Ok(commits)
+    }
+
+    async fn resolve_head(&self, id: RepoId) -> Result<Option<String>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let head_name = repo.head_name().map_err(|e| Error::Other(format!("failed to resolve HEAD in {}: {e}", dir.display())))?;
+        let Some(head_name) = head_name else { return Ok(None) };
+
+        Ok(head_name.as_bstr().to_string().strip_prefix("refs/heads/").map(str::to_string))
     }
 
     /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
@@ -2002,5 +2052,195 @@ mod tests {
 
         let content = backend.read_blob_at_path(id, Oid::new(c1).unwrap(), "CODEOWNERS").await.unwrap();
         assert_eq!(content, None, "a repo with no CODEOWNERS file is the normal case, not an error");
+    }
+
+    // ------------------------------------------------------------------
+    // P2-6: commit_log, resolve_head
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn commit_log_matches_real_git_log_across_a_real_multi_commit_history() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        for i in 0..3 {
+            std::fs::write(w.join("f.txt"), format!("v{i}\n")).unwrap();
+            run_git(&["add", "f.txt"], w).await;
+            run_git(&["commit", "-m", &format!("commit {i}")], w).await;
+        }
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let tip = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        let commits = backend.commit_log(id, None, tip.clone()).await.unwrap();
+        assert_eq!(commits.len(), 3, "should walk all three real commits: {commits:?}");
+
+        // Real reference oracle: `git log`'s own output for the identical
+        // range, field by field -- not just a count.
+        let oracle = tokio::process::Command::new("git")
+            .args(["log", "--format=%H%x01%P%x01%an%x01%ae%x01%at%x01%cn%x01%ce%x01%ct%x01%s", &tip.to_string()])
+            .current_dir(w)
+            .output()
+            .await
+            .unwrap();
+        let oracle_text = String::from_utf8_lossy(&oracle.stdout);
+        for line in oracle_text.lines() {
+            let mut fields = line.split('\u{1}');
+            let sha = fields.next().unwrap();
+            let parents_str = fields.next().unwrap();
+            let author_name = fields.next().unwrap();
+            let author_email = fields.next().unwrap();
+            let author_ts: i64 = fields.next().unwrap().parse().unwrap();
+            let committer_name = fields.next().unwrap();
+            let committer_email = fields.next().unwrap();
+            let committer_ts: i64 = fields.next().unwrap().parse().unwrap();
+            let subject = fields.next().unwrap();
+
+            let found = commits.iter().find(|c| c.oid.as_str() == sha).unwrap_or_else(|| panic!("commit_log is missing real commit {sha}"));
+            let expected_parents: Vec<&str> = if parents_str.is_empty() { vec![] } else { parents_str.split(' ').collect() };
+            let actual_parents: Vec<&str> = found.parents.iter().map(|p| p.as_str()).collect();
+            assert_eq!(actual_parents, expected_parents, "parents mismatch for {sha}");
+            assert_eq!(found.author.name, author_name);
+            assert_eq!(found.author.email, author_email);
+            assert_eq!(found.author_time.timestamp(), author_ts);
+            assert_eq!(found.committer.name, committer_name);
+            assert_eq!(found.committer.email, committer_email);
+            assert_eq!(found.committer_time.timestamp(), committer_ts);
+            assert!(found.message.starts_with(subject), "message {:?} should start with the real subject {subject:?}", found.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_log_excludes_commits_reachable_from_the_exclude_oid() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("f.txt"), b"two\n").unwrap();
+        run_git(&["commit", "-am", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        let all = backend.commit_log(id, None, c2.clone()).await.unwrap();
+        assert_eq!(all.len(), 2);
+
+        let new_only = backend.commit_log(id, Some(c1.clone()), c2.clone()).await.unwrap();
+        assert_eq!(new_only.len(), 1, "should walk only the commit past the exclude point: {new_only:?}");
+        assert_eq!(new_only[0].oid, c2);
+    }
+
+    #[tokio::test]
+    async fn commit_log_reports_every_parent_of_a_real_merge_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("base.txt"), b"base\n").unwrap();
+        run_git(&["add", "base.txt"], w).await;
+        run_git(&["commit", "-m", "base"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        run_git(&["checkout", "-q", "-b", "side"], w).await;
+        std::fs::write(w.join("side.txt"), b"side\n").unwrap();
+        run_git(&["add", "side.txt"], w).await;
+        run_git(&["commit", "-m", "side"], w).await;
+        let side = rev_parse(w, "side").await;
+
+        run_git(&["checkout", "-q", "main"], w).await;
+        run_git(&["merge", "--no-ff", "-m", "merge side", "side"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let merge_sha = rev_parse(w, "main").await;
+
+        let commits = backend.commit_log(id, None, Oid::new(merge_sha.clone()).unwrap()).await.unwrap();
+        let merge_commit = commits.iter().find(|c| c.oid.as_str() == merge_sha).unwrap();
+        assert_eq!(merge_commit.parents.len(), 2, "a real merge commit should report both parents: {merge_commit:?}");
+        assert!(merge_commit.parents.iter().any(|p| p.as_str() == side));
+    }
+
+    #[tokio::test]
+    async fn resolve_head_returns_the_real_branch_head_points_to() {
+        // `create_repo` runs `git init --bare --initial-branch=main`, so
+        // HEAD is a real symbolic ref at `refs/heads/main` from the
+        // moment the repo exists -- that is the actual fact this test
+        // checks, not an assumption about what a later push does to it.
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        let head = backend.resolve_head(id).await.unwrap();
+        assert_eq!(head, Some("main".to_string()));
+    }
+
+    #[tokio::test]
+    async fn resolve_head_is_unaffected_by_pushing_a_different_branch() {
+        // A real, easy-to-get-wrong distinction: HEAD names the
+        // *symbolic* default, not "whatever branch was pushed most
+        // recently" -- pushing a second, unrelated branch must not move
+        // it.
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        run_git(&["checkout", "-q", "-b", "feature"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], w).await;
+
+        let head = backend.resolve_head(id).await.unwrap();
+        assert_eq!(head, Some("main".to_string()), "pushing a second branch must not change what HEAD symbolically points to");
     }
 }

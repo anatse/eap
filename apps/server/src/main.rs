@@ -16,11 +16,12 @@ mod branch_protection;
 mod config;
 mod dlq;
 mod events;
+mod codeowners;
 mod git_http;
 mod hooks;
+mod indexer;
 mod internal_tls;
 mod lease;
-mod codeowners;
 mod merge_requests;
 mod orgs;
 mod outbox;
@@ -42,9 +43,10 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository, OrganizationRepository,
-    PostgresBranchProtectionRepository, PostgresMergeRequestRepository, PostgresMetadataRepository,
-    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
+    BranchProtectionRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository,
+    OrganizationRepository, PostgresBranchProtectionRepository, PostgresCommitIndexRepository,
+    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository, PostgresOrganizationRepository,
+    PostgresRoleBindingRepository, RoleBindingRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -76,6 +78,7 @@ async fn build_state(
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
+    let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -111,6 +114,7 @@ async fn build_state(
         branch_protection,
         merge_requests,
         mr_reviews,
+        commit_index,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -254,6 +258,11 @@ async fn main() {
         state.secret_store.clone(),
         reqwest::Client::new(),
     );
+    // P2-6: walks new commits via GitBackend on every RepositoryUpdated,
+    // writing the commit_index/branch_metadata read-model. Fourth real
+    // dlq::run_with_dlq adopter, same "process-lifetime task" shape as
+    // the three consumers above.
+    indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.commit_index.clone());
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,

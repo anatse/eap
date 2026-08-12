@@ -373,6 +373,14 @@ pub trait GitBackend: Send + Sync {
     // first caller (apps/server::codeowners) reads a repo's CODEOWNERS file, which is the normal
     // "doesn't exist" case, not an error.
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>>;
+    // implemented, P2-6 — added to the sketch here: every commit reachable from `include` but not
+    // `exclude`, full metadata, via gix's in-process rev_walk/with_hidden (same read-shaped
+    // operation as diff_tree/read_blob_at_path). The commit/branch indexer's own primitive.
+    async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>>;
+    // implemented, P2-6 — added to the sketch here: the short branch name HEAD points to, or
+    // Ok(None) if detached/unborn (both real, ordinary states). Lets BRANCH_METADATA's
+    // "default-branch flag" be computed for real instead of left permanently false.
+    async fn resolve_head(&self, id: RepoId) -> Result<Option<String>>;
     // implemented, P1-7 (ahead of its originally-guessed Phase 2 owner) — real gix ancestry;
     // `quarantine`, when given, is pre-receive's own GIT_OBJECT_DIRECTORY/
     // GIT_ALTERNATE_OBJECT_DIRECTORIES, forwarded so this can resolve objects
@@ -955,6 +963,8 @@ C4Component
 - **`MERGE_EVENT`** records every merge commit's provenance — source/target branch, strategy, and (if one exists) the `MERGE_REQUEST` it came from — regardless of whether the merge happened through Review Service or as a raw pushed merge commit. This is what lets an auditor answer "was this merged through review, or did someone push directly past branch protection" (§9 risk list already flags branch-protection enforcement; this is the record that makes it checkable after the fact).
 - **Task linking is pattern-based and pluggable.** Each org configures the reference patterns it cares about (a Jira project-key regex, `Fixes #123` for the platform's own issues if the issue-tracker plugin from the README is enabled, etc.). `TaskTrackerConnector` is a small trait — `resolve()` to fetch a human-readable title for display, `transition()` to optionally close/move a ticket when the referencing commit lands on the default branch — with first-party implementations for common trackers and a WASM path (§4.5) for anything custom. Both calls are best-effort and async: a Jira outage delays a status transition, it never blocks a push or a merge.
 - **Where this plugs into what's already designed:** the indexer is just another Kafka consumer with the same idempotency concern as everything else on the bus (§4.2) — indexing the same commit twice is a harmless upsert on `(repo_id, sha)`, so no claim table is needed here the way CI job dispatch would need one.
+
+**Commit/Branch Indexer implemented 2026-08-12 (P2-6).** `crates/metadata::commit_index` owns `commit_index` (named for a real, mundane reason: `COMMIT` is a reserved SQL keyword) and `branch_metadata` — both idempotent upserts, `ON CONFLICT DO NOTHING` for commits (immutable once they exist; a sha *is* the content hash) and `ON CONFLICT DO UPDATE` for `is_default` (recomputed per push, not fixed at creation). `apps/server::indexer` is the fourth real `dlq::run_with_dlq` adopter (after `policy_relay`/`audit`/`webhooks`): it walks each push's new commits via the two new `GitBackend` methods this task added — `commit_log` (a real revision walk, full metadata) and `resolve_head` (the real branch HEAD names, answering `BRANCH_METADATA`'s "default-branch flag" honestly rather than leaving it `false`). A branch deletion (`RepositoryUpdated` with an all-zero `new`) deletes its `branch_metadata` row rather than walking a nonexistent oid. **No REST query API yet** — this task's own DoD is the read-model itself; a caller (search-service, comments, task-linking) gets one when it needs one, not preemptively.
 
 ### 4.9 Storage Physics: Why Two Traits, Not One
 

@@ -11,8 +11,8 @@ use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
-    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository, OrganizationRepository,
-    RoleBindingRepository,
+    BranchProtectionRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository,
+    OrganizationRepository, RoleBindingRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -49,6 +49,12 @@ pub struct AppState {
     /// `mr_review` rows (P2-5) — read from and written through
     /// `merge_requests.rs`'s `submit_review`/`list_reviews` handlers.
     pub mr_reviews: Arc<dyn MrReviewRepository>,
+    /// `commit_index`/`branch_metadata` rows (P2-6) — written by
+    /// `indexer::spawn_consumer`'s `RepositoryUpdated` handler, no REST
+    /// route reads them yet (this task's own DoD is the read-model
+    /// itself, not a query API on top of it — see the module's own doc).
+    #[allow(dead_code)]
+    pub commit_index: Arc<dyn CommitIndexRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

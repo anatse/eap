@@ -124,6 +124,27 @@ pub struct Signature {
     pub email: String,
 }
 
+/// One commit's full metadata, as [`GitBackend::commit_log`] walks it —
+/// P2-6's own read shape for `ARCHITECTURE.md` §4.8's `COMMIT` read-model
+/// ("sha, author, committer, message, parents, authored/committed
+/// timestamps"). `author`/`author_time` and `committer`/`committer_time`
+/// are deliberately separate (a rebase, cherry-pick, or `git commit
+/// --amend` changes the committer without touching the author) — the same
+/// distinction `create_commit`'s own doc names as real and not collapsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub oid: Oid,
+    /// Zero for a root commit, one for an ordinary commit, two or more
+    /// for a merge — never collapsed or truncated, unlike `rebase`'s own
+    /// linear-replay restriction elsewhere in this trait.
+    pub parents: Vec<Oid>,
+    pub author: Signature,
+    pub author_time: chrono::DateTime<chrono::Utc>,
+    pub committer: Signature,
+    pub committer_time: chrono::DateTime<chrono::Utc>,
+    pub message: String,
+}
+
 /// The result of [`GitBackend::rebase`] — either every commit in the
 /// replayed range landed, or the first one that conflicted stopped it,
 /// matching `git rebase`'s own "stop at the first conflict" behavior
@@ -206,6 +227,24 @@ pub trait GitBackend: Send + Sync {
     /// with no `CODEOWNERS` file (P2-5's own first caller) is the normal
     /// case this exists to represent, not an error.
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>>;
+    /// Implemented for P2-6 — every commit reachable from `include` but
+    /// not from `exclude` (`exclude = None` walks the whole history from
+    /// `include`), each with full metadata, via `gix`'s in-process
+    /// revision walk (`Repository::rev_walk`/`with_hidden`) — the same
+    /// read-shaped, gitoxide-appropriate operation `diff_tree` and
+    /// `read_blob_at_path` are. Order is whatever `gix`'s own default
+    /// walk order produces (unspecified beyond that) — the commit/branch
+    /// indexer upserts each row independently, so order is not a
+    /// correctness property this method needs to guarantee.
+    async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>>;
+    /// Implemented for P2-6 — the short branch name (`"main"`, not
+    /// `"refs/heads/main"`) `HEAD` currently points to, or `Ok(None)` if
+    /// `HEAD` is detached or unborn (a freshly `git init --bare`'d repo
+    /// with no commits yet) — either is a real, ordinary state, not an
+    /// error. This is what lets the commit/branch indexer answer
+    /// `BRANCH_METADATA`'s "default-branch flag" for real, rather than
+    /// leaving it permanently `false`.
+    async fn resolve_head(&self, id: RepoId) -> Result<Option<String>>;
     /// The best common ancestor of `a` and `b`. Implemented for P1-7
     /// (branch protection's fast-forward detection needs it sooner than
     /// Phase 2 review-service, its originally-guessed first owner); errors,
