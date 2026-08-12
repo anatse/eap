@@ -10,6 +10,7 @@ level above `cargo test`.
 
 ```sh
 ./demo/run-demo.sh up      # infra + migrations/init + build + start the server
+./demo/run-all-scenarios.sh  # every scenario below, in order, one consolidated PASS/FAIL summary
 ./demo/scenario.sh          # P1: admin journey, prints PASS/FAIL per step
 ./demo/scenario_mr.sh       # P2-4: Merge Request lifecycle, same shape
 ./demo/scenario_reviews.sh  # P2-5: reviews + CODEOWNERS routing, same shape
@@ -17,6 +18,7 @@ level above `cargo test`.
 ./demo/scenario_check_runs.sh  # P2-8: Check Run API, a PAT-authenticated CI-bot caller
 ./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
 ./demo/scenario_task_reference.sh  # P2-7: commit comments + task-reference extraction against a real reference-tracker double
+./demo/scenario_orgs_and_webhooks.sh  # org tree navigation (GET/PATCH/descendants/ancestors/move) + webhook admin CRUD/delivery log
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
@@ -32,6 +34,13 @@ stack running rather than stopping infra this script didn't start.
 
 `docker-compose.yml` in this directory is a self-contained copy of the
 root target stack, for a machine where nothing is running yet.
+
+`run-all-scenarios.sh` runs every scenario below against one already-up
+demo stand, in a fixed order (`scenario.sh`'s basic admin journey first,
+so a broken fundamental fails fast instead of burning time on nine
+scenarios likely to fail for the same root cause), and prints one
+consolidated PASS/FAIL summary at the end — the whole-system check to
+run before calling a phase done, not just `cargo test --workspace`.
 
 ## What `scenario.sh` checks
 
@@ -179,6 +188,30 @@ same reason `scenario_indexer.sh`'s own note describes** —
 session's accumulated `RepositoryUpdated` backlog before reaching a
 freshly published message. Once caught up, the committed consumer-group
 offset means later runs in the same session don't pay that cost again.
+
+## What `scenario_orgs_and_webhooks.sh` checks
+
+Closes a real live-demo coverage gap: every other scenario script that
+touches orgs or webhooks only ever uses them as setup infrastructure for
+some other task's own check (a `POST /orgs` to get an org id, a
+`POST /repos/{id}/webhooks` to register a Jenkins/ArgoCD receiver) —
+none of them exercise org tree navigation or the webhook admin surface's
+own CRUD/delivery-log routes as a first-class check:
+
+1. `POST`/`GET`/`PATCH /orgs/{id}` — create a root org, fetch it, rename
+   it (real slug *and* real `ltree` path both actually changed).
+2. `GET /orgs/{id}/descendants` and `.../ancestors` — a child org really
+   shows up in its parent's descendants and vice versa.
+3. `POST /orgs/{id}/move` — re-parent the child to a second root org;
+   confirms it's really gone from the old root's descendants and really
+   present under the new one.
+4. `POST`/`GET`/`DELETE /repos/{id}/webhooks` — register a real webhook
+   pointed at a real receiver (`scripts/webhook-receiver-example.py`),
+   list it, then delete it and confirm it's really gone.
+5. `GET /repos/{id}/webhooks/{id}/deliveries` — a real push produces a
+   real `delivered` delivery row, cross-checked against the receiver's
+   own log actually verifying the real HMAC signature (not just "some
+   HTTP request happened").
 
 ## What `scenario_jenkins.sh` checks
 

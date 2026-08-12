@@ -66,6 +66,13 @@ def main():
     secret = sys.argv[1]
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 9000
 
+    # Redirected to a log file (as a live-demo scenario does) and killed
+    # rather than shut down cleanly, stdout's default block-buffering can
+    # lose a print() that hasn't been flushed yet -- line-buffer it so a
+    # log grep run while this process is still alive sees output
+    # promptly (found for real running demo/scenario_orgs_and_webhooks.sh).
+    sys.stdout.reconfigure(line_buffering=True)
+
     Handler.secret = secret.encode("utf-8")
     server = http.server.HTTPServer(("127.0.0.1", port), Handler)
     print(f"listening on http://127.0.0.1:{port}/ (Ctrl+C to stop)")
