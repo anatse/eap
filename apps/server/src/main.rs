@@ -20,6 +20,7 @@ mod git_http;
 mod hooks;
 mod internal_tls;
 mod lease;
+mod codeowners;
 mod merge_requests;
 mod orgs;
 mod outbox;
@@ -41,9 +42,9 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, OrganizationRepository,
+    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository, OrganizationRepository,
     PostgresBranchProtectionRepository, PostgresMergeRequestRepository, PostgresMetadataRepository,
-    PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
+    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,7 @@ async fn build_state(
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
+    let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -108,6 +110,7 @@ async fn build_state(
         role_bindings,
         branch_protection,
         merge_requests,
+        mr_reviews,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -320,6 +323,12 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/close", post(merge_requests::close_merge_request))
         .route("/repos/{id}/merge-requests/{mr_id}/mark-ready", post(merge_requests::mark_ready))
         .route("/repos/{id}/merge-requests/{mr_id}/merge", post(merge_requests::merge_merge_request))
+        // P2-5: reviews + CODEOWNERS routing (`merge_requests.rs`).
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/reviews",
+            get(merge_requests::list_reviews).post(merge_requests::submit_review),
+        )
+        .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -465,6 +474,9 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/close", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/mark-ready", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/merge", body: Some("{}") },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -1702,9 +1714,9 @@ mod tests {
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
         // `main`: fully locked -- even an ordinary fast-forward push needs admin.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap();
         // `feature/*`: only force-pushes/deletes are blocked.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4709,6 +4721,205 @@ mod tests {
 
             let show = tokio::process::Command::new("git").args(["show", &format!("{merge_commit}:g.txt")]).current_dir(&upstream_disk).output().await.unwrap();
             assert_eq!(String::from_utf8_lossy(&show.stdout), "from the fork\n", "upstream's merge commit should really contain the fork's content");
+        }
+
+        // ------------------------------------------------------------------
+        // P2-5 — reviews + CODEOWNERS routing, end to end over real HTTP.
+        // The pattern-matching correctness itself has its own fixture suite
+        // in `codeowners.rs`'s unit tests; these prove the real wiring: a
+        // real CODEOWNERS file on disk, a real diff via P2-3's diff_tree, a
+        // real review upsert.
+        // ------------------------------------------------------------------
+
+        #[tokio::test]
+        async fn submitting_a_review_twice_updates_it_in_place_not_a_second_row() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, review1) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"),
+                serde_json::json!({ "state": "changes_requested" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{review1}");
+            assert_eq!(review1["state"], "changes_requested");
+
+            let (status, review2) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"),
+                serde_json::json!({ "state": "approved" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{review2}");
+            assert_eq!(review2["id"], review1["id"], "the same reviewer's resubmission must update the same row");
+            assert_eq!(review2["state"], "approved");
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews")).await;
+            assert_eq!(status, StatusCode::OK);
+            let reviews = listed.as_array().unwrap();
+            assert_eq!(reviews.len(), 1, "only one row per (mr, reviewer): {reviews:?}");
+            assert_eq!(reviews[0]["state"], "approved");
+        }
+
+        #[tokio::test]
+        async fn submitting_an_unknown_review_state_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"),
+                serde_json::json!({ "state": "lgtm" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn codeowners_routes_a_real_diff_through_a_real_committed_codeowners_file() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+
+            // A real CODEOWNERS file, committed to main -- routing has to
+            // read this back through GitBackend::read_blob_at_path, not a
+            // value handed in some other way.
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("CODEOWNERS"), "* @global-owner\n/docs/ @doc-team\n").unwrap();
+            std::fs::write(work_dir.path().join("base.txt"), b"base\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-m", "base"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            // A feature branch that touches both a docs/ path (routed by
+            // the more specific rule) and a src/ path (routed by the
+            // global fallback) -- a real diff, not a hand-fed path list.
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::create_dir_all(work_dir.path().join("docs")).unwrap();
+            std::fs::write(work_dir.path().join("docs").join("guide.md"), b"doc change\n").unwrap();
+            std::fs::write(work_dir.path().join("src_change.rs"), b"code change\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-m", "feature work"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, owners) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/codeowners")).await;
+            assert_eq!(status, StatusCode::OK, "{owners}");
+            assert_eq!(owners["codeowners_file_found"], true);
+            assert_eq!(owners["routed"]["docs/guide.md"], serde_json::json!(["@doc-team"]));
+            assert_eq!(owners["routed"]["src_change.rs"], serde_json::json!(["@global-owner"]));
+            let mut required = owners["required_reviewers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+            required.sort_unstable();
+            assert_eq!(required, vec!["@doc-team", "@global-owner"]);
+        }
+
+        #[tokio::test]
+        async fn codeowners_reports_not_found_when_no_codeowners_file_exists() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, owners) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/codeowners")).await;
+            assert_eq!(status, StatusCode::OK, "{owners}");
+            assert_eq!(owners["codeowners_file_found"], false);
+            assert_eq!(owners["required_reviewers"], serde_json::json!([]));
+        }
+
+        #[tokio::test]
+        async fn codeowners_works_across_a_real_fork_too() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (upstream_id, upstream_disk) = create_test_repo(&state, &unique("upstream")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("CODEOWNERS"), "* @global-owner\n").unwrap();
+            std::fs::write(work_dir.path().join("base.txt"), b"base\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-m", "base"], dir).await;
+            run_git(&["push", upstream_disk.to_str().unwrap(), "main"], dir).await;
+
+            let app = build_app(state.clone());
+            let (_, fork) = post_json_as(&app, Some(&alice), &format!("/repos/{upstream_id}/fork"), serde_json::json!({ "path": unique("fork") })).await;
+            let fork_id = RepoId::new(Uuid::parse_str(fork["id"].as_str().unwrap()).unwrap());
+            let fork_disk = state.storage.repo_dir(fork_id);
+            branch_off_with_commit(&fork_disk, "main", "fork-feature", "new_file.txt", b"from the fork\n").await;
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{upstream_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": fork_id.as_uuid(), "source_branch": "fork-feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, owners) = get_json_as(&app, Some(&alice), &format!("/repos/{upstream_id}/merge-requests/{mr_id}/codeowners")).await;
+            assert_eq!(status, StatusCode::OK, "{owners}");
+            assert_eq!(owners["required_reviewers"], serde_json::json!(["@global-owner"]));
         }
     }
 

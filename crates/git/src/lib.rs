@@ -198,6 +198,14 @@ pub trait GitBackend: Send + Sync {
     /// no subprocess — this is exactly the read-shaped operation §6 names
     /// gitoxide as the right engine for.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
+    /// Implemented for P2-5 — reads one file's raw bytes out of the tree
+    /// `commit_or_tree` resolves to (a commit peels to its tree, matching
+    /// `diff_tree`'s own endpoints), via `gix`'s in-process tree lookup —
+    /// the same read-shaped, gitoxide-appropriate operation `diff_tree`
+    /// is. `Ok(None)` when `path` doesn't exist in that tree — a repo
+    /// with no `CODEOWNERS` file (P2-5's own first caller) is the normal
+    /// case this exists to represent, not an error.
+    async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>>;
     /// The best common ancestor of `a` and `b`. Implemented for P1-7
     /// (branch protection's fast-forward detection needs it sooner than
     /// Phase 2 review-service, its originally-guessed first owner); errors,

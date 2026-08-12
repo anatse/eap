@@ -22,6 +22,7 @@
 
 pub mod branch_protection;
 pub mod merge_request;
+pub mod mr_review;
 pub mod organization;
 pub mod role_binding;
 
@@ -35,6 +36,7 @@ pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
 };
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
+pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,

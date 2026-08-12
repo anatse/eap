@@ -14,6 +14,36 @@
 //! | `POST .../{mr_id}/close` | `write` on the target repo |
 //! | `POST .../{mr_id}/mark-ready` | `write` on the target repo |
 //! | `POST .../{mr_id}/merge` | `write` on the target repo |
+//! | `POST .../{mr_id}/reviews` | `read` on the target repo |
+//! | `GET .../{mr_id}/reviews` | `read` on the target repo |
+//! | `GET .../{mr_id}/codeowners` | `read` on the target repo |
+//!
+//! **P2-5: reviews are `read`-level, not `write`.** Real review tools
+//! (GitHub included) let anyone who can *see* a repository approve or
+//! request changes on a PR — reviewing is participation, not a
+//! structural change to the repository; `write` (needed to merge) is a
+//! different, higher bar. `submit_review` upserts on `(mr_id,
+//! reviewer_subject)` (`metadata::mr_review`'s own doc) — a caller's
+//! later review supersedes their own earlier one, matching GitHub's real
+//! semantics. **Counting approvals against `branch_protection.
+//! required_approvals` happens here (`GET .../codeowners` and any future
+//! caller can read the count); *enforcing* a minimum before allowing a
+//! merge does not — that's P2-9's Merge Gate, not this module.**
+//!
+//! **P2-5: `GET .../codeowners` computes required reviewers live, not
+//! from a stored snapshot** — the same `CODEOWNERS`-plus-diff computation
+//! GitHub itself redoes on every push to a PR, not a value fixed at MR
+//! creation time that could go stale as either side changes. Reads
+//! `CODEOWNERS` (checked at the *target* branch's tip, GitHub's own
+//! documented lookup order: repo root, then `.github/`, then `docs/`)
+//! via the new `GitBackend::read_blob_at_path`, diffs the two branch tips
+//! via P2-3's real `diff_tree` (its first caller outside `crates/git`'s
+//! own tests — the P2-4 context log entry noted P2-3 wasn't actually used
+//! by MR lifecycle yet; it is now), and routes the changed paths through
+//! `codeowners::required_reviewers`. Cross-fork MRs need the same
+//! `import_ref` step `merge` uses, for the same reason: `diff_tree` is
+//! scoped to one `RepoId`, so the source's tip has to be a real object in
+//! the target's own store first.
 //!
 //! **Merge authorization is deliberately `write`, not `admin` — this is
 //! the point of a review-mediated merge path.** A raw push straight to a
@@ -53,6 +83,7 @@
 //! distributed-locking concern this task's DoD doesn't ask for.
 
 use crate::authn;
+use crate::codeowners;
 use crate::outbox;
 use crate::refs;
 use crate::state::AppState;
@@ -66,8 +97,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{MergeStrategy, Signature};
-use metadata::{MergeRequest, MergeRequestStatus};
+use metadata::{MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -424,4 +456,150 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
             error_response(e)
         }
     }
+}
+
+// ------------------------------------------------------------------
+// P2-5: reviews + CODEOWNERS routing
+// ------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct MrReviewResponse {
+    pub id: Uuid,
+    pub mr_id: Uuid,
+    pub reviewer_subject: String,
+    pub state: &'static str,
+    pub submitted_at: DateTime<Utc>,
+}
+
+impl From<MrReview> for MrReviewResponse {
+    fn from(r: MrReview) -> Self {
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), submitted_at: r.submitted_at }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubmitReviewRequest {
+    /// `"approved"` or `"changes_requested"` — see `metadata::ReviewState`.
+    pub state: String,
+}
+
+pub async fn submit_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<SubmitReviewRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    let review_state = match ReviewState::parse(&req.state) {
+        Ok(s) => s,
+        Err(_) => return error_response(Error::InvalidInput(format!("unknown review state {:?} (expected approved or changes_requested)", req.state))),
+    };
+
+    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state).await {
+        Ok(review) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, state = review.state.as_str(), "merge request review submitted");
+            (StatusCode::OK, Json(MrReviewResponse::from(review))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn list_reviews(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.mr_reviews.list_reviews(mr_id).await {
+        Ok(reviews) => Json(reviews.into_iter().map(MrReviewResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// GitHub's own documented `CODEOWNERS` lookup order: repo root, then
+/// `.github/`, then `docs/` — the first one present wins, the other two
+/// are never consulted once one is found.
+const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
+
+async fn read_codeowners(state: &AppState, repo_id: RepoId, commit: Oid) -> Result<Option<String>, Error> {
+    for path in CODEOWNERS_LOCATIONS {
+        if let Some(bytes) = state.git_backend.read_blob_at_path(repo_id, commit.clone(), path).await? {
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Serialize)]
+pub struct CodeownersForMrResponse {
+    /// The distinct union of owners across every changed path — "who
+    /// needs to review this MR at all".
+    pub required_reviewers: Vec<String>,
+    /// Per-path detail: which rule's owners cover each changed path.
+    /// Paths matched by no rule are simply absent, same as
+    /// `codeowners::route`'s own contract.
+    pub routed: BTreeMap<String, Vec<String>>,
+    /// `false` when no `CODEOWNERS` file was found at any of the three
+    /// standard locations on the target branch — distinct from "found,
+    /// but no rule matched any changed path" (`required_reviewers` would
+    /// be empty in both cases, so this is what actually tells them apart).
+    pub codeowners_file_found: bool,
+}
+
+pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
+        return response;
+    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+
+    let target_tip = match resolve_branch_tip(&state, target_repo_id, &mr.target_branch).await {
+        Ok(oid) => oid,
+        Err(e) => return error_response(e),
+    };
+    let source_tip = if mr.source_repo_id == target_repo_id {
+        match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
+            Ok(oid) => oid,
+            Err(e) => return error_response(e),
+        }
+    } else {
+        // Same reason `merge_merge_request` needs this: `diff_tree` is
+        // scoped to one RepoId, and a fork's tip isn't resolvable in its
+        // upstream's own store without a real transfer first (§4.6).
+        let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+        let dest_ref = format!("refs/mr-source/{mr_id}");
+        match state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
+            Ok(oid) => oid,
+            Err(e) => return error_response(e),
+        }
+    };
+
+    let diff = match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip).await {
+        Ok(diff) => diff,
+        Err(e) => return error_response(e),
+    };
+    let changed_paths: Vec<String> = diff.files.into_iter().map(|f| f.path).collect();
+
+    let codeowners_content = match read_codeowners(&state, target_repo_id, target_tip).await {
+        Ok(content) => content,
+        Err(e) => return error_response(e),
+    };
+    let codeowners_file_found = codeowners_content.is_some();
+    let rules = codeowners_content.map(|c| codeowners::parse(&c)).unwrap_or_default();
+    let routed = codeowners::route(&rules, &changed_paths);
+    let required_reviewers = codeowners::required_reviewers(&rules, &changed_paths);
+
+    Json(CodeownersForMrResponse { required_reviewers, routed, codeowners_file_found }).into_response()
 }

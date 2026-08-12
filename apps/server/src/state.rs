@@ -10,7 +10,10 @@ use common::RepoId;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
-use metadata::{BranchProtectionRepository, MergeRequestRepository, MetadataRepository, OrganizationRepository, RoleBindingRepository};
+use metadata::{
+    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository, OrganizationRepository,
+    RoleBindingRepository,
+};
 use secrets::SecretStore;
 use std::sync::Arc;
 use storage::RepositoryStorage;
@@ -43,6 +46,9 @@ pub struct AppState {
     /// the trait, never the concrete Postgres impl" shape every other
     /// `AppState` field follows.
     pub merge_requests: Arc<dyn MergeRequestRepository>,
+    /// `mr_review` rows (P2-5) — read from and written through
+    /// `merge_requests.rs`'s `submit_review`/`list_reviews` handlers.
+    pub mr_reviews: Arc<dyn MrReviewRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

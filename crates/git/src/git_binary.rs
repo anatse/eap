@@ -610,6 +610,20 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(TreeDiff { files })
     }
 
+    async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let tree = resolve_to_tree(&repo, &commit_or_tree)?;
+
+        let entry = tree
+            .lookup_entry_by_path(path)
+            .map_err(|e| Error::Other(format!("tree lookup for {path:?} in {commit_or_tree} failed: {e}")))?;
+        let Some(entry) = entry else { return Ok(None) };
+
+        let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {path:?} in {commit_or_tree}: {e}")))?;
+        Ok(Some(object.data.clone()))
+    }
+
     /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
     /// (branch protection) needs fast-forward detection now, and
     /// "is `old` an ancestor of `new`" reduces to `merge_base(old, new) ==
@@ -1935,5 +1949,58 @@ mod tests {
 
         let err = backend.import_ref(target_id, source_id, "refs/heads/does-not-exist", "refs/mr-source/x").await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "got {err:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // P2-5: read_blob_at_path
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn read_blob_at_path_returns_the_real_content_of_a_nested_file() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::create_dir_all(w.join("docs")).unwrap();
+        std::fs::write(w.join("docs").join("CODEOWNERS"), b"* @global-owner\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        let content = backend.read_blob_at_path(id, Oid::new(c1).unwrap(), "docs/CODEOWNERS").await.unwrap();
+        assert_eq!(content, Some(b"* @global-owner\n".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn read_blob_at_path_returns_none_for_a_missing_path_not_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        let content = backend.read_blob_at_path(id, Oid::new(c1).unwrap(), "CODEOWNERS").await.unwrap();
+        assert_eq!(content, None, "a repo with no CODEOWNERS file is the normal case, not an error");
     }
 }

@@ -49,6 +49,13 @@ pub struct CreateBranchProtectionRequest {
     /// reason to protect a branch at all.
     #[serde(default = "default_true")]
     pub block_force_push: bool,
+    /// P2-5: the minimum number of `approved` `mr_review` rows an MR
+    /// targeting a matching branch needs. Defaults to `0` (no
+    /// requirement — unchanged behavior for every rule created before
+    /// this field existed). Counting/comparing is P2-5's job; actually
+    /// refusing to merge below it is P2-9's Merge Gate, not this route.
+    #[serde(default)]
+    pub required_approvals: i32,
 }
 
 fn default_true() -> bool {
@@ -62,6 +69,7 @@ pub struct BranchProtectionResponse {
     pub pattern: String,
     pub block_direct_push: bool,
     pub block_force_push: bool,
+    pub required_approvals: i32,
 }
 
 impl From<BranchProtection> for BranchProtectionResponse {
@@ -72,6 +80,7 @@ impl From<BranchProtection> for BranchProtectionResponse {
             pattern: r.pattern,
             block_direct_push: r.block_direct_push,
             block_force_push: r.block_force_push,
+            required_approvals: r.required_approvals,
         }
     }
 }
@@ -152,7 +161,7 @@ pub async fn create_rule(
 
     match state
         .branch_protection
-        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push)
+        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push, req.required_approvals)
         .await
     {
         Ok(rule) => {

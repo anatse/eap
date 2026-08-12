@@ -981,6 +981,128 @@ paths:
           description: No such merge request on this repository.
         "409":
           description: Not open, still a draft, no common ancestor, a real merge conflict, or the target branch moved concurrently.
+  /repos/{id}/merge-requests/{mr_id}/reviews:
+    get:
+      operationId: listMergeRequestReviews
+      summary: List a merge request's reviews (one per reviewer — see `submit_review`'s own doc).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The reviews.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MrReviewResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: submitMergeRequestReview
+      summary: Approve or request changes on a merge request.
+      description: >
+        Requires `read` on the target repository (P2-5's own doc: reviewing
+        is participation, not a structural change — a lower bar than
+        `write`, which merging needs). Upserts on `(mr_id,
+        reviewer_subject)` — a caller's later review supersedes their own
+        earlier one, not a growing history.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitReviewRequest"
+      responses:
+        "200":
+          description: Review recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MrReviewResponse"
+        "400":
+          description: Unknown review state.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/codeowners:
+    get:
+      operationId: getCodeownersForMergeRequest
+      summary: The CODEOWNERS-routed required reviewers for this merge request's current diff.
+      description: >
+        Computed live (not a stored snapshot): reads `CODEOWNERS` at the
+        target branch's tip (repo root, then `.github/`, then `docs/` —
+        GitHub's own documented lookup order), diffs the two branch tips
+        (P2-3's `diff_tree`), and routes the changed paths through
+        `CODEOWNERS`'s own gitignore-style pattern rules (last matching
+        line wins). Does not itself gate merging — see P2-5's own
+        module doc.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The routed reviewers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CodeownersForMrResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -1223,9 +1345,16 @@ components:
           type: boolean
           default: true
           description: Block force-pushes and deletions unless the pusher holds `admin`.
+        required_approvals:
+          type: integer
+          default: 0
+          description: >
+            P2-5: the minimum number of `approved` reviews an MR targeting a
+            matching branch needs. Counted here; actually enforced by
+            P2-9's Merge Gate, not this route.
     BranchProtectionResponse:
       type: object
-      required: [id, repo_id, pattern, block_direct_push, block_force_push]
+      required: [id, repo_id, pattern, block_direct_push, block_force_push, required_approvals]
       properties:
         id:
           type: string
@@ -1239,6 +1368,8 @@ components:
           type: boolean
         block_force_push:
           type: boolean
+        required_approvals:
+          type: integer
     CreateMergeRequestRequest:
       type: object
       required: [source_repo_id, source_branch, target_branch, title]
@@ -1325,6 +1456,52 @@ components:
           type: string
           format: date-time
           nullable: true
+    SubmitReviewRequest:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [approved, changes_requested]
+    MrReviewResponse:
+      type: object
+      required: [id, mr_id, reviewer_subject, state, submitted_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        mr_id:
+          type: string
+          format: uuid
+        reviewer_subject:
+          type: string
+        state:
+          type: string
+          enum: [approved, changes_requested]
+        submitted_at:
+          type: string
+          format: date-time
+    CodeownersForMrResponse:
+      type: object
+      required: [required_reviewers, routed, codeowners_file_found]
+      properties:
+        required_reviewers:
+          type: array
+          items:
+            type: string
+        routed:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          description: Changed path -> the owners of the rule that routed it. Paths matched by no rule are absent.
+        codeowners_file_found:
+          type: boolean
+          description: >
+            Distinguishes "no CODEOWNERS file at any standard location"
+            from "found, but nothing matched" -- required_reviewers is
+            empty in both cases.
     AuditEventResponse:
       type: object
       required: [id, event_type, payload, occurred_at]

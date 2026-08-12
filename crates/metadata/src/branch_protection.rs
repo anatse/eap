@@ -22,6 +22,14 @@ pub struct BranchProtection {
     pub pattern: String,
     pub block_direct_push: bool,
     pub block_force_push: bool,
+    /// The "configured minimum" P2-5's own DoD names — 0 means no
+    /// approval requirement at all (every existing rule's behavior
+    /// before this column existed). Counting/comparing against this is
+    /// P2-5's job (`crates/metadata::mr_review`); actually refusing to
+    /// merge below it is P2-9's Merge Gate, not enforced here or in
+    /// `pre-receive` (a raw push has no associated MR to count reviews
+    /// against in the first place).
+    pub required_approvals: i32,
     pub created_at: DateTime<Utc>,
 }
 
@@ -59,6 +67,7 @@ pub fn matching_rule<'a>(rules: &'a [BranchProtection], ref_name: &str) -> Optio
 pub trait BranchProtectionRepository: Send + Sync {
     /// `id` is caller-generated, same reasoning as `RoleBindingRepository`:
     /// the caller may need to reference the row before Postgres answers.
+    #[allow(clippy::too_many_arguments)]
     async fn create_rule(
         &self,
         id: Uuid,
@@ -66,6 +75,7 @@ pub trait BranchProtectionRepository: Send + Sync {
         pattern: &str,
         block_direct_push: bool,
         block_force_push: bool,
+        required_approvals: i32,
     ) -> Result<BranchProtection>;
 
     /// Scoped to `repo_id` as well as `id` — the same reason
@@ -93,7 +103,7 @@ impl PostgresBranchProtectionRepository {
 // spelled out per query rather than composed — same note as
 // `role_binding.rs`/`organization.rs`.
 
-type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>);
+type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32);
 
 fn row_to_rule(row: Row) -> BranchProtection {
     BranchProtection {
@@ -103,6 +113,7 @@ fn row_to_rule(row: Row) -> BranchProtection {
         block_direct_push: row.3,
         block_force_push: row.4,
         created_at: row.5,
+        required_approvals: row.6,
     }
 }
 
@@ -115,17 +126,19 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         pattern: &str,
         block_direct_push: bool,
         block_force_push: bool,
+        required_approvals: i32,
     ) -> Result<BranchProtection> {
         let row: Row = sqlx::query_as(
-            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push) \
-             VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at",
+            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push, required_approvals) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
         .bind(pattern)
         .bind(block_direct_push)
         .bind(block_force_push)
+        .bind(required_approvals)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -149,7 +162,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
 
     async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at \
+            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals \
              FROM branch_protection WHERE repo_id = $1 ORDER BY pattern",
         )
         .bind(repo_id.as_uuid())
@@ -172,6 +185,7 @@ mod tests {
             pattern: pattern.to_string(),
             block_direct_push: false,
             block_force_push: true,
+            required_approvals: 0,
             created_at: Utc::now(),
         }
     }
@@ -226,7 +240,7 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap();
         assert_eq!(created.pattern, "main");
         assert!(created.block_direct_push);
         assert!(created.block_force_push);
@@ -244,8 +258,8 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true).await.unwrap();
-        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true).await.unwrap_err();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0).await.unwrap();
+        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
     }
 
@@ -254,8 +268,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0).await.unwrap();
     }
 
     #[tokio::test]
@@ -272,7 +286,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0).await.unwrap();
         let other_repo = RepoId::generate();
 
         let err = repos.delete_rule(other_repo, created.id).await.unwrap_err();
