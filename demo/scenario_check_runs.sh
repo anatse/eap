@@ -70,6 +70,17 @@ DONE_RESP="$(curl -s -o "$WORKDIR/done.json" -w '%{http_code}' -X PATCH "$BASE/r
 [ "$(jq -r '.conclusion' "$WORKDIR/done.json")" = "failure" ] && ok "real conclusion recorded" || bad "expected conclusion=failure"
 [ "$(jq -r '.annotations | length' "$WORKDIR/done.json")" = "1" ] && ok "real annotation recorded" || bad "expected 1 annotation"
 
+echo "== 4b. P2-10: the real failure auto-posted a real commit comment, via P2-7's own route =="
+COMMENTS_RESP="$(curl -s -w '\n%{http_code}' "$BASE/repos/$REPO_ID/commits/$SHA/comments" -H "Authorization: Basic $CI_AUTH")"
+COMMENTS_BODY="$(echo "$COMMENTS_RESP" | head -n -1)"
+COMMENTS_STATUS="$(echo "$COMMENTS_RESP" | tail -n1)"
+[ "$COMMENTS_STATUS" = "200" ] && ok "GET .../comments -> 200" || bad "list comments -> $COMMENTS_STATUS"
+[ "$(echo "$COMMENTS_BODY" | jq 'length')" = "1" ] && ok "exactly one auto-posted failure-summary comment" || bad "expected 1 comment, got: $COMMENTS_BODY"
+[ "$(echo "$COMMENTS_BODY" | jq -r '.[0].author_subject')" = "jenkins/build (auto)" ] && ok "the comment is attributed to the reporting context" || bad "unexpected author_subject: $COMMENTS_BODY"
+EXPECTED_BODY=$'**jenkins/build** failed\n\n1 test failed\n\n- `src/main.rs:42`: unused variable\n\n[View details](https://ci.example.com/build/1)'
+ACTUAL_BODY="$(echo "$COMMENTS_BODY" | jq -r '.[0].body')"
+[ "$ACTUAL_BODY" = "$EXPECTED_BODY" ] && ok "the drafted comment body matches the real details_json/annotations/target_url" || bad "comment body mismatch -- got: $ACTUAL_BODY"
+
 echo "== 5. a second, independent check (argocd/deploy) on the same commit =="
 DEPLOY_RESP="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/repos/$REPO_ID/commits/$SHA/check-runs" \
   -H "Authorization: Basic $CI_AUTH" -H 'Content-Type: application/json' \
