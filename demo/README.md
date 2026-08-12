@@ -15,6 +15,7 @@ level above `cargo test`.
 ./demo/scenario_reviews.sh  # P2-5: reviews + CODEOWNERS routing, same shape
 ./demo/scenario_indexer.sh  # P2-6: commit/branch indexer, checked via Postgres (no REST route)
 ./demo/scenario_check_runs.sh  # P2-8: Check Run API, a PAT-authenticated CI-bot caller
+./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -123,6 +124,22 @@ identity-path credential"):
 4. A second, independent check (`argocd/deploy`) on the same commit.
 5. `GET` lists both.
 6. `completed` with no `conclusion` is rejected with a real `400`.
+
+## What `scenario_merge_gate.sh` checks
+
+P2-9's Merge Gate — both real dimensions actually blocking, then
+actually unblocking, the same real merge attempt:
+
+1. An org-scoped repo (branch protection needs an org) with a real
+   `branch-protection` rule requiring 1 approval.
+2. An MR is opened; merging it is blocked (`409`, reason names
+   approvals) with zero reviews submitted.
+3. One real approval is submitted.
+4. Still blocked (`409`, reason names the check this time) — a real
+   `ci/build` check reported as `failure` on the MR's source-branch tip.
+5. The check is re-reported as `success`; the merge now succeeds
+   (`200`), a real merge commit is produced, and `refs/heads/main` on
+   the bare repo actually moved to it.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
