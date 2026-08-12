@@ -374,8 +374,17 @@ pub trait GitBackend: Send + Sync {
     // --write-tree mode has no selectable legacy "recursive" strategy); Recursive is a
     // real NotImplemented, not silently downgraded.
     async fn merge_trees(&self, id: RepoId, base: Oid, ours: Oid, theirs: Oid, strategy: MergeStrategy) -> Result<MergeResult>;
-    // implemented, P2-0 — `git commit-tree`; does not touch any ref itself.
+    // implemented, P2-0 — `git commit-tree`; does not touch any ref itself. A "squash merge"
+    // needs no separate method — it's this same call with a single-element `parents` (`ours`
+    // only), fed the tree `merge_trees` already produced (P2-2).
     async fn create_commit(&self, id: RepoId, tree: Oid, parents: &[Oid], author: Signature, message: &str) -> Result<Oid>;
+    // implemented, P2-2 — added to the sketch here (not present when this trait was first
+    // drafted): replays each commit in `upstream..branch_tip` onto `onto`, oldest first, each
+    // step its own `merge_trees(base = that commit's own parent, ours = growing tip, theirs =
+    // that commit)` — the same primitive a plain merge uses, applied per-commit. Stops at the
+    // first conflicting commit (no continuation/resolution support); rejects a merge commit
+    // mid-range rather than guessing a parent.
+    async fn rebase(&self, id: RepoId, onto: Oid, upstream: Oid, branch_tip: Oid) -> Result<RebaseOutcome>;
 
     // Client-side operations (fork-sync + mirror-service). gitoxide's client fetch is mature
     // (cargo ships it); client push may ride the git binary until gitoxide's is proven (§6).

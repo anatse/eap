@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    FetchReport, GitBackend, MergeResult, MergeStrategy, PackStream, PushReport, RefSpec,
+    FetchReport, GitBackend, MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec,
     RefUpdate, RemoteCredentials, Signature, TreeDiff,
 };
 use crate::Ref;
@@ -245,6 +245,76 @@ impl<S: RepositoryStorage> GitBinaryBackend<S> {
     pub fn new(storage: S) -> Self {
         Self { storage }
     }
+
+    /// Reads what `rebase`'s per-commit replay needs: the commit's own
+    /// first (and only — a merge commit is rejected) parent, used as that
+    /// step's merge-base (the well-known empty-tree oid stands in for a
+    /// root commit's missing parent, since there is nothing to diff
+    /// against), the commit's own tree, and its author identity + message,
+    /// preserved verbatim in the replayed commit.
+    async fn read_commit_for_replay(&self, dir: &std::path::Path, commit: &Oid) -> Result<(Oid, Signature, String)> {
+        let show = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-p", commit.as_str()])
+            .current_dir(dir)
+            .output()
+            .await?;
+        if !show.status.success() {
+            return Err(Error::Other(format!("git cat-file -p {commit} failed: {}", String::from_utf8_lossy(&show.stderr))));
+        }
+        let body = String::from_utf8_lossy(&show.stdout);
+
+        // The commit's own tree isn't parsed out here -- `merge_trees`
+        // (this method's only caller) takes `commit` itself as "theirs",
+        // and `git merge-tree` resolves a commit-ish to its tree
+        // automatically, the same way it already does for `ours`/`base`.
+        let mut parents: Vec<String> = Vec::new();
+        let mut author_line: Option<String> = None;
+        let mut header_lines = 0usize;
+        for line in body.lines() {
+            header_lines += 1;
+            if line.is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("parent ") {
+                parents.push(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix("author ") {
+                author_line = Some(rest.to_string());
+            }
+        }
+        let message = body.lines().skip(header_lines).collect::<Vec<_>>().join("\n");
+
+        if parents.len() > 1 {
+            return Err(Error::InvalidInput(format!(
+                "cannot rebase-replay {commit}: it is a merge commit ({} parents) — this backend only replays linear history",
+                parents.len()
+            )));
+        }
+        let parent = match parents.first() {
+            Some(p) => Oid::new(p.clone())?,
+            // The well-known empty-tree object id — exists implicitly in
+            // every real git repository with no need to be created, and
+            // is a valid tree-ish for `git merge-tree --merge-base=`.
+            None => Oid::new("4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string())?,
+        };
+        let author_line = author_line.ok_or_else(|| Error::Other(format!("commit {commit} had no author line in its own object")))?;
+        let author = parse_author_line(&author_line)?;
+
+        Ok((parent, author, message))
+    }
+}
+
+/// Parses a git commit's raw `author `/`committer ` line
+/// (`Name <email> <unix-timestamp> <tz-offset>`) into a [`Signature`].
+/// Splits on the *last* `<`/`>` pair rather than the first space, since a
+/// real display name can itself contain spaces (it cannot contain `<`/`>`
+/// — git's own commit format forbids them there).
+fn parse_author_line(line: &str) -> Result<Signature> {
+    let open = line.find('<').ok_or_else(|| Error::Other(format!("malformed author/committer line: {line:?}")))?;
+    let close = line.find('>').ok_or_else(|| Error::Other(format!("malformed author/committer line: {line:?}")))?;
+    if close < open {
+        return Err(Error::Other(format!("malformed author/committer line: {line:?}")));
+    }
+    Ok(Signature { name: line[..open].trim().to_string(), email: line[open + 1..close].to_string() })
 }
 
 #[async_trait]
@@ -562,6 +632,51 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         }
 
         Oid::new(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Implemented for P2-2. See the trait method's own doc for the
+    /// mechanics (each replayed commit is its own `merge_trees` call,
+    /// base = that commit's first parent) and the real, named scope
+    /// limits (committer identity not distinguished from author; a merge
+    /// commit mid-range is rejected, not resolved by guessing a parent).
+    async fn rebase(&self, id: RepoId, onto: Oid, upstream: Oid, branch_tip: Oid) -> Result<RebaseOutcome> {
+        let dir = self.storage.repo_dir(id);
+
+        let range = format!("{upstream}..{branch_tip}");
+        let output = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "rev-list", "--reverse", &range])
+            .current_dir(&dir)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!("git rev-list {range} failed: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+        let commits: Vec<Oid> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|l| Oid::new(l.to_string()))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut onto_tip = onto;
+        let mut last_completed_tip: Option<Oid> = None;
+
+        for commit in commits {
+            let (parent, author, message) = self.read_commit_for_replay(&dir, &commit).await?;
+
+            let merge = self.merge_trees(id, parent, onto_tip.clone(), commit.clone(), MergeStrategy::Ort).await?;
+            if !merge.conflicts.is_empty() {
+                return Ok(RebaseOutcome::ConflictAt {
+                    new_tip_before_conflict: last_completed_tip,
+                    conflicting_commit: commit,
+                    conflicts: merge.conflicts,
+                });
+            }
+
+            let new_commit = self.create_commit(id, merge.tree, &[onto_tip.clone()], author, &message).await?;
+            onto_tip = new_commit.clone();
+            last_completed_tip = Some(new_commit);
+        }
+
+        Ok(RebaseOutcome::Completed { new_tip: onto_tip })
     }
 
     async fn fetch_from_remote(
@@ -1220,5 +1335,196 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    // ------------------------------------------------------------------
+    // P2-2: squash merges + rebase
+    // ------------------------------------------------------------------
+
+    /// A "squash merge" needs no new `GitBackend` method at all -- it's
+    /// exactly `merge_trees` (the same call a regular merge makes) wrapped
+    /// in a `create_commit` that lists only **one** parent (`ours`) instead
+    /// of two. This test is the proof that composition is correct and
+    /// really does behave like a squash: the resulting commit's own
+    /// history stops at `ours` -- `theirs`' own commits never appear in
+    /// `git log`, even though their *content* landed.
+    #[tokio::test]
+    async fn squash_merge_is_merge_trees_plus_a_single_parent_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
+        let merge = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
+        assert!(merge.conflicts.is_empty());
+
+        let squash_commit = backend
+            .create_commit(id, merge.tree, &[ours.clone()], Signature { name: "Squasher".into(), email: "squash@example.com".into() }, "squash merge of clean-theirs")
+            .await
+            .unwrap();
+
+        let show = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-p", squash_commit.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&show.stdout);
+        let parent_lines: Vec<&str> = body.lines().filter(|l| l.starts_with("parent ")).collect();
+        assert_eq!(parent_lines, vec![format!("parent {ours}")], "a squash commit must have exactly one parent (ours), not two: {body}");
+
+        // The content still landed -- theirs.txt exists in the resulting
+        // tree -- even though theirs' own commit is nowhere in the log.
+        let ls_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "ls-tree", "--name-only", "-r", squash_commit.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let names = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(names.contains("theirs.txt"), "squash-merged content should be present: {names}");
+
+        run_git(&["update-ref", "refs/heads/squash-check", squash_commit.as_str()], &bare_path).await;
+        let log = tokio::process::Command::new("git").args(["--git-dir", ".", "log", "--oneline", "squash-check"]).current_dir(&bare_path).output().await.unwrap();
+        let log_text = String::from_utf8_lossy(&log.stdout);
+        assert!(!log_text.contains(&theirs.to_string()[..8]), "theirs' own commit must not appear in a squash commit's history: {log_text}");
+    }
+
+    /// **The headline P2-2 proof**: our bare-repo-only, no-working-tree
+    /// `rebase` must produce a tree **byte-identical** (same tree oid, not
+    /// just equivalent-looking content) to what real `git rebase` produces
+    /// for the identical operation -- computed here against a real,
+    /// independent clone as the reference oracle, not hardcoded, so this
+    /// test can't silently drift if the corpus script ever changes.
+    #[tokio::test]
+    async fn rebase_matches_a_real_git_rebase_reference_oracle() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        let bare_path = storage.repo_dir(id);
+        build_merge_corpus(&bare_path).await;
+
+        let base = Oid::new(rev_parse(&bare_path, "rebase-base").await).unwrap();
+        let upstream = Oid::new(rev_parse(&bare_path, "rebase-upstream").await).unwrap();
+        let branch_tip = Oid::new(rev_parse(&bare_path, "rebase-branch").await).unwrap();
+
+        let outcome = backend.rebase(id, upstream.clone(), base.clone(), branch_tip.clone()).await.unwrap();
+        let RebaseOutcome::Completed { new_tip } = outcome else {
+            panic!("expected a clean rebase to complete, got {outcome:?}");
+        };
+        let our_tree = tree_of(&bare_path, new_tip.as_str()).await;
+
+        // Reference oracle: an independent real clone, real `git rebase
+        // --onto`, over real local branches (not remote-tracking refs --
+        // `git rebase`'s <upstream>/<branch> arguments need real local
+        // branches to check out and operate on).
+        let oracle_clone = tempfile::tempdir().unwrap();
+        run_git(&["clone", "-q", bare_path.to_str().unwrap(), oracle_clone.path().to_str().unwrap()], root.path()).await;
+        let oc = oracle_clone.path();
+        run_git(&["checkout", "-q", "-b", "oracle-branch", &format!("origin/{}", "rebase-branch")], oc).await;
+        run_git(&["checkout", "-q", "-b", "oracle-upstream", &format!("origin/{}", "rebase-upstream")], oc).await;
+        run_git(&["checkout", "-q", "-b", "oracle-base", &format!("origin/{}", "rebase-base")], oc).await;
+        run_git(&["checkout", "-q", "oracle-branch"], oc).await;
+        run_git(&["config", "user.email", "oracle@example.com"], oc).await;
+        run_git(&["config", "user.name", "Oracle"], oc).await;
+        run_git(&["rebase", "--onto", "oracle-upstream", "oracle-base", "oracle-branch"], oc).await;
+        let oracle_tree = tree_of(oc, "HEAD").await;
+
+        assert_eq!(our_tree, oracle_tree, "our rebase's final tree must be byte-identical to real `git rebase`'s own result");
+    }
+
+    #[tokio::test]
+    async fn rebase_stops_at_the_first_conflicting_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        // A minimal, self-contained fixture (not the shared corpus --
+        // this needs a specific conflicting shape the corpus's own
+        // `conflict` scenario doesn't produce as a *rebase* range).
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=base"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"base\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "base"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "base"], w).await;
+        let base = rev_parse(w, "base").await;
+
+        run_git(&["checkout", "-b", "upstream"], w).await;
+        std::fs::write(w.join("f.txt"), b"upstream changed line\n").unwrap();
+        run_git(&["commit", "-am", "upstream conflicting change"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "upstream"], w).await;
+        let upstream = rev_parse(w, "upstream").await;
+
+        run_git(&["checkout", "-b", "branch", &base], w).await;
+        std::fs::write(w.join("f.txt"), b"branch changed line differently\n").unwrap();
+        run_git(&["commit", "-am", "branch commit 1 (will conflict)"], w).await;
+        let branch_c1 = rev_parse(w, "branch").await;
+        std::fs::write(w.join("g.txt"), b"unrelated\n").unwrap();
+        run_git(&["add", "g.txt"], w).await;
+        run_git(&["commit", "-m", "branch commit 2 (would be fine on its own)"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "branch"], w).await;
+        let branch_tip = rev_parse(w, "branch").await;
+
+        let outcome = backend
+            .rebase(id, Oid::new(upstream).unwrap(), Oid::new(base).unwrap(), Oid::new(branch_tip).unwrap())
+            .await
+            .unwrap();
+        match outcome {
+            RebaseOutcome::ConflictAt { new_tip_before_conflict, conflicting_commit, conflicts } => {
+                assert_eq!(new_tip_before_conflict, None, "the very first replayed commit conflicted, so nothing should have completed yet");
+                assert_eq!(conflicting_commit.as_str(), branch_c1, "should stop at the first conflicting commit, not a later one");
+                assert_eq!(conflicts, vec!["f.txt".to_string()]);
+            }
+            other => panic!("expected a conflict at the first commit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rebase_rejects_a_merge_commit_in_the_replay_range() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=base"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"base\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "base"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "base"], w).await;
+        let base = rev_parse(w, "base").await;
+
+        run_git(&["checkout", "-b", "side", &base], w).await;
+        std::fs::write(w.join("g.txt"), b"side\n").unwrap();
+        run_git(&["add", "g.txt"], w).await;
+        run_git(&["commit", "-m", "side commit"], w).await;
+        let _side = rev_parse(w, "side").await;
+
+        run_git(&["checkout", "-b", "branch", &base], w).await;
+        std::fs::write(w.join("h.txt"), b"branch\n").unwrap();
+        run_git(&["add", "h.txt"], w).await;
+        run_git(&["commit", "-m", "branch commit"], w).await;
+        run_git(&["merge", "--no-edit", "side"], w).await; // a real merge commit, two parents
+        run_git(&["push", bare_path.to_str().unwrap(), "branch"], w).await;
+        let branch_tip = rev_parse(w, "branch").await;
+
+        let err = backend.rebase(id, Oid::new(base.clone()).unwrap(), Oid::new(base).unwrap(), Oid::new(branch_tip).unwrap()).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "a merge commit mid-range must be a real, honest rejection, not a guessed resolution, got {err:?}");
     }
 }

@@ -1,7 +1,6 @@
 #!/bin/sh
-# Builds the P2-0/P2-1 merge-correctness corpus: a bare repo at $1
-# (default ./bench-data/merge-corpus.git) with three named scenarios,
-# each a (base, ours, theirs) branch triple:
+# Builds the P2-0/P2-1/P2-2 merge-correctness corpus: a bare repo at $1
+# (default ./bench-data/merge-corpus.git) with these named scenarios:
 #
 #   clean/{base,ours,theirs}      -- disjoint files changed, no conflict
 #   conflict/{base,ours,theirs}   -- the same line changed both sides
@@ -11,6 +10,16 @@
 #                                    consolidation" path (git merge-tree's
 #                                    own docs name this explicitly), not
 #                                    just the single-common-ancestor case
+#   rebase-base/rebase-upstream/rebase-branch -- a linear, multi-commit
+#                                    (P2-2) rebase scenario: rebase-branch
+#                                    has TWO commits on top of rebase-base
+#                                    touching a file rebase-upstream never
+#                                    touches, so replaying rebase-branch
+#                                    onto rebase-upstream (`upstream` =
+#                                    rebase-base, the fork point) is
+#                                    conflict-free and exercises a real
+#                                    multi-commit sequential replay, not
+#                                    just a single cherry-pick step
 #
 # P2-0's own tests use lighter in-process `run_git` fixtures for speed;
 # this script exists so P2-1 can bench gitoxide's merge machinery against
@@ -106,9 +115,29 @@ git merge -q --no-edit "$THEIRS_ORIG" -m "crisscross: ours merges theirs' origin
 git checkout -q -b crisscross-theirs crisscross-theirs-orig
 git merge -q --no-edit "$OURS_ORIG" -m "crisscross: theirs merges ours' original tip"
 
+# --- rebase: rebase-branch's two commits (touching h.txt) replay
+# cleanly onto rebase-upstream's own one new commit (touching a
+# different file, upstream.txt) -- the fork point (rebase-base) is what
+# `rebase`'s own `upstream` parameter names, not a branch anyone stays on. ---
+git checkout -q --orphan rebase-base
+git rm -rfq --ignore-unmatch . >/dev/null
+printf 'base\n' > h.txt
+commit "rebase: base"
+
+git checkout -q -b rebase-upstream
+printf 'upstream change\n' > upstream.txt
+commit "rebase: upstream adds upstream.txt"
+
+git checkout -q -b rebase-branch rebase-base
+printf 'branch change 1\n' > h.txt
+commit "rebase: branch commit 1"
+printf 'branch change 2\n' >> h.txt
+commit "rebase: branch commit 2"
+
 git push -q origin clean-base clean-ours clean-theirs \
              conflict-base conflict-ours conflict-theirs \
-             crisscross-base crisscross-ours crisscross-theirs
+             crisscross-base crisscross-ours crisscross-theirs \
+             rebase-base rebase-upstream rebase-branch
 git symbolic-ref HEAD refs/heads/clean-base
 git -C "$TARGET" symbolic-ref HEAD refs/heads/clean-base
 

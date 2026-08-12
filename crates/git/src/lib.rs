@@ -62,6 +62,17 @@ pub struct Signature {
     pub email: String,
 }
 
+/// The result of [`GitBackend::rebase`] — either every commit in the
+/// replayed range landed, or the first one that conflicted stopped it,
+/// matching `git rebase`'s own "stop at the first conflict" behavior
+/// (P2-2 does not implement conflict-resolution continuation, only
+/// detection — see the trait method's own doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    Completed { new_tip: Oid },
+    ConflictAt { new_tip_before_conflict: Option<Oid>, conflicting_commit: Oid, conflicts: Vec<String> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteCredentials {
     pub username: Option<String>,
@@ -160,6 +171,31 @@ pub trait GitBackend: Send + Sync {
         author: Signature,
         message: &str,
     ) -> Result<Oid>;
+
+    /// Implemented for P2-2 ("git binary at launch", §6). Replays each
+    /// commit reachable from `branch_tip` but not from `upstream` (i.e.
+    /// `upstream..branch_tip`, oldest first — `git rev-list --reverse`'s
+    /// own definition) onto `onto`, one at a time: each replayed commit's
+    /// tree is `merge_trees(base = that commit's own first parent, ours =
+    /// the growing rebased tip, theirs = that commit)`, so the operation
+    /// applied is "this commit's own change, relative to its own parent,"
+    /// re-homed onto a new base — the same idea `git cherry-pick`/`git
+    /// rebase` implement, expressed with the same primitive `merge_trees`
+    /// already uses for a plain merge. No checkout, index, or working tree
+    /// involved, matching `merge_trees`/`create_commit`'s own shape.
+    ///
+    /// **Real, named scope limits, not silently glossed over:** a replayed
+    /// commit's *author* is preserved but its *committer* is not
+    /// distinguished from it (both come out as the original author) —
+    /// `create_commit`'s existing single-`Signature` shape has no
+    /// separate committer field to stamp "who ran this rebase" into, and
+    /// extending it would touch P2-0's already-shipped trait signature;
+    /// a merge commit encountered mid-range (a commit with more than one
+    /// parent) is rejected with `Error::InvalidInput` rather than guessing
+    /// which parent to treat as "the" first parent — real `git rebase`
+    /// drops merge commits from a linear replay by default, which this
+    /// implementation does not attempt to replicate.
+    async fn rebase(&self, id: RepoId, onto: Oid, upstream: Oid, branch_tip: Oid) -> Result<RebaseOutcome>;
 
     /// Not yet implemented — P1-8 fork-sync / P3-T7 mirror-service.
     async fn fetch_from_remote(
