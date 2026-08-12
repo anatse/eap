@@ -362,7 +362,11 @@ pub trait GitBackend: Send + Sync {
     async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>; // not yet implemented — same as upload_pack
 
     // Review & merge primitives — still pure git plumbing, no policy, used by review-service.
-    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>; // not yet implemented — Phase 2 review-service
+    // implemented, P2-3 — gix's own tree-diff walk (blob-diff feature, rewrite/rename/copy
+    // detection included) for the structural half, `similar` for line-level hunks on non-binary
+    // content. In-process, no subprocess — the read-shaped operation §6 names gitoxide as the
+    // right engine for; verified against a real `git diff --name-status -M` reference oracle.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
     // implemented, P1-7 (ahead of its originally-guessed Phase 2 owner) — real gix ancestry;
     // `quarantine`, when given, is pre-receive's own GIT_OBJECT_DIRECTORY/
     // GIT_ALTERNATE_OBJECT_DIRECTORIES, forwarded so this can resolve objects

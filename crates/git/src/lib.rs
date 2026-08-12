@@ -40,9 +40,71 @@ pub struct RefUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackStream(pub Vec<u8>);
 
-/// Placeholder — Phase 2 review-service builds out the real shape.
+/// Implemented for P2-3. A tree-to-tree diff: one [`FileChange`] per
+/// changed path, in the order `gix`'s own tree-diff walk produces them
+/// (path order, not any UI-imposed sort — a caller wanting a specific
+/// order sorts it).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TreeDiff;
+pub struct TreeDiff {
+    pub files: Vec<FileChange>,
+}
+
+/// What kind of change happened to one path between the two trees.
+/// `Renamed`/`Copied` carry the source path and a `similarity_percent`
+/// (0–100, `gix`'s own rewrite-detection score — the same concept `git
+/// diff -M`'s "R” status line percentage names) rather than a bare
+/// boolean, since "is this really the same file, renamed" is a threshold
+/// judgment call the UI (or a caller) may want to see the confidence of,
+/// not just a yes/no this type would otherwise flatten away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Deleted,
+    Modified,
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
+}
+
+/// One changed path. `old_oid`/`new_oid` are `None` exactly when there is
+/// no old/new blob — `Added` has no `old_oid`, `Deleted` has no `new_oid`.
+/// `hunks` is empty for a binary file (or a rename/copy with no content
+/// change) — `is_binary` is what a caller checks *first*, since an empty
+/// `hunks` alone can't distinguish "binary" from "renamed with identical
+/// content."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub old_oid: Option<Oid>,
+    pub new_oid: Option<Oid>,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// One unified-diff-style hunk — the same shape `git diff`'s own
+/// `@@ -old_start,old_lines +new_start,new_lines @@` header describes,
+/// so a UI rendering this needs no translation layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub content: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
@@ -130,7 +192,11 @@ pub trait GitBackend: Send + Sync {
     /// Not yet implemented — see `upload_pack`.
     async fn receive_pack(&self, id: RepoId, pack: PackStream) -> Result<Vec<RefUpdate>>;
 
-    /// Not yet implemented — Phase 2 review-service.
+    /// Implemented for P2-3 — `gix`'s tree-diff walk (rewrite/rename
+    /// detection included, `blob-diff` feature) for the structural half,
+    /// `similar` for line-level hunks on non-binary content. In-process,
+    /// no subprocess — this is exactly the read-shaped operation §6 names
+    /// gitoxide as the right engine for.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff>;
     /// The best common ancestor of `a` and `b`. Implemented for P1-7
     /// (branch protection's fast-forward detection needs it sooner than

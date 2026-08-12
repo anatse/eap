@@ -7,8 +7,8 @@
 //! for why and which task owns each.
 
 use crate::{
-    FetchReport, GitBackend, MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec,
-    RefUpdate, RemoteCredentials, Signature, TreeDiff,
+    ChangeKind, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend, MergeResult, MergeStrategy,
+    PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials, Signature, TreeDiff,
 };
 use crate::Ref;
 use async_trait::async_trait;
@@ -317,6 +317,129 @@ fn parse_author_line(line: &str) -> Result<Signature> {
     Ok(Signature { name: line[..open].trim().to_string(), email: line[open + 1..close].to_string() })
 }
 
+/// Resolves `oid` to a tree, whether `oid` names a tree directly or a
+/// commit (or an annotated tag pointing at either) — `diff_tree`'s
+/// `from`/`to` accept both without the caller having to resolve a commit
+/// to its tree first.
+fn resolve_to_tree<'repo>(repo: &'repo gix::Repository, oid: &Oid) -> Result<gix::Tree<'repo>> {
+    let object_id = gix::ObjectId::from_hex(oid.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {oid}: {e}")))?;
+    repo.find_object(object_id)
+        .map_err(|e| Error::Other(format!("failed to find object {oid}: {e}")))?
+        .peel_to_tree()
+        .map_err(|e| Error::Other(format!("failed to resolve {oid} to a tree: {e}")))
+}
+
+/// A path is treated as binary using the same heuristic `git` itself uses
+/// by default (`core.autocrlf`/`.gitattributes` binary markers aside,
+/// which this doesn't consult): the presence of a NUL byte anywhere in
+/// the content. Line-level hunks make no sense for binary content, so
+/// `diff_tree` skips generating them and marks `is_binary` instead.
+fn looks_binary(data: &[u8]) -> bool {
+    data.contains(&0)
+}
+
+/// Reads a blob's raw bytes by id — used for both sides of a text diff.
+fn blob_data(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<u8>> {
+    Ok(repo.find_object(id).map_err(|e| Error::Other(format!("failed to find blob {id}: {e}")))?.data.clone())
+}
+
+/// Builds the `similar`-based line hunks for a text (non-binary)
+/// modification/rewrite — unified-diff shape, 3 lines of context, the
+/// same default `git diff` itself uses.
+fn text_hunks(old_data: &[u8], new_data: &[u8]) -> Vec<DiffHunk> {
+    let old_text = String::from_utf8_lossy(old_data);
+    let new_text = String::from_utf8_lossy(new_data);
+    let diff = similar::TextDiff::from_lines(old_text.as_ref(), new_text.as_ref());
+
+    let mut hunks = Vec::new();
+    for group in diff.grouped_ops(3) {
+        let mut lines = Vec::new();
+        let (mut old_start, mut new_start) = (0usize, 0usize);
+        let (mut old_lines, mut new_lines) = (0usize, 0usize);
+        let mut first = true;
+        for op in &group {
+            for change in diff.iter_changes(op) {
+                if first {
+                    old_start = change.old_index().unwrap_or(0);
+                    new_start = change.new_index().unwrap_or(0);
+                    first = false;
+                }
+                let kind = match change.tag() {
+                    similar::ChangeTag::Equal => {
+                        old_lines += 1;
+                        new_lines += 1;
+                        DiffLineKind::Context
+                    }
+                    similar::ChangeTag::Delete => {
+                        old_lines += 1;
+                        DiffLineKind::Removed
+                    }
+                    similar::ChangeTag::Insert => {
+                        new_lines += 1;
+                        DiffLineKind::Added
+                    }
+                };
+                lines.push(DiffLine { kind, content: change.value().trim_end_matches('\n').to_string() });
+            }
+        }
+        if !lines.is_empty() {
+            hunks.push(DiffHunk {
+                old_start: old_start as u32 + 1, // unified-diff hunk headers are 1-based
+                old_lines: old_lines as u32,
+                new_start: new_start as u32 + 1,
+                new_lines: new_lines as u32,
+                lines,
+            });
+        }
+    }
+    hunks
+}
+
+/// Converts one `gix` tree-diff change into our own [`FileChange`],
+/// including line-level hunks for non-binary content changes.
+fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached) -> Result<FileChange> {
+    use gix::bstr::ByteSlice;
+    use gix::object::tree::diff::ChangeDetached;
+
+    match change {
+        ChangeDetached::Addition { location, id, .. } => {
+            let data = blob_data(repo, id)?;
+            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary: looks_binary(&data), hunks: Vec::new() })
+        }
+        ChangeDetached::Deletion { location, id, .. } => {
+            let data = blob_data(repo, id)?;
+            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary: looks_binary(&data), hunks: Vec::new() })
+        }
+        ChangeDetached::Modification { location, previous_id, id, .. } => {
+            let old_data = blob_data(repo, previous_id)?;
+            let new_data = blob_data(repo, id)?;
+            let is_binary = looks_binary(&old_data) || looks_binary(&new_data);
+            let hunks = if is_binary { Vec::new() } else { text_hunks(&old_data, &new_data) };
+            Ok(FileChange {
+                path: location.to_str_lossy().into_owned(),
+                kind: ChangeKind::Modified,
+                old_oid: Some(Oid::new(previous_id.to_string())?),
+                new_oid: Some(Oid::new(id.to_string())?),
+                is_binary,
+                hunks,
+            })
+        }
+        ChangeDetached::Rewrite { source_location, source_id, id, location, diff, copy, .. } => {
+            let old_data = blob_data(repo, source_id)?;
+            let new_data = blob_data(repo, id)?;
+            let is_binary = looks_binary(&old_data) || looks_binary(&new_data);
+            let hunks = if is_binary || source_id == id { Vec::new() } else { text_hunks(&old_data, &new_data) };
+            // `diff` is `None` exactly when source_id == id (identical
+            // content, §"gix-diff"'s own doc) -- that is a 100% match by
+            // definition, not "unknown."
+            let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
+            let from = source_location.to_str_lossy().into_owned();
+            let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
+            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks })
+        }
+    }
+}
+
 #[async_trait]
 impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     async fn create_repo(&self, id: RepoId) -> Result<()> {
@@ -463,8 +586,28 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Err(Error::NotImplemented("GitBackend::receive_pack — see upload_pack"))
     }
 
-    async fn diff_tree(&self, _id: RepoId, _from: Oid, _to: Oid) -> Result<TreeDiff> {
-        Err(Error::NotImplemented("GitBackend::diff_tree — Phase 2 review-service"))
+    /// Implemented for P2-3. In-process via `gix` — no subprocess, matching
+    /// §6's "gitoxide for everything read-shaped." `from`/`to` may each be
+    /// a commit *or* a tree oid (`Object::peel_to_tree` handles both
+    /// uniformly), so a caller diffing two commits doesn't need to resolve
+    /// trees itself first.
+    async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid) -> Result<TreeDiff> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let from_tree = resolve_to_tree(&repo, &from)?;
+        let to_tree = resolve_to_tree(&repo, &to)?;
+
+        let changes = repo
+            .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
+            .map_err(|e| Error::Other(format!("tree diff between {from} and {to} failed: {e}")))?;
+
+        let mut files = Vec::with_capacity(changes.len());
+        for change in changes {
+            files.push(file_change_from_gix(&repo, change)?);
+        }
+
+        Ok(TreeDiff { files })
     }
 
     /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
@@ -1527,4 +1670,142 @@ mod tests {
         let err = backend.rebase(id, Oid::new(base.clone()).unwrap(), Oid::new(base).unwrap(), Oid::new(branch_tip).unwrap()).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "a merge commit mid-range must be a real, honest rejection, not a guessed resolution, got {err:?}");
     }
+
+    // ------------------------------------------------------------------
+    // P2-3: diff_tree
+    // ------------------------------------------------------------------
+
+    /// **Correctness proof, checked against a real `git diff --name-status
+    /// -M` reference oracle**, the same discipline P2-2's rebase test
+    /// used: added/deleted/modified/renamed/binary, all in one commit
+    /// pair, classified identically to real `git diff`.
+    #[tokio::test]
+    async fn diff_tree_matches_real_git_diff_name_status_across_every_change_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::write(w.join("a.txt"), b"line one\nline two\nline three\n").unwrap();
+        std::fs::write(w.join("b.txt"), b"will be deleted\n").unwrap();
+        std::fs::write(w.join("old_name.txt"), b"renamed content, unchanged\nsecond line\nthird line\nfourth line\n").unwrap();
+        std::fs::write(w.join("bin.dat"), [0u8, 1, 2, 3, 0, 255]).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::write(w.join("a.txt"), b"line one\nline TWO CHANGED\nline three\n").unwrap();
+        std::fs::remove_file(w.join("b.txt")).unwrap();
+        std::fs::rename(w.join("old_name.txt"), w.join("new_name.txt")).unwrap();
+        std::fs::write(w.join("bin.dat"), [0u8, 9, 9, 9, 0, 255]).unwrap();
+        std::fs::write(w.join("new.txt"), b"brand new file\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap()).await.unwrap();
+
+        let find = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no change reported for {path}, got: {:#?}", diff.files));
+
+        assert!(matches!(find("a.txt").kind, ChangeKind::Modified));
+        assert!(!find("a.txt").is_binary);
+        assert!(!find("a.txt").hunks.is_empty(), "a.txt has a real content change, should have hunks");
+
+        assert!(matches!(find("b.txt").kind, ChangeKind::Deleted));
+        assert!(find("b.txt").new_oid.is_none());
+
+        assert!(matches!(find("new.txt").kind, ChangeKind::Added));
+        assert!(find("new.txt").old_oid.is_none());
+
+        assert!(matches!(find("bin.dat").kind, ChangeKind::Modified));
+        assert!(find("bin.dat").is_binary, "a NUL byte in the content should be detected as binary");
+        assert!(find("bin.dat").hunks.is_empty(), "binary changes should not get line hunks");
+
+        let renamed = find("new_name.txt");
+        match &renamed.kind {
+            ChangeKind::Renamed { from, similarity_percent } => {
+                assert_eq!(from, "old_name.txt");
+                assert_eq!(*similarity_percent, 100, "identical content moved to a new path should be a 100% match");
+            }
+            other => panic!("expected new_name.txt to be a Renamed change, got {other:?}"),
+        }
+
+        // Reference oracle: real `git diff --name-status -M` on the exact
+        // same two commits, over the real HTTP-cloned bare repo (not the
+        // work dir directly, so this doesn't depend on the work dir's own
+        // untouched-since-c2 state).
+        let oracle = tokio::process::Command::new("git")
+            .args(["diff", "--name-status", "-M", &c1, &c2])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let oracle_text = String::from_utf8_lossy(&oracle.stdout);
+        assert!(oracle_text.lines().any(|l| l.starts_with('M') && l.ends_with("a.txt")), "oracle: {oracle_text}");
+        assert!(oracle_text.lines().any(|l| l.starts_with('D') && l.ends_with("b.txt")), "oracle: {oracle_text}");
+        assert!(oracle_text.lines().any(|l| l.starts_with('A') && l.ends_with("new.txt")), "oracle: {oracle_text}");
+        assert!(oracle_text.lines().any(|l| l.starts_with('M') && l.ends_with("bin.dat")), "oracle: {oracle_text}");
+        assert!(
+            oracle_text.lines().any(|l| l.starts_with('R') && l.contains("old_name.txt") && l.ends_with("new_name.txt")),
+            "oracle: {oracle_text}"
+        );
+        // Five real changes reported by git itself -- confirms this
+        // test's own expectations aren't missing or inventing a case
+        // relative to what git actually sees.
+        assert_eq!(oracle_text.lines().count(), 5, "oracle: {oracle_text}");
+        assert_eq!(diff.files.len(), 5, "should report exactly the same number of changes as the oracle: {:#?}", diff.files);
+    }
+
+    /// The hunk content itself, checked precisely (not just "non-empty")
+    /// against what changed: one line removed, one line added, in the
+    /// middle of an otherwise-unchanged file, with real surrounding
+    /// context lines.
+    #[tokio::test]
+    async fn diff_tree_hunks_report_the_exact_line_level_change() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::write(w.join("f.txt"), "one\ntwo\nTHREE-CHANGED\nfour\nfive\n").unwrap();
+        run_git(&["commit", "-am", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        assert_eq!(diff.files.len(), 1);
+        let hunks = &diff.files[0].hunks;
+        assert_eq!(hunks.len(), 1, "one contiguous change should be one hunk: {hunks:?}");
+
+        let removed: Vec<&str> = hunks[0].lines.iter().filter(|l| l.kind == DiffLineKind::Removed).map(|l| l.content.as_str()).collect();
+        let added: Vec<&str> = hunks[0].lines.iter().filter(|l| l.kind == DiffLineKind::Added).map(|l| l.content.as_str()).collect();
+        let context: Vec<&str> = hunks[0].lines.iter().filter(|l| l.kind == DiffLineKind::Context).map(|l| l.content.as_str()).collect();
+        assert_eq!(removed, vec!["three"]);
+        assert_eq!(added, vec!["THREE-CHANGED"]);
+        assert!(context.contains(&"two") && context.contains(&"four"), "should carry real surrounding context: {context:?}");
+    }
+
 }
