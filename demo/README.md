@@ -16,6 +16,7 @@ level above `cargo test`.
 ./demo/scenario_indexer.sh  # P2-6: commit/branch indexer, checked via Postgres (no REST route)
 ./demo/scenario_check_runs.sh  # P2-8: Check Run API, a PAT-authenticated CI-bot caller
 ./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
+./demo/scenario_task_reference.sh  # P2-7: commit comments + task-reference extraction against a real reference-tracker double
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -140,6 +141,42 @@ actually unblocking, the same real merge attempt:
 5. The check is re-reported as `success`; the merge now succeeds
    (`200`), a real merge commit is produced, and `refs/heads/main` on
    the bare repo actually moved to it.
+
+## What `scenario_task_reference.sh` checks
+
+P2-7's commit comments + task-reference extraction, against a real
+reference `TaskTrackerConnector` double
+(`scripts/task-tracker-reference-server.py`, started by the scenario
+itself on `:9300` — `apps/server::config`'s own default
+`APP_TASK_TRACKER_URL`) seeded with a known issue:
+
+1. An org, and a `task_reference_pattern` for it (a jira-style project
+   key regex) — and a malformed pattern rejected at creation time.
+2. A repository inside that org, with a commit referencing `ACME-123`
+   pushed over real Smart HTTP to the real default branch (**must** go
+   through the HTTP route, not straight to `disk_path` — only a push
+   through there runs the real `post-receive` hook that publishes
+   `RepositoryUpdated`, which is what the indexer's extraction step
+   actually reacts to).
+3. Polls `task_reference` in Postgres for the extracted row with a real
+   `resolved_title` — the indexer's `extract_and_resolve_task_references`
+   step really called `resolve()` against the double over real HTTP.
+4. Queries the double's *own* state directly (not the server's claim) to
+   confirm `transition()` really flipped the issue to `Done`, since the
+   commit landed on the real default branch.
+5. `GET /repos/{id}/commits/{sha}/task-references` shows the same
+   resolved reference over the real REST route.
+6. A general and an inline commit comment, round-tripped over real HTTP;
+   a half-specified inline location (`line` with no `file_path`)
+   rejected with a real `400`.
+7. Deleting the pattern, confirmed gone.
+
+**On a long-running dev box, step 3 can be slow the first time, for the
+same reason `scenario_indexer.sh`'s own note describes** —
+`indexer::spawn_consumer`'s consumer group has to work through this
+session's accumulated `RepositoryUpdated` backlog before reaching a
+freshly published message. Once caught up, the committed consumer-group
+offset means later runs in the same session don't pay that cost again.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
