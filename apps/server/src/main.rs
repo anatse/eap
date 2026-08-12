@@ -23,6 +23,7 @@ mod hooks;
 mod indexer;
 mod internal_tls;
 mod lease;
+mod merge_gate;
 mod merge_requests;
 mod orgs;
 mod outbox;
@@ -4754,6 +4755,167 @@ mod tests {
 
             let show = tokio::process::Command::new("git").args(["show", &format!("{merge_commit}:g.txt")]).current_dir(&upstream_disk).output().await.unwrap();
             assert_eq!(String::from_utf8_lossy(&show.stdout), "from the fork\n", "upstream's merge commit should really contain the fork's content");
+        }
+
+        // ------------------------------------------------------------------
+        // P2-9 — the Merge Gate, real end to end. The decision-table logic
+        // itself has its own exhaustive 20-cell matrix in `merge_gate.rs`'s
+        // own unit tests; these prove the real wiring: a real
+        // branch-protection rule's `required_approvals`, real `mr_review`
+        // rows, and real `mr_status_check` rows all actually gate a real
+        // merge attempt, and that a blocked merge never touches the target
+        // branch at all.
+        // ------------------------------------------------------------------
+
+        async fn open_mr(app: &Router, auth: &str, repo_id: RepoId) -> String {
+            let (_, created) = post_json_as(
+                app,
+                Some(auth),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            created["id"].as_str().unwrap().to_string()
+        }
+
+        #[tokio::test]
+        async fn merge_is_blocked_when_required_approvals_are_not_yet_satisfied() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            // A real branch-protection rule requiring two approvals --
+            // created directly against the trait (bypassing the REST
+            // route's own org-scoping requirement, which isn't what this
+            // test is about) the same way other fixtures here bypass the
+            // thing under test when it isn't the point.
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2).await.unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.as_str().unwrap_or_default().contains("approvals"), "the reason should name approvals: {body}");
+
+            let (_, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(fetched["status"], "open", "a gate-blocked merge must leave the MR open");
+        }
+
+        #[tokio::test]
+        async fn merge_succeeds_once_enough_real_approvals_are_submitted() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2).await.unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "should still be blocked with zero approvals");
+
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "one approval should still be short of the required two");
+
+            post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "two distinct reviewers' approvals should satisfy a minimum of two: {merged}");
+        }
+
+        #[tokio::test]
+        async fn merge_is_blocked_by_a_real_failing_check_and_allowed_once_it_passes() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let source_sha = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "failure" }),
+            )
+            .await;
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.as_str().unwrap_or_default().contains("check"), "the reason should name the failing check: {body}");
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "a fixed, now-passing check should unblock the merge: {merged}");
+        }
+
+        #[tokio::test]
+        async fn merge_is_blocked_by_a_stale_pending_check() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let source_sha = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state.clone());
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "in_progress" }),
+            )
+            .await;
+            // Backdate the check's own `updated_at` past the staleness
+            // window directly -- the real API always writes `now()`, so a
+            // genuinely stale check can only be simulated this way in a
+            // fast test, not waited out for real.
+            sqlx::query("UPDATE mr_status_check SET updated_at = now() - interval '1 hour' WHERE repo_id = $1 AND sha = $2")
+                .bind(repo_id.as_uuid())
+                .bind(&source_sha)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.as_str().unwrap_or_default().contains("stale"), "a check stuck pending past the window should surface as stale, not a generic pending message: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_gate_blocked_merge_never_touches_the_target_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            let base_oid = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1).await.unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+
+            let tip = rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/main").await;
+            assert_eq!(tip, base_oid, "a gate-blocked merge attempt must never move the target branch -- the gate runs before any git work");
         }
 
         // ------------------------------------------------------------------

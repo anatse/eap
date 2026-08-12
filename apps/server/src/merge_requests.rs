@@ -84,6 +84,7 @@
 
 use crate::authn;
 use crate::codeowners;
+use crate::merge_gate;
 use crate::outbox;
 use crate::refs;
 use crate::state::AppState;
@@ -375,6 +376,37 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     }
     if mr.is_draft {
         return error_response(Error::Conflict(format!("merge request {mr_id} is still a draft")));
+    }
+
+    // P2-9's Merge Gate: approvals + checks, before any git work at all.
+    // A real merge conflict (the gate's third dimension) is checked
+    // further down, by the merge attempt itself -- see merge_gate's own
+    // module doc for why this isn't a separate dry run.
+    let source_tip_for_gate = match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
+        Ok(oid) => oid,
+        Err(e) => return error_response(e),
+    };
+    let checks = match state.check_runs.list_check_runs(mr.source_repo_id, &source_tip_for_gate).await {
+        Ok(checks) => checks,
+        Err(e) => return error_response(e),
+    };
+    let check_state = merge_gate::aggregate_check_state(&checks, Utc::now());
+
+    let rules = match state.branch_protection.list_rules(target_repo_id).await {
+        Ok(rules) => rules,
+        Err(e) => return error_response(e),
+    };
+    let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
+    let required_approvals = metadata::matching_rule(&rules, &target_ref_name_for_gate).map(|r| r.required_approvals).unwrap_or(0);
+    let reviews = match state.mr_reviews.list_reviews(mr.id).await {
+        Ok(reviews) => reviews,
+        Err(e) => return error_response(e),
+    };
+    let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
+
+    let gate_decision = merge_gate::evaluate(check_state, approvals_satisfied, false);
+    if !gate_decision.allowed {
+        return error_response(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
     }
 
     let target_ref_name = format!("refs/heads/{}", mr.target_branch);

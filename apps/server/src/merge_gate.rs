@@ -1,0 +1,252 @@
+//! Merge Gate (P2-9, `P2-T6, part 2`, `ARCHITECTURE.md` §3.3/§4.2a): the
+//! policy evaluator that decides whether an MR may merge, reading rows
+//! P2-4 (approvals' storage lives in P2-5's `mr_review`), P2-5
+//! (`required_approvals`), and P2-8 (`mr_status_check`) already made
+//! real. This module is pure decision logic — no I/O, no `AppState` —
+//! `merge_requests::merge_merge_request` is what fetches the rows and
+//! calls [`evaluate`].
+//!
+//! **The combinatorial matrix, precisely: check state × approval state ×
+//! conflict state.** [`evaluate`] takes all three as plain inputs and is
+//! exhaustively tested over every cell — 5 check states × 2 approval
+//! states × 2 conflict states, 20 cells, each asserted — the same rigor
+//! P1-7's own rejection matrix used.
+//!
+//! **In the real server, `evaluate` is called twice in spirit but once
+//! in code, with `has_conflict` always `false`.** Approvals and checks
+//! are cheap Postgres reads, checked *before* any git work; a real merge
+//! conflict is only knowable by actually attempting the merge
+//! (`merge_trees`, P2-4's own existing step) — redoing that as a
+//! separate dry run just to fill in this parameter would be wasted work
+//! for a fact the merge attempt itself already produces. So: the early
+//! call answers "are approvals and checks satisfied" with `has_conflict`
+//! fixed at `false` (irrelevant to those two reasons, since they're
+//! independent — `evaluate`'s reasons don't interact), and P2-4's
+//! pre-existing "`merge_trees` reported conflicts → 409" path is the
+//! gate's third dimension, unchanged. The unit tests below still prove
+//! the full three-dimensional table is correct as a pure function, even
+//! though production code never constructs `has_conflict: true` itself.
+//!
+//! **Staleness policy.** A check stuck `queued`/`in_progress` past
+//! [`STALENESS_WINDOW`] surfaces as [`CheckState::Stale`] rather than
+//! staying indistinguishable from a check that's merely still running —
+//! "not silently blocking forever" means the *reason* a merge is blocked
+//! stops looking like "just wait," not that the merge becomes allowed.
+//! No per-repo configuration exists for this window yet — a real,
+//! named follow-up, not a silent limitation.
+
+use chrono::{DateTime, Duration, Utc};
+use metadata::{CheckConclusion, CheckRun, CheckStatus};
+
+/// No per-repo config surface exists yet for this — see the module doc.
+pub const STALENESS_WINDOW: Duration = Duration::minutes(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    /// No check runs at all for this commit — not a blocker (an MR with
+    /// no CI wired up at all is exactly Phase 0's posture, still valid).
+    NoChecks,
+    Passing,
+    /// At least one check completed with a conclusion other than
+    /// `success` — takes precedence over `Stale`/`Pending` even if other
+    /// checks are also stuck, since a definite failure is a more
+    /// actionable fact than an uncertain one.
+    Failing,
+    /// At least one check is still `queued`/`in_progress`, but within
+    /// the staleness window — this will likely resolve on its own.
+    Pending,
+    /// At least one check has been `queued`/`in_progress` for longer
+    /// than [`STALENESS_WINDOW`] — probably never completing on its own
+    /// (a dead build agent, a crashed job) and worth a human's attention,
+    /// not indistinguishable from `Pending`.
+    Stale,
+}
+
+/// Aggregates every check run reported against one commit into a single
+/// [`CheckState`] — precedence `Failing` > `Stale` > `Pending` >
+/// `Passing`/`NoChecks`, matching each state's own doc.
+pub fn aggregate_check_state(checks: &[CheckRun], now: DateTime<Utc>) -> CheckState {
+    if checks.is_empty() {
+        return CheckState::NoChecks;
+    }
+
+    let mut any_stale = false;
+    let mut any_pending = false;
+    for check in checks {
+        match check.status {
+            CheckStatus::Completed => {
+                if check.conclusion != Some(CheckConclusion::Success) {
+                    return CheckState::Failing;
+                }
+            }
+            CheckStatus::Queued | CheckStatus::InProgress => {
+                if now - check.updated_at > STALENESS_WINDOW {
+                    any_stale = true;
+                } else {
+                    any_pending = true;
+                }
+            }
+        }
+    }
+
+    if any_stale {
+        CheckState::Stale
+    } else if any_pending {
+        CheckState::Pending
+    } else {
+        CheckState::Passing
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateDecision {
+    pub allowed: bool,
+    /// Empty iff `allowed` — one entry per real reason a caller should
+    /// see, not collapsed into a single opaque message.
+    pub reasons: Vec<String>,
+}
+
+/// The whole decision table. See the module's own doc for the real
+/// server's two-phase, one-function-call use of this.
+pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, has_conflict: bool) -> GateDecision {
+    let mut reasons = Vec::new();
+
+    if has_conflict {
+        reasons.push("a real merge conflict must be resolved first".to_string());
+    }
+    if !approvals_satisfied {
+        reasons.push("required approvals are not yet satisfied".to_string());
+    }
+    match check_state {
+        CheckState::Passing | CheckState::NoChecks => {}
+        CheckState::Failing => reasons.push("a required check is failing".to_string()),
+        CheckState::Pending => reasons.push("a required check is still pending".to_string()),
+        CheckState::Stale => reasons.push("a required check is stale (stuck pending past the staleness window)".to_string()),
+    }
+
+    GateDecision { allowed: reasons.is_empty(), reasons }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{Oid, RepoId};
+    use uuid::Uuid;
+
+    fn check(status: CheckStatus, conclusion: Option<CheckConclusion>, updated_at: DateTime<Utc>) -> CheckRun {
+        CheckRun {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::generate(),
+            sha: Oid::new("a".repeat(40)).unwrap(),
+            context: "ci/test".to_string(),
+            status,
+            conclusion,
+            details: serde_json::json!({}),
+            target_url: None,
+            annotations: vec![],
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // aggregate_check_state
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn no_checks_is_not_a_blocker() {
+        assert_eq!(aggregate_check_state(&[], Utc::now()), CheckState::NoChecks);
+    }
+
+    #[test]
+    fn all_successful_checks_is_passing() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::Completed, Some(CheckConclusion::Success), now), check(CheckStatus::Completed, Some(CheckConclusion::Success), now)];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Passing);
+    }
+
+    #[test]
+    fn one_failing_check_among_passing_ones_is_failing() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::Completed, Some(CheckConclusion::Success), now), check(CheckStatus::Completed, Some(CheckConclusion::Failure), now)];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Failing);
+    }
+
+    #[test]
+    fn a_fresh_pending_check_is_pending_not_stale() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::InProgress, None, now - Duration::minutes(5))];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Pending);
+    }
+
+    #[test]
+    fn a_pending_check_past_the_staleness_window_is_stale() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::Queued, None, now - Duration::minutes(31))];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Stale);
+    }
+
+    #[test]
+    fn exactly_at_the_staleness_boundary_is_still_pending() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::InProgress, None, now - STALENESS_WINDOW)];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Pending, "the window is exclusive -- exactly on the boundary hasn't gone stale yet");
+    }
+
+    #[test]
+    fn a_failing_check_wins_over_a_stale_one() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::Queued, None, now - Duration::hours(2)), check(CheckStatus::Completed, Some(CheckConclusion::Failure), now)];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Failing, "a definite failure should be reported over an uncertain stale one");
+    }
+
+    #[test]
+    fn a_stale_check_wins_over_a_merely_pending_one() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::InProgress, None, now - Duration::minutes(5)), check(CheckStatus::Queued, None, now - Duration::hours(2))];
+        assert_eq!(aggregate_check_state(&checks, now), CheckState::Stale);
+    }
+
+    // ------------------------------------------------------------------
+    // evaluate -- the full combinatorial matrix: 5 check states x 2
+    // approval states x 2 conflict states = 20 cells, every one asserted.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_only_allowed_cell_is_passing_or_no_checks_with_approvals_satisfied_and_no_conflict() {
+        for check_state in [CheckState::Passing, CheckState::NoChecks] {
+            let decision = evaluate(check_state, true, false);
+            assert!(decision.allowed, "{check_state:?} + satisfied + no conflict should be allowed: {decision:?}");
+            assert!(decision.reasons.is_empty());
+        }
+    }
+
+    #[test]
+    fn every_other_cell_of_the_matrix_blocks() {
+        let check_states = [CheckState::NoChecks, CheckState::Passing, CheckState::Failing, CheckState::Pending, CheckState::Stale];
+        let mut checked = 0;
+        for &check_state in &check_states {
+            for &approvals_satisfied in &[true, false] {
+                for &has_conflict in &[true, false] {
+                    checked += 1;
+                    let allowed_cell = matches!(check_state, CheckState::Passing | CheckState::NoChecks) && approvals_satisfied && !has_conflict;
+                    let decision = evaluate(check_state, approvals_satisfied, has_conflict);
+                    assert_eq!(
+                        decision.allowed, allowed_cell,
+                        "check_state={check_state:?} approvals_satisfied={approvals_satisfied} has_conflict={has_conflict}: expected allowed={allowed_cell}, got {decision:?}"
+                    );
+                    if !allowed_cell {
+                        assert!(!decision.reasons.is_empty(), "a blocked cell must always name at least one reason: {decision:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 20, "the full matrix is 5 check states x 2 approval states x 2 conflict states");
+    }
+
+    #[test]
+    fn a_blocked_decision_can_carry_more_than_one_simultaneous_reason() {
+        let decision = evaluate(CheckState::Failing, false, true);
+        assert_eq!(decision.reasons.len(), 3, "all three independent problems should be named at once, not just the first found: {decision:?}");
+    }
+}
