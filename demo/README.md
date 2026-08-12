@@ -12,6 +12,7 @@ level above `cargo test`.
 ./demo/run-demo.sh up      # infra + migrations/init + build + start the server
 ./demo/scenario.sh          # P1: admin journey, prints PASS/FAIL per step
 ./demo/scenario_mr.sh       # P2-4: Merge Request lifecycle, same shape
+./demo/scenario_reviews.sh  # P2-5: reviews + CODEOWNERS routing, same shape
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -49,9 +50,7 @@ test proves, run here as an external black-box client instead:
 
 ## What `scenario_mr.sh` checks
 
-P2-4's Merge Request lifecycle, over real HTTP against the real server —
-`diff_tree` (P2-3) has no REST route yet so isn't checked this way, but
-MR lifecycle does:
+P2-4's Merge Request lifecycle, over real HTTP against the real server:
 
 1. A repository, and a `main`/`feature` branch pair pushed straight to
    the bare repo over local `git` (never through our HTTP route — the
@@ -69,6 +68,21 @@ MR lifecycle does:
    same durability/read-model pipeline a real `git push` uses, not a
    parallel one.
 7. A merged MR is terminal: closing it afterward is rejected with `409`.
+
+## What `scenario_reviews.sh` checks
+
+P2-5's reviewer tracking + CODEOWNERS routing, over real HTTP:
+
+1. A real `CODEOWNERS` file committed to `main` (`* @global-owner`,
+   `/docs/ @doc-team`), and a feature branch touching both a `/docs/`
+   path and a path only the global fallback covers.
+2. `GET .../codeowners` routes the *real* diff (P2-3's `diff_tree`)
+   through the *real* committed file (read via `GitBackend::
+   read_blob_at_path`) — `docs/guide.md` → `@doc-team` (the more
+   specific rule), `src_change.rs` → `@global-owner` (the fallback).
+3. Submitting a review, then changing it: the resubmission updates the
+   same row (same `id`) rather than creating a second one.
+4. `GET .../reviews` shows exactly one row, reflecting the latest state.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
