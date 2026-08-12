@@ -173,6 +173,12 @@ pub async fn report_check_run(
     {
         Ok(check) => {
             tracing::info!(actor = %claims.subject, repo_id = %repo_id, sha = %sha, context = %check.context, status = check.status.as_str(), "check run reported");
+            // P2-10: best-effort, never affects this response -- see
+            // `failure_summary`'s own doc for why a failed auto-comment
+            // must not turn a successfully-recorded check into a 500.
+            if check.status == CheckStatus::Completed && check.conclusion == Some(CheckConclusion::Failure) {
+                crate::failure_summary::post_failure_summary(&state, repo_id, &sha, &check).await;
+            }
             (StatusCode::OK, Json(CheckRunResponse::from(check))).into_response()
         }
         Err(e) => error_response(e),

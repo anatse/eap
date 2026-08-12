@@ -19,6 +19,7 @@ mod dlq;
 mod events;
 mod check_runs;
 mod codeowners;
+mod failure_summary;
 mod git_http;
 mod hooks;
 mod indexer;
@@ -5378,6 +5379,90 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{second}");
             assert_eq!(second["annotations"], serde_json::json!([]), "a fixed build re-reporting with no findings should show none, not the stale ones: {second}");
+        }
+
+        // --------------------------------------------------------------
+        // P2-10 — Failure Summary Poster, riding this same route.
+        // --------------------------------------------------------------
+
+        #[tokio::test]
+        async fn reporting_a_failed_check_auto_posts_a_real_failure_summary_comment() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("failsummary-repo")).await;
+            let returned_state = state.clone();
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({
+                    "context": "jenkins/build",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "details_json": {"summary": "1 test failed"},
+                    "annotations": [{"file": "src/main.rs", "line": 42, "message": "unused variable"}]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+
+            let sha_oid = common::Oid::new(sha).unwrap();
+            let comments = returned_state.commit_comments.list_comments(repo_id, &sha_oid).await.unwrap();
+            assert_eq!(comments.len(), 1, "a failed check should auto-post exactly one comment: {comments:?}");
+            assert_eq!(comments[0].author_subject, "jenkins/build (auto)");
+            assert_eq!(comments[0].body, "**jenkins/build** failed\n\n1 test failed\n\n- `src/main.rs:42`: unused variable");
+        }
+
+        #[tokio::test]
+        async fn reporting_a_successful_check_never_auto_posts_a_comment() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("failsummary-ok-repo")).await;
+            let returned_state = state.clone();
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+
+            let sha_oid = common::Oid::new(sha).unwrap();
+            let comments = returned_state.commit_comments.list_comments(repo_id, &sha_oid).await.unwrap();
+            assert!(comments.is_empty(), "a passing check must never auto-post a failure summary: {comments:?}");
+        }
+
+        #[tokio::test]
+        async fn reporting_a_still_in_progress_check_never_auto_posts_a_comment() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("failsummary-progress-repo")).await;
+            let returned_state = state.clone();
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "in_progress" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+
+            let sha_oid = common::Oid::new(sha).unwrap();
+            let comments = returned_state.commit_comments.list_comments(repo_id, &sha_oid).await.unwrap();
+            assert!(comments.is_empty(), "an in-progress (not yet completed) check must never auto-post a summary: {comments:?}");
         }
     }
 
