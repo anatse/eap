@@ -10,7 +10,8 @@ level above `cargo test`.
 
 ```sh
 ./demo/run-demo.sh up      # infra + migrations/init + build + start the server
-./demo/scenario.sh          # exercise the scenarios, prints PASS/FAIL per step
+./demo/scenario.sh          # P1: admin journey, prints PASS/FAIL per step
+./demo/scenario_mr.sh       # P2-4: Merge Request lifecycle, same shape
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -45,6 +46,29 @@ test proves, run here as an external black-box client instead:
 9. Forking the repo.
 10. The owner's push shows up in the real audit log (async: outbox relay
     → Kafka → the audit consumer — `scenario.sh` polls for it).
+
+## What `scenario_mr.sh` checks
+
+P2-4's Merge Request lifecycle, over real HTTP against the real server —
+`diff_tree` (P2-3) has no REST route yet so isn't checked this way, but
+MR lifecycle does:
+
+1. A repository, and a `main`/`feature` branch pair pushed straight to
+   the bare repo over local `git` (never through our HTTP route — the
+   fixture doesn't depend on the thing under test).
+2. Opening a draft MR (`POST /repos/{id}/merge-requests`).
+3. Merging a draft is rejected with a real `409`.
+4. `mark-ready` clears the draft flag; the merge then succeeds
+   (`POST .../merge`) — status `200`, a real `merge_commit_oid`.
+5. Checked against real `git` on the bare repo, not just the JSON
+   response: `refs/heads/main` really moved to the merge commit, the
+   commit really has two parents, the feature branch's content is really
+   in the tree.
+6. The `outbox` and `ref` (REF read-model) Postgres rows the merge should
+   have produced, queried directly — proving the merge went through the
+   same durability/read-model pipeline a real `git push` uses, not a
+   parallel one.
+7. A merged MR is terminal: closing it afterward is rejected with `409`.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
