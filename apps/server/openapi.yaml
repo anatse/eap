@@ -717,6 +717,270 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such webhook on this repository.
+  /repos/{id}/merge-requests:
+    get:
+      operationId: listMergeRequests
+      summary: List merge requests targeting this repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, merged, closed]
+      responses:
+        "200":
+          description: The merge requests, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Unknown `status` value.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: createMergeRequest
+      summary: Open a merge request against this repository (the target).
+      description: >
+        Requires `read` on both the target repository (path `id`) and the
+        source repository (`source_repo_id` in the body) — `source_repo_id`
+        may equal the target's own id, or be a different (e.g. fork)
+        repository (P2-4, `ARCHITECTURE.md` §4.6). Both branches must
+        already exist.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMergeRequestRequest"
+      responses:
+        "201":
+          description: Merge request opened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Empty title/branch name, or a named branch does not exist.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Lacks `read` on the target or source repository.
+  /repos/{id}/merge-requests/{mr_id}:
+    get:
+      operationId: getMergeRequest
+      summary: Fetch one merge request.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The merge request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    patch:
+      operationId: updateMergeRequest
+      summary: Edit a merge request's title/description.
+      description: Requires `write` on the target repository, and `status = open`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMergeRequestRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "400":
+          description: Empty title.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open (already merged or closed).
+  /repos/{id}/merge-requests/{mr_id}/close:
+    post:
+      operationId: closeMergeRequest
+      summary: Close a merge request without merging it.
+      description: Requires `write` on the target repository, and `status = open`. Terminal — no reopen.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Closed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open (already merged or closed).
+  /repos/{id}/merge-requests/{mr_id}/mark-ready:
+    post:
+      operationId: markMergeRequestReady
+      summary: Clear a merge request's draft flag.
+      description: Requires `write` on the target repository, `status = open`, and currently a draft.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: No longer a draft.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open, or already not a draft.
+  /repos/{id}/merge-requests/{mr_id}/merge:
+    post:
+      operationId: mergeMergeRequest
+      summary: Merge a merge request's source branch into its target branch.
+      description: >
+        Requires `write` on the target repository (P2-4's own doc: this is
+        the sanctioned alternative to a raw admin-gated push, not yet
+        gated by approvals/checks — that's P2-9's Merge Gate). Real git
+        work: resolves both branch tips (importing the source's tip into
+        the target's own object store first for a cross-fork MR),
+        `merge_base`, `merge_trees`, `create_commit`, `update_ref` — the
+        same primitives `GitBackend` uses everywhere else, no stub.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Merged.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not open, still a draft, no common ancestor, a real merge conflict, or the target branch moved concurrently.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -975,6 +1239,92 @@ components:
           type: boolean
         block_force_push:
           type: boolean
+    CreateMergeRequestRequest:
+      type: object
+      required: [source_repo_id, source_branch, target_branch, title]
+      properties:
+        source_repo_id:
+          type: string
+          format: uuid
+          description: May equal the target repository's own id, or a different (e.g. fork) repository.
+        source_branch:
+          type: string
+        target_branch:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+          default: ""
+        draft:
+          type: boolean
+          default: false
+    UpdateMergeRequestRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+    MergeRequestResponse:
+      type: object
+      required:
+        [
+          id,
+          target_repo_id,
+          target_branch,
+          source_repo_id,
+          source_branch,
+          title,
+          description,
+          author_subject,
+          status,
+          is_draft,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        id:
+          type: string
+          format: uuid
+        target_repo_id:
+          type: string
+          format: uuid
+        target_branch:
+          type: string
+        source_repo_id:
+          type: string
+          format: uuid
+        source_branch:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        author_subject:
+          type: string
+        status:
+          type: string
+          enum: [open, merged, closed]
+        is_draft:
+          type: boolean
+        merge_commit_oid:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        merged_at:
+          type: string
+          format: date-time
+          nullable: true
+        closed_at:
+          type: string
+          format: date-time
+          nullable: true
     AuditEventResponse:
       type: object
       required: [id, event_type, payload, occurred_at]

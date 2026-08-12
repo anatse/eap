@@ -21,6 +21,7 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod branch_protection;
+pub mod merge_request;
 pub mod organization;
 pub mod role_binding;
 
@@ -33,6 +34,7 @@ use uuid::Uuid;
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
 };
+pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,

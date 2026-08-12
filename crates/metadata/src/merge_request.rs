@@ -1,0 +1,470 @@
+//! `MERGE_REQUEST` (P2-4, `P2-T3`, `ARCHITECTURE.md` §4.4's ER sketch —
+//! "opened against (target)" / "sourced from"). This crate owns the rows
+//! and the state machine's storage-level guard (every transition below is
+//! a CAS-style `UPDATE ... WHERE status = '<expected>' ...`, so two
+//! concurrent requests can't both "win" the same transition); the actual
+//! git work a merge requires (`import_ref`, `merge_base`, `merge_trees`,
+//! `create_commit`, `update_ref`) and authorization live in
+//! `apps/server::merge_requests`, the same split `branch_protection.rs`
+//! uses for policy rows versus enforcement.
+//!
+//! **The state machine, precisely.** `status` starts `open` and moves to
+//! exactly one of `{merged, closed}` — both terminal, no reopen (not this
+//! task's DoD; GitHub/GitLab-style "reopen" is a real, separate feature).
+//! `is_draft` is an independent flag, meaningful only while `open`:
+//! [`MergeRequestRepository::mark_ready`] flips it `false` (errors if
+//! already `false`, or if not `open`); [`MergeRequestRepository::merge_into`]
+//! refuses while it's `true`. [`MergeRequestRepository::update_fields`]
+//! (title/description) and [`MergeRequestRepository::close`] both require
+//! `open`.
+//!
+//! Every transition method returns [`common::Error::Conflict`] — not
+//! [`common::Error::InvalidInput`] — when the row exists but is in the
+//! wrong state: the request itself was well-formed, the *current state*
+//! is what rules it out (`error.rs`'s own distinction, added for this
+//! task). [`common::Error::NotFound`] is reserved for "no such id".
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Error, Oid, RepoId, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRequestStatus {
+    Open,
+    Merged,
+    Closed,
+}
+
+impl MergeRequestStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MergeRequestStatus::Open => "open",
+            MergeRequestStatus::Merged => "merged",
+            MergeRequestStatus::Closed => "closed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "open" => Ok(MergeRequestStatus::Open),
+            "merged" => Ok(MergeRequestStatus::Merged),
+            "closed" => Ok(MergeRequestStatus::Closed),
+            other => Err(Error::Other(format!("unknown merge_request.status {other:?} in a stored row"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRequest {
+    pub id: Uuid,
+    pub target_repo_id: RepoId,
+    pub target_branch: String,
+    pub source_repo_id: RepoId,
+    pub source_branch: String,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub status: MergeRequestStatus,
+    pub is_draft: bool,
+    pub merge_commit_oid: Option<Oid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+#[async_trait]
+pub trait MergeRequestRepository: Send + Sync {
+    /// `id` is caller-generated, same reasoning as `BranchProtectionRepository::create_rule`.
+    #[allow(clippy::too_many_arguments)]
+    async fn create(
+        &self,
+        id: Uuid,
+        target_repo_id: RepoId,
+        target_branch: &str,
+        source_repo_id: RepoId,
+        source_branch: &str,
+        title: &str,
+        description: &str,
+        author_subject: &str,
+        is_draft: bool,
+    ) -> Result<MergeRequest>;
+
+    async fn get(&self, id: Uuid) -> Result<MergeRequest>;
+
+    /// `status` narrows to one state; `None` lists every MR against this
+    /// target repo regardless of state. Newest first.
+    async fn list_for_target_repo(&self, target_repo_id: RepoId, status: Option<MergeRequestStatus>) -> Result<Vec<MergeRequest>>;
+
+    /// Title/description only — `target_branch`/`source_branch`/
+    /// `source_repo_id` are fixed at creation (changing what an MR
+    /// compares is, in every real review tool, closing this one and
+    /// opening a new one, not an edit). Requires `status = open`; a
+    /// `Some(_)` field replaces, `None` leaves it unchanged.
+    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>) -> Result<MergeRequest>;
+
+    /// `open(is_draft=true)` -> `open(is_draft=false)`. `Conflict` if not
+    /// `open`, or if already not a draft (an explicit action on an
+    /// already-ready MR is a real state-machine violation, not a silent
+    /// no-op — the same discipline `role_bindings`/`branch_protection`
+    /// apply to their own "not editable in place" resources).
+    async fn mark_ready(&self, id: Uuid) -> Result<MergeRequest>;
+
+    /// `open` -> `closed`. `Conflict` if not `open`.
+    async fn close(&self, id: Uuid) -> Result<MergeRequest>;
+
+    /// `open(is_draft=false)` -> `merged`. `Conflict` if not `open`, or
+    /// still a draft. Named `merge_into` (not `merge`) — this only records
+    /// the outcome; the actual merge commit already exists by the time
+    /// this is called (`apps/server::merge_requests` does the real git
+    /// work first, then calls this to record it).
+    async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest>;
+}
+
+pub struct PostgresMergeRequestRepository {
+    pool: PgPool,
+}
+
+impl PostgresMergeRequestRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+// sqlx 0.9 requires query strings to be `&'static str`, so column lists are
+// spelled out per query rather than composed — same note as
+// `role_binding.rs`/`branch_protection.rs`.
+
+type Row = (
+    Uuid,
+    Uuid,
+    String,
+    Uuid,
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    Option<String>,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
+fn row_to_mr(row: Row) -> Result<MergeRequest> {
+    Ok(MergeRequest {
+        id: row.0,
+        target_repo_id: RepoId::new(row.1),
+        target_branch: row.2,
+        source_repo_id: RepoId::new(row.3),
+        source_branch: row.4,
+        title: row.5,
+        description: row.6,
+        author_subject: row.7,
+        status: MergeRequestStatus::parse(&row.8)?,
+        is_draft: row.9,
+        merge_commit_oid: row.10.map(Oid::new).transpose()?,
+        created_at: row.11,
+        updated_at: row.12,
+        merged_at: row.13,
+        closed_at: row.14,
+    })
+}
+
+/// Distinguishes "no such id" from "exists, wrong state" after a
+/// CAS-guarded `UPDATE ... RETURNING` returns no row — every transition
+/// method below shares this, so the distinction (`NotFound` vs
+/// `Conflict`) is made once, not re-derived per call site.
+async fn not_found_or_conflict(pool: &PgPool, id: Uuid, action: &str) -> Error {
+    match sqlx::query_scalar::<_, String>("SELECT status FROM merge_request WHERE id = $1").bind(id).fetch_optional(pool).await {
+        Ok(Some(status)) => Error::Conflict(format!("merge request {id} cannot {action} from its current state ({status})")),
+        Ok(None) => Error::NotFound(format!("merge request {id}")),
+        Err(e) => Error::Other(e.to_string()),
+    }
+}
+
+#[async_trait]
+impl MergeRequestRepository for PostgresMergeRequestRepository {
+    async fn create(
+        &self,
+        id: Uuid,
+        target_repo_id: RepoId,
+        target_branch: &str,
+        source_repo_id: RepoId,
+        source_branch: &str,
+        title: &str,
+        description: &str,
+        author_subject: &str,
+        is_draft: bool,
+    ) -> Result<MergeRequest> {
+        let query = "INSERT INTO merge_request \
+             (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at";
+        let row: Row = sqlx::query_as(query)
+            .bind(id)
+            .bind(target_repo_id.as_uuid())
+            .bind(target_branch)
+            .bind(source_repo_id.as_uuid())
+            .bind(source_branch)
+            .bind(title)
+            .bind(description)
+            .bind(author_subject)
+            .bind(is_draft)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_mr(row)
+    }
+
+    async fn get(&self, id: Uuid) -> Result<MergeRequest> {
+        let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at \
+             FROM merge_request WHERE id = $1";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        row_to_mr(row.ok_or_else(|| Error::NotFound(format!("merge request {id}")))?)
+    }
+
+    async fn list_for_target_repo(&self, target_repo_id: RepoId, status: Option<MergeRequestStatus>) -> Result<Vec<MergeRequest>> {
+        let rows: Vec<Row> = match status {
+            Some(s) => {
+                let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at \
+                     FROM merge_request WHERE target_repo_id = $1 AND status = $2 ORDER BY created_at DESC";
+                sqlx::query_as(query)
+                    .bind(target_repo_id.as_uuid())
+                    .bind(s.as_str())
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))?
+            }
+            None => {
+                let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at \
+                     FROM merge_request WHERE target_repo_id = $1 ORDER BY created_at DESC";
+                sqlx::query_as(query).bind(target_repo_id.as_uuid()).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?
+            }
+        };
+
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
+    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>) -> Result<MergeRequest> {
+        let query = "UPDATE merge_request SET title = COALESCE($2, title), description = COALESCE($3, description), updated_at = now() \
+             WHERE id = $1 AND status = 'open' \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at";
+        let row: Option<Row> =
+            sqlx::query_as(query).bind(id).bind(title).bind(description).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_mr(row),
+            None => Err(not_found_or_conflict(&self.pool, id, "be updated").await),
+        }
+    }
+
+    async fn mark_ready(&self, id: Uuid) -> Result<MergeRequest> {
+        let query = "UPDATE merge_request SET is_draft = false, updated_at = now() \
+             WHERE id = $1 AND status = 'open' AND is_draft = true \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_mr(row),
+            None => Err(not_found_or_conflict(&self.pool, id, "be marked ready (must be open and currently a draft)").await),
+        }
+    }
+
+    async fn close(&self, id: Uuid) -> Result<MergeRequest> {
+        let query = "UPDATE merge_request SET status = 'closed', closed_at = now(), updated_at = now() \
+             WHERE id = $1 AND status = 'open' \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_mr(row),
+            None => Err(not_found_or_conflict(&self.pool, id, "be closed (must be open)").await),
+        }
+    }
+
+    async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest> {
+        let query = "UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), updated_at = now() \
+             WHERE id = $1 AND status = 'open' AND is_draft = false \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at";
+        let row: Option<Row> =
+            sqlx::query_as(query).bind(id).bind(merge_commit_oid.as_str()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_mr(row),
+            None => Err(not_found_or_conflict(&self.pool, id, "be merged (must be open and not a draft)").await),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn make_two_repos(pool: &PgPool) -> (RepoId, RepoId) {
+        // Real `repository` rows -- `merge_request`'s FKs are enforced,
+        // not decorative, so a test using a bare `RepoId::generate()`
+        // would fail on the FK, not exercise anything real.
+        let target = RepoId::generate();
+        let source = RepoId::generate();
+        for id in [target, source] {
+            sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+                .bind(id.as_uuid())
+                .bind(format!("repo-{id}"))
+                .bind(format!("/tmp/repo-{id}"))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        (target, source)
+    }
+
+    #[tokio::test]
+    async fn create_then_get_then_list_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let created = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add feature", "a description", "alice", false).await.unwrap();
+        assert_eq!(created.status, MergeRequestStatus::Open);
+        assert!(!created.is_draft);
+        assert!(created.merge_commit_oid.is_none());
+
+        let fetched = repo.get(created.id).await.unwrap();
+        assert_eq!(fetched, created);
+
+        let listed = repo.list_for_target_repo(target, None).await.unwrap();
+        assert_eq!(listed, vec![created]);
+    }
+
+    #[tokio::test]
+    async fn getting_an_unknown_id_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let err = repo.get(Uuid::new_v4()).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn update_fields_only_touches_the_field_given() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+
+        let updated = repo.update_fields(mr.id, Some("New Title"), None).await.unwrap();
+        assert_eq!(updated.title, "New Title");
+        assert_eq!(updated.description, "Desc", "description should be unchanged when not given");
+
+        let updated2 = repo.update_fields(mr.id, None, Some("New Desc")).await.unwrap();
+        assert_eq!(updated2.title, "New Title", "title should be unchanged when not given");
+        assert_eq!(updated2.description, "New Desc");
+    }
+
+    #[tokio::test]
+    async fn update_fields_is_rejected_once_closed() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        repo.close(mr.id).await.unwrap();
+
+        let err = repo.update_fields(mr.id, Some("New Title"), None).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn mark_ready_flips_the_draft_flag_and_rejects_a_repeat() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true).await.unwrap();
+        assert!(mr.is_draft);
+
+        let ready = repo.mark_ready(mr.id).await.unwrap();
+        assert!(!ready.is_draft);
+
+        let err = repo.mark_ready(mr.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "marking an already-ready MR ready again should be a real rejection, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn close_then_close_again_is_a_conflict_not_a_silent_success() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+
+        let closed = repo.close(mr.id).await.unwrap();
+        assert_eq!(closed.status, MergeRequestStatus::Closed);
+        assert!(closed.closed_at.is_some());
+
+        let err = repo.close(mr.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn merge_into_is_rejected_for_a_draft() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true).await.unwrap();
+
+        let err = repo.merge_into(mr.id, Oid::new("a".repeat(40)).unwrap()).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "a draft must not be mergeable, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn merge_into_records_the_commit_and_terminal_state() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+
+        let oid = Oid::new("b".repeat(40)).unwrap();
+        let merged = repo.merge_into(mr.id, oid.clone()).await.unwrap();
+        assert_eq!(merged.status, MergeRequestStatus::Merged);
+        assert_eq!(merged.merge_commit_oid, Some(oid));
+        assert!(merged.merged_at.is_some());
+
+        let err = repo.close(mr.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "a merged MR must be terminal, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn list_for_target_repo_filters_by_status_and_never_leaks_another_repos_rows() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target_a, source) = make_two_repos(&pool).await;
+        let (target_b, _) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let open_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f1", "t", "d", "alice", false).await.unwrap();
+        let to_close_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f2", "t", "d", "alice", false).await.unwrap();
+        repo.close(to_close_a.id).await.unwrap();
+        repo.create(Uuid::new_v4(), target_b, "main", source, "f3", "t", "d", "alice", false).await.unwrap();
+
+        let open_only = repo.list_for_target_repo(target_a, Some(MergeRequestStatus::Open)).await.unwrap();
+        assert_eq!(open_only, vec![open_a]);
+
+        let all_a = repo.list_for_target_repo(target_a, None).await.unwrap();
+        assert_eq!(all_a.len(), 2, "target_a has both an open and a closed MR");
+        assert!(all_a.iter().all(|mr| mr.target_repo_id == target_a), "must never include target_b's MR");
+    }
+}

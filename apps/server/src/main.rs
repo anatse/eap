@@ -20,6 +20,7 @@ mod git_http;
 mod hooks;
 mod internal_tls;
 mod lease;
+mod merge_requests;
 mod orgs;
 mod outbox;
 mod pats;
@@ -40,8 +41,9 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, MetadataRepository, OrganizationRepository, PostgresBranchProtectionRepository,
-    PostgresMetadataRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
+    BranchProtectionRepository, MergeRequestRepository, MetadataRepository, OrganizationRepository,
+    PostgresBranchProtectionRepository, PostgresMergeRequestRepository, PostgresMetadataRepository,
+    PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -71,6 +73,7 @@ async fn build_state(
         Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
+    let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -104,6 +107,7 @@ async fn build_state(
         organizations,
         role_bindings,
         branch_protection,
+        merge_requests,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -304,6 +308,18 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/webhooks/{webhook_id}", axum::routing::delete(webhooks::delete_webhook))
         .route("/repos/{id}/webhooks/{webhook_id}/deliveries", get(webhooks::list_deliveries))
+        // P2-4: Merge Request lifecycle (`merge_requests.rs`).
+        .route(
+            "/repos/{id}/merge-requests",
+            get(merge_requests::list_merge_requests).post(merge_requests::create_merge_request),
+        )
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}",
+            get(merge_requests::get_merge_request).patch(merge_requests::update_merge_request),
+        )
+        .route("/repos/{id}/merge-requests/{mr_id}/close", post(merge_requests::close_merge_request))
+        .route("/repos/{id}/merge-requests/{mr_id}/mark-ready", post(merge_requests::mark_ready))
+        .route("/repos/{id}/merge-requests/{mr_id}/merge", post(merge_requests::merge_merge_request))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -438,6 +454,17 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks/{webhook_id}/deliveries", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/merge-requests",
+            body: Some(r#"{"source_repo_id":"00000000-0000-0000-0000-000000000000","source_branch":"x","target_branch":"y","title":"x"}"#),
+        },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}", body: None },
+        RouteSpec { method: "PATCH", path: "/repos/{id}/merge-requests/{mr_id}", body: Some(r#"{"title":"x"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/close", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/mark-ready", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/merge", body: Some("{}") },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -447,6 +474,7 @@ mod tests {
             .replace("{binding_id}", &id.to_string())
             .replace("{rule_id}", &id.to_string())
             .replace("{webhook_id}", &id.to_string())
+            .replace("{mr_id}", &id.to_string())
     }
 
     #[tokio::test]
@@ -4042,6 +4070,35 @@ mod tests {
         (status, json)
     }
 
+    /// P2-4: `PATCH`, same shape as `post_json_as`.
+    async fn patch_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("PATCH").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// P2-4: a bodyless `POST` (the state-machine action routes —
+    /// close/mark-ready/merge), same response handling as `post_json_as`.
+    async fn post_empty_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("POST").uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
     /// P1-4's own proof point, at the HTTP layer this time (the trigger
     /// mechanics are already covered directly against `metadata` — see
     /// `crates/metadata/src/organization.rs`'s tests): create a parent and
@@ -4224,6 +4281,435 @@ mod tests {
         let rows = body.as_array().unwrap();
         assert_eq!(rows.len(), 1, "second page should have exactly the one remaining (oldest) row: {body}");
         assert_eq!(rows[0]["payload"]["seq"], 0);
+    }
+
+    // ------------------------------------------------------------------
+    // P2-4 — Merge Request lifecycle: schema + REST API + real merge.
+    //
+    // Every route here is plain REST/JSON (`oneshot`, no real bound
+    // listener needed) -- the git *content* fixtures are real, but pushed
+    // straight to the bare repo's disk path over git's local transport
+    // (`run_git`), never through our own HTTP route, so these tests never
+    // depend on the thing under test for their own setup.
+    // ------------------------------------------------------------------
+    mod merge_request_lifecycle {
+        use super::*;
+
+        /// Initializes a *new* bare-repo-backed branch with one commit and
+        /// pushes it — for the very first branch a fixture repo needs.
+        async fn init_branch_with_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", &format!("--initial-branch={branch}")], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", "init"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        /// Branches `new_branch` off `base_branch`'s current tip, adds one
+        /// commit, and pushes only the new branch — the shape every MR
+        /// fixture below needs (a target branch that already exists, and a
+        /// source branch that diverges from it by exactly one real commit).
+        async fn branch_off_with_commit(disk_path: &std::path::Path, base_branch: &str, new_branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", base_branch, disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            run_git(&["checkout", "-b", new_branch], dir).await;
+            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", &format!("commit on {new_branch}")], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), new_branch], dir).await;
+            rev_parse_local(dir, new_branch).await
+        }
+
+        async fn rev_parse_local(dir: &str, rev: &str) -> String {
+            let output = tokio::process::Command::new("git").args(["rev-parse", rev]).current_dir(dir).output().await.unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        #[tokio::test]
+        async fn create_rejects_a_nonexistent_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "does-not-exist", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn create_then_get_then_list_round_trip_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({
+                    "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main",
+                    "title": "Add feature", "description": "a real description", "draft": true
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["status"], "open");
+            assert_eq!(created["is_draft"], true);
+            assert!(created["merge_commit_oid"].is_null());
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched, created);
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed.as_array().unwrap(), &vec![created]);
+        }
+
+        /// The headline correctness proof: a real merge, driven entirely
+        /// through this API, checked against real `git` output on the
+        /// bare repo -- not just the JSON response.
+        #[tokio::test]
+        async fn merging_a_merge_request_produces_a_real_two_parent_commit_and_moves_the_target_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            let base_oid = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let feature_oid = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new content\n").await;
+            let app = build_app(state.clone());
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "Add feature" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+            assert_eq!(merged["status"], "merged");
+            let merge_commit = merged["merge_commit_oid"].as_str().expect("a real merge commit oid").to_string();
+
+            // The target branch itself really moved, on disk.
+            let new_tip = rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/main").await;
+            assert_eq!(new_tip, merge_commit, "refs/heads/main on the bare repo should now point at the merge commit");
+
+            // A real two-parent commit, the two real tips this MR named.
+            let cat_file = tokio::process::Command::new("git")
+                .args(["cat-file", "-p", &merge_commit])
+                .current_dir(&disk_path)
+                .output()
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&cat_file.stdout);
+            let parents: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("parent ")).collect();
+            assert_eq!(parents.len(), 2, "a merge commit must have exactly two parents: {body}");
+            assert!(parents.contains(&base_oid.as_str()));
+            assert!(parents.contains(&feature_oid.as_str()));
+
+            // The content the source branch introduced is really there.
+            let show = tokio::process::Command::new("git")
+                .args(["show", &format!("{merge_commit}:g.txt")])
+                .current_dir(&disk_path)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&show.stdout), "new content\n");
+
+            // The same durability/read-model pipeline a real push gets --
+            // this merge went through `outbox::record_push` +
+            // `refs::mirror_transaction` directly, not a git hook.
+            let outbox_row: Option<(String,)> = sqlx::query_as("SELECT new_oid FROM outbox WHERE repo_id = $1 AND ref_name = 'refs/heads/main' ORDER BY id DESC LIMIT 1")
+                .bind(repo_id.as_uuid())
+                .fetch_optional(&state.db_pool)
+                .await
+                .unwrap();
+            assert_eq!(outbox_row.map(|(o,)| o), Some(merge_commit.clone()), "the merge should have recorded a real outbox row");
+
+            let ref_row: Option<(String,)> = sqlx::query_as("SELECT target_oid FROM ref WHERE repo_id = $1 AND name = 'refs/heads/main'")
+                .bind(repo_id.as_uuid())
+                .fetch_optional(&state.db_pool)
+                .await
+                .unwrap();
+            assert_eq!(ref_row.map(|(t,)| t), Some(merge_commit), "the REF read-model should reflect the merge");
+        }
+
+        #[tokio::test]
+        async fn merging_a_draft_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x", "draft": true }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched["status"], "open", "a rejected merge attempt must not silently change state");
+        }
+
+        #[tokio::test]
+        async fn mark_ready_then_merge_succeeds() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x", "draft": true }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, ready) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready")).await;
+            assert_eq!(status, StatusCode::OK, "{ready}");
+            assert_eq!(ready["is_draft"], false);
+
+            let (status, err) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "marking an already-ready MR ready again should be a real rejection: {err}");
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+        }
+
+        #[tokio::test]
+        async fn merge_detects_a_real_conflict_and_leaves_the_mr_open() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            // Both branches edit the *same* line of the *same* file,
+            // differently -- a real, unresolvable conflict.
+            branch_off_with_commit(&disk_path, "main", "feature", "f.txt", b"feature version\n").await;
+
+            // A second commit on main itself, after feature branched off,
+            // touching the same file differently -- so main and feature
+            // have genuinely diverged, not just "feature is ahead".
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), b"main version\n").unwrap();
+            run_git(&["commit", "-am", "diverge main"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched["status"], "open", "a real conflict must leave the MR open, not silently transition it");
+        }
+
+        #[tokio::test]
+        async fn closing_a_merge_request_makes_every_further_transition_a_rejection() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, closed) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::OK, "{closed}");
+            assert_eq!(closed["status"], "closed");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "closing an already-closed MR must be rejected");
+
+            let (status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}"), serde_json::json!({ "title": "new" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "editing a closed MR must be rejected");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "marking a closed MR ready must be rejected");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "merging a closed MR must be rejected");
+        }
+
+        #[tokio::test]
+        async fn merging_a_merge_request_makes_every_further_transition_a_rejection() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "merging an already-merged MR must be rejected");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "closing a merged MR must be rejected");
+
+            let (status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}"), serde_json::json!({ "title": "new" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "editing a merged MR must be rejected");
+        }
+
+        #[tokio::test]
+        async fn a_merge_request_from_a_different_repo_is_not_reachable_through_a_mismatched_repo_id() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("mr-repo-a")).await;
+            let (repo_b, _disk_b) = create_test_repo(&state, &unique("mr-repo-b")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_a, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "an MR belonging to repo A must not be reachable through repo B's URL");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+
+            let (status, real) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK, "the correct (repo, mr) pairing should still work: {real}");
+        }
+
+        /// The DoD's own explicitly named case: `source_repo_id !=
+        /// target_repo_id`, source is a real fork (`§4.6`), merged for
+        /// real via `GitBackend::import_ref` -- not two unrelated repos
+        /// that happen to differ, an actual fork network.
+        #[tokio::test]
+        async fn cross_fork_merge_request_merges_a_forks_commit_into_its_real_upstream() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (upstream_id, upstream_disk) = create_test_repo(&state, &unique("upstream")).await;
+            let base_oid = init_branch_with_commit(&upstream_disk, "main", "f.txt", b"base\n").await;
+            let app = build_app(state.clone());
+
+            // A real fork, through the real REST route (P1-8) -- not a
+            // hand-rolled fixture, so this test proves the actual thing
+            // P2-4's DoD names, not a stand-in for it.
+            let (status, fork) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{upstream_id}/fork"), serde_json::json!({ "path": unique("fork") })).await;
+            assert_eq!(status, StatusCode::CREATED, "{fork}");
+            let fork_id = RepoId::new(Uuid::parse_str(fork["id"].as_str().unwrap()).unwrap());
+            let fork_disk = state.storage.repo_dir(fork_id);
+
+            // A fork-unique commit, on a new branch that only exists in
+            // the fork -- exactly the object `import_ref` has to make
+            // resolvable inside upstream's own store before a merge can
+            // work at all.
+            let fork_oid = branch_off_with_commit(&fork_disk, "main", "fork-feature", "g.txt", b"from the fork\n").await;
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{upstream_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": fork_id.as_uuid(), "source_branch": "fork-feature", "target_branch": "main", "title": "from a fork" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{upstream_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+            let merge_commit = merged["merge_commit_oid"].as_str().unwrap().to_string();
+
+            let cat_file = tokio::process::Command::new("git").args(["cat-file", "-p", &merge_commit]).current_dir(&upstream_disk).output().await.unwrap();
+            let body = String::from_utf8_lossy(&cat_file.stdout);
+            let parents: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("parent ")).collect();
+            assert!(parents.contains(&base_oid.as_str()));
+            assert!(parents.contains(&fork_oid.as_str()), "the fork's own commit should be a real parent of the upstream merge commit");
+
+            let show = tokio::process::Command::new("git").args(["show", &format!("{merge_commit}:g.txt")]).current_dir(&upstream_disk).output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&show.stdout), "from the fork\n", "upstream's merge commit should really contain the fork's content");
+        }
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one

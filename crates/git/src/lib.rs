@@ -263,6 +263,36 @@ pub trait GitBackend: Send + Sync {
     /// implementation does not attempt to replicate.
     async fn rebase(&self, id: RepoId, onto: Oid, upstream: Oid, branch_tip: Oid) -> Result<RebaseOutcome>;
 
+    /// Implemented for P2-4 (`ARCHITECTURE.md` §4.6) — makes the commit
+    /// `source_ref` currently points to (resolved against `source_id`)
+    /// reachable inside `target_id`'s own object store, writing it to
+    /// `dest_ref` in `target_id`'s own refs namespace. A same-host,
+    /// internal object transfer (`git fetch <source-repo-path>
+    /// <source_ref>:<dest_ref>`, run against the target's bare repo — no
+    /// working tree, same "git binary at launch" shape as `merge_trees`/
+    /// `rebase`), **not** [`GitBackend::fetch_from_remote`] — that method
+    /// is for genuinely external remotes with credentials (P1-8 fork-sync
+    /// / P3-T7 mirror-service, still not yet implemented); this is for
+    /// making an object visible across two repos this same process
+    /// already hosts.
+    ///
+    /// **Why this needs to exist at all — the missing half of §4.6's
+    /// alternates-only fork sharing.** A fork's `objects/info/alternates`
+    /// lets *it* see its network root's objects, never the reverse — the
+    /// root's own object store never gains visibility into a fork's
+    /// fork-unique commits just because the fork exists. A cross-fork
+    /// merge request (§4.6: "a PR from a fork into its upstream ... is the
+    /// general case with `source_repo_id != target_repo_id`") needs the
+    /// source's tip commit to be a real, resolvable object inside the
+    /// *target's* store before `merge_base`/`merge_trees` (both scoped to
+    /// one `RepoId`) can run against it — this method is that transfer.
+    ///
+    /// Returns the resolved [`Oid`] of `dest_ref` inside `target_id` after
+    /// the fetch. Callers merging within a single repository
+    /// (`source_id == target_id`) don't need this at all — the source's
+    /// commit is already resolvable via `list_refs`/`merge_base` directly.
+    async fn import_ref(&self, target_id: RepoId, source_id: RepoId, source_ref: &str, dest_ref: &str) -> Result<Oid>;
+
     /// Not yet implemented — P1-8 fork-sync / P3-T7 mirror-service.
     async fn fetch_from_remote(
         &self,

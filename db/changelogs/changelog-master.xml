@@ -26,4 +26,5 @@
     <include file="0012-secret.sql" relativeToChangelogFile="true"/>
     <include file="0013-audit-event.sql" relativeToChangelogFile="true"/>
     <include file="0014-webhook.sql" relativeToChangelogFile="true"/>
+    <include file="0015-merge-request.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

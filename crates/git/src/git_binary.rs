@@ -822,6 +822,44 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(RebaseOutcome::Completed { new_tip: onto_tip })
     }
 
+    /// Implemented for P2-4. `git fetch <source-repo-path> <source_ref>:<dest_ref>`,
+    /// run against `target_id`'s bare repo directory — a same-host,
+    /// filesystem-path "remote", no working tree, no credentials (both
+    /// repos are already on this same storage root). `source_ref`/
+    /// `dest_ref` are full ref names (e.g. `refs/heads/main`,
+    /// `refs/mr-source/<uuid>`) — this is a thin wrapper over `git fetch`'s
+    /// own refspec syntax, not a branch-name-only convenience method.
+    async fn import_ref(&self, target_id: RepoId, source_id: RepoId, source_ref: &str, dest_ref: &str) -> Result<Oid> {
+        let target_dir = self.storage.repo_dir(target_id);
+        let source_dir = self.storage.repo_dir(source_id);
+
+        let refspec = format!("{source_ref}:{dest_ref}");
+        let output = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "fetch", "--no-tags", "--", source_dir.to_str().ok_or_else(|| Error::Other("source repo path is not valid UTF-8".to_string()))?, &refspec])
+            .current_dir(&target_dir)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git fetch {source_dir:?} {refspec} (into {target_dir:?}) failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        let rev_parse = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "rev-parse", dest_ref])
+            .current_dir(&target_dir)
+            .output()
+            .await?;
+        if !rev_parse.status.success() {
+            return Err(Error::Other(format!(
+                "git rev-parse {dest_ref} in {target_dir:?} failed after a successful fetch: {}",
+                String::from_utf8_lossy(&rev_parse.stderr)
+            )));
+        }
+        Oid::new(String::from_utf8_lossy(&rev_parse.stdout).trim().to_string())
+    }
+
     async fn fetch_from_remote(
         &self,
         _id: RepoId,
@@ -1808,4 +1846,94 @@ mod tests {
         assert!(context.contains(&"two") && context.contains(&"four"), "should carry real surrounding context: {context:?}");
     }
 
+    // ------------------------------------------------------------------
+    // P2-4: import_ref
+    // ------------------------------------------------------------------
+
+    /// The core correctness proof: a commit that exists **only** in a
+    /// second, independent bare repo is genuinely absent from the target's
+    /// object store beforehand (a real `git cat-file -e` failure, not an
+    /// assumption), and becomes genuinely present and reachable at the
+    /// requested ref *inside the target's own store* afterward -- proven by
+    /// running `merge_base` (a real `GitBackend` ancestry query, scoped to
+    /// one `RepoId`) against the target's own pre-existing history and the
+    /// newly-imported oid, which can only succeed if the object is truly
+    /// resolvable there, not just nominally "imported".
+    #[tokio::test]
+    async fn import_ref_makes_a_foreign_commit_a_real_resolvable_object_in_the_target_store() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let target_id = repo_id();
+        let source_id = repo_id();
+        backend.create_repo(target_id).await.unwrap();
+        backend.create_repo(source_id).await.unwrap();
+        let target_dir = storage.repo_dir(target_id);
+        let source_dir = storage.repo_dir(source_id);
+
+        // A common ancestor commit, pushed to *both* repos independently --
+        // like a fork sharing history with its upstream at fork time.
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"base\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "base"], w).await;
+        run_git(&["push", target_dir.to_str().unwrap(), "main"], w).await;
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], w).await;
+        let base = rev_parse(w, "main").await;
+
+        // A second commit, pushed *only* to the source -- the fork-unique
+        // commit this test proves is invisible to the target beforehand.
+        std::fs::write(w.join("f.txt"), b"fork-only change\n").unwrap();
+        run_git(&["commit", "-am", "fork-only"], w).await;
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], w).await;
+        let fork_commit = rev_parse(w, "main").await;
+
+        // Genuinely absent from the target's own store beforehand -- not
+        // assumed, checked.
+        let probe_before = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &fork_commit])
+            .current_dir(&target_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(!probe_before.success(), "the fork-only commit must not already be resolvable in the target's own store");
+
+        let dest_ref = "refs/mr-source/test";
+        let imported = backend.import_ref(target_id, source_id, "refs/heads/main", dest_ref).await.unwrap();
+        assert_eq!(imported.as_str(), fork_commit);
+
+        // Genuinely present afterward, checked the same honest way.
+        let probe_after = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &fork_commit])
+            .current_dir(&target_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(probe_after.success(), "the imported commit should now be a real object in the target's own store");
+
+        // The strongest proof: a real GitBackend::merge_base call, scoped
+        // to the target repo alone, resolving a common ancestor between the
+        // target's own pre-existing tip and the freshly-imported oid --
+        // only possible if the import is a real, walkable object graph
+        // connection, not a bare ref pointer to a dangling commit.
+        let merge_base = backend.merge_base(target_id, Oid::new(base.clone()).unwrap(), imported.clone(), None).await.unwrap();
+        assert_eq!(merge_base.as_str(), base);
+    }
+
+    #[tokio::test]
+    async fn import_ref_is_a_real_error_for_an_unknown_source_ref() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let target_id = repo_id();
+        let source_id = repo_id();
+        backend.create_repo(target_id).await.unwrap();
+        backend.create_repo(source_id).await.unwrap();
+
+        let err = backend.import_ref(target_id, source_id, "refs/heads/does-not-exist", "refs/mr-source/x").await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "got {err:?}");
+    }
 }

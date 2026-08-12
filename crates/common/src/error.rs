@@ -52,6 +52,16 @@ pub enum Error {
     #[error("backend unavailable: {0}")]
     Unavailable(String),
 
+    /// The request is well-formed and the caller is authorized, but the
+    /// resource's *current state* rules it out — an invalid state-machine
+    /// transition (P2-4: closing an already-merged MR, merging a draft)
+    /// or a real merge conflict. Deliberately distinct from
+    /// [`Error::InvalidInput`] (which means "this request could never
+    /// succeed, regardless of state") — `apps/server` maps this to HTTP
+    /// 409, matching the semantic REST already reserves for it.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("{0}")]
     Other(String),
 }

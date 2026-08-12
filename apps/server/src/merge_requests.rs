@@ -1,0 +1,427 @@
+//! Merge Request lifecycle API (P2-4, `P2-T3`, `ARCHITECTURE.md` §4.4's ER
+//! sketch). The state machine's storage-level guard lives in
+//! `metadata::merge_request` (every transition is a CAS-style `UPDATE`);
+//! this module owns authorization and the real git work a merge requires —
+//! the same split `branch_protection.rs` uses for policy rows versus
+//! enforcement.
+//!
+//! | route | requires |
+//! |---|---|
+//! | `POST /repos/{id}/merge-requests` | `read` on target **and** source repo |
+//! | `GET /repos/{id}/merge-requests` | `read` on the target repo |
+//! | `GET /repos/{id}/merge-requests/{mr_id}` | `read` on the target repo |
+//! | `PATCH /repos/{id}/merge-requests/{mr_id}` | `write` on the target repo |
+//! | `POST .../{mr_id}/close` | `write` on the target repo |
+//! | `POST .../{mr_id}/mark-ready` | `write` on the target repo |
+//! | `POST .../{mr_id}/merge` | `write` on the target repo |
+//!
+//! **Merge authorization is deliberately `write`, not `admin` — this is
+//! the point of a review-mediated merge path.** A raw push straight to a
+//! `block_direct_push`-protected branch needs `admin` (§4.4a); merging
+//! through this API is the *sanctioned alternative* to that, meant to
+//! eventually be gated by approvals + checks + no-conflicts instead of a
+//! blanket admin requirement (P2-9's Merge Gate — not built yet). This
+//! task does **not** consult `branch_protection` at all: merging here
+//! requires the same authority a direct push would need at the `write`
+//! level, with no gate beyond "not a draft, no conflicts" until P2-9 adds
+//! one. Named here so the gap is visible, not discovered later.
+//!
+//! **The actual merge, step by step**, using exactly the real
+//! `GitBackend` primitives P2-0/P1-7/P2-4 already shipped, no stub:
+//! resolve both branch tips (importing the source's tip into the target's
+//! own object store first, via `import_ref`, when `source_repo_id !=
+//! target_repo_id` — §4.6's cross-fork case), `merge_base`, `merge_trees`
+//! (reject on conflict), `create_commit`, then `update_ref` with the
+//! *same* CAS semantics a real push's `receive-pack` uses. The ref update
+//! is then fed through `outbox::record_push` + `refs::mirror_transaction`
+//! directly — the same durability/read-model pipeline a real push's
+//! `post-receive`/`reference-transaction` hooks produce — so a merge done
+//! through this API is indistinguishable, downstream (audit, webhooks,
+//! the `REF` table), from one done by `git push`.
+//!
+//! **A named, accepted gap, not a silent one.** Between this handler's own
+//! initial "must be open, not draft" check and the final
+//! `merge_requests.merge_into` call that records the outcome, there is a
+//! real (if narrow) race: another request racing to `close` this same MR
+//! could win the database update after this handler has already pushed
+//! the real merge commit onto `target_branch`. The git-level merge is not
+//! rolled back in that case (this handler has no transactional way to
+//! "unmerge" a ref update it already made durable via the outbox) — the
+//! target branch's history is the authoritative fact; a merge_into
+//! failure at that point only means the MR *row* didn't get to record it,
+//! logged loudly rather than swallowed. Solving this for real is a
+//! distributed-locking concern this task's DoD doesn't ask for.
+
+use crate::authn;
+use crate::outbox;
+use crate::refs;
+use crate::state::AppState;
+use auth::authz::{Action, Resource};
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use chrono::{DateTime, Utc};
+use common::{Error, Oid, RepoId};
+use git::{MergeStrategy, Signature};
+use metadata::{MergeRequest, MergeRequestStatus};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+fn error_response(e: Error) -> axum::response::Response {
+    match e {
+        Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Error::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        Error::Forbidden(_) => authn::forbidden(e),
+        other => {
+            tracing::error!(error = %other, "merge request API request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, axum::response::Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state.authorizer.enforce(&claims, Resource::Repository(id), action).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeRequestResponse {
+    pub id: Uuid,
+    pub target_repo_id: Uuid,
+    pub target_branch: String,
+    pub source_repo_id: Uuid,
+    pub source_branch: String,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub status: &'static str,
+    pub is_draft: bool,
+    pub merge_commit_oid: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+impl From<MergeRequest> for MergeRequestResponse {
+    fn from(mr: MergeRequest) -> Self {
+        Self {
+            id: mr.id,
+            target_repo_id: mr.target_repo_id.as_uuid(),
+            target_branch: mr.target_branch,
+            source_repo_id: mr.source_repo_id.as_uuid(),
+            source_branch: mr.source_branch,
+            title: mr.title,
+            description: mr.description,
+            author_subject: mr.author_subject,
+            status: mr.status.as_str(),
+            is_draft: mr.is_draft,
+            merge_commit_oid: mr.merge_commit_oid.map(|o| o.as_str().to_string()),
+            created_at: mr.created_at,
+            updated_at: mr.updated_at,
+            merged_at: mr.merged_at,
+            closed_at: mr.closed_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateMergeRequestRequest {
+    pub source_repo_id: Uuid,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub draft: bool,
+}
+
+/// Resolves `branch_name`'s tip commit inside `repo_id`, or a clear
+/// `InvalidInput` naming the branch — shared by creation (both branches
+/// must exist to open a real MR against them) and the merge handler
+/// below.
+async fn resolve_branch_tip(state: &AppState, repo_id: RepoId, branch_name: &str) -> Result<Oid, Error> {
+    let refs = state.git_backend.list_refs(repo_id).await?;
+    let ref_name = format!("refs/heads/{branch_name}");
+    refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| Error::InvalidInput(format!("branch {branch_name:?} does not exist in repository {repo_id}")))
+}
+
+pub async fn create_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CreateMergeRequestRequest>,
+) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, target_repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let source_repo_id = RepoId::new(req.source_repo_id);
+    // A second, independent authorization check on the *source* repo --
+    // opening an MR must never let a caller who can only read the target
+    // learn about (or propose merging from) a source repo they can't
+    // otherwise see. Same two-check shape `repos::fork_repo` already uses
+    // for source vs. target.
+    if let Err(response) = authorize(&state, &headers, source_repo_id, Action::Read).await {
+        return response;
+    }
+
+    if req.title.is_empty() {
+        return error_response(Error::InvalidInput("title must not be empty".to_string()));
+    }
+    if req.target_branch.is_empty() || req.source_branch.is_empty() {
+        return error_response(Error::InvalidInput("target_branch and source_branch must both be non-empty".to_string()));
+    }
+    if source_repo_id == target_repo_id && req.source_branch == req.target_branch {
+        return error_response(Error::InvalidInput("source and target cannot be the same branch of the same repository".to_string()));
+    }
+
+    if let Err(e) = resolve_branch_tip(&state, target_repo_id, &req.target_branch).await {
+        return error_response(e);
+    }
+    if let Err(e) = resolve_branch_tip(&state, source_repo_id, &req.source_branch).await {
+        return error_response(e);
+    }
+
+    match state
+        .merge_requests
+        .create(Uuid::new_v4(), target_repo_id, &req.target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft)
+        .await
+    {
+        Ok(mr) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr.id, target_repo_id = %target_repo_id, source_repo_id = %source_repo_id, "merge request opened");
+            (StatusCode::CREATED, Json(MergeRequestResponse::from(mr))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListMergeRequestsQuery {
+    pub status: Option<String>,
+}
+
+pub async fn list_merge_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<ListMergeRequestsQuery>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let status = match query.status.as_deref() {
+        Some(s) => match MergeRequestStatus::parse(s) {
+            Ok(s) => Some(s),
+            Err(_) => return error_response(Error::InvalidInput(format!("unknown status {s:?} (expected open, merged, or closed)"))),
+        },
+        None => None,
+    };
+    match state.merge_requests.list_for_target_repo(repo_id, status).await {
+        Ok(mrs) => Json(mrs.into_iter().map(MergeRequestResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// Fetches the MR and confirms it actually belongs to `repo_id` — without
+/// this, an authenticated caller with `read`/`write` on *any* repo could
+/// reach any other repo's MR just by guessing a `mr_id`, the same
+/// cross-tenant hole `webhooks::list_deliveries` already closes for its
+/// own resource.
+async fn get_owned(state: &AppState, repo_id: RepoId, mr_id: Uuid) -> Result<MergeRequest, Error> {
+    let mr = state.merge_requests.get(mr_id).await?;
+    if mr.target_repo_id != repo_id {
+        return Err(Error::NotFound(format!("merge request {mr_id} on repo {repo_id}")));
+    }
+    Ok(mr)
+}
+
+pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    match get_owned(&state, repo_id, mr_id).await {
+        Ok(mr) => Json(MergeRequestResponse::from(mr)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateMergeRequestRequest {
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+pub async fn update_merge_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateMergeRequestRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    if req.title.as_deref() == Some("") {
+        return error_response(Error::InvalidInput("title must not be empty".to_string()));
+    }
+    match state.merge_requests.update_fields(mr_id, req.title.as_deref(), req.description.as_deref()).await {
+        Ok(mr) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request updated");
+            Json(MergeRequestResponse::from(mr)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.merge_requests.close(mr_id).await {
+        Ok(mr) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request closed");
+            Json(MergeRequestResponse::from(mr)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.merge_requests.mark_ready(mr_id).await {
+        Ok(mr) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request marked ready (no longer a draft)");
+            Json(MergeRequestResponse::from(mr)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, target_repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+    // Fail fast, with a message naming *why*, before doing any git work --
+    // the final `merge_into` call re-checks this same precondition
+    // atomically at the database layer (see this module's own doc for the
+    // narrow race that check exists to bound).
+    if mr.status != MergeRequestStatus::Open {
+        return error_response(Error::Conflict(format!("merge request {mr_id} is not open")));
+    }
+    if mr.is_draft {
+        return error_response(Error::Conflict(format!("merge request {mr_id} is still a draft")));
+    }
+
+    let target_ref_name = format!("refs/heads/{}", mr.target_branch);
+    let target_tip = match resolve_branch_tip(&state, target_repo_id, &mr.target_branch).await {
+        Ok(oid) => oid,
+        Err(e) => return error_response(e),
+    };
+
+    let source_tip = if mr.source_repo_id == target_repo_id {
+        match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
+            Ok(oid) => oid,
+            Err(e) => return error_response(e),
+        }
+    } else {
+        // §4.6's cross-fork case: the source's tip is not resolvable in
+        // the target's own object store via alternates alone (those only
+        // let a fork see its *upstream*, never the reverse) -- import it
+        // for real first.
+        let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+        let dest_ref = format!("refs/mr-source/{mr_id}");
+        match state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
+            Ok(oid) => oid,
+            Err(e) => return error_response(e),
+        }
+    };
+
+    let base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
+        Ok(base) => base,
+        Err(e) => return error_response(Error::Conflict(format!("{} and {} share no common ancestor: {e}", mr.target_branch, mr.source_branch))),
+    };
+
+    let merge_result = match state.git_backend.merge_trees(target_repo_id, base, target_tip.clone(), source_tip.clone(), MergeStrategy::Ort).await {
+        Ok(result) => result,
+        Err(e) => return error_response(e),
+    };
+    if !merge_result.conflicts.is_empty() {
+        return error_response(Error::Conflict(format!("merge conflict in: {}", merge_result.conflicts.join(", "))));
+    }
+
+    let author = Signature { name: claims.display_name().to_string(), email: format!("{}@platform.local", claims.subject) };
+    let message = format!("Merge '{}' into {}\n\n{}", mr.source_branch, mr.target_branch, mr.title);
+    let new_commit = match state
+        .git_backend
+        .create_commit(target_repo_id, merge_result.tree, &[target_tip.clone(), source_tip.clone()], author, &message)
+        .await
+    {
+        Ok(oid) => oid,
+        Err(e) => return error_response(e),
+    };
+
+    if let Err(e) = state.git_backend.update_ref(target_repo_id, &target_ref_name, target_tip.clone(), new_commit.clone()).await {
+        return error_response(Error::Conflict(format!("{} moved concurrently, please retry: {e}", mr.target_branch)));
+    }
+
+    // The same durability + read-model pipeline a real `git push`'s
+    // `post-receive`/`reference-transaction` hooks produce -- so this
+    // merge is indistinguishable, downstream, from one made by pushing
+    // directly. Logged, not fatal to the request: the ref update above is
+    // already real and durable on disk; a failure here is a (self-healing,
+    // matching `reference_transaction`'s own "reconciliation, not
+    // rollback" posture) read-model lag, not a failed merge.
+    let updates = vec![(target_tip.as_str().to_string(), new_commit.as_str().to_string(), target_ref_name.clone())];
+    if let Err(e) = outbox::record_push(&state.db_pool, target_repo_id.as_uuid(), &updates).await {
+        tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to record the outbox row");
+    }
+    if let Err(e) = refs::mirror_transaction(&state.db_pool, target_repo_id.as_uuid(), &updates).await {
+        tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to mirror the REF read-model");
+    }
+
+    match state.merge_requests.merge_into(mr_id, new_commit.clone()).await {
+        Ok(merged) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
+            (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
+        }
+        Err(e) => {
+            // See this module's doc comment: the git-level merge already
+            // landed by this point. Not rolled back.
+            tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge landed on the target branch but the merge request row could not be updated to reflect it");
+            error_response(e)
+        }
+    }
+}

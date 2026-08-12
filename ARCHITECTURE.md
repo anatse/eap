@@ -389,6 +389,13 @@ pub trait GitBackend: Send + Sync {
     // first conflicting commit (no continuation/resolution support); rejects a merge commit
     // mid-range rather than guessing a parent.
     async fn rebase(&self, id: RepoId, onto: Oid, upstream: Oid, branch_tip: Oid) -> Result<RebaseOutcome>;
+    // implemented, P2-4 — added to the sketch here: `git fetch <source-repo-path> <source_ref>:<dest_ref>`
+    // run against the target's bare repo, a same-host internal object transfer (not `fetch_from_remote`,
+    // which is for genuinely external remotes). The missing half of §4.6's alternates-only fork sharing —
+    // a fork's alternates let it see its network root's objects, never the reverse — needed so a
+    // cross-fork merge request's source tip becomes a real, resolvable object inside the target's own
+    // store before `merge_base`/`merge_trees` (both scoped to one RepoId) can run against it.
+    async fn import_ref(&self, target_id: RepoId, source_id: RepoId, source_ref: &str, dest_ref: &str) -> Result<Oid>;
 
     // Client-side operations (fork-sync + mirror-service). gitoxide's client fetch is mature
     // (cargo ships it); client push may ride the git binary until gitoxide's is proven (§6).
@@ -771,6 +778,8 @@ erDiagram
 ```
 
 `REF` is deliberately a first-class table (see §3.3 callout), not an artifact of the storage layer. `PIPELINE_DEFINITION`/`PIPELINE_RUN`/`JOB`/`JOB_LOG`/`RUNNER` are the optional in-house Pipeline Engine's tables (§3.3, Phase 6) — they exist in the schema as a ready design, but nothing populates them by default; `MR_STATUS_CHECK` is populated by the generic Check Run API (§3.3, §4.2a) regardless of whether Phase 6 is ever built, and is keyed by **commit SHA** — a Merge Request just resolves the checks for its current head commit, since the same SHA can be the head of several MRs or none. `MR_STATUS_CHECK` carries `conclusion` and a `details_json` blob (structured build/deploy metadata — not just pass/fail); `CHECK_ANNOTATION` holds optional file/line-level annotations (GitHub-Checks-style). `COMMIT`, `BRANCH_METADATA`, `COMMIT_COMMENT`, `TASK_REFERENCE`, and `MERGE_EVENT` are covered in §4.8.
+
+**`MERGE_REQUEST` implemented 2026-08-12 (P2-4)** — `crates/metadata::merge_request` (rows + the CAS-guarded state-machine transitions: `open` → exactly one of `{merged, closed}`, both terminal, no reopen; `is_draft` an independent flag meaningful only while `open`) and `apps/server::merge_requests` (authorization + the real merge itself: `import_ref` (when the source is a different repo — the cross-fork case this section already names), `merge_base`, `merge_trees`, `create_commit`, `update_ref`, fed through `outbox::record_push` + `refs::mirror_transaction` directly so a merge made through this API is indistinguishable, downstream, from one made by `git push`). **Not yet built:** `MR_REVIEW` (P2-5), `MR_COMMENT`, and `MERGE_EVENT` as a dedicated provenance table — `merge_request.merge_commit_oid` is P2-4's own narrower record of a merge's outcome for MRs merged through this exact path; detecting a raw-pushed merge commit (no MR involved) and recording it in a real `MERGE_EVENT` table is a separate, not-yet-scoped feature. Merging here is authorized at `write` on the target repository, deliberately **not** gated by `branch_protection` or any approval/check requirement yet — P2-9's Merge Gate is where that's meant to land.
 
 #### 4.4a Hierarchical Organizations
 
