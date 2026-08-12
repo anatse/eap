@@ -14,6 +14,7 @@ level above `cargo test`.
 ./demo/scenario_mr.sh       # P2-4: Merge Request lifecycle, same shape
 ./demo/scenario_reviews.sh  # P2-5: reviews + CODEOWNERS routing, same shape
 ./demo/scenario_indexer.sh  # P2-6: commit/branch indexer, checked via Postgres (no REST route)
+./demo/scenario_check_runs.sh  # P2-8: Check Run API, a PAT-authenticated CI-bot caller
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -106,6 +107,22 @@ directly:
 3. Both commits indexed, with the real parent link between them.
 4. `refs/heads/main` recorded as the real default branch (`resolve_head`,
    not a hardcoded flag).
+
+## What `scenario_check_runs.sh` checks
+
+P2-8's Check Run API, reported by a real PAT-authenticated caller (a
+`jenkins-bot` PAT minted via `xtask seed-pat`, standing in for a real CI
+system — `ARCHITECTURE.md` §4.2a: "access for CI/CD is just another
+identity-path credential"):
+
+1. A real commit, pushed for real.
+2. `jenkins-bot` reports a `queued` check (`POST`).
+3. The build finishes: `PATCH` the *same* route to `completed`/`failure`
+   with real `details_json` and a file/line annotation — updates the
+   same check (`id` unchanged), not a duplicate.
+4. A second, independent check (`argocd/deploy`) on the same commit.
+5. `GET` lists both.
+6. `completed` with no `conclusion` is rejected with a real `400`.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
