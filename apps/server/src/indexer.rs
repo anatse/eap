@@ -25,20 +25,49 @@
 //! re-runs, so a repository's default branch changing (a feature no
 //! route exposes yet, but the read-model doesn't need to know that) would
 //! self-correct on the next push to either the old or new default.
+//!
+//! **P2-7: task-reference extraction rides the same pass, for the same
+//! commits.** Once a repo's org (if any — an org-less repo has no
+//! `task_reference_pattern` to extract with, same "policy needs an org"
+//! precedent `branch_protection` already set) resolves its own configured
+//! patterns, each new commit's message is scanned (`metadata::extract_references`,
+//! pure regex, no I/O) and matches are upserted as `task_reference` rows.
+//! `resolve()`'s title fetch, and `transition()` on a commit landing on the
+//! default branch, are both best-effort — logged on failure, never turned
+//! into a `Retry`/`Poison` outcome, exactly matching this section's own
+//! "a tracker outage delays [it], never blocks a push" contract.
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
+use crate::task_tracker::TaskTrackerConnector;
 use common::{Oid, RepoId};
 use git::GitBackend;
-use metadata::{CommitIndexRepository, NewCommit};
+use metadata::{CommitIndexRepository, MetadataRepository, NewCommit, TaskReferenceRepository};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const INDEXER_DLQ_TOPIC: &str = "commit-indexer.dlq";
+/// `apps/server::check_runs` reported check runs and `apps/server::task_tracker`
+/// resolve/transition every attempt to move a ticket to. No org-configurable
+/// target state exists yet — a real, named follow-up once a second use case
+/// needs one.
+const DEFAULT_TRANSITION_STATE: &str = "Done";
 
-pub fn spawn_consumer(brokers: &str, git_backend: Arc<dyn GitBackend>, commit_index: Arc<dyn CommitIndexRepository>) -> tokio::task::JoinHandle<()> {
+/// Everything the indexer needs, bundled — `index`'s own parameter list
+/// would otherwise be six wide. Constructed once in `main()` from
+/// `AppState`'s own fields.
+#[derive(Clone)]
+pub struct IndexerDeps {
+    pub git_backend: Arc<dyn GitBackend>,
+    pub commit_index: Arc<dyn CommitIndexRepository>,
+    pub metadata: Arc<dyn MetadataRepository>,
+    pub task_references: Arc<dyn TaskReferenceRepository>,
+    pub task_tracker: Arc<dyn TaskTrackerConnector>,
+}
+
+pub fn spawn_consumer(brokers: &str, deps: IndexerDeps) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "commit-indexer")
@@ -51,9 +80,8 @@ pub fn spawn_consumer(brokers: &str, git_backend: Arc<dyn GitBackend>, commit_in
     let brokers = brokers.to_string();
     tokio::spawn(async move {
         run_with_dlq(consumer, &brokers, INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
-            let git_backend = git_backend.clone();
-            let commit_index = commit_index.clone();
-            async move { index(&git_backend, &commit_index, &payload).await }
+            let deps = deps.clone();
+            async move { index(&deps, &payload).await }
         })
         .await;
     })
@@ -63,7 +91,7 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
-async fn index(git_backend: &Arc<dyn GitBackend>, commit_index: &Arc<dyn CommitIndexRepository>, payload: &[u8]) -> HandlerOutcome {
+async fn index(deps: &IndexerDeps, payload: &[u8]) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -76,7 +104,7 @@ async fn index(git_backend: &Arc<dyn GitBackend>, commit_index: &Arc<dyn CommitI
 
     if is_deletion(&event.new) {
         if is_branch {
-            if let Err(e) = commit_index.delete_branch_metadata(repo_id, &event.r#ref).await {
+            if let Err(e) = deps.commit_index.delete_branch_metadata(repo_id, &event.r#ref).await {
                 return HandlerOutcome::Retry(format!("failed to delete branch_metadata for {}: {e}", event.r#ref));
             }
         }
@@ -88,7 +116,7 @@ async fn index(git_backend: &Arc<dyn GitBackend>, commit_index: &Arc<dyn CommitI
     };
     let exclude = if is_deletion(&event.old) { None } else { Oid::new(event.old.clone()).ok() };
 
-    let commits = match git_backend.commit_log(repo_id, exclude, new_oid).await {
+    let commits = match deps.git_backend.commit_log(repo_id, exclude, new_oid).await {
         Ok(commits) => commits,
         Err(e) => return HandlerOutcome::Retry(format!("commit_log failed for repo {repo_id}: {e}")),
     };
@@ -108,22 +136,85 @@ async fn index(git_backend: &Arc<dyn GitBackend>, commit_index: &Arc<dyn CommitI
         })
         .collect();
 
-    if let Err(e) = commit_index.upsert_commits(repo_id, &new_commits).await {
+    if let Err(e) = deps.commit_index.upsert_commits(repo_id, &new_commits).await {
         return HandlerOutcome::Retry(format!("failed to upsert commits for repo {repo_id}: {e}"));
     }
 
+    let mut is_default = false;
     if is_branch {
-        let is_default = match git_backend.resolve_head(repo_id).await {
+        is_default = match deps.git_backend.resolve_head(repo_id).await {
             Ok(Some(head_branch)) => event.r#ref == format!("refs/heads/{head_branch}"),
             Ok(None) => false,
             Err(e) => return HandlerOutcome::Retry(format!("resolve_head failed for repo {repo_id}: {e}")),
         };
-        if let Err(e) = commit_index.upsert_branch_metadata(repo_id, &event.r#ref, is_default).await {
+        if let Err(e) = deps.commit_index.upsert_branch_metadata(repo_id, &event.r#ref, is_default).await {
             return HandlerOutcome::Retry(format!("failed to upsert branch_metadata for {}: {e}", event.r#ref));
         }
     }
 
+    extract_and_resolve_task_references(deps, repo_id, &new_commits, is_default).await;
+
     HandlerOutcome::Handled
+}
+
+/// P2-7: org-configured task-reference extraction, riding the same commits
+/// this same push already indexed. Never returns a `Retry`/`Poison` outcome
+/// of its own — every failure past "the org's own patterns couldn't be
+/// listed" is logged and swallowed, matching `ARCHITECTURE.md` §4.8's own
+/// words: a tracker outage "never blocks a push or a merge," and by
+/// extension never blocks indexing either.
+async fn extract_and_resolve_task_references(deps: &IndexerDeps, repo_id: RepoId, commits: &[NewCommit], landed_on_default_branch: bool) {
+    let org_id = match deps.metadata.get_repository(repo_id).await {
+        Ok(repository) => repository.org_id,
+        Err(e) => {
+            tracing::warn!(error = %e, repo_id = %repo_id, "task-reference extraction: failed to resolve the repository's own org, skipping");
+            return;
+        }
+    };
+    let Some(org_id) = org_id else {
+        // Org-less repos have no task_reference_pattern to extract with --
+        // the same "policy needs an org to attach to" precedent
+        // branch_protection already established, not a new rule invented
+        // here.
+        return;
+    };
+
+    let patterns = match deps.task_references.list_patterns(org_id).await {
+        Ok(patterns) => patterns,
+        Err(e) => {
+            tracing::warn!(error = %e, org_id = %org_id, "task-reference extraction: failed to list patterns, skipping");
+            return;
+        }
+    };
+    if patterns.is_empty() {
+        return;
+    }
+
+    for commit in commits {
+        for (tracker_name, reference_text) in metadata::extract_references(&patterns, &commit.message) {
+            if let Err(e) = deps.task_references.upsert_reference(Uuid::new_v4(), repo_id, &commit.sha, &reference_text, &tracker_name).await {
+                tracing::warn!(error = %e, repo_id = %repo_id, sha = %commit.sha, reference = %reference_text, "failed to record a task reference");
+                continue;
+            }
+
+            // Best-effort from here on, per this module's own doc.
+            match deps.task_tracker.resolve(&reference_text).await {
+                Ok(Some(title)) => {
+                    if let Err(e) = deps.task_references.set_resolved_title(repo_id, &commit.sha, &reference_text, &title).await {
+                        tracing::warn!(error = %e, reference = %reference_text, "failed to store a resolved task-reference title");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, reference = %reference_text, "task tracker resolve() failed (best-effort, not retried)"),
+            }
+
+            if landed_on_default_branch {
+                if let Err(e) = deps.task_tracker.transition(&reference_text, DEFAULT_TRANSITION_STATE).await {
+                    tracing::warn!(error = %e, reference = %reference_text, "task tracker transition() failed (best-effort, not retried)");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,10 +233,26 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    /// A `TaskTrackerConnector` that must never be called — every test in
+    /// this module (except the P2-7 ones below, which build their own
+    /// fixture) uses an org-less repo (no `task_reference_pattern` can
+    /// apply to one), so extraction should always no-op before this is
+    /// ever reached. Panics loudly if it's wrong about that.
+    struct UnreachableTaskTracker;
+    #[async_trait::async_trait]
+    impl crate::task_tracker::TaskTrackerConnector for UnreachableTaskTracker {
+        async fn resolve(&self, reference: &str) -> common::Result<Option<String>> {
+            panic!("resolve() should never be called for an org-less repo, got reference {reference:?}");
+        }
+        async fn transition(&self, reference: &str, to_state: &str) -> common::Result<()> {
+            panic!("transition() should never be called for an org-less repo, got reference {reference:?} -> {to_state:?}");
+        }
+    }
+
     /// A real bare repo (`GitBinaryBackend`), a real Postgres pool, and
     /// three commits pushed for real -- shared setup for every test
     /// below, so each one only has to describe what it's proving.
-    async fn setup() -> (Arc<dyn GitBackend>, Arc<dyn CommitIndexRepository>, RepoId, String, String, String) {
+    async fn setup() -> (IndexerDeps, RepoId, String, String, String) {
         let repo_root = tempfile::tempdir().unwrap();
         let root_path = repo_root.path().to_path_buf();
         std::mem::forget(repo_root); // outlives this fn; every test below needs the repo on disk for its own lifetime
@@ -163,7 +270,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(metadata::PostgresCommitIndexRepository::new(pool));
+        let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(metadata::PostgresCommitIndexRepository::new(pool.clone()));
+        let metadata_repo: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
+        let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(metadata::PostgresTaskReferenceRepository::new(pool));
 
         let work = tempfile::tempdir().unwrap();
         let w = work.path();
@@ -181,34 +290,35 @@ mod tests {
         run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
         let c2 = rev_parse(w, "main").await;
 
-        (git_backend, commit_index, repo_id, c1, c2, "refs/heads/main".to_string())
+        let deps = IndexerDeps { git_backend, commit_index, metadata: metadata_repo, task_references, task_tracker: Arc::new(UnreachableTaskTracker) };
+        (deps, repo_id, c1, c2, "refs/heads/main".to_string())
     }
 
     #[tokio::test]
     async fn indexing_a_real_push_writes_real_commit_and_branch_rows() {
-        let (git_backend, commit_index, repo_id, c1, c2, ref_name) = setup().await;
+        let (deps, repo_id, c1, c2, ref_name) = setup().await;
 
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name.clone(), old: c1.clone(), new: c2.clone() };
-        let outcome = index(&git_backend, &commit_index, &serde_json::to_vec(&event).unwrap()).await;
+        let outcome = index(&deps, &serde_json::to_vec(&event).unwrap()).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
 
-        let indexed = commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().unwrap();
+        let indexed = deps.commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().unwrap();
         assert_eq!(indexed.message.trim(), "c2");
         assert_eq!(indexed.parents, vec![Oid::new(c1.clone()).unwrap()]);
 
-        let branch = commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
+        let branch = deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
         assert!(branch.is_default, "refs/heads/main should be resolved as the real default branch");
     }
 
     #[tokio::test]
     async fn indexing_the_same_event_twice_is_idempotent() {
-        let (git_backend, commit_index, repo_id, c1, c2, ref_name) = setup().await;
+        let (deps, repo_id, c1, c2, ref_name) = setup().await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name, old: c1, new: c2.clone() };
         let payload = serde_json::to_vec(&event).unwrap();
 
-        index(&git_backend, &commit_index, &payload).await;
-        index(&git_backend, &commit_index, &payload).await;
-        index(&git_backend, &commit_index, &payload).await;
+        index(&deps, &payload).await;
+        index(&deps, &payload).await;
+        index(&deps, &payload).await;
 
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_index WHERE repo_id = $1")
             .bind(repo_id.as_uuid())
@@ -229,22 +339,22 @@ mod tests {
     /// confirms the rebuilt state matches exactly.
     #[tokio::test]
     async fn replaying_repository_updated_rebuilds_identical_state_after_a_simulated_drop() {
-        let (git_backend, commit_index, repo_id, c1, c2, ref_name) = setup().await;
+        let (deps, repo_id, c1, c2, ref_name) = setup().await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name.clone(), old: c1, new: c2.clone() };
         let payload = serde_json::to_vec(&event).unwrap();
 
-        index(&git_backend, &commit_index, &payload).await;
-        let before = commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().unwrap();
-        let before_branch = commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
+        index(&deps, &payload).await;
+        let before = deps.commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().unwrap();
+        let before_branch = deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
 
         let pool = test_support::ephemeral_db_pool().await;
         sqlx::query("DELETE FROM commit_index WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM branch_metadata WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
-        assert!(commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().is_none(), "the drop should be real, not a no-op");
+        assert!(deps.commit_index.get_commit(repo_id, &Oid::new(c2.clone()).unwrap()).await.unwrap().is_none(), "the drop should be real, not a no-op");
 
-        index(&git_backend, &commit_index, &payload).await;
-        let after = commit_index.get_commit(repo_id, &Oid::new(c2).unwrap()).await.unwrap().unwrap();
-        let after_branch = commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
+        index(&deps, &payload).await;
+        let after = deps.commit_index.get_commit(repo_id, &Oid::new(c2).unwrap()).await.unwrap().unwrap();
+        let after_branch = deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().unwrap();
 
         assert_eq!(before, after, "replaying the same event after a drop should rebuild byte-identical state");
         assert_eq!(before_branch, after_branch);
@@ -252,23 +362,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_branch_deletion_removes_its_branch_metadata_without_touching_commits() {
-        let (git_backend, commit_index, repo_id, c1, c2, ref_name) = setup().await;
+        let (deps, repo_id, c1, c2, ref_name) = setup().await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name.clone(), old: c1, new: c2.clone() };
-        index(&git_backend, &commit_index, &serde_json::to_vec(&event).unwrap()).await;
-        assert!(commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().is_some());
+        index(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().is_some());
 
         let deletion = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name.clone(), old: c2.clone(), new: "0".repeat(40) };
-        let outcome = index(&git_backend, &commit_index, &serde_json::to_vec(&deletion).unwrap()).await;
+        let outcome = index(&deps, &serde_json::to_vec(&deletion).unwrap()).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
 
-        assert!(commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().is_none(), "a deleted branch's metadata should be gone");
-        assert!(commit_index.get_commit(repo_id, &Oid::new(c2).unwrap()).await.unwrap().is_some(), "deleting the branch must not un-index its commits -- other branches or history may still reference them");
+        assert!(deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().is_none(), "a deleted branch's metadata should be gone");
+        assert!(deps.commit_index.get_commit(repo_id, &Oid::new(c2).unwrap()).await.unwrap().is_some(), "deleting the branch must not un-index its commits -- other branches or history may still reference them");
     }
 
     #[tokio::test]
     async fn a_malformed_payload_is_a_poison_message_not_a_retry() {
-        let (git_backend, commit_index, ..) = setup().await;
-        let outcome = index(&git_backend, &commit_index, b"not json").await;
+        let (deps, ..) = setup().await;
+        let outcome = index(&deps, b"not json").await;
         assert!(matches!(outcome, HandlerOutcome::Poison(_)), "got {outcome:?}");
     }
 
@@ -295,4 +405,130 @@ mod tests {
     // "the subscribe/`run_with_dlq` wiring is correct," architecturally
     // identical, already-proven code shared with the three existing
     // adopters.
+
+    // ------------------------------------------------------------------
+    // P2-7: task-reference extraction riding this same pass.
+    // ------------------------------------------------------------------
+
+    /// Records every call it actually receives, and returns a
+    /// caller-seeded title for `resolve()` -- a real double proving what
+    /// got called, not just that nothing panicked.
+    #[derive(Default)]
+    struct RecordingTaskTracker {
+        titles: std::collections::HashMap<String, String>,
+        resolved: std::sync::Mutex<Vec<String>>,
+        transitioned: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::task_tracker::TaskTrackerConnector for RecordingTaskTracker {
+        async fn resolve(&self, reference: &str) -> common::Result<Option<String>> {
+            self.resolved.lock().unwrap().push(reference.to_string());
+            Ok(self.titles.get(reference).cloned())
+        }
+        async fn transition(&self, reference: &str, to_state: &str) -> common::Result<()> {
+            self.transitioned.lock().unwrap().push((reference.to_string(), to_state.to_string()));
+            Ok(())
+        }
+    }
+
+    /// Same shape as `setup()`, but the repo is org-owned and that org has
+    /// a real `task_reference_pattern` -- the precondition
+    /// `extract_and_resolve_task_references` needs before it does
+    /// anything at all (an org-less repo, `setup()`'s own fixture, always
+    /// no-ops here, already proven by the five tests above using
+    /// `UnreachableTaskTracker`). `c1`'s own message deliberately also
+    /// carries a reference (`ACME-999`), so a test that only walks from
+    /// the beginning up to `c1` (a fresh branch push) still has something
+    /// real to extract.
+    async fn setup_with_org_and_pattern() -> (IndexerDeps, RepoId, String, String, String, Arc<RecordingTaskTracker>) {
+        let repo_root = tempfile::tempdir().unwrap();
+        let root_path = repo_root.path().to_path_buf();
+        std::mem::forget(repo_root);
+        let storage = LocalFilesystemRepositoryStorage::new(&root_path);
+        let git_backend: Arc<dyn GitBackend> = Arc::new(git::GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(&root_path)));
+        let repo_id = RepoId::generate();
+        git_backend.create_repo(repo_id).await.unwrap();
+        let bare_path = storage.repo_dir(repo_id);
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let org_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path) VALUES ($1, 'Test', $2, $2::ltree)")
+            .bind(org_id)
+            .bind(format!("org{}", org_id.simple()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO repository (id, org_id, path, disk_path) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind(org_id)
+            .bind(format!("repo-{repo_id}"))
+            .bind(bare_path.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(metadata::PostgresCommitIndexRepository::new(pool.clone()));
+        let metadata_repo: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
+        let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(metadata::PostgresTaskReferenceRepository::new(pool));
+        task_references.create_pattern(uuid::Uuid::new_v4(), org_id, "jira", r"[A-Z]+-[0-9]+").await.unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "Initial commit, touches ACME-999"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::write(w.join("f.txt"), b"two\n").unwrap();
+        run_git(&["commit", "-am", "Fixes ACME-123 for real this time"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let tracker = Arc::new(RecordingTaskTracker { titles: std::collections::HashMap::from([("ACME-123".to_string(), "Fix the thing".to_string())]), ..Default::default() });
+        let deps = IndexerDeps { git_backend, commit_index, metadata: metadata_repo, task_references, task_tracker: tracker.clone() };
+        (deps, repo_id, c1, c2, "refs/heads/main".to_string(), tracker)
+    }
+
+    #[tokio::test]
+    async fn a_real_push_with_a_task_reference_writes_a_real_resolved_row() {
+        let (deps, repo_id, c1, c2, ref_name, _tracker) = setup_with_org_and_pattern().await;
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name, old: c1, new: c2.clone() };
+        let outcome = index(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let refs = deps.task_references.list_references(repo_id, &Oid::new(c2).unwrap()).await.unwrap();
+        assert_eq!(refs.len(), 1, "got {refs:?}");
+        assert_eq!(refs[0].reference_text, "ACME-123");
+        assert_eq!(refs[0].tracker_name, "jira");
+        assert_eq!(refs[0].resolved_title.as_deref(), Some("Fix the thing"), "resolve() should have titled this reference for real, not left it NULL");
+    }
+
+    #[tokio::test]
+    async fn a_commit_landing_on_the_default_branch_really_calls_transition() {
+        let (deps, repo_id, c1, c2, ref_name, tracker) = setup_with_org_and_pattern().await;
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: ref_name, old: c1, new: c2 };
+        index(&deps, &serde_json::to_vec(&event).unwrap()).await;
+
+        let transitioned = tracker.transitioned.lock().unwrap().clone();
+        assert_eq!(transitioned, vec![("ACME-123".to_string(), "Done".to_string())], "a commit landing on refs/heads/main (the real default branch) should really transition its referenced ticket");
+    }
+
+    #[tokio::test]
+    async fn a_commit_on_a_non_default_branch_never_calls_transition() {
+        let (deps, repo_id, c1, _c2, _ref_name, tracker) = setup_with_org_and_pattern().await;
+
+        // `refs/heads/feature`, pointed at c1's own oid -- a real ref this
+        // repo never had HEAD set to, so `resolve_head` (and so
+        // `is_default`) is false for it, the same real check every other
+        // test in this module relies on for `refs/heads/main`.
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/feature".to_string(), old: "0".repeat(40), new: c1 };
+        index(&deps, &serde_json::to_vec(&event).unwrap()).await;
+
+        assert!(tracker.transitioned.lock().unwrap().is_empty(), "pushing to a non-default branch must never transition a ticket");
+        assert!(!tracker.resolved.lock().unwrap().is_empty(), "resolve() should still run on a non-default branch -- only transition() is gated on landing on the default branch");
+    }
 }

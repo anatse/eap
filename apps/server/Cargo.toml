@@ -31,6 +31,10 @@ hmac = "0.13.0"
 metadata = { workspace = true }
 rcgen = "0.14.8"
 rdkafka = { version = "0.39.0", features = ["tokio"] }
+# P2-7: validates a task-reference-pattern's `pattern` field is a real
+# regex at creation time, same crate/version `metadata` already pins for
+# the extraction side (`crates/metadata::task_reference`).
+regex = "1.11.3"
 # P1-14: real outbound HTTP delivery for webhooks -- promoted from
 # dev-only (it was already a test dependency for driving real HTTP
 # requests against the test server).

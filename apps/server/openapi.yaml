@@ -1219,6 +1219,211 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `write` on this repository.
+  /repos/{id}/commits/{sha}/comments:
+    get:
+      operationId: listCommitComments
+      summary: General or inline comments on a commit, oldest first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The comments.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: createCommitComment
+      summary: Add a comment on a commit, independent of any merge request.
+      description: >
+        `file_path`/`line` must both be set (an inline comment) or both
+        omitted (a general one) — requires `write` on the repository, the
+        same authority a push needs.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCommitCommentRequest"
+      responses:
+        "201":
+          description: Comment created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Empty body, a half-specified inline location, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+  /repos/{id}/commits/{sha}/task-references:
+    get:
+      operationId: listTaskReferences
+      summary: Task-tracker references extracted from a commit's message, and their resolved titles.
+      description: >
+        Written by the commit indexer's own extraction step
+        (`apps/server::indexer`, P2-7) as it walks a push's new commits —
+        no route writes these rows directly.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The extracted references.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferenceResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /orgs/{id}/task-reference-patterns:
+    get:
+      operationId: listTaskReferencePatterns
+      summary: An org's configured task-reference extraction patterns.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The patterns.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferencePatternResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+    post:
+      operationId: createTaskReferencePattern
+      summary: Add a task-reference extraction pattern.
+      description: >
+        Requires `admin` on the org (P2-7) — a structural, org-wide policy
+        choice, the same reasoning `branch_protection`'s own routes use.
+        `pattern` must be a valid regex; rejected at creation time if not.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskReferencePatternRequest"
+      responses:
+        "201":
+          description: Pattern created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskReferencePatternResponse"
+        "400":
+          description: Empty tracker_name, or pattern is not a valid regex.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+  /orgs/{id}/task-reference-patterns/{pattern_id}:
+    delete:
+      operationId: deleteTaskReferencePattern
+      summary: Remove a task-reference extraction pattern.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: pattern_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such pattern on this org.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -1697,6 +1902,86 @@ components:
         updated_at:
           type: string
           format: date-time
+    CreateCommitCommentRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+        file_path:
+          type: string
+          description: Set together with `line` for an inline comment; omit both for a general one.
+        line:
+          type: integer
+    CommitCommentResponse:
+      type: object
+      required: [id, repo_id, sha, author_subject, body, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        sha:
+          type: string
+        author_subject:
+          type: string
+        body:
+          type: string
+        file_path:
+          type: string
+          nullable: true
+        line:
+          type: integer
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+    CreateTaskReferencePatternRequest:
+      type: object
+      required: [tracker_name, pattern]
+      properties:
+        tracker_name:
+          type: string
+          description: e.g. "jira" -- which `TaskTrackerConnector` a match is later resolved/transitioned through.
+        pattern:
+          type: string
+          description: A regex, e.g. "[A-Z]+-[0-9]+" for a Jira-style project key.
+    TaskReferencePatternResponse:
+      type: object
+      required: [id, org_id, tracker_name, pattern]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        tracker_name:
+          type: string
+        pattern:
+          type: string
+    TaskReferenceResponse:
+      type: object
+      required: [id, repo_id, sha, reference_text, tracker_name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        sha:
+          type: string
+        reference_text:
+          type: string
+        tracker_name:
+          type: string
+        resolved_title:
+          type: string
+          nullable: true
+          description: Filled in best-effort by `TaskTrackerConnector::resolve()`; may stay null indefinitely.
     AuditEventResponse:
       type: object
       required: [id, event_type, payload, occurred_at]

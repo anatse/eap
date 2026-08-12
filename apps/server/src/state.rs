@@ -9,10 +9,11 @@ use auth::IdentityProvider;
 use common::RepoId;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
+use crate::task_tracker::TaskTrackerConnector;
 use git::GitBackend;
 use metadata::{
-    BranchProtectionRepository, CheckRunRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
-    MrReviewRepository, OrganizationRepository, RoleBindingRepository,
+    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
+    MetadataRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository, TaskReferenceRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -59,6 +60,15 @@ pub struct AppState {
     /// `check_runs.rs`'s inbound REST handlers, read by both that
     /// module's own `list_check_runs` route and (P2-9) the Merge Gate.
     pub check_runs: Arc<dyn CheckRunRepository>,
+    /// `commit_comment` rows (P2-7) — written through `commit_comments.rs`'s REST handlers.
+    pub commit_comments: Arc<dyn CommitCommentRepository>,
+    /// `task_reference`/`task_reference_pattern` rows (P2-7) — patterns
+    /// via `task_references.rs`'s REST handlers, reference rows written
+    /// by `indexer::spawn_consumer`'s extraction step.
+    pub task_references: Arc<dyn TaskReferenceRepository>,
+    /// A real `TaskTrackerConnector` (P2-7) — see that module's own doc
+    /// for the dev-target decision. Consumed by `indexer::spawn_consumer`.
+    pub task_tracker: Arc<dyn TaskTrackerConnector>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

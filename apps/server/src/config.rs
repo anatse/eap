@@ -39,6 +39,11 @@ pub struct AppConfig {
     pub vault_token: String,
     /// The Transit key name `scripts/init-vault-transit.sh` creates.
     pub vault_transit_key_name: String,
+    /// P2-7 (`ARCHITECTURE.md` §4.8): base URL for the real
+    /// `TaskTrackerConnector` — the reference double
+    /// (`scripts/task-tracker-reference-server.py`) by default; a real
+    /// deployment points this at an actual tracker's own API base.
+    pub task_tracker_url: String,
 }
 
 impl Default for AppConfig {
@@ -54,6 +59,7 @@ impl Default for AppConfig {
             vault_addr: "http://127.0.0.1:8200".to_string(),
             vault_token: "platform-dev-root-token".to_string(),
             vault_transit_key_name: "platform-secrets-kek".to_string(),
+            task_tracker_url: "http://127.0.0.1:9300".to_string(),
         }
     }
 }
@@ -89,6 +95,7 @@ mod tests {
         assert_eq!(cfg.vault_addr, "http://127.0.0.1:8200");
         assert_eq!(cfg.vault_token, "platform-dev-root-token");
         assert_eq!(cfg.vault_transit_key_name, "platform-secrets-kek");
+        assert_eq!(cfg.task_tracker_url, "http://127.0.0.1:9300");
     }
 
     #[test]

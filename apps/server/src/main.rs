@@ -13,6 +13,7 @@
 mod audit;
 mod authn;
 mod branch_protection;
+mod commit_comments;
 mod config;
 mod dlq;
 mod events;
@@ -34,6 +35,8 @@ mod repos;
 mod role_bindings;
 mod secrets_audit;
 mod state;
+mod task_references;
+mod task_tracker;
 mod webhooks;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -45,15 +48,17 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, CheckRunRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
-    MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository,
-    PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository,
-    PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
+    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
+    MetadataRepository, MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository,
+    PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresCommitIndexRepository,
+    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository, PostgresOrganizationRepository,
+    PostgresRoleBindingRepository, PostgresTaskReferenceRepository, RoleBindingRepository, TaskReferenceRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
+use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 
 /// Wires the five target trait crates' concrete implementations into an
 /// [`AppState`] — the one place `apps/server` actually depends on
@@ -70,6 +75,7 @@ async fn build_state(
     hook_client_paths: internal_tls::HookClientPaths,
     identity_provider: Arc<PlatformIdentityProvider>,
     vault_config: secrets::VaultTransitConfig,
+    task_tracker_url: String,
 ) -> AppState {
     let metadata: Arc<dyn MetadataRepository> = Arc::new(PostgresMetadataRepository::new(db_pool.clone()));
     let organizations: Arc<dyn OrganizationRepository> =
@@ -82,6 +88,9 @@ async fn build_state(
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
+    let commit_comments: Arc<dyn CommitCommentRepository> = Arc::new(PostgresCommitCommentRepository::new(db_pool.clone()));
+    let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(PostgresTaskReferenceRepository::new(db_pool.clone()));
+    let task_tracker: Arc<dyn TaskTrackerConnector> = Arc::new(HttpTaskTrackerConnector::new(task_tracker_url));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -119,6 +128,9 @@ async fn build_state(
         mr_reviews,
         commit_index,
         check_runs,
+        commit_comments,
+        task_references,
+        task_tracker,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -238,6 +250,7 @@ async fn main() {
             token: cfg.vault_token.clone(),
             key_name: cfg.vault_transit_key_name.clone(),
         },
+        cfg.task_tracker_url.clone(),
     ).await;
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
@@ -266,7 +279,16 @@ async fn main() {
     // writing the commit_index/branch_metadata read-model. Fourth real
     // dlq::run_with_dlq adopter, same "process-lifetime task" shape as
     // the three consumers above.
-    indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.commit_index.clone());
+    indexer::spawn_consumer(
+        &cfg.kafka_brokers,
+        indexer::IndexerDeps {
+            git_backend: state.git_backend.clone(),
+            commit_index: state.commit_index.clone(),
+            metadata: state.metadata.clone(),
+            task_references: state.task_references.clone(),
+            task_tracker: state.task_tracker.clone(),
+        },
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -347,6 +369,18 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/commits/{sha}/check-runs",
             get(check_runs::list_check_runs).post(check_runs::report_check_run).patch(check_runs::report_check_run),
         )
+        // P2-7: commit comments (`commit_comments.rs`) + task-reference
+        // patterns and their per-commit matches (`task_references.rs`).
+        .route(
+            "/repos/{id}/commits/{sha}/comments",
+            get(commit_comments::list_comments).post(commit_comments::create_comment),
+        )
+        .route("/repos/{id}/commits/{sha}/task-references", get(task_references::list_references))
+        .route(
+            "/orgs/{id}/task-reference-patterns",
+            get(task_references::list_patterns).post(task_references::create_pattern),
+        )
+        .route("/orgs/{id}/task-reference-patterns/{pattern_id}", axum::routing::delete(task_references::delete_pattern))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -425,6 +459,17 @@ mod tests {
             token: "platform-dev-root-token".to_string(),
             key_name: "platform-secrets-kek".to_string(),
         }
+    }
+
+    /// P2-7: every `build_state` call site needs a task-tracker base URL.
+    /// None of these tests exercise `TaskTrackerConnector` directly (that's
+    /// `task_tracker.rs`'s own test suite, against a real in-process HTTP
+    /// double) — this just points at the same default the reference double
+    /// binds to, matching `test_vault_config`'s own "no test-specific
+    /// override needed" precedent. Nothing in this file's tests ever
+    /// actually reaches this URL.
+    fn test_task_tracker_url() -> String {
+        "http://127.0.0.1:9300".to_string()
     }
 
     /// One entry per (method, path) `build_app` registers behind
@@ -506,6 +551,16 @@ mod tests {
             path: "/repos/{id}/commits/{sha}/check-runs",
             body: Some(r#"{"context":"ci/build","status":"completed","conclusion":"success"}"#),
         },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/comments", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/comments", body: Some(r#"{"body":"x"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/task-references", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/task-reference-patterns", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/orgs/{id}/task-reference-patterns",
+            body: Some(r#"{"tracker_name":"jira","pattern":"[A-Z]+-[0-9]+"}"#),
+        },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}/task-reference-patterns/{pattern_id}", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -516,6 +571,7 @@ mod tests {
             .replace("{rule_id}", &id.to_string())
             .replace("{webhook_id}", &id.to_string())
             .replace("{mr_id}", &id.to_string())
+            .replace("{pattern_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -591,6 +647,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await
     }
@@ -1141,6 +1198,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("clonetest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -1245,6 +1303,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("pattest-{}", Uuid::new_v4().simple());
         let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -1469,6 +1528,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
         let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -1541,6 +1601,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         spawn_hook_listener(hook_listener, hook_tls, state);
@@ -1632,6 +1693,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         let node_id = state.node_id.clone();
@@ -1738,6 +1800,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
@@ -1979,6 +2042,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
@@ -2048,6 +2112,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("reftest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -2128,6 +2193,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("leasetest-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -2305,6 +2371,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         let returned_state = state.clone();
@@ -2681,6 +2748,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
         
         test_vault_config(),
+        test_task_tracker_url(),
     )
         .await;
         let node_a_id = state_a.node_id.clone();
@@ -2891,6 +2959,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("leaseread-{}", Uuid::new_v4().simple());
         let (repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -2979,6 +3048,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("pushtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
@@ -3135,6 +3205,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await);
 
         // 1. POST /repos — exercised via `oneshot`, no real socket needed
@@ -3269,6 +3340,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("eventtest-{}", Uuid::new_v4().simple());
         let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
@@ -3339,6 +3411,7 @@ mod tests {
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
             test_vault_config(),
+            test_task_tracker_url(),
         )
         .await;
 
@@ -3434,6 +3507,7 @@ mod tests {
             hook_tls.client_paths.clone(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
             test_vault_config(),
+            test_task_tracker_url(),
         )
         .await;
         // Leaks `repo_root`'s tempdir path intentionally for the life of
@@ -3635,6 +3709,7 @@ mod tests {
             hook_tls.client_paths.clone(),
             real_test_jwt_verifier().await,
             test_vault_config(),
+            test_task_tracker_url(),
         )
         .await;
         std::mem::forget(repo_root); // outlives this fn; the git push below needs it on disk
@@ -3910,6 +3985,7 @@ mod tests {
             real_test_jwt_verifier().await,
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await;
         let repo_path = format!("authtest-{}", Uuid::new_v4().simple());
         create_test_repo(&state, &repo_path).await;
@@ -4013,6 +4089,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await
     }
 
@@ -4057,6 +4134,7 @@ mod tests {
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
         
         test_vault_config(),
+        test_task_tracker_url(),
     ).await
     }
 
@@ -5303,6 +5381,183 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------------------------
+    // P2-7 — Commit Comment + Task Reference API, real HTTP, a real
+    // PAT-authenticated caller.
+    // ------------------------------------------------------------------
+    mod commit_comment_and_task_reference_api {
+        use super::*;
+
+        fn a_sha() -> String {
+            "a".repeat(40)
+        }
+
+        #[tokio::test]
+        async fn a_general_comment_and_an_inline_comment_round_trip_and_list_oldest_first() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "commenter").await;
+            let (repo_id, _) = create_test_repo(&state, "commenttest").await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, general) = post_json_as(
+                &app,
+                Some(&dev),
+                &format!("/repos/{repo_id}/commits/{sha}/comments"),
+                serde_json::json!({ "body": "looks good" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{general}");
+            assert_eq!(general["body"], "looks good");
+            assert!(general["file_path"].is_null());
+            assert!(general["line"].is_null());
+
+            let (status, inline) = post_json_as(
+                &app,
+                Some(&dev),
+                &format!("/repos/{repo_id}/commits/{sha}/comments"),
+                serde_json::json!({ "body": "typo here", "file_path": "src/main.rs", "line": 42 }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{inline}");
+            assert_eq!(inline["file_path"], "src/main.rs");
+            assert_eq!(inline["line"], 42);
+
+            let (status, listed) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/commits/{sha}/comments")).await;
+            assert_eq!(status, StatusCode::OK);
+            let listed = listed.as_array().unwrap();
+            assert_eq!(listed.len(), 2, "{listed:?}");
+            assert_eq!(listed[0]["body"], "looks good", "oldest first: {listed:?}");
+            assert_eq!(listed[1]["body"], "typo here");
+        }
+
+        #[tokio::test]
+        async fn a_half_specified_inline_location_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "commenter").await;
+            let (repo_id, _) = create_test_repo(&state, "commenttest-half").await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&dev),
+                &format!("/repos/{repo_id}/commits/{sha}/comments"),
+                serde_json::json!({ "body": "orphan line", "line": 7 }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "file_path without line (or vice versa) must be rejected, not silently treated as general: {body}");
+        }
+
+        #[tokio::test]
+        async fn task_reference_pattern_create_list_delete_round_trips_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (org_id, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+            let owner = authenticated_as(&state.db_pool, "pattern-owner").await;
+            bind_and_invalidate(&state, org_id, "pattern-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&owner),
+                &format!("/orgs/{org_id}/task-reference-patterns"),
+                serde_json::json!({ "tracker_name": "jira", "pattern": "[A-Z]+-[0-9]+" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["tracker_name"], "jira");
+            let pattern_id = created["id"].as_str().unwrap();
+
+            let (status, listed) = get_json_as(&app, Some(&owner), &format!("/orgs/{org_id}/task-reference-patterns")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed.as_array().unwrap().len(), 1, "{listed:?}");
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/orgs/{org_id}/task-reference-patterns/{pattern_id}"))
+                        .header("authorization", &owner)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+            let (status, listed_after) = get_json_as(&app, Some(&owner), &format!("/orgs/{org_id}/task-reference-patterns")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(listed_after.as_array().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_malformed_regex_pattern_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (org_id, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+            let owner = authenticated_as(&state.db_pool, "pattern-owner-2").await;
+            bind_and_invalidate(&state, org_id, "pattern-owner-2", metadata::Role::Owner, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&owner),
+                &format!("/orgs/{org_id}/task-reference-patterns"),
+                serde_json::json!({ "tracker_name": "jira", "pattern": "[unclosed" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "an invalid regex must be rejected at creation time, not stored to fail silently every time it's used: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_maintainer_cannot_administer_task_reference_patterns() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (org_id, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+            let reader = authenticated_as(&state.db_pool, "just-a-reader").await;
+            bind_and_invalidate(&state, org_id, "just-a-reader", metadata::Role::Reader, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&reader),
+                &format!("/orgs/{org_id}/task-reference-patterns"),
+                serde_json::json!({ "tracker_name": "jira", "pattern": "[A-Z]+-[0-9]+" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "configuring task-reference patterns needs admin, not just read: {body}");
+        }
+
+        /// The rows this route reads are written by `indexer::spawn_consumer`'s
+        /// own extraction step (P2-7, `indexer.rs`'s own tests prove that half
+        /// end-to-end over a real push) — here, seeded directly through the
+        /// same `TaskReferenceRepository` the indexer itself writes through,
+        /// to prove the read side of the route on its own.
+        #[tokio::test]
+        async fn listing_task_references_for_a_commit_returns_what_was_extracted() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "ref-reader").await;
+            let (repo_id, _) = create_test_repo(&state, "task-ref-list-test").await;
+            let sha = a_sha();
+            let sha_oid = common::Oid::new(sha.clone()).unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha_oid, "ACME-42", "jira").await.unwrap();
+            state.task_references.set_resolved_title(repo_id, &sha_oid, "ACME-42", "Fix the widget").await.unwrap();
+            let app = build_app(state);
+
+            let (status, listed) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/commits/{sha}/task-references")).await;
+            assert_eq!(status, StatusCode::OK);
+            let listed = listed.as_array().unwrap();
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0]["reference_text"], "ACME-42");
+            assert_eq!(listed[0]["resolved_title"], "Fix the widget");
+        }
+    }
+
     /// spec for the platform's real, public HTTP surface — these tests
     /// assert the spec is valid OpenAPI *and* that the live
     /// implementation's actual responses match what it declares, so the
@@ -5388,6 +5643,7 @@ mod tests {
                 )),
             
         test_vault_config(),
+        test_task_tracker_url(),
     ).await);
             let auth = authenticated_as(&db_pool, "openapi-caller").await;
 

@@ -30,4 +30,5 @@
     <include file="0016-mr-review-and-required-approvals.sql" relativeToChangelogFile="true"/>
     <include file="0017-commit-index-and-branch-metadata.sql" relativeToChangelogFile="true"/>
     <include file="0018-check-run.sql" relativeToChangelogFile="true"/>
+    <include file="0019-commit-comment-and-task-reference.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

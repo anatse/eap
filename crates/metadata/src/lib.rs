@@ -22,11 +22,13 @@
 
 pub mod branch_protection;
 pub mod check_run;
+pub mod commit_comment;
 pub mod commit_index;
 pub mod merge_request;
 pub mod mr_review;
 pub mod organization;
 pub mod role_binding;
+pub mod task_reference;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -38,6 +40,7 @@ pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
+pub use commit_comment::{CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};
@@ -45,6 +48,7 @@ pub use organization::{Organization, OrganizationRepository, PostgresOrganizatio
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
+pub use task_reference::{extract_references, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {
