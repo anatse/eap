@@ -18,6 +18,7 @@ level above `cargo test`.
 ./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
 ./demo/scenario_task_reference.sh  # P2-7: commit comments + task-reference extraction against a real reference-tracker double
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
+./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -205,6 +206,36 @@ P2-11's full reference integration, against a real Jenkins instance
    just checking the webhook delivery's HTTP status), and confirming the
    real check-run count on the commit never grew from the forged
    attempt.
+
+## What `scenario_argocd.sh` checks
+
+P2-12's ArgoCD reference integration — a real HTTP double
+(`scripts/argocd-reference-server.py`), not a real Kubernetes cluster or
+real ArgoCD: this sandbox has no `kubectl`/`k3s`/`k3d`/`minikube`/`kind`
+(checked when the task was reached, not assumed — see
+`tasks/phase-2-context.md`'s P2-12 scope entry for the user's own call
+between this and bootstrapping a real cluster). Same two-tier
+reference-double shape as P2-7's `TaskTrackerConnector` double:
+
+1. An org, a repo inside it, and `argocd-bot-demo` onboarded with a real
+   `developer` role binding (same org-scoped-repo lesson P2-11 already
+   taught).
+2. Starts the real double and registers it as a real webhook on the
+   repo.
+3. A real push adding a syntactically valid `manifests/deployment.yaml`
+   — polls for the real check run the double reports back (real HMAC
+   verification → real clone at the exact pushed sha → real YAML parse
+   of every `manifests/*.yaml` file, the honest stand-in for "would be
+   handed to `kubectl apply`" with no cluster to apply it to → real
+   report), and checks `context=argocd/sync` and that the real manifest
+   filename is named in `details_json`.
+4. A real push adding a syntactically broken manifest — a real
+   `conclusion=failure` (the YAML genuinely fails to parse), and (P2-10,
+   riding the same Check Run API, no P2-12-specific wiring) a real
+   auto-posted failure-summary comment.
+5. A forged `X-Hub-Signature-256` — confirmed rejected by the double's
+   own log (not just an HTTP status), and confirming the real check-run
+   count on the commit never grew from the forged attempt.
 
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
