@@ -17,3 +17,8 @@ Cargo.lock.bak
 # PFIX-5 large-repo bench corpus (generated, ~1GB+, never committed —
 # scripts/bench/generate_corpus.py reproduces it deterministically)
 /bench-data
+
+# demo stand: generated at runtime by demo/run-demo.sh, never committed
+/demo/data
+/demo/server.log
+/demo/server.pid

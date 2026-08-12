@@ -6316,8 +6316,11 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "auth",
  "cargo_metadata",
  "gix",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

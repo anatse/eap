@@ -1,0 +1,51 @@
+# Demo stand
+
+Runs the real `server` binary against the real target infra (Postgres,
+Redpanda, Keycloak, MinIO, Vault) and exercises the platform's own
+scenarios over genuine HTTP + `git`, not the Rust test harness's
+testcontainers. This is the "run it for real and check it" verification
+level above `cargo test`.
+
+## Usage
+
+```sh
+./demo/run-demo.sh up      # infra + migrations/init + build + start the server
+./demo/scenario.sh          # exercise the scenarios, prints PASS/FAIL per step
+./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
+```
+
+`run-demo.sh up` first checks whether an equivalent stack is already
+listening on the expected ports (5432/9092/8081/9000/8200 — the same ones
+`docker-compose.yml` at the repo root uses, since `apps/server`'s own
+`AppConfig::default()` is built to match them). If so, it reuses that
+stack instead of trying to start `demo/docker-compose.yml` (which would
+just fail on port conflicts) — and `down` correspondingly leaves a reused
+stack running rather than stopping infra this script didn't start.
+
+`docker-compose.yml` in this directory is a self-contained copy of the
+root target stack, for a machine where nothing is running yet.
+
+## What `scenario.sh` checks
+
+The same story `apps/server/src/main.rs`'s own
+`admin_journey_provision_org_onboard_protect_fork_and_audit` integration
+test proves, run here as an external black-box client instead:
+
+1. A real Keycloak-signed JWT (client_credentials grant).
+2. Provisioning a root org (auto-grants the creator `Owner`).
+3. A repository inside it.
+4. Branch protection locking `main` against direct pushes.
+5. Onboarding a second identity ("alice", role `developer`) via a role
+   binding. She has no real Keycloak user, so her PAT is minted with
+   `cargo run -p xtask -- seed-pat` — the real `auth::pat::create` code
+   path, not a hand-rolled credential.
+6. Alice clones over real HTTP with her PAT.
+7. Alice's direct push to the protected `main` is rejected.
+8. The owner's (admin) push to the same branch succeeds.
+9. Forking the repo.
+10. The owner's push shows up in the real audit log (async: outbox relay
+    → Kafka → the audit consumer — `scenario.sh` polls for it).
+
+Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
+`demo/data/repos` (kept separate from the root `./data/`, so this never
+touches a non-demo dev session's own state).

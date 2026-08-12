@@ -11,11 +11,15 @@
 //! - `bench-merge` (P2-1, `tasks/phase-2-review-cicd.md`): the gitoxide-
 //!   vs-`git`-binary merge-readiness bench §6 names as the trigger for
 //!   migrating merge execution — see `bench_merge.rs`.
+//! - `seed-pat` (demo stand, 2026-08-12): mints a real PAT for an identity
+//!   with no Keycloak user, via the real `auth::pat::create` path — see
+//!   `seed_pat.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
 mod bench_storage;
+mod seed_pat;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 use std::collections::HashSet;
@@ -26,9 +30,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("bench-storage") => bench_storage::run(&args[1..]),
         Some("bench-merge") => bench_merge::run(&args[1..]),
+        Some("seed-pat") => seed_pat::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, or `bench-merge`)");
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, or `seed-pat`)");
             ExitCode::FAILURE
         }
     }
