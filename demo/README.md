@@ -1,8 +1,8 @@
 # Demo stand
 
 Runs the real `server` binary against the real target infra (Postgres,
-Redpanda, Keycloak, MinIO, Vault) and exercises the platform's own
-scenarios over genuine HTTP + `git`, not the Rust test harness's
+Redpanda, Keycloak, MinIO, Vault, Jenkins), and exercises the platform's
+own scenarios over genuine HTTP + `git`, not the Rust test harness's
 testcontainers. This is the "run it for real and check it" verification
 level above `cargo test`.
 
@@ -17,6 +17,7 @@ level above `cargo test`.
 ./demo/scenario_check_runs.sh  # P2-8: Check Run API, a PAT-authenticated CI-bot caller
 ./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
 ./demo/scenario_task_reference.sh  # P2-7: commit comments + task-reference extraction against a real reference-tracker double
+./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -178,6 +179,36 @@ session's accumulated `RepositoryUpdated` backlog before reaching a
 freshly published message. Once caught up, the committed consumer-group
 offset means later runs in the same session don't pay that cost again.
 
+## What `scenario_jenkins.sh` checks
+
+P2-11's full reference integration, against a real Jenkins instance
+(`demo/jenkins/`, provisioned via `scripts/setup-jenkins-demo.sh` — see
+`demo/JENKINS_RUNBOOK.md` for what a non-demo Jenkins setup needs):
+
+1. An org, a repo inside it, and `jenkins-bot-demo` onboarded with a real
+   `developer` role binding (an org-scoped repo, unlike
+   `scenario_check_runs.sh`'s org-less one, needs this).
+2. Provisions the real Jenkins job (credentials, Pipeline script, one
+   manual build to register its own webhook trigger) and registers the
+   resulting URL as a real webhook on the repo.
+3. A real push with a passing `build.sh` — polls for the real check run
+   Jenkins reports back (webhook delivery → Generic Webhook Trigger →
+   real HMAC verification → real clone at the exact pushed sha → real
+   build → real report, all async), and checks its `context`,
+   `details_json.summary`, and `target_url` are the real values, not
+   placeholders.
+4. A real push with a failing `build.sh` — a real `conclusion=failure`
+   check run, and (P2-10, riding the same Check Run API with no
+   P2-11-specific wiring) a real auto-posted failure-summary comment.
+5. A forged `X-Hub-Signature-256` — confirmed rejected by reading the
+   actual Jenkins build's own console log for "signature mismatch" (not
+   just checking the webhook delivery's HTTP status), and confirming the
+   real check-run count on the commit never grew from the forged
+   attempt.
+
 Logs: `demo/server.log`. Server PID: `demo/server.pid`. Repo data:
 `demo/data/repos` (kept separate from the root `./data/`, so this never
-touches a non-demo dev session's own state).
+touches a non-demo dev session's own state). Jenkins data lives in the
+`demo_jenkins_data` volume — `podman volume rm demo_jenkins_data` for a
+truly fresh instance (a stale one just keeps accumulating demo jobs,
+harmlessly).

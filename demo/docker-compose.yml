@@ -113,7 +113,33 @@ services:
       timeout: 5s
       retries: 10
 
+  # P2-11 (`ARCHITECTURE.md` §4.2a) -- a real Jenkins instance, not a
+  # reference double, per the recorded scope decision in
+  # `tasks/phase-2-context.md`. Security disabled (`jenkins/
+  # disable-security.groovy`) -- dev-mode only, matching Vault's fixed
+  # root token and Keycloak's pre-exported realm. `extra_hosts` gives the
+  # container a stable name for the *host*, since `apps/server` itself
+  # runs as a host process (`run-demo.sh`), not inside this compose
+  # network -- the pipeline needs to reach it to clone and to report
+  # check runs, and the host needs to reach Jenkins to deliver webhooks.
+  jenkins:
+    build: ./jenkins
+    ports:
+      - "8090:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "host.containers.internal:host-gateway"
+    volumes:
+      - demo_jenkins_data:/var/jenkins_home
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/login"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
 volumes:
   demo_postgres_data:
   demo_redpanda_data:
   demo_minio_data:
+  demo_jenkins_data:

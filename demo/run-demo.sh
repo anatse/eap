@@ -29,16 +29,48 @@ compose() {
 }
 
 wait_healthy() {
-  echo "waiting for the demo stand to report healthy (this can take ~60s the first time, mostly Keycloak)..."
+  echo "waiting for the demo stand to report healthy (this can take a few minutes the first time, mostly Keycloak)..."
   deadline=$(($(date +%s) + 180))
   while :; do
-    unhealthy="$(compose ps --format '{{.Service}} {{.Health}}' | awk '$2 != "healthy" { print }')"
+    # Plain-text `compose ps` output, not `--format '{{.Service}}...'` --
+    # this podman-compose build doesn't expose a `.Service` field on its
+    # `ps` template data, so a Go-template format string just errors on
+    # every call. The plain STATUS column's own "(healthy)" suffix is
+    # reliable across podman-compose versions.
+    unhealthy="$(compose ps | tail -n +2 | grep -v '(healthy)')"
     if [ -z "$unhealthy" ]; then
       echo "all services healthy."
       break
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "timed out waiting for health. Current status:" >&2
+      compose ps >&2
+      exit 1
+    fi
+    sleep 3
+  done
+}
+
+# P2-11's jenkins service alone, not the whole `compose ps` table --
+# `wait_healthy` assumes every service in demo/docker-compose.yml was
+# actually started under *this* compose project, which isn't true when
+# `ports_already_up` reused a stack this file didn't start (commonly the
+# root docker-compose.yml's own project) and only jenkins gets brought up
+# fresh here. Jenkins' own JVM boot is meaningfully slower than the other
+# services (a fresh JENKINS_HOME does one-time key generation).
+wait_jenkins_healthy() {
+  echo "waiting for jenkins to report healthy (JVM boot + first-run init -- can take a few minutes the first time)..."
+  deadline=$(($(date +%s) + 300))
+  while :; do
+    # `compose ps <service>` isn't accepted by this podman-compose build
+    # either ("unrecognized arguments") -- filter the plain, unscoped
+    # table by container name instead.
+    if compose ps | tail -n +2 | grep 'demo_jenkins_1' | grep -q '(healthy)'; then
+      echo "jenkins healthy."
+      break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "timed out waiting for jenkins. Current status:" >&2
       compose ps >&2
       exit 1
     fi
@@ -66,9 +98,18 @@ cmd_up() {
     echo "== an equivalent stack is already up on the expected ports (5432/9092/8081/9000/8200) -- reusing it, not starting demo/docker-compose.yml =="
   else
     echo "== bringing up the demo stand (postgres, redpanda, keycloak, minio, vault) =="
-    compose up -d
+    compose up -d postgres redpanda keycloak minio vault
     wait_healthy
   fi
+
+  # P2-11's jenkins service, unconditionally: not one of the 5 ports
+  # `ports_already_up` checks (a reused stack from before this addition
+  # won't have it), and `compose up -d jenkins` targeted at just this one
+  # service is a harmless no-op if it's already running -- never touches
+  # whatever `ports_already_up` found.
+  echo "== ensuring jenkins (P2-11) is up =="
+  compose up -d jenkins
+  wait_jenkins_healthy
 
   echo "== schema migration =="
   "$ROOT_DIR/scripts/migrate.sh"
