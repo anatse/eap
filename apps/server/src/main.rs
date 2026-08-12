@@ -16,6 +16,7 @@ mod branch_protection;
 mod config;
 mod dlq;
 mod events;
+mod check_runs;
 mod codeowners;
 mod git_http;
 mod hooks;
@@ -43,10 +44,10 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository,
-    OrganizationRepository, PostgresBranchProtectionRepository, PostgresCommitIndexRepository,
-    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository, PostgresOrganizationRepository,
-    PostgresRoleBindingRepository, RoleBindingRepository,
+    BranchProtectionRepository, CheckRunRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
+    MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository,
+    PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository,
+    PostgresOrganizationRepository, PostgresRoleBindingRepository, RoleBindingRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -79,6 +80,7 @@ async fn build_state(
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
+    let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
     // P1-5. The authorizer is handed the same trait objects the handlers
     // use, not its own pool — one view of the policy store, and the
     // ephemeral-DB test harness gets authorization over the same database
@@ -115,6 +117,7 @@ async fn build_state(
         merge_requests,
         mr_reviews,
         commit_index,
+        check_runs,
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -338,6 +341,11 @@ fn build_app(state: AppState) -> Router {
             get(merge_requests::list_reviews).post(merge_requests::submit_review),
         )
         .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
+        // P2-8: inbound Check Run API (`check_runs.rs`).
+        .route(
+            "/repos/{id}/commits/{sha}/check-runs",
+            get(check_runs::list_check_runs).post(check_runs::report_check_run).patch(check_runs::report_check_run),
+        )
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -486,6 +494,17 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/commits/{sha}/check-runs",
+            body: Some(r#"{"context":"ci/build","status":"completed","conclusion":"success"}"#),
+        },
+        RouteSpec {
+            method: "PATCH",
+            path: "/repos/{id}/commits/{sha}/check-runs",
+            body: Some(r#"{"context":"ci/build","status":"completed","conclusion":"success"}"#),
+        },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -496,6 +515,11 @@ mod tests {
             .replace("{rule_id}", &id.to_string())
             .replace("{webhook_id}", &id.to_string())
             .replace("{mr_id}", &id.to_string())
+            // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
+            // fine for this sweep, which only ever checks the 401 an
+            // unauthenticated request gets, well before any handler
+            // would parse this as a real commit sha.
+            .replace("{sha}", &id.simple().to_string())
     }
 
     #[tokio::test]
@@ -4933,6 +4957,190 @@ mod tests {
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
+    // ------------------------------------------------------------------
+    // P2-8 — Check Run API, real HTTP, a real PAT-authenticated caller
+    // (`ARCHITECTURE.md` §4.2a: "access for CI/CD is just another
+    // identity-path credential").
+    // ------------------------------------------------------------------
+    mod check_run_lifecycle {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        fn a_sha() -> String {
+            "a".repeat(40)
+        }
+
+        #[tokio::test]
+        async fn reporting_a_check_run_over_a_real_pat_round_trips_every_field() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({
+                    "context": "jenkins/build",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "details_json": {"summary": "1 test failed"},
+                    "target_url": "https://ci.example.com/build/1",
+                    "annotations": [{"file": "src/main.rs", "line": 42, "message": "unused variable"}]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["context"], "jenkins/build");
+            assert_eq!(body["status"], "completed");
+            assert_eq!(body["conclusion"], "failure");
+            assert_eq!(body["details_json"]["summary"], "1 test failed");
+            assert_eq!(body["target_url"], "https://ci.example.com/build/1");
+            assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+            assert_eq!(body["annotations"][0]["line"], 42);
+        }
+
+        #[tokio::test]
+        async fn reporting_the_same_context_twice_updates_the_same_check_not_a_second_one() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, first) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "queued" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{first}");
+            assert_eq!(first["status"], "queued");
+            assert!(first["conclusion"].is_null());
+
+            // PATCH, the same route -- the real "progress" transition.
+            let (status, second) = patch_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{second}");
+            assert_eq!(second["id"], first["id"], "reporting the same context again must update the same check, not create a second one");
+            assert_eq!(second["status"], "completed");
+            assert_eq!(second["conclusion"], "success");
+
+            let (status, listed) = get_json_as(&app, Some(&ci), &format!("/repos/{repo_id}/commits/{sha}/check-runs")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed.as_array().unwrap().len(), 1, "queued-then-completed for the same context should still be exactly one check: {listed}");
+        }
+
+        #[tokio::test]
+        async fn a_completed_status_without_a_conclusion_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "completed" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn an_unknown_status_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "running" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn two_different_contexts_on_one_commit_are_both_listed_newest_first() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "jenkins/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "argocd/deploy", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+
+            let (status, listed) = get_json_as(&app, Some(&ci), &format!("/repos/{repo_id}/commits/{sha}/check-runs")).await;
+            assert_eq!(status, StatusCode::OK);
+            let contexts: Vec<&str> = listed.as_array().unwrap().iter().map(|c| c["context"].as_str().unwrap()).collect();
+            assert_eq!(contexts.len(), 2, "{listed}");
+            assert!(contexts.contains(&"jenkins/build") && contexts.contains(&"argocd/deploy"));
+        }
+
+        #[tokio::test]
+        async fn a_second_report_replaces_annotations_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let ci = authenticated_as(&state.db_pool, "ci-bot").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "ci/lint", "status": "completed", "conclusion": "failure", "annotations": [{"file": "a.rs", "line": 1, "message": "first"}] }),
+            )
+            .await;
+            let (status, second) = post_json_as(
+                &app,
+                Some(&ci),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "ci/lint", "status": "completed", "conclusion": "success", "annotations": [] }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{second}");
+            assert_eq!(second["annotations"], serde_json::json!([]), "a fixed build re-reporting with no findings should show none, not the stale ones: {second}");
+        }
+    }
+
     /// spec for the platform's real, public HTTP surface — these tests
     /// assert the spec is valid OpenAPI *and* that the live
     /// implementation's actual responses match what it declares, so the

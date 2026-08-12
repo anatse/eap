@@ -21,6 +21,7 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod branch_protection;
+pub mod check_run;
 pub mod commit_index;
 pub mod merge_request;
 pub mod mr_review;
@@ -36,6 +37,7 @@ use uuid::Uuid;
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
 };
+pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};

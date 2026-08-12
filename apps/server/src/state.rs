@@ -11,8 +11,8 @@ use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
-    BranchProtectionRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository, MrReviewRepository,
-    OrganizationRepository, RoleBindingRepository,
+    BranchProtectionRepository, CheckRunRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
+    MrReviewRepository, OrganizationRepository, RoleBindingRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -55,6 +55,10 @@ pub struct AppState {
     /// itself, not a query API on top of it — see the module's own doc).
     #[allow(dead_code)]
     pub commit_index: Arc<dyn CommitIndexRepository>,
+    /// `mr_status_check`/`check_annotation` rows (P2-8) — written through
+    /// `check_runs.rs`'s inbound REST handlers, read by both that
+    /// module's own `list_check_runs` route and (P2-9) the Merge Gate.
+    pub check_runs: Arc<dyn CheckRunRepository>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

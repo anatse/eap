@@ -1103,6 +1103,122 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+  /repos/{id}/commits/{sha}/check-runs:
+    get:
+      operationId: listCheckRuns
+      summary: Every check run reported against a commit, most recently updated first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The check runs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: reportCheckRun
+      summary: Report (create or update) a check run for a commit.
+      description: >
+        Requires `write` on the repository — `ARCHITECTURE.md` §4.2a's own
+        "access for CI/CD is just another identity-path credential," the
+        same authority a push needs. `POST` and `PATCH` behave
+        identically: both upsert on `(repo_id, sha, context)`, the real
+        business key a check's whole lifecycle (`queued` → `in_progress`
+        → `completed`) shares — see the module's own doc for why. Each
+        report replaces its own `annotations` wholesale, not appends.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportCheckRunRequest"
+      responses:
+        "200":
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Empty context, unknown status/conclusion, missing conclusion for a completed check, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+    patch:
+      operationId: reportCheckRunPatch
+      summary: Same as `POST` — see `reportCheckRun`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportCheckRunRequest"
+      responses:
+        "200":
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckRunResponse"
+        "400":
+          description: Empty context, unknown status/conclusion, missing conclusion for a completed check, or a malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -1502,6 +1618,85 @@ components:
             Distinguishes "no CODEOWNERS file at any standard location"
             from "found, but nothing matched" -- required_reviewers is
             empty in both cases.
+    AnnotationRequest:
+      type: object
+      required: [file, line, message]
+      properties:
+        file:
+          type: string
+        line:
+          type: integer
+        message:
+          type: string
+    ReportCheckRunRequest:
+      type: object
+      required: [context, status]
+      properties:
+        context:
+          type: string
+          description: e.g. "jenkins/build" or "argocd/deploy" -- the check's own stable name.
+        status:
+          type: string
+          enum: [queued, in_progress, completed]
+        conclusion:
+          type: string
+          enum: [success, failure, neutral, cancelled, timed_out, action_required, stale]
+          description: Required when status is completed.
+        details_json:
+          type: object
+          description: Structured build/deploy metadata, not just pass/fail.
+        target_url:
+          type: string
+        annotations:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnnotationRequest"
+    AnnotationResponse:
+      type: object
+      required: [file, line, message]
+      properties:
+        file:
+          type: string
+        line:
+          type: integer
+        message:
+          type: string
+    CheckRunResponse:
+      type: object
+      required: [id, repo_id, sha, context, status, details_json, annotations, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        sha:
+          type: string
+        context:
+          type: string
+        status:
+          type: string
+          enum: [queued, in_progress, completed]
+        conclusion:
+          type: string
+          enum: [success, failure, neutral, cancelled, timed_out, action_required, stale]
+          nullable: true
+        details_json:
+          type: object
+        target_url:
+          type: string
+          nullable: true
+        annotations:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnnotationResponse"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     AuditEventResponse:
       type: object
       required: [id, event_type, payload, occurred_at]

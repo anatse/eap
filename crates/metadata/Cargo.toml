@@ -9,7 +9,10 @@ rust-version.workspace = true
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 common = { workspace = true }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+# P2-8: `details_json` on a check run is a real, structured JSONB blob (build/deploy metadata,
+# not just pass/fail) -- `sqlx`'s `json` feature is what lets `serde_json::Value` bind directly.
+serde_json = "1.0.151"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono"] }
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 
 [dev-dependencies]

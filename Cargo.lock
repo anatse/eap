@@ -3182,6 +3182,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "common",
+ "serde_json",
  "sqlx",
  "test-support",
  "tokio",
