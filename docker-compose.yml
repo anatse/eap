@@ -153,6 +153,64 @@ services:
       timeout: 5s
       retries: 10
 
+  # Phase 3 (P3-2, `tasks/phase-3-scale-out.md`): the actual pooled
+  # connection setup PFIX-7's lease pattern (`apps/server/src/lease.rs`)
+  # gets proven against in **transaction** pooling mode -- the mode that
+  # actually stresses session-scoped assumptions (a client's "connection"
+  # may hop to a different real backend connection between statements,
+  # unlike session mode). Availability confirmed for real (`podman pull
+  # docker.io/edoburu/pgbouncer:latest` succeeded) before committing to
+  # this shape, matching P2-11/P2-12's own "check feasibility, don't
+  # assume" discipline.
+  #
+  # `DATABASE_URL` deliberately carries NO database name (a trailing `/`,
+  # nothing after it) -- `entrypoint.sh`'s own `parse_url` then leaves
+  # `DB_NAME` empty, which its `${DB_NAME:-*}` default turns into a
+  # **wildcard** `[databases] * = host=postgres port=5432` entry. That
+  # matters because `test-support`'s own ephemeral-database-per-test-binary
+  # scheme (`platform_test_<timestamp>_<uuid>`) creates a *new* database
+  # name every run — a single named `platform` entry would only ever
+  # proxy the one persistent dev database, never those.
+  pgbouncer:
+    image: docker.io/edoburu/pgbouncer:latest
+    environment:
+      DATABASE_URL: postgres://platform:platform@postgres:5432/
+      POOL_MODE: transaction
+      AUTH_TYPE: plain
+      LISTEN_PORT: "6432"
+      ADMIN_USERS: platform
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "10"
+      # Verified for real (P3-2 spike, `apps/xtask`'s own throwaway
+      # `pgbouncer_probe`): sqlx's default named-prepared-statement
+      # caching (`PgConnectOptions::statement_cache_capacity`, default
+      # 100) is the classic PgBouncer-transaction-mode gotcha waiting to
+      # happen -- a statement PREPAREd against one backend connection
+      # doesn't exist on whichever different backend PgBouncer reassigns
+      # for the next transaction. Explicitly setting this nonzero (rather
+      # than relying on this image/PgBouncer version's own unstated
+      # default, which happened to already make the probe pass) turns on
+      # PgBouncer 1.21+'s own prepared-statement tracking/replay onto a
+      # newly assigned backend -- confirmed by breaking it
+      # (`MAX_PREPARED_STATEMENTS=0` reproduced real, repeatable "prepared
+      # statement ... already exists" / "does not exist" errors under 200
+      # concurrent queries against a deliberately tiny 3-connection
+      # backend pool) and then un-breaking it.
+      MAX_PREPARED_STATEMENTS: "100"
+    ports:
+      - "6432:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # This image is minimal (no pg_isready/psql) -- same /dev/tcp
+      # dependency-free liveness check `keycloak`'s own healthcheck above
+      # already uses.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/6432 && exec 3<&-"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
   redpanda_data:

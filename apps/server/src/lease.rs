@@ -292,6 +292,76 @@ mod tests {
         assert_eq!(winners, 1, "exactly one concurrent claimant may hold the lease, got {winners}");
     }
 
+    /// **P3-2's own DoD**: the same property [`exactly_one_of_many_concurrent_claimants_wins`]
+    /// proves, but through the *actual pooled connection setup* —
+    /// PgBouncer in transaction-pooling mode (`docker-compose.yml`'s
+    /// `pgbouncer` service), not a direct connection. `try_acquire`'s own
+    /// doc already explains why this should hold: it's a single atomic
+    /// statement, no advisory-lock-plus-insert two-step, no session state
+    /// spanning multiple round trips — nothing here *should* care whether
+    /// a transaction pooler sits in between. This is the regression proof
+    /// that stays true for real, against a pooler that can reassign which
+    /// physical Postgres connection serves each transaction.
+    ///
+    /// Also exercises a *second*, differently-shaped statement
+    /// (`renew`'s `UPDATE ... RETURNING`, distinct SQL text from
+    /// `try_acquire`'s `INSERT ... ON CONFLICT`) concurrently with more
+    /// `try_acquire` traffic on other repos — real production traffic
+    /// mixes statement shapes, and each distinct SQL text gets its own
+    /// named prepared statement in sqlx's per-connection cache, which is
+    /// exactly the surface a transaction pooler's backend reassignment
+    /// can break (confirmed by deliberately breaking it during this
+    /// task's own spike: PgBouncer's `max_prepared_statements` set to 0
+    /// reproduced real "prepared statement ... already exists"/"does not
+    /// exist" errors under concurrent load — see `docker-compose.yml`'s
+    /// `pgbouncer` service doc for the fix).
+    #[tokio::test]
+    async fn exactly_one_of_many_concurrent_claimants_wins_through_pgbouncer() {
+        let pool = test_support::ephemeral_db_pool_via_pgbouncer().await;
+        let repo_id = Uuid::new_v4();
+
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let pool = pool.clone();
+            handles.push(tokio::spawn(async move { try_acquire(&pool, repo_id, PUSH, &format!("node-{i}")).await.unwrap() }));
+        }
+        let mut winners = Vec::new();
+        for h in handles {
+            if let Some(handle) = h.await.unwrap() {
+                winners.push(handle);
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one concurrent claimant may hold the lease through pgbouncer, got {}", winners.len());
+        let winner = winners.into_iter().next().unwrap();
+
+        // Mixed statement shapes, concurrently, still against the pooled
+        // connection: a renewal of the real winner racing against a pile
+        // of try_acquire attempts on *other* repos (uncontended, so they
+        // all succeed) and is_held_by checks on the winner's own repo.
+        let mut mixed_handles = Vec::new();
+        {
+            let pool = pool.clone();
+            let winner = winner.clone();
+            mixed_handles.push(tokio::spawn(async move { renew(&pool, &winner).await.map(|_| ()) }));
+        }
+        for _ in 0..8 {
+            let pool = pool.clone();
+            mixed_handles.push(tokio::spawn(async move {
+                try_acquire(&pool, Uuid::new_v4(), PUSH, "other-repo-node").await.map(|_| ())
+            }));
+        }
+        for _ in 0..8 {
+            let pool = pool.clone();
+            let repo_id = winner.repo_id;
+            mixed_handles.push(tokio::spawn(async move { is_held_by(&pool, repo_id, PUSH, "node-winner-check").await.map(|_| ()) }));
+        }
+        for h in mixed_handles {
+            h.await.unwrap().expect("every mixed-statement-shape query must succeed through pgbouncer");
+        }
+
+        release(&pool, &winner).await.unwrap();
+    }
+
     /// The renewal half of Finding 4: a live holder can extend its own
     /// lease, and doing so genuinely pushes `expires_at` forward rather
     /// than being a no-op.

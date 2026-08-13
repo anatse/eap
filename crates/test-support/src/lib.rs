@@ -103,6 +103,43 @@ pub async fn ephemeral_db_pool() -> PgPool {
         .unwrap_or_else(|e| panic!("test-support: failed to connect to ephemeral database at {db_url}: {e}"))
 }
 
+/// PgBouncer's own frontend (`docker-compose.yml`'s `pgbouncer` service,
+/// transaction-pooling mode). Overridable via `TEST_PGBOUNCER_URL` for the
+/// same reason [`maintenance_url`] is.
+fn pgbouncer_url() -> String {
+    std::env::var("TEST_PGBOUNCER_URL").unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:6432".to_string())
+}
+
+/// The exact same ephemeral, already-migrated database [`ephemeral_db_pool`]
+/// hands out — created and migrated the identical way, on the identical
+/// memoized [`DB_URL`] — but connected **through PgBouncer** instead of
+/// directly to Postgres (P3-2, `tasks/phase-3-scale-out.md`: PFIX-7's lease
+/// pattern proven against the *actual* pooled connection setup, transaction
+/// mode, the mode that actually stresses session-scoped assumptions like
+/// sqlx's own server-side prepared-statement cache surviving a mid-session
+/// backend reassignment). `CREATE DATABASE`/migrations still go through the
+/// direct connection (`create_and_migrate`) — DDL has no business going
+/// through a pooler meant for short OLTP transactions.
+pub async fn ephemeral_db_pool_via_pgbouncer() -> PgPool {
+    let direct_url = DB_URL.get_or_init(create_and_migrate).await;
+    let db_name = direct_url.rsplit_once('/').map(|(_, name)| name).unwrap_or_else(|| {
+        panic!("test-support: expected the memoized db url {direct_url} to carry a database name")
+    });
+    let pooled_url = format!("{}/{db_name}", pgbouncer_url());
+    PgPoolOptions::new()
+        .max_connections(20)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&pooled_url)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "test-support: failed to connect to ephemeral database {pooled_url} through pgbouncer: {e}\n\
+                 This needs the P3-2 pgbouncer service running (docker-compose.yml).\n\
+                 Run: podman compose up -d pgbouncer   (or: docker compose up -d pgbouncer)"
+            )
+        })
+}
+
 async fn create_and_migrate() -> String {
     let admin_url = maintenance_url();
     let admin_pool = PgPoolOptions::new()
