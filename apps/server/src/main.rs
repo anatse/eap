@@ -12,6 +12,7 @@
 
 mod audit;
 mod authn;
+mod backup;
 mod branch_protection;
 mod commit_comments;
 mod config;
@@ -484,6 +485,7 @@ fn init_tracing() {
 mod tests {
     use super::*;
     use crate::events::RepositoryUpdated;
+    use storage::RepositoryStorage;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use base64::Engine as _;
@@ -6736,5 +6738,184 @@ mod tests {
         let updated_mirror = updated.iter().find(|m| m.id == mirror.id).unwrap();
         assert_eq!(updated_mirror.last_sync_status.as_deref(), Some("success"), "the winning replica must have recorded a real success status");
         assert!(updated_mirror.last_synced_at.is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // P3-8 — backup, restore, and cross-store consistency.
+    // ------------------------------------------------------------------
+
+    /// **P3-8's own chaos test.** Manufactures the real residual-gap
+    /// scenario `backup.rs`'s own module doc describes rather than
+    /// trusting the ordering rule alone to prevent it: a real second push
+    /// lands strictly *after* the object snapshot completes but *before*
+    /// the ref read-model is read, so its ref update is captured in the
+    /// backup manifest even though its object never made it into the
+    /// object snapshot. Restore must never write that ref back as if it
+    /// were live — it must be quarantined, reported, and its object must
+    /// genuinely be absent from the restored store (not just "the code
+    /// says so").
+    #[tokio::test]
+    async fn restore_quarantines_a_ref_whose_object_landed_after_the_object_snapshot() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Real hook listener: the reference-transaction hook has to
+        // really reach us for the `ref` read-model this test's whole
+        // point depends on to be populated at all.
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let repo_path = format!("backuptest-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let pool = state.db_pool.clone();
+
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_path}.git");
+
+        // First push -- this commit's objects WILL be in the object snapshot.
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git_authed(&["clone", &remote_url, work.to_str().unwrap()], ".", &token).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"first\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+        run_git_authed(&["push", "origin", "main"], work_dir, &token).await;
+
+        // The object snapshot -- captures only the first commit's objects.
+        let backup_dir = tempfile::tempdir().unwrap();
+        backup::snapshot_objects(repo_root.path(), backup_dir.path()).await.unwrap();
+
+        // A second push, landing strictly AFTER the object snapshot but
+        // BEFORE the ref read-model is read below -- manufactured for
+        // real, not assumed away by the ordering rule.
+        std::fs::write(work.join("f.txt"), b"second\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work_dir).await;
+        run_git_authed(&["push", "origin", "main"], work_dir, &token).await;
+        let second_commit_oid = rev_parse(work_dir, "main").await;
+
+        let refs = backup::snapshot_refs(&pool, Some(&[repo_id.as_uuid()])).await.unwrap();
+        let manifest = backup::BackupManifest { refs, taken_at: chrono::Utc::now() };
+
+        let restore_root = tempfile::tempdir().unwrap();
+        let restore_storage = storage::LocalFilesystemRepositoryStorage::new(restore_root.path());
+        let report = backup::restore(&manifest, backup_dir.path(), restore_root.path(), &restore_storage, &pool).await.unwrap();
+
+        assert!(
+            report.quarantined.iter().any(|r| r.repo_id == repo_id.as_uuid() && r.target_oid == second_commit_oid),
+            "the ref pointing at the second commit's object must be quarantined, got {:?}",
+            report.quarantined
+        );
+        assert!(
+            report.quarantined.iter().all(|r| r.name.starts_with(backup::RECOVERED_PREFIX)),
+            "every quarantined row must be renamed under the recovered/ namespace, got {:?}",
+            report.quarantined
+        );
+        assert!(
+            !report.restored_refs.iter().any(|r| r.target_oid == second_commit_oid),
+            "the dangling ref must never be written back as a live ref, got {:?}",
+            report.restored_refs
+        );
+
+        let restored_repo_dir = restore_storage.repo_dir(repo_id);
+        let probe = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &second_commit_oid])
+            .current_dir(&restored_repo_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(!probe.success(), "the second commit's object must genuinely be missing from the restored store, not just nominally quarantined");
+
+        let recovered_name = format!("{}heads/main", backup::RECOVERED_PREFIX);
+        let (stored_oid,): (String,) = sqlx::query_as("SELECT target_oid FROM ref WHERE repo_id = $1 AND name = $2")
+            .bind(repo_id.as_uuid())
+            .bind(&recovered_name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_oid, second_commit_oid, "the quarantined row must really be in the ref table, reported, not silently dropped");
+    }
+
+    /// The clean path: when the object snapshot is taken *after* every
+    /// push that's happened, nothing needs quarantining — proving the
+    /// mechanism doesn't over-trigger on an ordinary, fully-consistent
+    /// backup.
+    #[tokio::test]
+    async fn restore_quarantines_nothing_when_the_object_snapshot_is_fully_caught_up() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let repo_path = format!("backupclean-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        let pool = state.db_pool.clone();
+
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://{addr}/{repo_path}.git");
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git_authed(&["clone", &remote_url, work.to_str().unwrap()], ".", &token).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"only\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+        run_git_authed(&["push", "origin", "main"], work_dir, &token).await;
+        let head_oid = rev_parse(work_dir, "main").await;
+
+        let backup_dir = tempfile::tempdir().unwrap();
+        let manifest = backup::backup(repo_root.path(), &pool, backup_dir.path(), Some(&[repo_id.as_uuid()])).await.unwrap();
+
+        let restore_root = tempfile::tempdir().unwrap();
+        let restore_storage = storage::LocalFilesystemRepositoryStorage::new(restore_root.path());
+        let report = backup::restore(&manifest, backup_dir.path(), restore_root.path(), &restore_storage, &pool).await.unwrap();
+
+        assert!(report.quarantined.is_empty(), "a fully caught-up backup must quarantine nothing, got {:?}", report.quarantined);
+        assert!(report.restored_refs.iter().any(|r| r.repo_id == repo_id.as_uuid() && r.target_oid == head_oid), "the real ref must have been restored as a live ref");
+
+        let restored_repo_dir = restore_storage.repo_dir(repo_id);
+        let probe = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &head_oid])
+            .current_dir(&restored_repo_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(probe.success(), "the restored store must really contain the object a fully caught-up backup was supposed to capture");
     }
 }
