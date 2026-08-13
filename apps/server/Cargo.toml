@@ -29,6 +29,17 @@ git = { workspace = true }
 # crates, same shape as a GitHub/GitLab webhook").
 hmac = "0.13.0"
 metadata = { workspace = true }
+# P3-4: real distributed tracing + structured logs, exported over
+# OTLP/gRPC to OpenObserve (`docker-compose.yml`'s `openobserve` service)
+# -- metrics deliberately deferred, user's call 2026-08-13. Versions
+# confirmed compatible and working end-to-end against a real running
+# OpenObserve instance (real `SELECT * FROM <stream>` query returning
+# real ingested rows for both a trace and a log) before committing to
+# this shape, not assumed from crate docs.
+opentelemetry = "0.32.0"
+opentelemetry-appender-tracing = "0.32.0"
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.32.0", features = ["trace", "logs", "rt-tokio"] }
 rcgen = "0.14.8"
 rdkafka = { version = "0.39.0", features = ["tokio"] }
 # P2-7: validates a task-reference-pattern's `pattern` field is a real
@@ -59,8 +70,16 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 storage = { workspace = true }
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["full"] }
-tower-http = { version = "0.7.0", default-features = false, features = ["catch-panic"] }
+# P3-4: for `tonic::metadata::MetadataMap` -- the OTLP gRPC exporters'
+# auth/organization/stream-name headers to OpenObserve.
+tonic = "0.14.6"
+# P3-4: `trace` -- a real per-request span (method/path/status/latency),
+# the standard axum/tower way to get HTTP requests into distributed
+# tracing without hand-instrumenting every handler.
+tower-http = { version = "0.7.0", default-features = false, features = ["catch-panic", "trace"] }
 tracing = "0.1.44"
+# P3-4: bridges `tracing`'s own spans into OpenTelemetry spans.
+tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 

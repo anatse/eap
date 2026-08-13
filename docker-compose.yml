@@ -211,7 +211,48 @@ services:
       timeout: 5s
       retries: 10
 
+  # Phase 3 (P3-4, `tasks/phase-3-scale-out.md`): the observability
+  # backend the cluster-service's own membership events (and, from here
+  # on, this platform's own request tracing) are actually "reflected"
+  # through -- user's call, 2026-08-13: OpenObserve instead of a separate
+  # Prometheus+Grafana pair (one real container instead of two, and it
+  # speaks OTLP/gRPC logs+traces natively out of the box) -- metrics
+  # deliberately deferred, logs+traces only for this pass.
+  #
+  # A single binary, single container: real HTTP API + web UI on 5080,
+  # real OTLP gRPC ingestion (traces AND logs, verified for real against
+  # this exact image before committing to this shape -- both `SELECT *
+  # FROM <stream>` queries returned real rows, not just "the container
+  # started") on 5081. `ZO_ROOT_USER_PASSWORD` has a real enforced
+  # strength rule (upper+lower+digit+special, 8-128 chars) -- confirmed
+  # by hand: a weak dev password made the whole process panic on boot
+  # rather than silently accepting it.
+  openobserve:
+    image: docker.io/openobserve/openobserve:latest
+    environment:
+      ZO_ROOT_USER_EMAIL: admin@platform.dev
+      ZO_ROOT_USER_PASSWORD: Platform-Dev-Obs1!
+      # The image's own default (a relative "./data/openobserve", WorkingDir
+      # "/") -- pinned explicitly, not left implicit, so the volume mount
+      # below is guaranteed to be where data actually lands.
+      ZO_DATA_DIR: /data/openobserve
+    ports:
+      - "5080:5080" # HTTP API + web UI
+      - "5081:5081" # OTLP gRPC ingestion
+    volumes:
+      - openobserve_data:/data/openobserve
+    # No healthcheck: this image ships no shell at all (confirmed by
+    # hand -- `podman exec ... sh` fails with "executable file `sh` not
+    # found"), so `CMD-SHELL` can never run, and there's no `curl`/`wget`
+    # inside it for a shell-free `CMD` either. A `CMD-SHELL` block here
+    # would report "unhealthy" forever regardless of the real server
+    # state -- worse than no check at all. Readiness is checked from
+    # *outside* instead, the same pattern `run-demo.sh`'s own `cmd_up`
+    # already uses for the platform's own `server` binary (poll
+    # `/healthz` from the host).
+
 volumes:
   postgres_data:
   redpanda_data:
   minio_data:
+  openobserve_data:

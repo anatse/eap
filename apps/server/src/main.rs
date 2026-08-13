@@ -19,6 +19,7 @@ mod config;
 mod dlq;
 mod events;
 mod check_runs;
+mod cluster_membership;
 mod codeowners;
 mod failure_summary;
 mod gc;
@@ -171,9 +172,13 @@ const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
-
     let cfg = AppConfig::load().expect("failed to load config");
+    // Kept alive for the process's whole lifetime by staying bound in
+    // `main()`'s own top-level scope — main() itself never returns until
+    // the process exits, so this is exactly the right lifetime. Dropping
+    // it early would tear down the tracer/logger providers and silently
+    // stop OTLP export.
+    let _tracing_guards = init_tracing(&cfg);
     let repo_root = PathBuf::from(&cfg.repo_root);
     std::fs::create_dir_all(&repo_root)
         .unwrap_or_else(|e| panic!("failed to create repo root {}: {e}", repo_root.display()));
@@ -323,6 +328,15 @@ async fn main() {
         state.node_id.clone(),
         std::time::Duration::from_secs(300),
     );
+    // P3-4: cluster membership -- this node self-registers into
+    // `cluster_node` and renews its heartbeat for as long as this process
+    // runs. See `cluster_membership`'s own module doc for what "membership"
+    // means here and why a killed node is detected purely via staleness.
+    cluster_membership::spawn_heartbeat(
+        state.db_pool.clone(),
+        state.node_id.clone(),
+        cluster_membership::HEARTBEAT_INTERVAL,
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -441,6 +455,8 @@ fn build_app(state: AppState) -> Router {
             get(task_references::list_patterns).post(task_references::create_pattern),
         )
         .route("/orgs/{id}/task-reference-patterns/{pattern_id}", axum::routing::delete(task_references::delete_pattern))
+        // P3-4: real cluster membership, on demand (`cluster_membership.rs`).
+        .route("/cluster/nodes", get(cluster_membership::list_nodes))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -452,6 +468,24 @@ fn build_app(state: AppState) -> Router {
         // to a clean error. This converts any future handler panic into a
         // 500 response instead of a dropped connection.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        // P3-4: one real span per HTTP request (method/path/status/latency),
+        // outermost so it covers `CatchPanicLayer` too -- this is the only
+        // thing `tracing_opentelemetry::layer()` (see `init_tracing`) ever
+        // has to export as a span; without it, nothing in this codebase
+        // creates a span around request handling at all (confirmed for
+        // real: OTLP logs reached OpenObserve but zero `platform_server`
+        // traces-type stream was ever created until this was added).
+        //
+        // `.level(Level::INFO)`: `TraceLayer::new_for_http()`'s own default
+        // (`DefaultMakeSpan::new()`) creates the span at DEBUG -- below
+        // `init_tracing`'s default `EnvFilter::new("info")`, so every layer
+        // (including `tracing_opentelemetry::layer()`) silently drops it
+        // before export. Confirmed for real: logs reached OpenObserve but
+        // the traces stream stayed empty until this level was raised.
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO)),
+        )
 }
 
 /// The `/internal/hooks/*` route table — served on its own mTLS-protected
@@ -473,12 +507,95 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-fn init_tracing() {
-    use tracing_subscriber::{fmt, EnvFilter};
-    fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .json()
-        .init();
+/// Holds the OTLP providers alive for the process's whole lifetime — see
+/// the call site's own comment for why a plain local binding in `main()`
+/// is exactly the right lifetime. `None` fields (the `cfg.otlp_endpoint`
+/// unset case) mean nothing to hold onto, and `Drop` is a no-op.
+struct TracingGuards {
+    _tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    _logger_provider: Option<opentelemetry_sdk::logs::SdkLoggerProvider>,
+}
+
+/// Stdout JSON logging (unchanged — every environment before P3-4 already
+/// depends on it) plus, when `cfg.otlp_endpoint` is configured, real
+/// OTLP/gRPC export of both logs and traces to OpenObserve
+/// (`docker-compose.yml`'s `openobserve` service) — metrics deliberately
+/// deferred, user's call 2026-08-13. `None` (the default) leaves this
+/// function behaving exactly as it did before this task: opt-in
+/// instrumentation, never a new hard runtime dependency.
+///
+/// **No incoming trace-context propagation (W3C `traceparent`) is wired
+/// up** — nothing in this codebase currently extracts one from an
+/// incoming request either, so there is no cross-service trace to
+/// continue yet; every trace here starts fresh at this process's own
+/// boundary. A real, scoped-but-deferred future addition, not an
+/// oversight.
+fn init_tracing(cfg: &AppConfig) -> TracingGuards {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithTonicConfig};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{fmt, EnvFilter, Layer};
+
+    // `EnvFilter` isn't `Clone`, and each layer below needs its own —
+    // built fresh per layer from the same env var, same effective
+    // filtering as one shared instance would give.
+    let make_filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    let fmt_layer = fmt::layer().json().with_filter(make_filter()).boxed();
+
+    let Some(endpoint) = cfg.otlp_endpoint.clone() else {
+        tracing_subscriber::registry().with(fmt_layer).init();
+        return TracingGuards { _tracer_provider: None, _logger_provider: None };
+    };
+
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    let auth = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("{}:{}", cfg.otlp_auth_email, cfg.otlp_auth_password),
+    );
+    metadata.insert("authorization", format!("Basic {auth}").parse().expect("otlp auth header should be valid gRPC metadata"));
+    metadata.insert(
+        "organization",
+        cfg.otlp_organization.parse().expect("otlp_organization should be valid gRPC metadata"),
+    );
+    metadata.insert(
+        "stream-name",
+        cfg.otlp_stream_name.parse().expect("otlp_stream_name should be valid gRPC metadata"),
+    );
+
+    let resource = opentelemetry_sdk::Resource::builder().with_service_name("platform-server").build();
+
+    let span_exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(&endpoint)
+        .with_timeout(std::time::Duration::from_secs(5))
+        .with_metadata(metadata.clone())
+        .build()
+        .unwrap_or_else(|e| panic!("failed to build the OTLP span exporter for {endpoint}: {e}"));
+    let tracer_provider =
+        opentelemetry_sdk::trace::SdkTracerProvider::builder().with_batch_exporter(span_exporter).with_resource(resource.clone()).build();
+    let tracer = tracer_provider.tracer("platform-server");
+
+    let log_exporter = LogExporter::builder()
+        .with_tonic()
+        .with_endpoint(&endpoint)
+        .with_timeout(std::time::Duration::from_secs(5))
+        .with_metadata(metadata)
+        .build()
+        .unwrap_or_else(|e| panic!("failed to build the OTLP log exporter for {endpoint}: {e}"));
+    let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder().with_batch_exporter(log_exporter).with_resource(resource).build();
+
+    let otel_trace_layer = tracing_opentelemetry::layer().with_tracer(tracer).with_filter(make_filter()).boxed();
+    let otel_log_layer = opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logger_provider)
+        .with_filter(make_filter())
+        .boxed();
+
+    tracing_subscriber::registry().with(fmt_layer).with(otel_trace_layer).with(otel_log_layer).init();
+
+    tracing::info!(endpoint = %endpoint, "OTLP export to OpenObserve enabled (traces + logs)");
+
+    TracingGuards { _tracer_provider: Some(tracer_provider), _logger_provider: Some(logger_provider) }
 }
 
 #[cfg(test)]
@@ -6917,5 +7034,180 @@ mod tests {
             .await
             .unwrap();
         assert!(probe.success(), "the restored store must really contain the object a fully caught-up backup was supposed to capture");
+    }
+
+    // ------------------------------------------------------------------
+    // P3-4 — cluster-service membership and failover.
+    // ------------------------------------------------------------------
+
+    /// `GET /cluster/nodes` — the route half: any authenticated caller can
+    /// read real membership, and a node this test itself just heartbeated
+    /// shows up.
+    #[tokio::test]
+    async fn cluster_nodes_route_reports_a_node_that_just_heartbeated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let node_id = state.node_id.clone();
+        cluster_membership::heartbeat_once(&pool, &node_id).await.unwrap();
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+        let (status, body) = get_json_as(&app, Some(&alice), "/cluster/nodes").await;
+        assert_eq!(status, StatusCode::OK);
+        let nodes = body.as_array().expect("response should be a JSON array");
+        assert!(
+            nodes.iter().any(|n| n["node_id"] == serde_json::json!(node_id)),
+            "a node that just heartbeated must be reported by GET /cluster/nodes, got {body}"
+        );
+
+        // No credential at all must be refused, same gate every other
+        // platform-wide admin-ish read (`GET /audit-events`) already has.
+        let (unauth_status, _) = get_json_as(&app, None, "/cluster/nodes").await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// **The headline P3-4 test**: "a killed node's in-flight requests fail
+    /// over with zero manual intervention" (this file's own task-table
+    /// wording), proven for real rather than just asserted.
+    ///
+    /// Two real nodes share one repository over a real shared filesystem
+    /// (`shared_fs_repo_root`, the same multi-node shape
+    /// `concurrent_pushes_from_two_real_nodes_to_the_same_repo_over_shared_fs_never_corrupt_it`
+    /// and the gc chaos test already establish). Node A self-registers
+    /// into `cluster_node` for real, then takes the repository's real
+    /// `PUSH` write lease -- standing in for "mid-push" -- and is killed
+    /// outright: its own `axum::serve` task is aborted (no graceful
+    /// shutdown, matching what an actual `kill -9` would do), while it is
+    /// still holding that lease.
+    ///
+    /// Node A's now-abandoned `cluster_node` row and `job_lease` row are
+    /// then aged past [`cluster_membership::STALE_AFTER`]/`lease::LEASE_TTL`
+    /// via direct SQL -- the same "manufacture the real post-crash
+    /// timeline" precedent `lease::tests::an_expired_lease_can_be_taken_over`
+    /// already established, rather than a real multi-minute wall-clock
+    /// wait for `lease::LEASE_TTL` (300s) inside an ordinary test run.
+    ///
+    /// What this actually proves: (1) membership correctly stops
+    /// reporting the killed node once its heartbeat is stale, while the
+    /// surviving node stays reported; (2) node A truly cannot serve
+    /// anything any more (a clone against its address fails outright);
+    /// (3) with **zero manual intervention** -- no row edited by a human,
+    /// no restart, no config change, only the client aiming at a
+    /// *different* address -- a brand-new push against the *surviving*
+    /// node succeeds and lands correctly, because `lease::try_acquire`'s
+    /// own expired-lease takeover just works once called from a
+    /// genuinely different node/process. That's "no sticky routing" made
+    /// concrete.
+    #[tokio::test]
+    async fn a_killed_nodes_in_flight_lease_fails_over_to_a_live_node_with_zero_manual_intervention() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+
+        // Node A, spawned by hand (not via `spawn_test_node`) so this test
+        // can keep its `axum::serve` JoinHandle and really abort it later
+        // -- the literal "kill a node" step.
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let state_a = build_state(
+            &repo_root,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            format!("http://127.0.0.1:{}", addr_a.port()),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        let node_a_id = state_a.node_id.clone();
+        let app_a = build_app(state_a.clone());
+        let serve_handle_a = tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        // Both nodes self-register for real, exactly as `main()` does at
+        // boot (`cluster_membership::spawn_heartbeat`'s own first,
+        // immediate call).
+        cluster_membership::heartbeat_once(&pool, &node_a_id).await.unwrap();
+        cluster_membership::heartbeat_once(&pool, &node_b.state.node_id).await.unwrap();
+        let live_before = cluster_membership::list_live_nodes(&pool).await.unwrap();
+        assert!(live_before.iter().any(|n| n.node_id == node_a_id), "node A must be live before it's killed");
+        assert!(live_before.iter().any(|n| n.node_id == node_b.state.node_id), "node B must be live before node A is killed");
+
+        let repo_path = format!("failover-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&state_a, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        // Node A takes the repo's write lease -- standing in for
+        // "mid-push" -- and is killed while still holding it: no
+        // release, no clean shutdown.
+        let stuck_lease = lease::try_acquire(&pool, repo_id.as_uuid(), lease::PUSH, &node_a_id)
+            .await
+            .unwrap()
+            .expect("node A should win the uncontended lease");
+
+        // The kill, for real: abort node A's own serving task.
+        serve_handle_a.abort();
+        let clone_after_kill = try_git_clone(
+            &pat_remote_url(&pool, "alice", addr_a, &repo_path).await,
+            tempfile::tempdir().unwrap().path(),
+        )
+        .await;
+        assert!(!clone_after_kill, "a killed node must no longer be reachable at all");
+
+        // The post-crash timeline: node A's heartbeat and its lease are
+        // both now long past their real staleness/TTL windows.
+        sqlx::query("UPDATE cluster_node SET last_heartbeat_at = now() - interval '1 hour' WHERE node_id = $1")
+            .bind(&node_a_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE job_lease SET expires_at = now() - interval '1 minute' WHERE repo_id = $1 AND job_kind = $2")
+            .bind(stuck_lease.repo_id)
+            .bind(&stuck_lease.job_kind)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let live_after_kill = cluster_membership::list_live_nodes(&pool).await.unwrap();
+        assert!(!live_after_kill.iter().any(|n| n.node_id == node_a_id), "the killed node must no longer be reported live");
+        assert!(live_after_kill.iter().any(|n| n.node_id == node_b.state.node_id), "the surviving node must still be reported live");
+
+        // The failover itself: a brand-new push, sent to the *other*
+        // node's real HTTP address. Nothing about this push knows or
+        // cares that node A ever existed -- no human touched the
+        // database or the lease in between.
+        let remote_url = pat_remote_url(&pool, "alice", node_b.addr, &repo_path).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("failover.txt"), b"after failover\n").unwrap();
+        run_git(&["add", "."], work_dir).await;
+        run_git(&["commit", "-m", "post-failover push"], work_dir).await;
+        assert!(
+            try_git_push(work_dir, &remote_url, "main", false).await,
+            "a push to the surviving node must succeed once the dead node's stale lease is taken over -- zero manual intervention"
+        );
+
+        let fsck = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare_repo_path)
+            .args(["fsck", "--full", "--strict"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "the repository must be fsck-clean after a real failover: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
     }
 }

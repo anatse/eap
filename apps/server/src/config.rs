@@ -60,6 +60,30 @@ pub struct AppConfig {
     /// `ssh_server::load_or_generate_host_key`'s doc for why a fresh key
     /// every boot is not an option for a real deployment.
     pub ssh_host_key_path: String,
+    /// P3-4: OpenObserve's real OTLP/gRPC ingestion endpoint
+    /// (`docker-compose.yml`'s `openobserve` service, e.g.
+    /// `http://127.0.0.1:5081`). `None` (the default) means tracing/logs
+    /// stay stdout-JSON-only, exactly as every environment before this
+    /// task already depends on — this is opt-in instrumentation, not a
+    /// new hard runtime dependency. See `main.rs::init_tracing`'s own doc.
+    pub otlp_endpoint: Option<String>,
+    /// Basic-auth credentials for the OTLP endpoint above — only ever
+    /// read when `otlp_endpoint` is `Some`. Defaults match
+    /// `docker-compose.yml`'s own dev-mode OpenObserve credentials (same
+    /// "fixed dev secret, never a real deployment's" posture every other
+    /// dev-stack credential in this file already has — Vault's root
+    /// token, Keycloak's admin password, MinIO's root credentials).
+    pub otlp_auth_email: String,
+    pub otlp_auth_password: String,
+    /// OpenObserve's own multi-tenancy unit — `"default"` is its own
+    /// always-present org, not a value this platform invented.
+    pub otlp_organization: String,
+    /// The OpenObserve stream both traces and logs are written to
+    /// (distinguished from each other by stream *type*, not by a
+    /// separate name — confirmed for real: OpenObserve auto-creates one
+    /// `<name>` stream of type `traces` and one of type `logs` from the
+    /// same `stream-name` gRPC metadata header).
+    pub otlp_stream_name: String,
 }
 
 impl Default for AppConfig {
@@ -78,6 +102,11 @@ impl Default for AppConfig {
             task_tracker_url: "http://127.0.0.1:9300".to_string(),
             ssh_bind_addr: "0.0.0.0:2233".to_string(),
             ssh_host_key_path: "./data/ssh_host_key".to_string(),
+            otlp_endpoint: None,
+            otlp_auth_email: "admin@platform.dev".to_string(),
+            otlp_auth_password: "Platform-Dev-Obs1!".to_string(),
+            otlp_organization: "default".to_string(),
+            otlp_stream_name: "platform_server".to_string(),
         }
     }
 }
@@ -116,6 +145,11 @@ mod tests {
         assert_eq!(cfg.task_tracker_url, "http://127.0.0.1:9300");
         assert_eq!(cfg.ssh_bind_addr, "0.0.0.0:2233");
         assert_eq!(cfg.ssh_host_key_path, "./data/ssh_host_key");
+        assert_eq!(cfg.otlp_endpoint, None);
+        assert_eq!(cfg.otlp_auth_email, "admin@platform.dev");
+        assert_eq!(cfg.otlp_auth_password, "Platform-Dev-Obs1!");
+        assert_eq!(cfg.otlp_organization, "default");
+        assert_eq!(cfg.otlp_stream_name, "platform_server");
     }
 
     #[test]
