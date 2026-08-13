@@ -13,6 +13,8 @@ Cargo.lock.bak
 .DS_Store
 *.swp
 .claude
+.vscode
+**/*.har
 
 # PFIX-5 large-repo bench corpus (generated, ~1GB+, never committed —
 # scripts/bench/generate_corpus.py reproduces it deterministically)
