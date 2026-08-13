@@ -6189,4 +6189,217 @@ mod tests {
             "the Developer's push should have actually landed"
         );
     }
+
+    // ------------------------------------------------------------------
+    // P3-1 — Ref-CAS load test under stateless multi-node concurrency.
+    //
+    // Deliberately `#[ignore]`d: this is a bench, not a correctness gate,
+    // and must never slow down a normal `cargo test`. Invoked instead via
+    // `cargo run -p xtask -- load-test`, which shells out to `cargo test
+    // --release -p server --bin server
+    // load_test_ref_cas_under_multi_node_concurrency -- --ignored
+    // --nocapture` with `LOAD_TEST_*` env vars — see
+    // `apps/xtask/src/load_test.rs`'s own doc for why the harness lives
+    // *here* (this test module already has every real piece it needs:
+    // `spawn_test_node`, `shared_fs_repo_root`, real Postgres/shared-fs)
+    // rather than `apps/server` growing a library surface just for one
+    // CLI wrapper.
+    //
+    // Reuses PFIX-7's own established shape
+    // (`concurrent_pushes_from_two_real_nodes_to_the_same_repo_over_shared_fs_never_corrupt_it`)
+    // scaled from a fixed 2 nodes/1 repo/1 racer-pair/one shot to a
+    // configurable N nodes / M repos / K concurrent racers per repo,
+    // racing for a sustained duration instead of a single push each.
+    // ------------------------------------------------------------------
+
+    fn load_test_env_usize(name: &str, default: usize) -> usize {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// One racer's one iteration's outcome. `Won` and `CorrectlyRejected`
+    /// are both *successes of the mechanism under test* — a real ref-CAS
+    /// either accepts the fast-forward or rejects the loser cleanly.
+    /// `Unexpected` is a genuine problem (infra, auth, a real bug) and is
+    /// the only variant this test's own assertions treat as a failure.
+    enum PushOutcome {
+        Won,
+        CorrectlyRejected,
+        Unexpected(String),
+    }
+
+    /// A fresh clone of the repo's *current* state, a unique change, a
+    /// commit, a push — deliberately no persistent checkout/rebase-retry
+    /// loop: each racer behaves like an independent client that either
+    /// wins the race from the state it saw or gets bounced, which is
+    /// exactly the property under test (nothing here manufactures a
+    /// textual merge conflict — every racer changes only its own
+    /// `racer-<id>.txt`, so a rejection can only ever be about the ref
+    /// pointer itself, never blob-level content).
+    async fn racer_iteration(remote_url: &str, racer_id: usize, iteration: usize) -> PushOutcome {
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        let clone_status = tokio::process::Command::new("git")
+            .args(["clone", "-q", remote_url])
+            .arg(&work)
+            .status()
+            .await
+            .expect("failed to spawn git clone");
+        if !clone_status.success() {
+            return PushOutcome::Unexpected("clone failed".to_string());
+        }
+        let dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "loadtest@example.com"], dir).await;
+        run_git(&["config", "user.name", "Loadtest"], dir).await;
+        std::fs::write(work.join(format!("racer-{racer_id}.txt")), format!("{iteration}\n")).unwrap();
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-q", "-m", &format!("racer {racer_id} iter {iteration}")], dir).await;
+
+        let output = tokio::process::Command::new("git")
+            .args(["push", "-q", "origin", "main"])
+            .current_dir(dir)
+            .output()
+            .await
+            .expect("failed to spawn git push");
+        if output.status.success() {
+            PushOutcome::Won
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Real git's own message for exactly this scenario (a stale
+            // local HEAD losing the ref-CAS race) is "non-fast-forward";
+            // our own `pre-receive`/`update-ref` path additionally
+            // surfaces "rejected" on the client side. Anything else is
+            // an unexplained failure, not a correct rejection.
+            if stderr.contains("non-fast-forward") || stderr.contains("rejected") {
+                PushOutcome::CorrectlyRejected
+            } else {
+                PushOutcome::Unexpected(stderr.trim().to_string())
+            }
+        }
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn load_test_ref_cas_under_multi_node_concurrency() {
+        let nodes_n = load_test_env_usize("LOAD_TEST_NODES", 3);
+        let repos_m = load_test_env_usize("LOAD_TEST_REPOS", 3);
+        let racers_k = load_test_env_usize("LOAD_TEST_CONCURRENCY", 4);
+        let duration_secs = load_test_env_usize("LOAD_TEST_DURATION_SECS", 15) as u64;
+
+        println!("LOADTEST_CONFIG nodes={nodes_n} repos={repos_m} racers_per_repo={racers_k} duration_secs={duration_secs}");
+
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+
+        let mut nodes = Vec::with_capacity(nodes_n);
+        for _ in 0..nodes_n {
+            nodes.push(spawn_test_node(&repo_root, pool.clone()).await);
+        }
+        let node_ids: std::collections::HashSet<_> = nodes.iter().map(|n| n.state.node_id.clone()).collect();
+        assert_eq!(node_ids.len(), nodes_n, "every simulated node must have a distinct real node_id");
+
+        // One PAT for every racer (an org-less repo allows any
+        // authenticated subject — see `authz::Decision::OrgLess`'s own
+        // doc), minted once rather than per (repo, node) pair.
+        let issued = auth::pat::create(&pool, "loadtest-racer", "loadtest", None).await.expect("failed to mint load-test PAT");
+        let token = issued.token;
+
+        let mut repo_urls: Vec<(std::path::PathBuf, Vec<String>)> = Vec::with_capacity(repos_m);
+        for i in 0..repos_m {
+            let repo_path = format!("loadtest-{}-{i}", Uuid::new_v4().simple());
+            let (_repo_id, bare_repo_path) = create_test_repo(&nodes[0].state, &repo_path).await;
+            seed_bare_repo(&bare_repo_path).await;
+            let urls = nodes.iter().map(|node| format!("http://git:{token}@{}/{repo_path}.git", node.addr)).collect();
+            repo_urls.push((bare_repo_path, urls));
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(duration_secs);
+        let won = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rejected = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unexpected: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let mut handles = Vec::new();
+        for (repo_idx, (_bare_path, urls)) in repo_urls.iter().enumerate() {
+            for racer_id in 0..racers_k {
+                let urls = urls.clone();
+                let won = won.clone();
+                let rejected = rejected.clone();
+                let unexpected = unexpected.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut iteration = 0usize;
+                    while tokio::time::Instant::now() < deadline {
+                        // Round-robins across every node's own remote URL
+                        // -- the whole point is contention *across* nodes,
+                        // not just across tasks on one.
+                        let url = &urls[iteration % urls.len()];
+                        match racer_iteration(url, repo_idx * 1000 + racer_id, iteration).await {
+                            PushOutcome::Won => {
+                                won.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            PushOutcome::CorrectlyRejected => {
+                                rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            PushOutcome::Unexpected(msg) => {
+                                unexpected.lock().await.push(msg);
+                            }
+                        }
+                        iteration += 1;
+                    }
+                }));
+            }
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let won = won.load(std::sync::atomic::Ordering::Relaxed);
+        let rejected = rejected.load(std::sync::atomic::Ordering::Relaxed);
+        let unexpected = unexpected.lock().await;
+        let total = won + rejected + unexpected.len() as u64;
+        let throughput = won as f64 / duration_secs as f64;
+
+        println!("LOADTEST_RESULT total_attempts={total}");
+        println!("LOADTEST_RESULT successful_pushes={won}");
+        println!("LOADTEST_RESULT correctly_rejected={rejected}");
+        println!("LOADTEST_RESULT unexpected_failures={}", unexpected.len());
+        println!("LOADTEST_RESULT throughput_pushes_per_sec={throughput:.2}");
+        if let Some(first) = unexpected.first() {
+            println!("LOADTEST_RESULT sample_unexpected_error={first:?}");
+        }
+
+        // The DoD's other half: this barrage must never leave a repo
+        // corrupted. Unlike `git_push_over_smart_http_is_visible_to_a_fresh_clone`'s
+        // own fsck check, `stdout` here is *expected* to be non-empty —
+        // every correctly-rejected racer's commit is real, was really
+        // written to the object store during the push negotiation, and
+        // is now unreachable from any ref (a real, harmless "dangling
+        // commit" `fsck` reports, eventually swept by a real `git gc`,
+        // matching P3-3's own future scope — not corruption). `fsck`'s
+        // own exit status is the real signal: a genuine problem (a
+        // missing object, a broken link, a hash mismatch) makes it exit
+        // non-zero and print `error:`-prefixed lines; "dangling ..." on
+        // its own does not.
+        for (bare_path, _urls) in &repo_urls {
+            let fsck = tokio::process::Command::new("git")
+                .args(["fsck", "--full"])
+                .current_dir(bare_path)
+                .output()
+                .await
+                .expect("failed to spawn git fsck");
+            assert!(
+                fsck.status.success(),
+                "repo {} failed fsck after the load test: stdout={:?} stderr={:?}",
+                bare_path.display(),
+                String::from_utf8_lossy(&fsck.stdout),
+                String::from_utf8_lossy(&fsck.stderr)
+            );
+        }
+        println!("LOADTEST_RESULT fsck_clean=true");
+
+        assert!(
+            unexpected.is_empty(),
+            "every rejected push must be a genuine non-fast-forward rejection, not an unexplained failure: {:?}",
+            *unexpected
+        );
+        assert!(won > 0, "the load test should have landed at least one push");
+    }
 }

@@ -14,11 +14,16 @@
 //! - `seed-pat` (demo stand, 2026-08-12): mints a real PAT for an identity
 //!   with no Keycloak user, via the real `auth::pat::create` path — see
 //!   `seed_pat.rs`.
+//! - `load-test` (P3-1, `tasks/phase-3-scale-out.md`): the Ref-CAS load
+//!   test under stateless multi-node concurrency — a thin wrapper that
+//!   shells out to the real harness in `apps/server`'s own test module;
+//!   see `load_test.rs`'s own doc for why.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
 mod bench_storage;
+mod load_test;
 mod seed_pat;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
@@ -31,9 +36,10 @@ fn main() -> ExitCode {
         Some("bench-storage") => bench_storage::run(&args[1..]),
         Some("bench-merge") => bench_merge::run(&args[1..]),
         Some("seed-pat") => seed_pat::run(&args[1..]),
+        Some("load-test") => load_test::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, or `seed-pat`)");
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `seed-pat`, or `load-test`)");
             ExitCode::FAILURE
         }
     }
