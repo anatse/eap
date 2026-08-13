@@ -38,6 +38,16 @@ use uuid::Uuid;
 /// `job_kind` for the push write path.
 pub const PUSH: &str = "push";
 
+/// `job_kind` for repository maintenance (P3-3) — real `git gc`, deduped
+/// across nodes so two nodes never run gc on the same repository at once
+/// (wasteful, not unsafe: git's own `gc.pid` lock file would already
+/// prevent two *overlapping* gc's on one directory, but only after both
+/// have paid the cost of starting). **Independent of [`PUSH`]** — a push
+/// and a gc on the same repository are never mutually exclusive by this
+/// table's design; see `apps/server::gc`'s own module doc for why that's
+/// the correct design, not an oversight.
+pub const GC: &str = "gc";
+
 /// How long a claimed lease stays valid without being released. This is the
 /// crash-safety net, not the normal path: a holder releases explicitly when
 /// the push finishes. It only matters if the node died mid-push — long enough

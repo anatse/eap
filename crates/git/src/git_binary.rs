@@ -924,6 +924,15 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Oid::new(String::from_utf8_lossy(&rev_parse.stdout).trim().to_string())
     }
 
+    async fn gc(&self, id: RepoId) -> Result<()> {
+        let dir = self.storage.repo_dir(id);
+        let output = tokio::process::Command::new("git").args(["--git-dir", ".", "gc"]).current_dir(&dir).output().await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!("git gc in {dir:?} failed: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+        Ok(())
+    }
+
     async fn fetch_from_remote(
         &self,
         _id: RepoId,

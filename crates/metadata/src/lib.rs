@@ -164,6 +164,18 @@ pub trait MetadataRepository: Send + Sync {
     /// network_id` **or** `fork_network_id = network_id` rather than
     /// requiring every root to carry a self-referential value.
     async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>>;
+
+    /// Every repository this platform knows about (P3-3, `apps/server::gc`'s
+    /// own periodic maintenance sweep). Deliberately unpaginated and
+    /// unfiltered for now — a real deployment at a scale where this
+    /// matters would want batching (so one sweep tick doesn't hold a
+    /// giant result set) and per-repo scheduling smarter than "gc
+    /// everything every tick" (staggered by size/last-gc time, not a
+    /// thundering herd) — out of scope for this phase, same "baseline,
+    /// not yet an SLO" class of scope limit `tasks/phase-3-scale-out.md`'s
+    /// own P3-1/P3-9 rows already accept, recorded rather than silently
+    /// assumed away.
+    async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>>;
 }
 
 pub struct PostgresMetadataRepository {
@@ -352,6 +364,14 @@ impl MetadataRepository for PostgresMetadataRepository {
 
         rows.into_iter().map(row_to_repository).collect()
     }
+
+    async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM repository ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rows.into_iter().map(|(id,)| RepoId::new(id)).collect())
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +491,27 @@ mod tests {
         let fork_of_fork = network.iter().find(|r| r.id == fork_of_fork_id).unwrap();
         assert_eq!(fork_of_fork.fork_parent_id, Some(fork_a_id), "a fork-of-a-fork's parent is the intermediate fork");
         assert_eq!(fork_of_fork.fork_network_id, Some(root_id), "but its network is still the root, not the intermediate fork");
+    }
+
+    /// P3-3: the gc scheduler's own discovery query. Unlike
+    /// `list_fork_network` (scoped, so an exact-set assertion is
+    /// meaningful), this is deliberately global/unscoped — the ephemeral
+    /// test database is shared across every test in this binary, so this
+    /// only asserts the *subset* property (every repo this test itself
+    /// created is present), not an exact full list.
+    #[tokio::test]
+    async fn list_all_repository_ids_includes_every_created_repository() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+
+        let id_a = RepoId::generate();
+        repo.create_repository(id_a, unique_path("list-all-a"), None, "/data/repos/list-all-a.git").await.unwrap();
+        let id_b = RepoId::generate();
+        repo.create_repository(id_b, unique_path("list-all-b"), None, "/data/repos/list-all-b.git").await.unwrap();
+
+        let all_ids = repo.list_all_repository_ids().await.unwrap();
+        assert!(all_ids.contains(&id_a), "list_all_repository_ids must include a just-created repository");
+        assert!(all_ids.contains(&id_b), "list_all_repository_ids must include every just-created repository, not just the first");
     }
 
     #[tokio::test]

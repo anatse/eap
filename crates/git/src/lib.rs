@@ -341,6 +341,24 @@ pub trait GitBackend: Send + Sync {
     /// commit is already resolvable via `list_refs`/`merge_base` directly.
     async fn import_ref(&self, target_id: RepoId, source_id: RepoId, source_ref: &str, dest_ref: &str) -> Result<Oid>;
 
+    /// Repository maintenance (P3-3, `ARCHITECTURE.md` §4.3's "claim-and-
+    /// lease pattern ... already defines for gc/repack"): a real `git gc`
+    /// subprocess run against the bare repo — deliberately not `git gc
+    /// --aggressive` (too slow for routine maintenance) or `--auto`
+    /// (the caller already decided to run it now, not asking git to
+    /// decide via its own trigger heuristic).
+    ///
+    /// This method has **no opinion about cross-node coordination** —
+    /// same division `receive_pack`/`update_ref` already have with the
+    /// write lease (§4.1: `git` must never depend on `auth`, and the
+    /// lease lives on Postgres, which this crate has no access to
+    /// either). Callers dedupe concurrent gc runs across nodes via
+    /// `apps/server::lease`'s `GC` job kind before calling this — see
+    /// `apps/server::gc`'s own module doc for why that lease exists to
+    /// dedupe *gc against gc*, not to serialize gc against a concurrent
+    /// push (real git's own concurrency safety already covers that).
+    async fn gc(&self, id: RepoId) -> Result<()>;
+
     /// Not yet implemented — P1-8 fork-sync / P3-T7 mirror-service.
     async fn fetch_from_remote(
         &self,

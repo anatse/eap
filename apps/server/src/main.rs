@@ -20,6 +20,7 @@ mod events;
 mod check_runs;
 mod codeowners;
 mod failure_summary;
+mod gc;
 mod git_http;
 mod hooks;
 mod indexer;
@@ -291,6 +292,17 @@ async fn main() {
             task_references: state.task_references.clone(),
             task_tracker: state.task_tracker.clone(),
         },
+    );
+    // P3-3: periodic repository maintenance (real `git gc`, deduped
+    // across nodes via the `lease::GC` job kind). Hourly is a real,
+    // conservative default for routine maintenance -- see `gc.rs`'s own
+    // module doc for why this stays a flat sweep for this phase.
+    gc::spawn_scheduler(
+        state.db_pool.clone(),
+        state.git_backend.clone(),
+        state.metadata.clone(),
+        state.node_id.clone(),
+        std::time::Duration::from_secs(3600),
     );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
@@ -6401,5 +6413,83 @@ mod tests {
             *unexpected
         );
         assert!(won > 0, "the load test should have landed at least one push");
+    }
+
+    // ------------------------------------------------------------------
+    // P3-3 — repository maintenance (gc/repack) using the lease pattern.
+    // ------------------------------------------------------------------
+
+    /// **P3-3's own chaos test.** `gc.rs`'s own module doc makes a
+    /// specific, checkable claim: the `GC` lease exists to dedupe *gc
+    /// against gc* across nodes, not to serialize gc against a concurrent
+    /// push — real git's own concurrency safety (the `gc.pruneExpire`
+    /// grace period on loose objects, atomic file-locked ref updates) is
+    /// what's supposed to make a push landing mid-`git gc` safe. This is
+    /// where that claim gets checked against the real filesystem instead
+    /// of just trusted from git's own documentation: real pushes racing a
+    /// real, lease-guarded `git gc`, N iterations, `fsck --full --strict`
+    /// clean after *every* iteration (not just at the end, so damage from
+    /// iteration 3 that a later gc happened to sweep away can't hide).
+    #[tokio::test]
+    async fn repeated_concurrent_push_during_gc_never_corrupts_the_repository() {
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node = spawn_test_node(&repo_root, pool.clone()).await;
+
+        let repo_path = format!("gctest-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&node.state, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let remote_url = pat_remote_url(&pool, "alice", node.addr, &repo_path).await;
+
+        for i in 0..8 {
+            let push_remote = remote_url.clone();
+            let push_task = tokio::spawn(async move {
+                let work_root = tempfile::tempdir().unwrap();
+                let work = work_root.path().join("work");
+                run_git(&["clone", &push_remote, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+                let work_dir = work.to_str().unwrap();
+                run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+                run_git(&["config", "user.name", "Test"], work_dir).await;
+                std::fs::write(work.join(format!("gc-iter-{i}.txt")), format!("{i}\n")).unwrap();
+                run_git(&["add", "."], work_dir).await;
+                run_git(&["commit", "-m", &format!("iteration {i}")], work_dir).await;
+                try_git_push(work_dir, &push_remote, "main", false).await
+            });
+
+            let pool_for_gc = pool.clone();
+            let git_backend = node.state.git_backend.clone();
+            let node_id = node.state.node_id.clone();
+            let gc_task = tokio::spawn(async move {
+                match lease::try_acquire(&pool_for_gc, repo_id.as_uuid(), lease::GC, &node_id).await {
+                    Ok(Some(handle)) => {
+                        let result = git_backend.gc(repo_id).await;
+                        lease::release(&pool_for_gc, &handle).await.unwrap();
+                        result
+                    }
+                    // This test runs against a single node, so the gc
+                    // lease is always uncontended -- Ok(None) would mean
+                    // a real bug in try_acquire, not a legitimate race.
+                    Ok(None) => panic!("the gc lease should never be already held on an uncontended single node"),
+                    Err(e) => panic!("failed to claim the gc lease: {e}"),
+                }
+            });
+
+            let (push_ok, gc_result) = tokio::join!(push_task, gc_task);
+            assert!(push_ok.unwrap(), "iteration {i}: a push racing a real git gc must still succeed");
+            gc_result.unwrap().unwrap_or_else(|e| panic!("iteration {i}: git gc should succeed: {e}"));
+
+            let fsck = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&bare_repo_path)
+                .args(["fsck", "--full", "--strict"])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                fsck.status.success(),
+                "iteration {i}: the repository must be fsck-clean after a push racing a real git gc: {}",
+                String::from_utf8_lossy(&fsck.stderr)
+            );
+        }
     }
 }
