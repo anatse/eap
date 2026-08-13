@@ -18,10 +18,14 @@
 //!   test under stateless multi-node concurrency — a thin wrapper that
 //!   shells out to the real harness in `apps/server`'s own test module;
 //!   see `load_test.rs`'s own doc for why.
+//! - `bench-search` (P3-5, `tasks/phase-3-scale-out.md`): tantivy commit-
+//!   search indexing throughput and query latency over PFIX-5's own
+//!   50k-commit corpus — see `bench_search.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
+mod bench_search;
 mod bench_storage;
 mod load_test;
 mod seed_pat;
@@ -35,11 +39,12 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("bench-storage") => bench_storage::run(&args[1..]),
         Some("bench-merge") => bench_merge::run(&args[1..]),
+        Some("bench-search") => bench_search::run(&args[1..]),
         Some("seed-pat") => seed_pat::run(&args[1..]),
         Some("load-test") => load_test::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `seed-pat`, or `load-test`)");
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, or `load-test`)");
             ExitCode::FAILURE
         }
     }

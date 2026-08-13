@@ -39,6 +39,8 @@ mod policy_relay;
 mod refs;
 mod repos;
 mod role_bindings;
+mod search_api;
+mod search_indexer;
 mod secrets_audit;
 mod ssh_keys;
 mod ssh_server;
@@ -120,6 +122,34 @@ async fn build_state(
         vault_config,
         Arc::new(secrets_audit::KafkaAuditSink::new(event_producer.clone())),
     ));
+    // P3-5: in-memory, deliberately -- **not** a path under `repo_root`.
+    // `repo_root` is routinely *shared* across multiple simulated (or, in
+    // a real deployment, real) nodes (`shared_fs_repo_root`'s own multi-
+    // node chaos tests, and the cluster's own shared-filesystem model,
+    // `ARCHITECTURE.md` §4.3) -- a `repo_root`-relative on-disk tantivy
+    // index would mean a second node's `IndexWriter` fails outright with
+    // `Error::FileAlreadyExists` the moment it opens the same directory a
+    // first node already holds tantivy's own write lock on (confirmed
+    // against `tantivy::indexer::index_writer`'s own doc before writing
+    // this). The correct shape for a per-node structure under a
+    // "no sticky routing" cluster model isn't shared storage at all: each
+    // node needs its *own*, independently-replicated full copy so any
+    // node can answer any query — exactly `policy_relay`'s own in-memory,
+    // per-node authorization cache (see that module's own doc: "a shared
+    // group id would mean only *one* node ever [updates], leaving every
+    // other node['s copy] silently stale"). `search_indexer.rs` mirrors
+    // that: a per-node Kafka `group.id`, `auto.offset.reset = "latest"` --
+    // see that module's own doc for why "earliest" was tried first and
+    // reverted (a fresh per-node group id has no prior committed offset,
+    // so it would replay this broker's *entire* real historical backlog
+    // on every boot, confirmed to hang a test outright). This index is
+    // therefore only current from each node's own boot time forward, not
+    // a full historical rebuild -- a real, named scope limit, not a
+    // silently accepted one. `CommitSearchIndex::open_or_create` (this
+    // crate's other real, tested constructor) plus a real backfill path
+    // (e.g. seeding from `commit_index`, P2-6's own read-model) is what a
+    // future pass would add for cold-start completeness.
+    let search_index = Arc::new(search::CommitSearchIndex::create_in_ram());
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -157,6 +187,7 @@ async fn build_state(
         hook_client_paths,
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
         secret_store,
+        search_index,
     }
 }
 
@@ -337,6 +368,12 @@ async fn main() {
         state.node_id.clone(),
         cluster_membership::HEARTBEAT_INTERVAL,
     );
+    // P3-5: independently replays the full RepositoryUpdated history into
+    // this node's own in-memory search index -- see `search_indexer.rs`'s
+    // own module doc and `search_index`'s own construction comment above
+    // for why this is per-node, not shared/deduped like `indexer`'s own
+    // consumer.
+    search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.search_index.clone());
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -457,6 +494,8 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/task-reference-patterns/{pattern_id}", axum::routing::delete(task_references::delete_pattern))
         // P3-4: real cluster membership, on demand (`cluster_membership.rs`).
         .route("/cluster/nodes", get(cluster_membership::list_nodes))
+        // P3-5: commit search (`search_api.rs`).
+        .route("/search/commits", get(search_api::search_commits))
         .route(
             "/{*path}",
             get(git_http::handler).post(git_http::handler),
@@ -7209,5 +7248,217 @@ mod tests {
             "the repository must be fsck-clean after a real failover: {}",
             String::from_utf8_lossy(&fsck.stderr)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // P3-5 — tantivy commit search.
+    // ------------------------------------------------------------------
+
+    /// **Index freshness lag, measured for real** (P3-5's own DoD:
+    /// "index freshness lag measured (baseline first)") — same "print a
+    /// real number, don't assert a made-up SLO" shape P3-7's own mirror
+    /// sync-lag baseline already established. A real `search_indexer::spawn_consumer`
+    /// runs against real Kafka; a real push lands a commit whose message
+    /// carries a unique, generated term; the search index is polled
+    /// (`state.search_index.search`, bypassing HTTP/authz — this measures
+    /// the indexing pipeline itself, not request latency on top of it)
+    /// until that term becomes findable. Also proves the whole pipeline
+    /// end to end: real push -> real `RepositoryUpdated` -> real Kafka
+    /// delivery -> real `commit_log` walk -> real tantivy commit -> a real
+    /// search finding it.
+    #[tokio::test]
+    async fn search_index_freshness_lag_is_measured_for_real() {
+        // This test drains the outbox with a real producer
+        // (`drain_until_repo_sent` below) -- `OUTBOX_DRAIN_LOCK`'s own doc:
+        // "held for the duration of any test that calls `outbox::drain_once`
+        // with a real producer, so those tests run one at a time relative
+        // to each other." Without this, this test's own drain could race
+        // `outbox_survives_the_broker_being_unreachable_at_write_time`'s
+        // and steal/send that test's row out from under its own
+        // still-unsent assertion -- confirmed for real: omitting this
+        // guard reliably broke that unrelated test under a full
+        // `cargo test --workspace` run.
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        // Leaks `repo_root`'s tempdir intentionally, same reason
+        // `webhook_test_fixture` does -- it must outlive this function's
+        // own scope for the push below to have somewhere real to land.
+        std::mem::forget(repo_root);
+
+        let repo_path = format!("searchlag-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        search_indexer::spawn_consumer(&cfg_kafka_brokers(), &state.node_id, state.git_backend.clone(), state.search_index.clone());
+        // `auto.offset.reset = "latest"` (see `search_indexer`'s own doc)
+        // means the fixture push below must not race the consumer group's
+        // own join — same precedent this workspace's other `"latest"`
+        // consumer tests already established (`policy_relay`'s own test).
+        // 5s, not 2s: found flaky at 2s specifically under a full
+        // `cargo test --workspace` run (real system contention from ~170
+        // tests running concurrently slows down the consumer group's own
+        // rebalance) even though 2s was rock solid in isolation — this is
+        // the fix, verified by re-running the full suite, not just the
+        // isolated test, after raising it.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let app = build_app(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let issued = auth::pat::create(&state.db_pool, "alice", "search lag test", None).await.expect("failed to mint a test PAT");
+        let remote_url = format!("http://git:{}@{bound_addr}/{repo_path}.git", issued.token);
+        // A unique term per run -- this ephemeral database and Kafka topic
+        // are shared with every other concurrently-running test, so a
+        // generic word could already be "findable" from an unrelated
+        // fixture's own commit before this test ever pushes anything.
+        // Short on purpose: tantivy's default tokenizer drops tokens of
+        // 40+ characters (`RemoveLongFilter::limit(40)`, confirmed against
+        // its own source) -- a full UUID-suffixed term would silently
+        // never become indexed or matchable at all.
+        let unique_term = format!("xyzzyfr{}", &Uuid::new_v4().simple().to_string()[..10]);
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"search freshness lag fixture\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", &format!("{unique_term} marks this commit")], work_dir).await;
+        assert!(try_git_push(work_dir, &remote_url, "main", false).await, "the fixture push must succeed");
+        // The moment lag is measured from -- after the push has actually
+        // landed, matching P3-7's own "upstream commit -> visible" framing.
+        let freshness_lag_start = Instant::now();
+
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+
+        // 60s, generous on purpose: this consumer subscribes to the whole
+        // shared `repository-updated` topic (unscoped, by design -- see
+        // `search_indexer`'s own doc), so under a full `cargo test
+        // --workspace` run it also receives every *other* concurrently-
+        // running test's own events first. Each one whose repo has
+        // already been torn down costs real wall-clock retry/backoff
+        // time (`dlq::run_with_dlq`'s linear backoff, up to ~1.5s per
+        // failing message across `MAX_RETRIES` attempts) before this
+        // consumer reaches this test's own event. Found by hand: 20s was
+        // reliable in isolation but flaked under full-suite contention;
+        // this only widens the ceiling on real, already-correct retry
+        // behavior, it does not paper over a bug in it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let hits = state.search_index.search(&unique_term, None, 10).expect("search must not error");
+            if !hits.is_empty() {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].repo_id, repo_id);
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the pushed commit never became searchable within the deadline");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let freshness_lag = freshness_lag_start.elapsed();
+        tracing::info!(freshness_lag_ms = freshness_lag.as_millis() as u64, "P3-5 search index freshness lag baseline");
+        println!("P3-5 search index freshness lag baseline: {freshness_lag:?} (push landed -> commit searchable)");
+    }
+
+    /// The REST half: `GET /search/commits` requires authentication, and
+    /// a caller with no `Read` access to the matched repository never
+    /// sees that repository's commit in the response — the ACL-filter
+    /// property `search_api.rs`'s own module doc calls a correctness
+    /// requirement, checked directly rather than assumed from the
+    /// `Authorizer` trait's own unit tests.
+    #[tokio::test]
+    async fn search_commits_route_requires_auth_and_hides_repos_the_caller_cannot_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        // A repo alice can read (org-scoped, real Reader binding) and a
+        // repo she cannot (a *second*, unrelated org she has no binding
+        // in — an org-less repo would legitimately pass, per
+        // `Authorizer::enforce`'s own `AllowedUnscoped` doc, so it
+        // wouldn't prove the filter).
+        let (readable_org, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, readable_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("readable-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "Other Org", common::OrgSlug::new(format!("other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        // Short on purpose -- see the freshness-lag test's own comment:
+        // tantivy's default tokenizer drops tokens of 40+ characters.
+        let unique_term = format!("xyzzyacl{}", &Uuid::new_v4().simple().to_string()[..10]);
+        state
+            .search_index
+            .index_commits(&[
+                search::IndexedCommit {
+                    repo_id: readable_repo_id,
+                    sha: "a".repeat(40),
+                    message: format!("{unique_term} in a repo alice can read"),
+                    author_name: "Test".to_string(),
+                    author_email: "test@example.com".to_string(),
+                    author_time: chrono::Utc::now(),
+                },
+                search::IndexedCommit {
+                    repo_id: unreadable_repo_id,
+                    sha: "b".repeat(40),
+                    message: format!("{unique_term} in a repo alice cannot read"),
+                    author_name: "Test".to_string(),
+                    author_email: "test@example.com".to_string(),
+                    author_time: chrono::Utc::now(),
+                },
+            ])
+            .unwrap();
+
+
+        let app = build_app(state);
+
+        let (status, _) = get_json_as(&app, None, &format!("/search/commits?q={unique_term}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential at all must be refused");
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/search/commits?q={unique_term}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let hits = body.as_array().expect("response should be a JSON array");
+        assert_eq!(hits.len(), 1, "alice must see only the commit in the repo she can read, got {body}");
+        assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
     }
 }

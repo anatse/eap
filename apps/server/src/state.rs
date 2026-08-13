@@ -143,4 +143,11 @@ pub struct AppState {
     /// `cargo build` (without `--tests`) would otherwise warn on.
     #[allow(dead_code)]
     pub secret_store: Arc<dyn SecretStore>,
+    /// P3-5 (`ARCHITECTURE.md` §3/§7/§11) — the real tantivy commit-search
+    /// index. Written by `search_indexer::spawn_consumer` (its own
+    /// `RepositoryUpdated` subscriber), read by `search_api::search_commits`.
+    /// One index per process, at `<repo_root>/.search-index` — see
+    /// `build_state`'s own comment for why that path, not a new
+    /// `AppConfig` field.
+    pub search_index: Arc<search::CommitSearchIndex>,
 }

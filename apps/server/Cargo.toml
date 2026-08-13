@@ -52,6 +52,7 @@ regex = "1.11.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring"] }
 rustls-pki-types = "1.15.1"
+search = { workspace = true }
 # P3-6: the SSH host key's own generation (`PrivateKey::random`) needs an
 # `impl CryptoRngCore` -- matching the `rand_core` version `russh`'s own
 # `ssh-key` dependency pins (confirmed via Cargo.lock, not assumed).

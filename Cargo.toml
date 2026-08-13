@@ -7,6 +7,7 @@ members = [
     "crates/common",
     "crates/git",
     "crates/metadata",
+    "crates/search",
     "crates/secrets",
     "crates/storage",
     "crates/test-support",
@@ -27,6 +28,7 @@ auth = { path = "crates/auth" }
 common = { path = "crates/common" }
 git = { path = "crates/git" }
 metadata = { path = "crates/metadata" }
+search = { path = "crates/search" }
 secrets = { path = "crates/secrets" }
 storage = { path = "crates/storage" }
 test-support = { path = "crates/test-support" }

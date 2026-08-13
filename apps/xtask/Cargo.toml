@@ -20,5 +20,11 @@ gix = { version = "0.86.0", features = ["merge"] }
 # for a demo-stand identity (e.g. "alice") that has no real Keycloak user
 # and so cannot self-service one through the `POST /pats` REST route.
 auth = { workspace = true }
+# P3-5: `bench-search`'s own field types (`IndexedCommit::repo_id`) and
+# timestamp conversion.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+common = { workspace = true }
+search = { workspace = true }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
