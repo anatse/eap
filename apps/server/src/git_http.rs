@@ -201,7 +201,11 @@ pub async fn handler(
     to_axum_response(response)
 }
 
-/// Resolves the repository a clone/push URL addresses.
+/// Resolves the repository a clone/push URL addresses. `pub(crate)`:
+/// P3-6's `ssh_server` reuses this directly (its own `exec` command
+/// carries an address in the same two-address-space shape, just without
+/// this route's own `.git/`-remainder split) rather than re-deriving
+/// address resolution a second time.
 ///
 /// Two address spaces coexist, tried **most-specific-first**:
 /// 1. **Org-qualified** — the owning org's `ltree` path with `/` for `.`,
@@ -230,7 +234,7 @@ pub async fn handler(
 /// through anyway and pay a *second* doomed query before the cache's
 /// fallback ever got a chance, needlessly compounding the one outage into
 /// two sequential timeouts.
-async fn resolve_repository(state: &AppState, address: &str) -> Option<RepoId> {
+pub(crate) async fn resolve_repository(state: &AppState, address: &str) -> Option<RepoId> {
     let address_owned = address.to_string();
     state
         .repo_address_cache

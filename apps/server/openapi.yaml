@@ -237,6 +237,72 @@ paths:
                 $ref: "#/components/schemas/PatResponse"
         "401":
           description: Missing or invalid credentials, or credentials were a PAT.
+  /ssh-keys:
+    get:
+      operationId: listSshKeys
+      summary: List the caller's own registered SSH public keys, newest first.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's SSH keys (including revoked ones — see SshKeyResponse).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SshKeyResponse"
+        "401":
+          description: Missing or invalid credentials.
+    post:
+      operationId: registerSshKey
+      summary: Register an SSH public key for git-over-SSH auth (P3-6).
+      description: >
+        The fingerprint is derived server-side from public_key_openssh, never
+        accepted from the client (ssh_keys.rs's module doc). Bearer-only, same
+        chicken-and-egg reasoning as POST /pats: you need a registered key to
+        authenticate over SSH at all.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterSshKeyRequest"
+      responses:
+        "201":
+          description: Key registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SshKeyResponse"
+        "400":
+          description: Not a valid OpenSSH public key.
+        "401":
+          description: Missing or invalid credentials.
+        "409":
+          description: This exact public key is already registered (to any subject).
+  /ssh-keys/{id}:
+    delete:
+      operationId: revokeSshKey
+      summary: Revoke one of the caller's own SSH public keys.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials.
+        "404":
+          description: No such key owned by this caller.
   /orgs:
     post:
       operationId: createOrg
@@ -1494,8 +1560,10 @@ components:
       description: >
         Personal access token (P1-3): the password half carries the
         `pat_<id>_<secret>` token; the username half is free text and is
-        never checked. Accepted on every route except POST /pats, which is
-        Bearer-only so a leaked PAT cannot mint its own successor.
+        never checked. Accepted on every route except POST /pats and the
+        /ssh-keys routes, which are Bearer-only so a leaked PAT cannot mint
+        its own successor or add an SSH key that would authenticate as its
+        owner over a second transport.
   schemas:
     CreateRepoRequest:
       type: object
@@ -1572,6 +1640,35 @@ components:
           description: >
             The full `pat_<id>_<secret>` token, shown exactly once — nothing
             that could reconstruct it is persisted.
+    RegisterSshKeyRequest:
+      type: object
+      required: [name, public_key_openssh]
+      properties:
+        name:
+          type: string
+        public_key_openssh:
+          type: string
+          description: >
+            A full "ssh-ed25519 AAAA... comment" line, exactly as it appears
+            in e.g. ~/.ssh/id_ed25519.pub.
+    SshKeyResponse:
+      type: object
+      required: [id, name, key_type, fingerprint, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_type:
+          type: string
+          description: e.g. "ssh-ed25519" (ssh_key::Algorithm::as_str()).
+        fingerprint:
+          type: string
+          description: 'SHA256:... form (ssh_key::Fingerprint''s own Display).'
+        created_at:
+          type: string
+          format: date-time
     CreateOrgRequest:
       type: object
       required: [name, slug]

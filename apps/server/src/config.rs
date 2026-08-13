@@ -44,6 +44,22 @@ pub struct AppConfig {
     /// (`scripts/task-tracker-reference-server.py`) by default; a real
     /// deployment points this at an actual tracker's own API base.
     pub task_tracker_url: String,
+    /// P3-6: address the SSH git transport (`ssh_server.rs`) binds to,
+    /// separate from `bind_addr` — a real git-over-SSH client always
+    /// connects on its own port (conventionally 22, but a real deployment
+    /// puts this behind its own listener/port regardless), never
+    /// multiplexed onto the HTTP port the way `internal_tls`'s hooks
+    /// listener is deliberately loopback-only rather than shared with it.
+    /// **2233, not the more conventional 2222**: this sandbox's own
+    /// `scripts/setup-shared-fs-mount.sh` (P1-10's `sshfs` NFS
+    /// substitute) already binds 2222 for its unrelated backing `sshd` —
+    /// discovered as a real port collision when the demo stand's `server`
+    /// process failed to bind at startup, not assumed ahead of time.
+    pub ssh_bind_addr: String,
+    /// P3-6: where the SSH host key is persisted across restarts — see
+    /// `ssh_server::load_or_generate_host_key`'s doc for why a fresh key
+    /// every boot is not an option for a real deployment.
+    pub ssh_host_key_path: String,
 }
 
 impl Default for AppConfig {
@@ -60,6 +76,8 @@ impl Default for AppConfig {
             vault_token: "platform-dev-root-token".to_string(),
             vault_transit_key_name: "platform-secrets-kek".to_string(),
             task_tracker_url: "http://127.0.0.1:9300".to_string(),
+            ssh_bind_addr: "0.0.0.0:2233".to_string(),
+            ssh_host_key_path: "./data/ssh_host_key".to_string(),
         }
     }
 }
@@ -96,6 +114,8 @@ mod tests {
         assert_eq!(cfg.vault_token, "platform-dev-root-token");
         assert_eq!(cfg.vault_transit_key_name, "platform-secrets-kek");
         assert_eq!(cfg.task_tracker_url, "http://127.0.0.1:9300");
+        assert_eq!(cfg.ssh_bind_addr, "0.0.0.0:2233");
+        assert_eq!(cfg.ssh_host_key_path, "./data/ssh_host_key");
     }
 
     #[test]

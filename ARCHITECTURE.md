@@ -487,10 +487,21 @@ pub trait IdentityProvider: Send + Sync {
     // git-protocol path (PAT/SSH, §3.3) below, not this one.
     async fn verify_token(&self, token: &str) -> Result<Claims>;
 
-    // The git-protocol path (§3.3): PAT-over-HTTPS (P1-3) / SSH pubkey
-    // (P3-T6) clients that can't do a browser OIDC redirect authenticate
-    // with raw credentials and we self-issue the resulting `Claims`.
+    // The git-protocol path (§3.3): PAT-over-HTTPS (P1-3) clients that
+    // can't do a browser OIDC redirect authenticate with raw credentials
+    // (a principal + secret to compare) and we self-issue the resulting
+    // `Claims`.
     async fn authenticate(&self, creds: Credentials) -> Result<Claims>;
+
+    // SSH pubkey (P3-T6, done 2026-08-13) — deliberately its OWN method,
+    // not folded into `authenticate` above: `Credentials{principal,
+    // secret}` is a password-comparison shape, and there's no secret to
+    // compare here. `russh` itself already cryptographically verified the
+    // client holds the matching private key before this is ever called;
+    // its only job is "is this fingerprint registered, and to whom" —
+    // matching, not verifying.
+    async fn authenticate_ssh_key(&self, fingerprint: &str) -> Result<Claims>;
+
     async fn refresh(&self, token: &RefreshToken) -> Result<Claims>;
     async fn user(&self, claims: &Claims) -> Result<UserProfile>;
 }

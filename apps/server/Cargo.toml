@@ -41,6 +41,16 @@ regex = "1.11.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring"] }
 rustls-pki-types = "1.15.1"
+# P3-6: the SSH host key's own generation (`PrivateKey::random`) needs an
+# `impl CryptoRngCore` -- matching the `rand_core` version `russh`'s own
+# `ssh-key` dependency pins (confirmed via Cargo.lock, not assumed).
+rand = "0.10"
+# P3-6: the second real git transport, alongside Smart HTTP
+# (`crates/git::smart_http`) -- a real SSH server (`ARCHITECTURE.md`
+# §3.3's "SSH Key Validator: russh + jsonwebtoken"), never `crates/git`
+# itself (forbidden edge: that crate must never depend on an SSH server
+# implementation any more than a web framework).
+russh = "0.62.6"
 secrets = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

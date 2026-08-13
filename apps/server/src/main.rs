@@ -35,6 +35,8 @@ mod refs;
 mod repos;
 mod role_bindings;
 mod secrets_audit;
+mod ssh_keys;
+mod ssh_server;
 mod state;
 mod task_references;
 mod task_tracker;
@@ -306,6 +308,27 @@ async fn main() {
         internal_server.serve(internal_app.into_make_service()).await.expect("internal hooks server error");
     });
 
+    // P3-6: the second real git transport, alongside the Smart HTTP
+    // listener above — its own port, its own `russh` server, sharing
+    // nothing with the HTTP listener but `state` itself (identity
+    // provider, authorizer, lease, storage, hook callback URLs).
+    let ssh_host_key = ssh_server::load_or_generate_host_key(Path::new(&cfg.ssh_host_key_path));
+    let ssh_config = ssh_server::build_config(ssh_host_key);
+    let ssh_std_listener = std::net::TcpListener::bind(&cfg.ssh_bind_addr)
+        .unwrap_or_else(|e| panic!("failed to bind the SSH listener at {}: {e}", cfg.ssh_bind_addr));
+    ssh_std_listener.set_nonblocking(true).expect("failed to set the SSH listener non-blocking");
+    let ssh_addr = ssh_std_listener.local_addr().unwrap();
+    tracing::info!(addr = %ssh_addr, "SSH git transport listening");
+    let ssh_tokio_listener =
+        tokio::net::TcpListener::from_std(ssh_std_listener).expect("failed to adopt the SSH listener into tokio");
+    let mut ssh_server_instance = ssh_server::SshServer::new(state.clone());
+    tokio::spawn(async move {
+        use russh::server::Server as _;
+        if let Err(e) = ssh_server_instance.run_on_socket(ssh_config, &ssh_tokio_listener).await {
+            tracing::error!(error = %e, "SSH server error");
+        }
+    });
+
     axum::serve(listener, build_app(state))
         .await
         .expect("server error");
@@ -327,6 +350,9 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
         .route("/pats", post(pats::create_pat))
+        // P3-6: SSH public-key self-service (`ssh_keys.rs`).
+        .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
+        .route("/ssh-keys/{id}", axum::routing::delete(ssh_keys::revoke_ssh_key))
         .route("/orgs", post(orgs::create_org))
         .route("/orgs/{id}", get(orgs::get_org).patch(orgs::rename_org))
         .route("/orgs/{id}/descendants", get(orgs::list_descendants))
@@ -506,6 +532,9 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
+        RouteSpec { method: "GET", path: "/ssh-keys", body: None },
+        RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },
+        RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
@@ -5834,5 +5863,330 @@ mod tests {
                 "spec doesn't declare 401 for POST /{{path}}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // P3-6 — the SSH git transport. The operation-parity proof P0-T2/T3's
+    // own corpus would have given `git_clone_and_push_via_pat_over_smart_http_succeeds`
+    // and `a_reader_may_clone_an_org_scoped_repository_but_may_not_push_to_it`
+    // no longer exist as a reusable harness (that suite is ad-hoc test
+    // bodies, not a parameterized one) — these tests instead prove the
+    // same key properties directly against the real `ssh`/`ssh-keygen`
+    // CLI: clone/push succeeds with a registered key, is rejected for an
+    // unregistered or revoked one, and authorization decisions match the
+    // HTTP transport's own (`ssh_authorization_matches_http_...` mirrors
+    // `a_reader_may_clone_an_org_scoped_repository_but_may_not_push_to_it`
+    // step for step).
+    // ------------------------------------------------------------------
+
+    /// Spawns a real `russh` server for one test node, sharing `state`
+    /// with (optionally) an HTTP listener the same way `main()`'s two
+    /// listeners share one `AppState` — mirrors `spawn_test_node`'s
+    /// "state kept, real socket bound" shape for the SSH transport.
+    async fn spawn_test_ssh_listener(state: AppState) -> std::net::SocketAddr {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind test SSH listener");
+        std_listener.set_nonblocking(true).expect("failed to set test SSH listener non-blocking");
+        let addr = std_listener.local_addr().unwrap();
+        let tokio_listener = tokio::net::TcpListener::from_std(std_listener).expect("failed to adopt test SSH listener");
+        let host_key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("failed to generate a test SSH host key");
+        let config = ssh_server::build_config(host_key);
+        let mut server = ssh_server::SshServer::new(state);
+        tokio::spawn(async move {
+            use russh::server::Server as _;
+            server.run_on_socket(config, &tokio_listener).await.expect("test SSH server error");
+        });
+        addr
+    }
+
+    /// A fresh real ed25519 keypair via the real `ssh-keygen` CLI —
+    /// returns the private key's path and the public key's full OpenSSH
+    /// line (`"ssh-ed25519 AAAA... test"`), exactly the string shape a
+    /// real user pastes into `POST /ssh-keys`.
+    async fn generate_ssh_keypair(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, String) {
+        let key_path = dir.join(name);
+        let status = tokio::process::Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "test", "-f"])
+            .arg(&key_path)
+            .status()
+            .await
+            .expect("failed to spawn ssh-keygen");
+        assert!(status.success(), "ssh-keygen should succeed");
+        let public_key = std::fs::read_to_string(format!("{}.pub", key_path.display()))
+            .expect("failed to read the generated public key")
+            .trim()
+            .to_string();
+        (key_path, public_key)
+    }
+
+    fn ssh_remote_url(addr: std::net::SocketAddr, address: &str) -> String {
+        // The username is free text and ignored (ssh_server.rs's own
+        // doc) -- "git" here only because that's the real-world convention.
+        format!("ssh://git@{addr}/{address}.git")
+    }
+
+    /// `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null`: each
+    /// test's server mints a fresh, never-before-seen host key (real
+    /// `ssh` would otherwise prompt interactively). `-o IdentitiesOnly=yes`:
+    /// forces the client to offer *only* the key given via `-i`, not
+    /// whatever an ambient `ssh-agent` might also hold — otherwise the
+    /// "an unregistered key is rejected" test could pass for the wrong
+    /// reason (a *different*, agent-held key happening to be registered).
+    fn git_ssh_command(private_key_path: &std::path::Path) -> String {
+        format!(
+            "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i {}",
+            private_key_path.display()
+        )
+    }
+
+    async fn try_git_clone_ssh(remote_url: &str, target: &std::path::Path, key_path: &std::path::Path) -> bool {
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(remote_url)
+            .arg(target)
+            .env("GIT_SSH_COMMAND", git_ssh_command(key_path))
+            .status()
+            .await
+            .expect("failed to spawn git clone")
+            .success()
+    }
+
+    async fn try_git_push_ssh(cwd: &str, remote_url: &str, refspec: &str, key_path: &std::path::Path) -> bool {
+        tokio::process::Command::new("git")
+            .args(["push", remote_url, refspec])
+            .current_dir(cwd)
+            .env("GIT_SSH_COMMAND", git_ssh_command(key_path))
+            .status()
+            .await
+            .expect("failed to spawn git push")
+            .success()
+    }
+
+    /// **The headline P3-6 test**, mirroring
+    /// `git_clone_and_push_via_pat_over_smart_http_succeeds`'s own shape
+    /// one transport over: register a key through the real `POST
+    /// /ssh-keys` route (Bearer JWT), then clone and push over a real
+    /// `ssh` connection using that key, and confirm the push actually
+    /// landed by reading the bare repo directly rather than trusting the
+    /// client's exit code alone.
+    #[tokio::test]
+    async fn ssh_key_registered_over_http_then_clone_and_push_over_real_ssh_succeeds() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", http_addr.port()),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+
+        let repo_path = format!("sshtest-{}", Uuid::new_v4().simple());
+        let (_repo_id, bare_repo_path) = create_test_repo(&state, &repo_path).await;
+
+        let ssh_addr = spawn_test_ssh_listener(state.clone()).await;
+        let http_app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(http_listener, http_app).await.unwrap();
+        });
+
+        let keys_dir = tempfile::tempdir().unwrap();
+        let (key_path, public_key) = generate_ssh_keypair(keys_dir.path(), "id_ed25519").await;
+
+        let register_resp = reqwest::Client::new()
+            .post(format!("http://{http_addr}/ssh-keys"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": "laptop", "public_key_openssh": public_key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(register_resp.status(), reqwest::StatusCode::CREATED, "registering a real SSH key should succeed");
+
+        let remote_url = ssh_remote_url(ssh_addr, &repo_path);
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned");
+        assert!(
+            try_git_clone_ssh(&remote_url, &target, &key_path).await,
+            "clone over real SSH with a registered key should succeed"
+        );
+
+        let target_dir = target.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], target_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], target_dir).await;
+        run_git(&["config", "user.name", "Test"], target_dir).await;
+        std::fs::write(target.join("f.txt"), b"ssh push\n").unwrap();
+        run_git(&["add", "f.txt"], target_dir).await;
+        run_git(&["commit", "-m", "c1"], target_dir).await;
+        assert!(
+            try_git_push_ssh(target_dir, &remote_url, "main", &key_path).await,
+            "push over real SSH with a registered key should succeed"
+        );
+
+        assert!(
+            git_for_each_ref(&bare_repo_path).await.iter().any(|(name, _)| name == "refs/heads/main"),
+            "push over SSH should have actually written the ref"
+        );
+    }
+
+    /// A key that was never registered must never authenticate — proven
+    /// against the real transport, not just `auth::ssh_key`'s own unit
+    /// tests (`an_unregistered_fingerprint_is_rejected`), since this is
+    /// the property `ssh_server::SshSession::auth_publickey` exists to
+    /// enforce end to end.
+    #[tokio::test]
+    async fn an_unregistered_ssh_key_is_rejected() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_ephemeral_db(repo_root.path()).await;
+        let repo_path = format!("sshreject-{}", Uuid::new_v4().simple());
+        create_test_repo(&state, &repo_path).await;
+        let ssh_addr = spawn_test_ssh_listener(state).await;
+
+        let keys_dir = tempfile::tempdir().unwrap();
+        let (key_path, _public_key) = generate_ssh_keypair(keys_dir.path(), "id_ed25519").await;
+
+        let remote_url = ssh_remote_url(ssh_addr, &repo_path);
+        let clone_dest = tempfile::tempdir().unwrap();
+        let target = clone_dest.path().join("cloned");
+        assert!(
+            !try_git_clone_ssh(&remote_url, &target, &key_path).await,
+            "an unregistered key must not be accepted"
+        );
+    }
+
+    /// Revocation takes effect on the very next connection attempt — no
+    /// cache/TTL delay (mirrors `auth::ssh_key::revoke`'s own doc: "the
+    /// very next `resolve_by_fingerprint` call rejects it"), proven here
+    /// against the real transport end to end via the real `DELETE
+    /// /ssh-keys/{id}` route.
+    #[tokio::test]
+    async fn a_revoked_ssh_key_is_rejected_immediately() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", http_addr.port()),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let repo_path = format!("sshrevoke-{}", Uuid::new_v4().simple());
+        create_test_repo(&state, &repo_path).await;
+        let ssh_addr = spawn_test_ssh_listener(state.clone()).await;
+        let http_app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(http_listener, http_app).await.unwrap();
+        });
+
+        let keys_dir = tempfile::tempdir().unwrap();
+        let (key_path, public_key) = generate_ssh_keypair(keys_dir.path(), "id_ed25519").await;
+
+        let register_resp = reqwest::Client::new()
+            .post(format!("http://{http_addr}/ssh-keys"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": "laptop", "public_key_openssh": public_key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(register_resp.status(), reqwest::StatusCode::CREATED);
+        let registered: serde_json::Value = register_resp.json().await.unwrap();
+        let key_id = registered["id"].as_str().unwrap();
+
+        let remote_url = ssh_remote_url(ssh_addr, &repo_path);
+        let clone_dest = tempfile::tempdir().unwrap();
+        assert!(
+            try_git_clone_ssh(&remote_url, &clone_dest.path().join("first"), &key_path).await,
+            "should succeed before revocation"
+        );
+
+        let revoke_resp = reqwest::Client::new()
+            .delete(format!("http://{http_addr}/ssh-keys/{key_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        assert!(
+            !try_git_clone_ssh(&remote_url, &clone_dest.path().join("second"), &key_path).await,
+            "a revoked key must be rejected immediately, with no cache/TTL delay"
+        );
+    }
+
+    /// **Operation parity with HTTP**, step for step mirroring
+    /// `a_reader_may_clone_an_org_scoped_repository_but_may_not_push_to_it`:
+    /// the same org, the same role ladder, the same "Reader may clone but
+    /// not push, Developer may push" progression — only the transport
+    /// differs. Registers the SSH key straight into `auth::ssh_key`
+    /// (bypassing `POST /ssh-keys`, the same "fixture setup, not the
+    /// thing under test" shape `bind_and_invalidate` uses for role
+    /// bindings) so the test can pick its own subject and line it up with
+    /// `bind_and_invalidate` without depending on a live Keycloak's own
+    /// fixed service-account subject.
+    #[tokio::test]
+    async fn ssh_authorization_matches_http_a_reader_may_clone_but_not_push_over_ssh() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        let subject = "ssh-bob";
+        bind_and_invalidate(&state, org_id, subject, metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let keys_dir = tempfile::tempdir().unwrap();
+        let (key_path, public_key) = generate_ssh_keypair(keys_dir.path(), "id_ed25519").await;
+        let parsed = russh::keys::PublicKey::from_openssh(&public_key).expect("ssh-keygen output should parse");
+        let fingerprint = parsed.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        auth::ssh_key::register(&state.db_pool, subject, "laptop", parsed.algorithm().as_str(), &fingerprint, &public_key)
+            .await
+            .expect("failed to register SSH key fixture");
+
+        let ssh_addr = spawn_test_ssh_listener(state.clone()).await;
+
+        let remote_url = ssh_remote_url(ssh_addr, &address);
+        let checkout = tempfile::tempdir().unwrap();
+        let target = checkout.path().join("cloned");
+        assert!(try_git_clone_ssh(&remote_url, &target, &key_path).await, "a Reader must be able to clone over SSH");
+
+        let target_dir = target.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], target_dir).await;
+        run_git(&["config", "user.name", "Test"], target_dir).await;
+        std::fs::write(target.join("f.txt"), b"reader push attempt\n").unwrap();
+        run_git(&["add", "f.txt"], target_dir).await;
+        run_git(&["commit", "-m", "c1"], target_dir).await;
+
+        assert!(
+            !try_git_push_ssh(target_dir, &remote_url, "main", &key_path).await,
+            "a Reader must not be able to push over SSH"
+        );
+
+        state
+            .role_bindings
+            .create_binding(Uuid::new_v4(), org_id, subject, metadata::Role::Developer, metadata::Effect::Allow)
+            .await
+            .unwrap();
+        let org_path = state.organizations.get_organization(org_id).await.unwrap().path;
+        state.authorizer.invalidate(&org_path).await.unwrap();
+
+        assert!(
+            try_git_push_ssh(target_dir, &remote_url, "main", &key_path).await,
+            "a Developer must be able to push over SSH"
+        );
+        assert!(
+            git_for_each_ref(&bare_repo_path).await.iter().any(|(name, _)| name == "refs/heads/main"),
+            "the Developer's push should have actually landed"
+        );
     }
 }

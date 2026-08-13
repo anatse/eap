@@ -19,6 +19,7 @@ level above `cargo test`.
 ./demo/scenario_merge_gate.sh  # P2-9: Merge Gate, approvals + checks actually blocking/unblocking
 ./demo/scenario_task_reference.sh  # P2-7: commit comments + task-reference extraction against a real reference-tracker double
 ./demo/scenario_orgs_and_webhooks.sh  # org tree navigation (GET/PATCH/descendants/ancestors/move) + webhook admin CRUD/delivery log
+./demo/scenario_ssh.sh      # P3-6: SSH git transport, driven by the real ssh/ssh-keygen CLI against the real SSH listener
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
@@ -212,6 +213,32 @@ own CRUD/delivery-log routes as a first-class check:
    real `delivered` delivery row, cross-checked against the receiver's
    own log actually verifying the real HMAC signature (not just "some
    HTTP request happened").
+
+## What `scenario_ssh.sh` checks
+
+P3-6's second real git transport, driven end to end by the real
+`ssh`/`ssh-keygen` CLI against the actually-running server's real SSH
+listener (default port 2233 — `AppConfig::ssh_bind_addr`; not the more
+conventional 2222, which this sandbox's own `sshfs` shared-fs substitute
+already occupies), not the Rust
+test harness's in-process `russh` server:
+
+1. `POST /ssh-keys` — register a real ed25519 keypair (Bearer-JWT-gated,
+   same as `POST /pats`); the returned fingerprint is confirmed to be a
+   real `SHA256:...` value the *server* derived, never something the
+   client sent.
+2. `GET /ssh-keys` — the registered key really appears in the caller's
+   own list.
+3. A real `git clone`/`git push` over `ssh://` with the registered key
+   succeeds, and a completely independent second clone actually sees the
+   pushed content (proves the push landed on disk, not just that the
+   client reported success).
+4. A second, never-registered key is rejected — the clone genuinely
+   fails, not just warns.
+5. `DELETE /ssh-keys/{id}` — revoking the key rejects it on the very next
+   connection attempt (no cache/TTL delay), and the key still appears in
+   `GET /ssh-keys` afterward (revoked, not deleted — an owner can confirm
+   it's really gone rather than have it silently vanish).
 
 ## What `scenario_jenkins.sh` checks
 

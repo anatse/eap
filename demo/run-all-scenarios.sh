@@ -30,6 +30,7 @@ scenario_check_runs.sh
 scenario_merge_gate.sh
 scenario_task_reference.sh
 scenario_orgs_and_webhooks.sh
+scenario_ssh.sh
 scenario_jenkins.sh
 scenario_argocd.sh
 "

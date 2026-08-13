@@ -30,17 +30,24 @@
 //! caller came in through (`ARCHITECTURE.md` §3.3's "one claims format,
 //! three ways to get there").
 //!
-//! `refresh`/`user` and SSH pubkey auth (P3-T6) remain `NotImplemented` —
-//! none of that exists yet, so they return a clear error rather than a
-//! silent stand-in. `ARCHITECTURE.md`'s `auth --> metadata` edge (for
-//! `user()` to eventually resolve a `UserProfile`) is deliberately **not**
-//! wired into this crate's `Cargo.toml` yet — nothing calls through it
-//! until `user()` has a real implementation; adding an unused dependency
-//! now would be exactly the "design for a hypothetical"
-//! `IMPLEMENTATION_PRINCIPLES.md` §2 warns against.
+//! **P3-6** implements `authenticate_ssh_key` for real: `PlatformIdentityProvider`
+//! composes a Postgres-backed `ssh_key` module the same way P1-3 composed
+//! `pat` — a real signature-verified-by-`russh` public key resolves to a
+//! `Claims` through the identical facade, so `apps/server` never has to
+//! know whether a caller came in via Keycloak, a PAT, or an SSH key.
+//!
+//! `refresh`/`user` remain `NotImplemented` — none of that exists yet, so
+//! they return a clear error rather than a silent stand-in.
+//! `ARCHITECTURE.md`'s `auth --> metadata` edge (for `user()` to
+//! eventually resolve a `UserProfile`) is deliberately **not** wired into
+//! this crate's `Cargo.toml` yet — nothing calls through it until `user()`
+//! has a real implementation; adding an unused dependency now would be
+//! exactly the "design for a hypothetical" `IMPLEMENTATION_PRINCIPLES.md`
+//! §2 warns against.
 
 pub mod authz;
 pub mod pat;
+pub mod ssh_key;
 
 /// SHA-256 of the presented secret, hex-encoded — the cache key
 /// `PlatformIdentityProvider::pat_verify_cache` uses instead of the
@@ -207,6 +214,16 @@ pub struct UserProfile {
 pub trait IdentityProvider: Send + Sync {
     async fn verify_token(&self, token: &str) -> Result<Claims>;
     async fn authenticate(&self, creds: Credentials) -> Result<Claims>;
+    /// The SSH pubkey path (P3-6). Deliberately **not** folded into
+    /// `authenticate(Credentials)` — `Credentials` is a password-like
+    /// secret-comparison shape (right for a PAT), but there is no secret
+    /// to compare here: the caller (`apps/server`'s `russh`-based SSH
+    /// server) has already cryptographically verified the client holds
+    /// the private key matching `fingerprint` before this is ever called
+    /// — this method's only job is "is this fingerprint registered, and
+    /// to whom" (`ARCHITECTURE.md` §3.3: "matches SSH public keys ...
+    /// self-issues a JWT").
+    async fn authenticate_ssh_key(&self, fingerprint: &str) -> Result<Claims>;
     async fn refresh(&self, token: &RefreshToken) -> Result<Claims>;
     async fn user(&self, claims: &Claims) -> Result<UserProfile>;
 }
@@ -525,9 +542,11 @@ impl IdentityProvider for KeycloakJwtVerifier {
     }
 
     async fn authenticate(&self, _creds: Credentials) -> Result<Claims> {
-        Err(Error::NotImplemented(
-            "IdentityProvider::authenticate — PAT-over-HTTPS is P1-3, SSH pubkey is P3-T6",
-        ))
+        Err(Error::NotImplemented("IdentityProvider::authenticate — PAT-over-HTTPS is P1-3"))
+    }
+
+    async fn authenticate_ssh_key(&self, _fingerprint: &str) -> Result<Claims> {
+        Err(Error::NotImplemented("IdentityProvider::authenticate_ssh_key — SSH pubkey is P3-T6"))
     }
 
     async fn refresh(&self, _token: &RefreshToken) -> Result<Claims> {
@@ -553,7 +572,7 @@ impl IdentityProvider for KeycloakJwtVerifier {
 /// delegates to, rather than needing two independently-refreshing copies.
 pub struct PlatformIdentityProvider {
     keycloak: Arc<KeycloakJwtVerifier>,
-    pat_pool: sqlx::PgPool,
+    db_pool: sqlx::PgPool,
     /// P1-10: real multi-node testing over a real shared filesystem found
     /// that "reads keep serving during a Postgres outage" (Finding 3 of the
     /// 2026-07-28 review, resolved 2026-07-29) was false for every
@@ -596,15 +615,27 @@ pub struct PlatformIdentityProvider {
     /// failure for the life of the process, including after real
     /// revocation, expiry, or deletion (Finding 3, 2026-07-30 review).
     pat_cache_max_staleness: Duration,
+    /// Same shape as `pat_verify_cache`/`pat_cache_max_staleness`, for
+    /// `authenticate_ssh_key` — a Postgres outage must not take down SSH
+    /// pushes any more than it takes down PAT-over-HTTPS ones, and a
+    /// revoked key must stop authenticating immediately, not after some
+    /// cache/TTL delay. Keyed on the fingerprint directly (not a secret
+    /// hash — a fingerprint is not sensitive the way a PAT secret is, so
+    /// `pat_verify_cache`'s SHA-256-of-the-secret precaution doesn't
+    /// apply here).
+    ssh_key_verify_cache: common::StaleWhileErrorCache<String, String>,
+    ssh_key_cache_max_staleness: Duration,
 }
 
 impl PlatformIdentityProvider {
-    pub fn new(keycloak: Arc<KeycloakJwtVerifier>, pat_pool: sqlx::PgPool) -> Self {
+    pub fn new(keycloak: Arc<KeycloakJwtVerifier>, db_pool: sqlx::PgPool) -> Self {
         Self {
             keycloak,
-            pat_pool,
+            db_pool,
             pat_verify_cache: common::StaleWhileErrorCache::new(Duration::ZERO),
             pat_cache_max_staleness: DEFAULT_PAT_CACHE_MAX_STALENESS,
+            ssh_key_verify_cache: common::StaleWhileErrorCache::new(Duration::ZERO),
+            ssh_key_cache_max_staleness: DEFAULT_PAT_CACHE_MAX_STALENESS,
         }
     }
 
@@ -613,6 +644,14 @@ impl PlatformIdentityProvider {
     #[cfg(test)]
     fn with_pat_cache_max_staleness(mut self, max_staleness: Duration) -> Self {
         self.pat_cache_max_staleness = max_staleness;
+        self
+    }
+
+    /// Same test-only purpose as [`Self::with_pat_cache_max_staleness`],
+    /// for the SSH-key fallback cache.
+    #[cfg(test)]
+    fn with_ssh_key_cache_max_staleness(mut self, max_staleness: Duration) -> Self {
+        self.ssh_key_cache_max_staleness = max_staleness;
         self
     }
 
@@ -657,7 +696,7 @@ impl IdentityProvider for PlatformIdentityProvider {
         // in advance — see this field's own doc for the second time this
         // happened, one classification layer down).
         let cache_key = pat_cache_key(&creds.secret);
-        match pat::verify(&self.pat_pool, &creds.secret).await {
+        match pat::verify(&self.db_pool, &creds.secret).await {
             Ok(subject) => {
                 self.pat_verify_cache.insert(cache_key, subject.clone());
                 Ok(Claims::from_subject(subject))
@@ -666,6 +705,33 @@ impl IdentityProvider for PlatformIdentityProvider {
                 match self.pat_verify_cache.get_stale_within(&cache_key, self.pat_cache_max_staleness) {
                     Some(subject) => {
                         tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
+                        Ok(Claims::from_subject(subject))
+                    }
+                    None => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `fingerprint` has already been through `russh`'s own real signature
+    /// verification (`apps/server::ssh_server`) — by the time this is
+    /// called, the caller has *proven* possession of the matching private
+    /// key. This method only answers "is that key registered, and to
+    /// whom," with the same Unavailable-only stale-cache fallback
+    /// `authenticate` above uses for PATs, for the identical reason: a
+    /// short Postgres outage must not take down every SSH push, but a
+    /// revoked key must never keep authenticating past its revocation.
+    async fn authenticate_ssh_key(&self, fingerprint: &str) -> Result<Claims> {
+        match ssh_key::resolve_by_fingerprint(&self.db_pool, fingerprint).await {
+            Ok(subject) => {
+                self.ssh_key_verify_cache.insert(fingerprint.to_string(), subject.clone());
+                Ok(Claims::from_subject(subject))
+            }
+            Err(e @ Error::Unavailable(_)) => {
+                match self.ssh_key_verify_cache.get_stale_within(&fingerprint.to_string(), self.ssh_key_cache_max_staleness) {
+                    Some(subject) => {
+                        tracing::warn!("SSH key verification failed to reach Postgres; serving the last known-good answer");
                         Ok(Claims::from_subject(subject))
                     }
                     None => Err(e),
@@ -846,6 +912,95 @@ mod tests {
             .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, Error::Unavailable(_)),
+            "a cached answer older than the staleness ceiling must not be served, even during a real outage, got {err:?}"
+        );
+    }
+
+    // ---- authenticate_ssh_key: the same facade-wiring + fallback shape,
+    // for the P3-6 SSH key path ----
+
+    #[tokio::test]
+    async fn platform_identity_provider_authenticates_a_real_ssh_key() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let fingerprint = format!("SHA256:{}", uuid::Uuid::new_v4().simple());
+        ssh_key::register(&pool, &subject, "laptop", "ssh-ed25519", &fingerprint, "ssh-ed25519 AAAA...").await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool);
+        let claims = provider.authenticate_ssh_key(&fingerprint).await.expect("a registered SSH key should authenticate");
+        assert_eq!(claims.subject, subject);
+        assert_eq!(claims.display_name(), subject, "SSH-key-derived claims have no preferred_username to prefer");
+    }
+
+    #[tokio::test]
+    async fn platform_identity_provider_rejects_a_revoked_ssh_key() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let fingerprint = format!("SHA256:{}", uuid::Uuid::new_v4().simple());
+        let key = ssh_key::register(&pool, "someone", "laptop", "ssh-ed25519", &fingerprint, "ssh-ed25519 AAAA...").await.unwrap();
+        ssh_key::revoke(&pool, key.id, "someone").await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool);
+        let err = provider.authenticate_ssh_key(&fingerprint).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn ssh_key_authenticate_falls_back_to_the_last_verified_answer_when_postgres_is_unreachable() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let fingerprint = format!("SHA256:{}", uuid::Uuid::new_v4().simple());
+        ssh_key::register(&pool, &subject, "laptop", "ssh-ed25519", &fingerprint, "ssh-ed25519 AAAA...").await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone());
+        provider.authenticate_ssh_key(&fingerprint).await.expect("should authenticate before the outage");
+
+        pool.close().await;
+
+        let claims = provider
+            .authenticate_ssh_key(&fingerprint)
+            .await
+            .expect("should fall back to the cached answer once Postgres is unreachable");
+        assert_eq!(claims.subject, subject);
+    }
+
+    /// The same real bug class `a_warm_cache_entry_does_not_let_a_revoked_pat_keep_authenticating`
+    /// pins for PATs, mirrored here: a warm cache entry must never let a
+    /// *revoked* SSH key keep authenticating.
+    #[tokio::test]
+    async fn a_warm_cache_entry_does_not_let_a_revoked_ssh_key_keep_authenticating() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let fingerprint = format!("SHA256:{}", uuid::Uuid::new_v4().simple());
+        let key = ssh_key::register(&pool, "someone", "laptop", "ssh-ed25519", &fingerprint, "ssh-ed25519 AAAA...").await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone());
+        provider.authenticate_ssh_key(&fingerprint).await.expect("should authenticate before revocation, warming the fallback cache");
+
+        ssh_key::revoke(&pool, key.id, "someone").await.unwrap();
+
+        let err = provider.authenticate_ssh_key(&fingerprint).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(_)),
+            "a warm cache entry must never paper over a real, current revocation, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ssh_key_fallback_stops_serving_once_the_cached_answer_exceeds_the_staleness_ceiling() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = format!("test-subject-{}", uuid::Uuid::new_v4().simple());
+        let fingerprint = format!("SHA256:{}", uuid::Uuid::new_v4().simple());
+        ssh_key::register(&pool, &subject, "laptop", "ssh-ed25519", &fingerprint, "ssh-ed25519 AAAA...").await.unwrap();
+
+        let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())
+            .with_ssh_key_cache_max_staleness(Duration::from_millis(20));
+        provider.authenticate_ssh_key(&fingerprint).await.expect("should authenticate before the outage, warming the fallback cache");
+
+        tokio::time::sleep(Duration::from_millis(40)).await; // exceed the ceiling
+        pool.close().await;
+
+        let err = provider.authenticate_ssh_key(&fingerprint).await.unwrap_err();
         assert!(
             matches!(err, Error::Unavailable(_)),
             "a cached answer older than the staleness ceiling must not be served, even during a real outage, got {err:?}"

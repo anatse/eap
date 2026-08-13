@@ -129,7 +129,13 @@ cmd_up() {
     echo "server already running (pid $(cat "$DEMO_DIR/server.pid")), leaving it up."
   else
     echo "== starting the server =="
+    # P3-6: APP_SSH_HOST_KEY_PATH pinned under demo/data/ explicitly, same
+    # reasoning as APP_REPO_ROOT below it -- AppConfig's own default
+    # ("./data/ssh_host_key") is relative to wherever this script itself
+    # was invoked from, not to $DEMO_DIR, and would otherwise leave a
+    # stray host-key file outside the demo stand's own scoped data dir.
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
+      APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
       "$ROOT_DIR/target/release/server" >"$DEMO_DIR/server.log" 2>&1 &
     echo $! >"$DEMO_DIR/server.pid"
     echo "server pid $(cat "$DEMO_DIR/server.pid"), logging to $DEMO_DIR/server.log"
