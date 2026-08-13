@@ -13,7 +13,7 @@ use crate::task_tracker::TaskTrackerConnector;
 use git::GitBackend;
 use metadata::{
     BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository, TaskReferenceRepository,
+    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository, TaskReferenceRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -42,6 +42,12 @@ pub struct AppState {
     /// REST handlers; a separate trait for the same reason `role_bindings`
     /// is one rather than living on `metadata` directly.
     pub branch_protection: Arc<dyn BranchProtectionRepository>,
+    /// `mirror_config` rows (P3-7) — pull-mirror settings, read by
+    /// `mirror_scheduler`'s periodic sweep and written through
+    /// `mirrors.rs`'s REST handler; a separate trait for the same reason
+    /// `branch_protection` is one rather than living on `metadata`
+    /// directly.
+    pub mirrors: Arc<dyn MirrorRepository>,
     /// `merge_request` rows (P2-4) — read from and written through
     /// `merge_requests.rs`'s REST handlers, the same "handlers depend on
     /// the trait, never the concrete Postgres impl" shape every other

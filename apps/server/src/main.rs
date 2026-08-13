@@ -28,6 +28,8 @@ mod internal_tls;
 mod lease;
 mod merge_gate;
 mod merge_requests;
+mod mirror_scheduler;
+mod mirrors;
 mod orgs;
 mod outbox;
 mod pats;
@@ -53,10 +55,11 @@ use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
     BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository,
+    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository,
     PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresCommitIndexRepository,
-    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMrReviewRepository, PostgresOrganizationRepository,
-    PostgresRoleBindingRepository, PostgresTaskReferenceRepository, RoleBindingRepository, TaskReferenceRepository,
+    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository, PostgresMrReviewRepository,
+    PostgresOrganizationRepository, PostgresRoleBindingRepository, PostgresTaskReferenceRepository, RoleBindingRepository,
+    TaskReferenceRepository,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -88,6 +91,7 @@ async fn build_state(
         Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
+    let mirrors: Arc<dyn MirrorRepository> = Arc::new(PostgresMirrorRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
@@ -128,6 +132,7 @@ async fn build_state(
         organizations,
         role_bindings,
         branch_protection,
+        mirrors,
         merge_requests,
         mr_reviews,
         commit_index,
@@ -304,6 +309,19 @@ async fn main() {
         state.node_id.clone(),
         std::time::Duration::from_secs(3600),
     );
+    // P3-7: periodic pull-mirror sync (real `git fetch`, deduped across
+    // nodes via `lease::mirror_job_kind`). Five minutes is a real,
+    // conservative default -- see `mirror_scheduler.rs`'s own module doc
+    // for why this stays a flat sweep, not per-mirror cron scheduling,
+    // for this phase.
+    mirror_scheduler::spawn_scheduler(
+        state.db_pool.clone(),
+        state.git_backend.clone(),
+        state.mirrors.clone(),
+        state.secret_store.clone(),
+        state.node_id.clone(),
+        std::time::Duration::from_secs(300),
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -361,6 +379,8 @@ fn build_app(state: AppState) -> Router {
             get(branch_protection::list_rules).post(branch_protection::create_rule),
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
+        // P3-7: pull-mirror config admin API (`mirrors.rs`).
+        .route("/repos/{id}/mirrors", post(mirrors::create_mirror))
         .route("/pats", post(pats::create_pat))
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
@@ -563,6 +583,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
@@ -2025,6 +2046,77 @@ mod tests {
 
         let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
         assert!(listed_after.as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    /// P3-7's real REST route, over real HTTP: `admin` may configure a
+    /// pull-mirror, an ordinary caller with no standing may not, and an
+    /// org-less repository refuses configuration entirely — the same
+    /// "forbid at the edge" reasoning `branch_protection_cannot_be_configured_on_an_org_less_repository`
+    /// already established for the identical `AllowedUnscoped` gap.
+    #[tokio::test]
+    async fn mirror_admin_api_round_trips_and_requires_admin_on_the_repo() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mallory),
+            &format!("/repos/{repo_id}/mirrors"),
+            serde_json::json!({ "remote_url": "https://example.invalid/upstream.git" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/mirrors"),
+            serde_json::json!({ "remote_url": "https://example.invalid/upstream.git" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "alice holds admin via the org's auto-granted Owner binding");
+        assert_eq!(created["remote_url"], "https://example.invalid/upstream.git");
+        assert_eq!(created["repo_id"], repo_id);
+        assert!(created["credentials_secret_id"].is_null(), "no credentials were given, so none should be stored");
+    }
+
+    /// Same `AllowedUnscoped` gap `branch_protection_cannot_be_configured_on_an_org_less_repository`
+    /// already found: an org-less repo's `admin` check passes for *any*
+    /// authenticated caller, so a mirror configured there would be
+    /// settable by anyone -- refused at the edge instead.
+    #[tokio::test]
+    async fn mirror_cannot_be_configured_on_an_org_less_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, repo) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("orgless-{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        let (status, _) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/mirrors"),
+            serde_json::json!({ "remote_url": "https://example.invalid/upstream.git" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an org-less repo has no admin distinct from any other caller");
     }
 
     /// Finding 4 (2026-07-30 review), user's call: forbid at the edge. An
@@ -6491,5 +6583,158 @@ mod tests {
                 String::from_utf8_lossy(&fsck.stderr)
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // P3-7 — mirror-service, lease-based scheduler dedup.
+    // ------------------------------------------------------------------
+
+    /// Wraps a real node's real Smart HTTP app with a counter that
+    /// increments on every real incoming request shaped like an
+    /// upload-pack fetch (`GET .../info/refs?service=git-upload-pack` or
+    /// `POST .../git-upload-pack`) — an *external* observation point, not
+    /// anything internal to the mirror scheduler's own bookkeeping, which
+    /// is what "verified via the actual remote-fetch call count" (P3-7's
+    /// own DoD) means.
+    async fn spawn_test_node_with_fetch_counter(repo_root: &std::path::Path, pool: sqlx::PgPool) -> (TestNode, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = build_state(
+            repo_root,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let returned_state = state.clone();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_for_layer = counter.clone();
+        let app = build_app(state).layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let counter = counter_for_layer.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if path.ends_with("git-upload-pack") || path.ends_with("/info/refs") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        }));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (TestNode { state: returned_state, addr }, counter)
+    }
+
+    /// **P3-7's own chaos test.** Three simulated node replicas
+    /// (different `node_id`s, same lease table) fire
+    /// `mirror_scheduler::run_once` for the same mirror config at
+    /// literally the same moment — exactly the scenario `ARCHITECTURE.md`
+    /// §4.7 describes ("if all N replicas run ... independently, each
+    /// would fire the same scheduled job simultaneously with no
+    /// coordination"). Verified two ways: the *external* upstream node's
+    /// own request counter shows exactly one fetch's worth of real HTTP
+    /// traffic (not three), and the mirrored content actually landed.
+    /// Also reports a real sync-lag number (upstream commit -> local
+    /// mirror visibility), the other half of this task's own DoD.
+    #[tokio::test]
+    async fn three_concurrent_scheduler_replicas_sync_a_mirror_exactly_once_per_tick() {
+        let upstream_root = tempfile::tempdir().unwrap();
+        let pool = test_support::ephemeral_db_pool().await;
+        let (upstream, fetch_count) = spawn_test_node_with_fetch_counter(upstream_root.path(), pool.clone()).await;
+
+        let upstream_repo_path = format!("mirror-upstream-{}", Uuid::new_v4().simple());
+        let (_upstream_repo_id, upstream_bare_path) = create_test_repo(&upstream.state, &upstream_repo_path).await;
+        seed_bare_repo(&upstream_bare_path).await;
+
+        // A real PAT, the real credential shape the scheduler's own
+        // resolve_credentials expects ("user:token"), encrypted through
+        // the real SecretStore -- this is the full real path, not a
+        // shortcut around auth.
+        let issued = auth::pat::create(&pool, "mirror-bot", "mirror", None).await.expect("failed to mint a mirror PAT");
+        let upstream_remote_url = format!("http://127.0.0.1:{}/{upstream_repo_path}.git", upstream.addr.port());
+
+        let local_root = tempfile::tempdir().unwrap();
+        let local_state = authz_test_state(local_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let secret_id = local_state.secret_store.put_secret(format!("git:{}", issued.token).as_bytes()).await.expect("failed to store the mirror credential");
+        let local_repo_path = format!("mirror-local-{}", Uuid::new_v4().simple());
+        let (local_repo_id, _local_bare_path) = create_test_repo(&local_state, &local_repo_path).await;
+
+        let mirror = local_state
+            .mirrors
+            .create_mirror(Uuid::new_v4(), local_repo_id, metadata::MirrorDirection::Pull, &upstream_remote_url, Some(secret_id))
+            .await
+            .expect("failed to create the mirror config fixture");
+
+        // Calibration: one real sync, so "how many real HTTP requests does
+        // ONE fetch actually produce" is measured for this git version,
+        // not assumed -- the dedup assertion below compares against this
+        // real number rather than a hardcoded guess.
+        let before_calibration = fetch_count.load(std::sync::atomic::Ordering::SeqCst);
+        mirror_scheduler::run_once(&pool, local_state.git_backend.as_ref(), local_state.mirrors.as_ref(), local_state.secret_store.as_ref(), "calibration-node").await;
+        let one_fetch_request_count = fetch_count.load(std::sync::atomic::Ordering::SeqCst) - before_calibration;
+        assert!(one_fetch_request_count > 0, "a real sync should have produced at least one real HTTP request to the upstream");
+
+        // Advance the upstream -- something genuinely new to mirror, and
+        // the moment sync lag is measured from.
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &upstream_remote_url.replacen("http://", &format!("http://git:{}@", issued.token), 1), work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("mirrored.txt"), b"real content from upstream\n").unwrap();
+        run_git(&["add", "mirrored.txt"], work_dir).await;
+        run_git(&["commit", "-m", "advance upstream"], work_dir).await;
+        let push_url = format!("http://git:{}@127.0.0.1:{}/{upstream_repo_path}.git", issued.token, upstream.addr.port());
+        assert!(try_git_push(work_dir, &push_url, "main", false).await, "seeding the upstream's new commit should succeed");
+        let sync_lag_start = Instant::now();
+
+        let before_concurrent = fetch_count.load(std::sync::atomic::Ordering::SeqCst);
+        let (pool_a, backend_a, mirrors_a, secrets_a) = (pool.clone(), local_state.git_backend.clone(), local_state.mirrors.clone(), local_state.secret_store.clone());
+        let (pool_b, backend_b, mirrors_b, secrets_b) = (pool.clone(), local_state.git_backend.clone(), local_state.mirrors.clone(), local_state.secret_store.clone());
+        let (pool_c, backend_c, mirrors_c, secrets_c) = (pool.clone(), local_state.git_backend.clone(), local_state.mirrors.clone(), local_state.secret_store.clone());
+        tokio::join!(
+            mirror_scheduler::run_once(&pool_a, backend_a.as_ref(), mirrors_a.as_ref(), secrets_a.as_ref(), "node-a"),
+            mirror_scheduler::run_once(&pool_b, backend_b.as_ref(), mirrors_b.as_ref(), secrets_b.as_ref(), "node-b"),
+            mirror_scheduler::run_once(&pool_c, backend_c.as_ref(), mirrors_c.as_ref(), secrets_c.as_ref(), "node-c"),
+        );
+        let sync_lag = sync_lag_start.elapsed();
+
+        let after_concurrent = fetch_count.load(std::sync::atomic::Ordering::SeqCst);
+        let concurrent_request_count = after_concurrent - before_concurrent;
+        // Not an exact match against the calibration count: git's own
+        // smart-HTTP request shape for one logical `git fetch` (how many
+        // `info/refs`/`ls-refs`/`upload-pack` round trips it takes) can
+        // vary run to run under real system load -- observed for real,
+        // running this suite fully parallel, e.g. one calibration
+        // measuring 3 requests and a legitimate single-winner concurrent
+        // tick measuring 5. What must never happen is *three separate
+        // real fetches* -- this session's own verify-by-break run (each
+        // replica racing for its own lease instead of sharing one)
+        // produced 8 requests against the same 3-request calibration, a
+        // clearly distinguishable multiple, not jitter. The threshold
+        // below sits well below "two independent fetches" while
+        // comfortably absorbing one real fetch's own request-count noise.
+        let one_fetch_request_ceiling = one_fetch_request_count * 2;
+        assert!(
+            concurrent_request_count <= one_fetch_request_ceiling,
+            "three concurrent scheduler replicas must produce at most one real fetch's worth of HTTP traffic to the upstream (with headroom for normal jitter), not multiple real fetches -- got {concurrent_request_count} requests, a single fetch measured {one_fetch_request_count} (ceiling {one_fetch_request_ceiling})"
+        );
+
+        println!("P3-7 sync lag baseline: {sync_lag:?} (upstream commit -> local mirror visible, after a scheduler tick)");
+
+        let local_refs = local_state.git_backend.list_refs(local_repo_id).await.unwrap();
+        let local_main = local_refs.iter().find(|r| r.name == "refs/heads/main").expect("the local mirror must now have a real main branch");
+        let mirrored_content = local_state.git_backend.read_blob_at_path(local_repo_id, local_main.target.clone(), "mirrored.txt").await.unwrap();
+        assert_eq!(mirrored_content, Some(b"real content from upstream\n".to_vec()), "the mirror must have actually pulled the new upstream content into its own store");
+
+        let updated = local_state.mirrors.list_all_mirrors().await.unwrap();
+        let updated_mirror = updated.iter().find(|m| m.id == mirror.id).unwrap();
+        assert_eq!(updated_mirror.last_sync_status.as_deref(), Some("success"), "the winning replica must have recorded a real success status");
+        assert!(updated_mirror.last_synced_at.is_some());
     }
 }

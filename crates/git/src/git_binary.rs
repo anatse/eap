@@ -204,6 +204,24 @@ fi
 exit 0
 "#;
 
+/// Embeds `creds` into `url` as HTTP(S) Basic-auth (`scheme://user:pass@host/...`),
+/// the same convention this codebase already uses for PAT-authenticated
+/// remotes (`apps/server`'s own `pat_remote_url` test helper). No-op
+/// (returns `url` unchanged) when no username is set — an anonymous
+/// remote, real for a public mirror source.
+fn embed_credentials(url: &str, creds: &RemoteCredentials) -> String {
+    let Some(user) = &creds.username else {
+        return url.to_string();
+    };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match &creds.password_or_token {
+        Some(pass) => format!("{scheme}://{user}:{pass}@{rest}"),
+        None => format!("{scheme}://{user}@{rest}"),
+    }
+}
+
 fn install_hook(bare_repo_path: &std::path::Path, name: &str, body: &str) -> std::io::Result<()> {
     let hook_path = bare_repo_path.join("hooks").join(name);
     std::fs::write(&hook_path, body)?;
@@ -933,13 +951,53 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(())
     }
 
-    async fn fetch_from_remote(
-        &self,
-        _id: RepoId,
-        _remote_url: &str,
-        _creds: RemoteCredentials,
-    ) -> Result<FetchReport> {
-        Err(Error::NotImplemented("GitBackend::fetch_from_remote — P1-8 fork-sync / P3-T7 mirror-service"))
+    /// Real pull-mirror/fork-sync fetch (P1-8, P3-7): `git fetch` from
+    /// `remote_url` directly into this repo's own branch/tag refs. Same
+    /// abstraction level as [`GitBackend::update_ref`] — a raw git
+    /// primitive, no hooks fired (hooks are a `receive-pack`-specific
+    /// mechanism this crate must never depend on, §4.1). The caller
+    /// (`apps/server::mirror_scheduler`) is expected to publish the
+    /// returned [`FetchReport`]'s ref updates through the same outbox
+    /// path a real push uses, if downstream systems (indexer, webhooks)
+    /// should see them — this method's only job is the fetch itself.
+    ///
+    /// `+refs/heads/*:refs/heads/*` and `+refs/tags/*:refs/tags/*` (force
+    /// updates, `--prune`): a pull-mirror's local branches/tags are meant
+    /// to track the remote's exactly, including deletions — unlike a
+    /// normal fetch into a developer's own clone, which never force-moves
+    /// their own branches.
+    async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport> {
+        let dir = self.storage.repo_dir(id);
+        let url = embed_credentials(remote_url, &creds);
+
+        let before = self.list_refs(id).await?;
+
+        let output = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])
+            .current_dir(&dir)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git fetch {remote_url} into {dir:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        let after = self.list_refs(id).await?;
+        let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|r| (r.name.as_str(), &r.target)).collect();
+        let zero = Oid::new("0".repeat(40)).expect("a zero oid is valid hex, matching this codebase's own ref-creation convention (apps/server::refs::tests::ZERO)");
+
+        let updated_refs = after
+            .iter()
+            .filter_map(|r| match before_by_name.get(r.name.as_str()) {
+                Some(old) if **old == r.target => None,
+                Some(old) => Some(RefUpdate { name: r.name.clone(), old: (*old).clone(), new: r.target.clone() }),
+                None => Some(RefUpdate { name: r.name.clone(), old: zero.clone(), new: r.target.clone() }),
+            })
+            .collect();
+
+        Ok(FetchReport { updated_refs })
     }
 
     async fn push_to_remote(
@@ -2008,6 +2066,109 @@ mod tests {
 
         let err = backend.import_ref(target_id, source_id, "refs/heads/does-not-exist", "refs/mr-source/x").await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "got {err:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // P3-7: fetch_from_remote
+    // ------------------------------------------------------------------
+
+    /// The core correctness proof, mirroring `import_ref`'s own style: a
+    /// commit pushed only to a real, independent "remote" bare repo is
+    /// genuinely absent from the mirror's own store beforehand, and
+    /// becomes genuinely present, reachable, and correctly reported in
+    /// the returned `FetchReport` afterward.
+    #[tokio::test]
+    async fn fetch_from_remote_pulls_real_refs_and_objects_and_reports_them() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let mirror_dir = storage.repo_dir(mirror_id);
+
+        // A real, independent "upstream" -- just another bare repo, real
+        // git seeing it as a genuine remote (this is exactly how a real
+        // pull-mirror's upstream is any other git server, local or not).
+        let upstream_dir = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "upstream.git"], root.path()).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"upstream content\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "upstream commit"], w).await;
+        run_git(&["push", upstream_dir.to_str().unwrap(), "main"], w).await;
+        let upstream_head = rev_parse(w, "main").await;
+
+        let probe_before = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &upstream_head])
+            .current_dir(&mirror_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(!probe_before.success(), "the upstream commit must not already be resolvable in the mirror's own store");
+
+        let report = backend
+            .fetch_from_remote(mirror_id, upstream_dir.to_str().unwrap(), RemoteCredentials::default())
+            .await
+            .unwrap();
+
+        assert_eq!(report.updated_refs.len(), 1, "exactly one ref (main) should have been created: {:?}", report.updated_refs);
+        let update = &report.updated_refs[0];
+        assert_eq!(update.name, "refs/heads/main");
+        assert_eq!(update.old.as_str(), "0".repeat(40), "a newly created ref must report the zero oid as its old value");
+        assert_eq!(update.new.as_str(), upstream_head);
+
+        let refs = backend.list_refs(mirror_id).await.unwrap();
+        assert!(refs.iter().any(|r| r.name == "refs/heads/main" && r.target.as_str() == upstream_head), "the mirror's own refs must really include the fetched branch: {refs:?}");
+
+        let content = backend.read_blob_at_path(mirror_id, Oid::new(upstream_head).unwrap(), "f.txt").await.unwrap();
+        assert_eq!(content, Some(b"upstream content\n".to_vec()), "the fetched commit's real content must be resolvable in the mirror's own store");
+    }
+
+    /// A second fetch, after the upstream advances, reports only the
+    /// *changed* ref (not a stale "everything" report) with the real old
+    /// and new values -- proving the before/after diff is genuine, not
+    /// just "every ref that currently exists."
+    #[tokio::test]
+    async fn fetch_from_remote_on_an_unchanged_upstream_reports_nothing_and_a_later_advance_reports_the_real_diff() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let upstream_dir = root.path().join("upstream2.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "upstream2.git"], root.path()).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"v1\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "v1"], w).await;
+        run_git(&["push", upstream_dir.to_str().unwrap(), "main"], w).await;
+        let v1 = rev_parse(w, "main").await;
+
+        let first = backend.fetch_from_remote(mirror_id, upstream_dir.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
+        assert_eq!(first.updated_refs.len(), 1);
+
+        let second = backend.fetch_from_remote(mirror_id, upstream_dir.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
+        assert!(second.updated_refs.is_empty(), "an unchanged upstream must report no updates, got {:?}", second.updated_refs);
+
+        std::fs::write(w.join("f.txt"), b"v2\n").unwrap();
+        run_git(&["commit", "-am", "v2"], w).await;
+        run_git(&["push", upstream_dir.to_str().unwrap(), "main"], w).await;
+        let v2 = rev_parse(w, "main").await;
+
+        let third = backend.fetch_from_remote(mirror_id, upstream_dir.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
+        assert_eq!(third.updated_refs.len(), 1);
+        assert_eq!(third.updated_refs[0].old.as_str(), v1, "the real old value must be the previously-mirrored commit, not the zero oid");
+        assert_eq!(third.updated_refs[0].new.as_str(), v2);
     }
 
     // ------------------------------------------------------------------

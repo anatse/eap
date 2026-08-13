@@ -25,6 +25,7 @@ pub mod check_run;
 pub mod commit_comment;
 pub mod commit_index;
 pub mod merge_request;
+pub mod mirror;
 pub mod mr_review;
 pub mod organization;
 pub mod role_binding;
@@ -43,6 +44,7 @@ pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, C
 pub use commit_comment::{CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
+pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
 pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 pub use role_binding::{

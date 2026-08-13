@@ -48,6 +48,16 @@ pub const PUSH: &str = "push";
 /// the correct design, not an oversight.
 pub const GC: &str = "gc";
 
+/// `job_kind` for one mirror config's scheduled sync (P3-7). Encodes the
+/// mirror config's own id, not just `"mirror"` — a repository can have
+/// more than one `mirror_config` row (`ARCHITECTURE.md` §4.7:
+/// `REPOSITORY ||--o{ MIRROR_CONFIG : has`), and each needs its own,
+/// independent lease so an unrelated second mirror on the same
+/// repository is never blocked behind the first one's lease.
+pub fn mirror_job_kind(mirror_config_id: Uuid) -> String {
+    format!("mirror-{mirror_config_id}")
+}
+
 /// How long a claimed lease stays valid without being released. This is the
 /// crash-safety net, not the normal path: a holder releases explicitly when
 /// the push finishes. It only matters if the node died mid-push — long enough

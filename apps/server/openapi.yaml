@@ -212,6 +212,44 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such rule on this repository.
+  /repos/{id}/mirrors:
+    post:
+      operationId: createMirror
+      summary: Configure a pull-mirror for a repository (P3-7).
+      description: >
+        The scheduler (mirror_scheduler.rs) periodically fetches from
+        remote_url into this repository, deduped across nodes via the
+        job_lease table. Only pull-direction mirrors are created through
+        this route today.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMirrorRequest"
+      responses:
+        "201":
+          description: Mirror config created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MirrorResponse"
+        "400":
+          description: Empty remote_url, or the repository has no organization (no admin distinct from any other caller).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
   /pats:
     post:
       operationId: createPat
@@ -1788,6 +1826,33 @@ components:
           type: boolean
         required_approvals:
           type: integer
+    CreateMirrorRequest:
+      type: object
+      required: [remote_url]
+      properties:
+        remote_url:
+          type: string
+        credentials_secret_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: An already-resolved SecretStore handle; null means an anonymous remote.
+    MirrorResponse:
+      type: object
+      required: [id, repo_id, remote_url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        remote_url:
+          type: string
+        credentials_secret_id:
+          type: string
+          format: uuid
+          nullable: true
     CreateMergeRequestRequest:
       type: object
       required: [source_repo_id, source_branch, target_branch, title]
