@@ -1,0 +1,20 @@
+.app {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+
+.repo-list {
+  list-style: none;
+  padding: 0;
+}
+
+.repo-list li {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid #333;
+  font-family: monospace;
+}
+
+.error {
+  color: #e5484d;
+}

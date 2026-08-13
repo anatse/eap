@@ -3,6 +3,27 @@
   "enabled": true,
   "clientScopes": [
     {
+      "name": "basic",
+      "description": "UI-1a: Keycloak's own built-in scope -- its oidc-sub-mapper is what puts `sub` in the access token. Missing here (a hand-authored realm, not a real export) broke real user login until added -- see tasks/ui-workstream-context.md.",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "platform-api-audience",
       "description": "P1-2: mints a real aud (\"platform-api\") instead of Keycloak's default \"account\" — see tasks/phase-1-context.md",
       "protocol": "openid-connect",
@@ -48,12 +69,30 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
-      "redirectUris": ["http://localhost:5173/*"],
-      "webOrigins": ["http://localhost:5173"],
-      "defaultClientScopes": ["platform-api-audience"],
+      "redirectUris": ["http://127.0.0.1:5173/*"],
+      "webOrigins": ["http://127.0.0.1:5173"],
+      "defaultClientScopes": ["platform-api-audience", "basic"],
       "attributes": {
         "pkce.code.challenge.method": "S256"
       }
+    }
+  ],
+  "users": [
+    {
+      "username": "demo",
+      "email": "demo@platform.dev",
+      "firstName": "Demo",
+      "lastName": "User",
+      "enabled": true,
+      "emailVerified": true,
+      "requiredActions": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Demo-Password-1!",
+          "temporary": false
+        }
+      ]
     }
   ]
 }
