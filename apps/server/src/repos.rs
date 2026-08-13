@@ -65,11 +65,30 @@ pub struct RepoResponse {
     pub id: Uuid,
     pub path: String,
     pub disk_path: String,
+    /// `None` for an org-less repository (P1-5's unscoped default).
+    /// Added UI-1a: `list_repos` needs it to group/display repos by org;
+    /// `create_repo`/`fork_repo` had this on the `Repository` row all
+    /// along but never surfaced it in their own response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<Uuid>,
     /// `None` unless this repository is itself a fork (P1-8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork_parent_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork_network_id: Option<Uuid>,
+}
+
+impl From<metadata::Repository> for RepoResponse {
+    fn from(repository: metadata::Repository) -> Self {
+        Self {
+            id: repository.id.as_uuid(),
+            path: repository.path.to_string(),
+            disk_path: repository.disk_path,
+            org_id: repository.org_id,
+            fork_parent_id: repository.fork_parent_id.map(|id| id.as_uuid()),
+            fork_network_id: repository.fork_network_id.map(|id| id.as_uuid()),
+        }
+    }
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -125,17 +144,7 @@ pub async fn create_repo(
     // dir second, with rollback) or a reconciliation sweep — tracked in
     // the context log, not silently ignored.
     match state.metadata.create_repository(repo_id, repo_path.clone(), req.org_id, &disk_path).await {
-        Ok(repository) => (
-            StatusCode::CREATED,
-            Json(RepoResponse {
-                id: repository.id.as_uuid(),
-                path: repository.path.to_string(),
-                disk_path: repository.disk_path,
-                fork_parent_id: None,
-                fork_network_id: None,
-            }),
-        )
-            .into_response(),
+        Ok(repository) => (StatusCode::CREATED, Json(RepoResponse::from(repository))).into_response(),
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, path = %repo_path, "failed to insert repository row");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to record repository").into_response()
@@ -246,20 +255,52 @@ pub async fn fork_repo(
         .create_fork_repository(fork_id, repo_path.clone(), req.org_id, &disk_path, source_id, network_root)
         .await
     {
-        Ok(repository) => (
-            StatusCode::CREATED,
-            Json(RepoResponse {
-                id: repository.id.as_uuid(),
-                path: repository.path.to_string(),
-                disk_path: repository.disk_path,
-                fork_parent_id: repository.fork_parent_id.map(|id| id.as_uuid()),
-                fork_network_id: repository.fork_network_id.map(|id| id.as_uuid()),
-            }),
-        )
-            .into_response(),
+        Ok(repository) => (StatusCode::CREATED, Json(RepoResponse::from(repository))).into_response(),
         Err(e) => {
             tracing::error!(error = %e, fork_id = %fork_id, path = %repo_path, "failed to insert fork repository row");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to record fork repository").into_response()
         }
     }
+}
+
+/// `GET /repos` (UI-1a) — every repository the caller may `Read`, casbin-
+/// re-checked per repo rather than trusted from a single coarse check.
+/// Same "ACL-filter at the query boundary" shape `search_api::search_commits`
+/// (P3-5) already established for an analogous "one query, many
+/// resources" situation — this isn't a new pattern, it's the second real
+/// adopter of one.
+///
+/// Reuses `MetadataRepository::list_all_repository_ids` (P3-3's own
+/// discovery query) rather than adding a second one — same real,
+/// documented scope limit that method's own doc already carries: a flat,
+/// unscoped sweep, fine at today's scale, a real pagination need once a
+/// deployment has enough repositories for it to matter (tracked in
+/// `tasks/ui-workstream-context.md`, not silently assumed away).
+pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let ids = match state.metadata.list_all_repository_ids().await {
+        Ok(ids) => ids,
+        Err(e) => return error_response(e),
+    };
+
+    let mut repos = Vec::with_capacity(ids.len());
+    for id in ids {
+        if state.authorizer.enforce(&claims, Resource::Repository(id), Action::Read).await.is_err() {
+            continue;
+        }
+        match state.metadata.get_repository(id).await {
+            Ok(repository) => repos.push(RepoResponse::from(repository)),
+            // A repo listed a moment ago and deleted since is a real,
+            // ordinary race under concurrent writers -- skip it, don't
+            // fail the whole listing over one now-gone row.
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return error_response(e),
+        }
+    }
+
+    Json(repos).into_response()
 }

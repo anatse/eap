@@ -146,6 +146,16 @@ pub struct CommitInfo {
     pub message: String,
 }
 
+/// One immediate entry inside a tree, as [`GitBackend::list_tree`] lists
+/// them — a directory listing, not a recursive walk (a caller wanting a
+/// subdirectory's own contents calls again with that entry's own path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    pub oid: Oid,
+    pub is_dir: bool,
+}
+
 /// The result of [`GitBackend::rebase`] — either every commit in the
 /// replayed range landed, or the first one that conflicted stopped it,
 /// matching `git rebase`'s own "stop at the first conflict" behavior
@@ -228,6 +238,16 @@ pub trait GitBackend: Send + Sync {
     /// with no `CODEOWNERS` file (P2-5's own first caller) is the normal
     /// case this exists to represent, not an error.
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>>;
+    /// Implemented for UI-1a (`tasks/ui-workstream.md`) — the immediate
+    /// entries (files and subdirectories) at `path` inside the tree
+    /// `commit_or_tree` resolves to (root when `path` is empty), one
+    /// level deep — not recursive, the shape a file-tree browser UI needs
+    /// per click/expand, not a whole-tree walk it would have to re-filter
+    /// client-side. Same read-shaped, gitoxide-appropriate operation
+    /// `read_blob_at_path`/`diff_tree` already are, and the same "absence
+    /// is a normal case, not an error" contract: `Ok(None)` when `path`
+    /// doesn't exist, or resolves to a file rather than a directory.
+    async fn list_tree(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<TreeEntry>>>;
     /// Implemented for P2-6 — every commit reachable from `include` but
     /// not from `exclude` (`exclude = None` walks the whole history from
     /// `include`), each with full metadata, via `gix`'s in-process

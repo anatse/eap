@@ -39,6 +39,21 @@
       "redirectUris": [],
       "webOrigins": [],
       "defaultClientScopes": ["platform-api-audience"]
+    },
+    {
+      "clientId": "platform-web",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["http://localhost:5173/*"],
+      "webOrigins": ["http://localhost:5173"],
+      "defaultClientScopes": ["platform-api-audience"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      }
     }
   ]
 }

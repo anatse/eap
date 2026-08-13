@@ -14,6 +14,7 @@ mod audit;
 mod authn;
 mod backup;
 mod branch_protection;
+mod browse;
 mod commit_comments;
 mod config;
 mod dlq;
@@ -423,8 +424,11 @@ async fn main() {
 fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/repos", post(repos::create_repo))
+        // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
+        .route("/repos", get(repos::list_repos).post(repos::create_repo))
         .route("/repos/{id}/fork", post(repos::fork_repo))
+        .route("/repos/{id}/tree", get(browse::get_tree))
+        .route("/repos/{id}/blob", get(browse::get_blob))
         // P1-7: branch protection admin API (`branch_protection.rs`).
         .route(
             "/repos/{id}/branch-protection",
@@ -525,6 +529,18 @@ fn build_app(state: AppState) -> Router {
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO)),
         )
+        // UI-1a: the Web UI is a browser SPA on its own dev-server origin
+        // (e.g. Vite on :5173) calling this API on a different origin
+        // (:8080) -- without CORS headers the browser blocks every
+        // request before a handler ever sees it. `permissive()` (every
+        // origin/method/header, no credentials) is a real, deliberately
+        // dev-only scope limit, not an oversight: this API authenticates
+        // via a Bearer header, never cookies, so `allow_credentials`
+        // (the actually security-sensitive CORS knob) is never turned on
+        // — but a real deployment still wants this locked to the UI's
+        // own configured origin(s) rather than left permissive, tracked
+        // as real follow-up scope in `tasks/ui-workstream-context.md`.
+        .layer(tower_http::cors::CorsLayer::permissive())
 }
 
 /// The `/internal/hooks/*` route table — served on its own mTLS-protected
@@ -719,7 +735,10 @@ mod tests {
     }
 
     const GATED_ROUTES: &[RouteSpec] = &[
+        RouteSpec { method: "GET", path: "/repos", body: None },
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
         RouteSpec { method: "GET", path: "/ssh-keys", body: None },
@@ -782,6 +801,12 @@ mod tests {
             body: Some(r#"{"tracker_name":"jira","pattern":"[A-Z]+-[0-9]+"}"#),
         },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/task-reference-patterns/{pattern_id}", body: None },
+        // P3-4/P3-5: added here (and to openapi.yaml) only now, UI-1a --
+        // both routes shipped with their own dedicated inline 401 test
+        // but were never added to this shared sweep/completeness list,
+        // a real gap this task found and closed rather than repeating.
+        RouteSpec { method: "GET", path: "/cluster/nodes", body: None },
+        RouteSpec { method: "GET", path: "/search/commits", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -7460,5 +7485,132 @@ mod tests {
         let hits = body.as_array().expect("response should be a JSON array");
         assert_eq!(hits.len(), 1, "alice must see only the commit in the repo she can read, got {body}");
         assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
+    }
+
+    // ------------------------------------------------------------------
+    // UI-1a — repo list, tree, and blob browse REST API.
+    // ------------------------------------------------------------------
+
+    /// `GET /repos` must return only repositories the caller may `Read`
+    /// — the second real adopter of the "ACL-filter at the query
+    /// boundary" shape `search_api::search_commits` (P3-5) established.
+    #[tokio::test]
+    async fn list_repos_returns_only_repositories_the_caller_can_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org, None, "Readable Org", common::OrgSlug::new(format!("readable_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("readable-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "Other Org", common::OrgSlug::new(format!("other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/repos").await;
+        assert_eq!(status, StatusCode::OK);
+        let repo_ids: Vec<String> = body.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert!(repo_ids.contains(&readable_repo_id.as_uuid().to_string()), "alice must see the repo she can read, got {body}");
+        assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "alice must not see a repo she cannot read, got {body}");
+
+        let (unauth_status, _) = get_json_as(&app, None, "/repos").await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// **The headline UI-1a test.** Real directory content, browsed
+    /// through the real REST routes: root listing (ref omitted, so it
+    /// must resolve the real default branch via `resolve_head`), a
+    /// nested directory, a text blob's real content, binary detection,
+    /// a 404 for a missing path, and the 401 gate.
+    #[tokio::test]
+    async fn get_tree_and_get_blob_return_real_repository_content() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("browsetest-{}", Uuid::new_v4().simple())).await;
+
+        // Real content, seeded over git's own local transport -- the
+        // read side (this task's own subject) never depends on how the
+        // content got there.
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("README.md"), b"# hello\n").unwrap();
+        std::fs::create_dir_all(work.path().join("src")).unwrap();
+        std::fs::write(work.path().join("src").join("main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(work.path().join("logo.bin"), [0u8, 1, 2, 3]).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        // Root tree, `ref` omitted entirely -- must resolve the real
+        // default branch, not error or return an empty list.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let names: Vec<String> = body.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.contains(&"README.md".to_string()) && names.contains(&"src".to_string()) && names.contains(&"logo.bin".to_string()), "got {names:?}");
+
+        // A nested directory, explicit ref=main.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree?ref=main&path=src")).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = body.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "main.rs");
+        assert_eq!(entries[0]["is_dir"], false);
+
+        // A text blob's real content.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=README.md")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], "# hello\n");
+        assert_eq!(body["is_binary"], false);
+        assert_eq!(body["size"], 8);
+
+        // A binary blob: no content field, is_binary true.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=logo.bin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["is_binary"], true);
+        assert!(body.get("content").is_none(), "a binary blob must not ship a content field, got {body}");
+
+        // A path that doesn't exist -> 404, not an error.
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=nope.txt")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/tree")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

@@ -34,6 +34,28 @@ paths:
                 type: string
                 example: ok
   /repos:
+    get:
+      operationId: listRepos
+      summary: List every repository the caller may read (UI-1a).
+      description: >
+        Casbin-re-checked per repository (Action::Read), the same
+        "ACL-filter at the query boundary" shape GET /search/commits
+        already established — a repository this caller has no standing on
+        is simply absent from the result, not a partial/erroring response.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The repositories this caller may read.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RepoResponse"
+        "401":
+          description: Missing or invalid credentials.
     post:
       operationId: createRepo
       summary: Create a bare repository on disk and its metadata row.
@@ -120,6 +142,98 @@ paths:
           description: The source repository, or the requested target org, does not exist.
         "500":
           description: Fork creation or the metadata insert failed.
+  /repos/{id}/tree:
+    get:
+      operationId: getTree
+      summary: List the immediate entries of a directory at a ref (UI-1a).
+      description: >
+        `ref` may be a branch/tag short name, a full ref name, or a raw
+        commit sha — resolved via a real GitBackend::list_refs call. `path`
+        (default the repository root) is one directory level, not
+        recursive.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: ref
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+            default: ""
+      responses:
+        "200":
+          description: The directory's immediate entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TreeEntryResponse"
+        "400":
+          description: ref is not a known ref and not a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: path does not exist, or is not a directory.
+  /repos/{id}/blob:
+    get:
+      operationId: getBlob
+      summary: Read one file's content at a ref (UI-1a).
+      description: >
+        Same ref resolution as GET /repos/{id}/tree. `content` is present
+        only when the blob is valid UTF-8 text with no NUL byte — a binary
+        file has no useful syntax-highlighted rendering, so its bytes are
+        not shipped at all (a separate raw/download route is real, future
+        scope).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: ref
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The blob's metadata, and its text content if it has one.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlobResponse"
+        "400":
+          description: ref is not a known ref and not a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: path does not exist in this tree.
   /repos/{id}/branch-protection:
     get:
       operationId: listBranchProtection
@@ -1528,6 +1642,72 @@ paths:
           description: Authenticated, but lacks `admin` on this org.
         "404":
           description: No such pattern on this org.
+  /cluster/nodes:
+    get:
+      operationId: listClusterNodes
+      summary: Real cluster membership, on demand (P3-4).
+      description: >
+        Every node whose heartbeat is still within STALE_AFTER (15s) of
+        now — not resource/org-scoped, just needs a real identity, the
+        same gate GET /audit-events already uses.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The live nodes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClusterNodeResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /search/commits:
+    get:
+      operationId: searchCommits
+      summary: Full-text commit search (P3-5).
+      description: >
+        tantivy-backed, over message/author_name, optionally scoped to one
+        repository. Every candidate hit is re-checked against casbin
+        (Action::Read) before being returned — a repo the caller cannot
+        read never surfaces in results, even if its commits matched.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Matching commits, highest relevance first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitHitResponse"
+        "400":
+          description: q is empty, or an invalid tantivy query.
+        "401":
+          description: Missing or invalid credentials.
   /{path}:
     get:
       operationId: gitSmartHttpDownload
@@ -1646,6 +1826,11 @@ components:
         disk_path:
           type: string
           description: Hashed-fanout on-disk bare-repo directory (PFIX-2).
+        org_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The owning org node. `null` means the org-less path space.
         fork_parent_id:
           type: string
           format: uuid
@@ -1656,6 +1841,32 @@ components:
           format: uuid
           nullable: true
           description: The root of this repository's fork network (P1-8). Absent for a non-fork repository.
+    TreeEntryResponse:
+      type: object
+      required: [name, oid, is_dir]
+      properties:
+        name:
+          type: string
+        oid:
+          type: string
+          description: The entry's own git object id (blob or tree).
+        is_dir:
+          type: boolean
+    BlobResponse:
+      type: object
+      required: [path, size, is_binary]
+      properties:
+        path:
+          type: string
+        size:
+          type: integer
+          description: Raw byte length.
+        is_binary:
+          type: boolean
+        content:
+          type: string
+          nullable: true
+          description: The UTF-8 text content, absent when is_binary is true.
     CreatePatRequest:
       type: object
       required: [name]
@@ -2214,3 +2425,38 @@ components:
         created_at:
           type: string
           format: date-time
+    ClusterNodeResponse:
+      type: object
+      required: [node_id, joined_at, last_heartbeat_at]
+      properties:
+        node_id:
+          type: string
+          description: Fresh UUID string per process start (PFIX-7's own per-process holder identity).
+        joined_at:
+          type: string
+          format: date-time
+        last_heartbeat_at:
+          type: string
+          format: date-time
+    CommitHitResponse:
+      type: object
+      required: [repo_id, sha, message, author_name, author_email, author_time, score]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        sha:
+          type: string
+        message:
+          type: string
+        author_name:
+          type: string
+        author_email:
+          type: string
+        author_time:
+          type: string
+          format: date-time
+        score:
+          type: number
+          format: float
+          description: tantivy's own BM25 relevance score.

@@ -77,7 +77,10 @@ tonic = "0.14.6"
 # P3-4: `trace` -- a real per-request span (method/path/status/latency),
 # the standard axum/tower way to get HTTP requests into distributed
 # tracing without hand-instrumenting every handler.
-tower-http = { version = "0.7.0", default-features = false, features = ["catch-panic", "trace"] }
+# UI-1a: `cors` -- the Web UI (a browser SPA on its own dev-server origin)
+# needs it or every fetch() to this API is blocked by the browser before
+# any request even reaches a handler.
+tower-http = { version = "0.7.0", default-features = false, features = ["catch-panic", "trace", "cors"] }
 tracing = "0.1.44"
 # P3-4: bridges `tracing`'s own spans into OpenTelemetry spans.
 tracing-opentelemetry = "0.33.0"

@@ -36,6 +36,14 @@ const OVERFETCH_FACTOR: usize = 4;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchCommitsQuery {
+    /// `#[serde(default)]`, not required: a required field would fail
+    /// axum's own `Query` extraction on a request with no query string at
+    /// all, short-circuiting *before* this handler's own auth check ever
+    /// runs — the handler's existing "empty q -> 400" check below already
+    /// covers the real validation, and now runs strictly after auth,
+    /// matching every other gated route (UI-1a, `browse.rs`'s own
+    /// `RefPathQuery` doc has the fuller version of this reasoning).
+    #[serde(default)]
     pub q: String,
     pub repo_id: Option<Uuid>,
     pub limit: Option<usize>,

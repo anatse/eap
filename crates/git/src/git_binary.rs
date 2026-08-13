@@ -9,6 +9,7 @@
 use crate::{
     ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend, MergeResult,
     MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials, Signature, TreeDiff,
+    TreeEntry,
 };
 use crate::Ref;
 use async_trait::async_trait;
@@ -640,6 +641,41 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {path:?} in {commit_or_tree}: {e}")))?;
         Ok(Some(object.data.clone()))
+    }
+
+    async fn list_tree(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<TreeEntry>>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let root_tree = resolve_to_tree(&repo, &commit_or_tree)?;
+
+        let target_tree = if path.is_empty() {
+            root_tree
+        } else {
+            let entry = root_tree
+                .lookup_entry_by_path(path)
+                .map_err(|e| Error::Other(format!("tree lookup for {path:?} in {commit_or_tree} failed: {e}")))?;
+            let Some(entry) = entry else { return Ok(None) };
+            if !entry.mode().is_tree() {
+                return Ok(None);
+            }
+            let object = entry
+                .object()
+                .map_err(|e| Error::Other(format!("failed to load the tree at {path:?} in {commit_or_tree}: {e}")))?;
+            object
+                .try_into_tree()
+                .map_err(|e| Error::Other(format!("object at {path:?} in {commit_or_tree} is not a real tree: {e}")))?
+        };
+
+        let mut entries = Vec::new();
+        for entry in target_tree.iter() {
+            let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {path:?} in {commit_or_tree}: {e}")))?;
+            entries.push(TreeEntry {
+                name: entry.filename().to_string(),
+                oid: Oid::new(entry.oid().to_string())?,
+                is_dir: entry.mode().is_tree(),
+            });
+        }
+        Ok(Some(entries))
     }
 
     async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>> {
@@ -2222,6 +2258,82 @@ mod tests {
 
         let content = backend.read_blob_at_path(id, Oid::new(c1).unwrap(), "CODEOWNERS").await.unwrap();
         assert_eq!(content, None, "a repo with no CODEOWNERS file is the normal case, not an error");
+    }
+
+    // ------------------------------------------------------------------
+    // UI-1a: list_tree
+    // ------------------------------------------------------------------
+
+    async fn ui1a_fixture_repo() -> (GitBinaryBackend<LocalFilesystemRepositoryStorage>, RepoId, Oid) {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("README.md"), b"# hi\n").unwrap();
+        std::fs::create_dir_all(w.join("src")).unwrap();
+        std::fs::write(w.join("src").join("main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::create_dir_all(w.join("src").join("nested")).unwrap();
+        std::fs::write(w.join("src").join("nested").join("deep.rs"), b"// deep\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        // Keep `root`/`work` alive for the whole test by leaking their
+        // tempdirs -- same pattern this module's other fixture helpers
+        // that return a live `backend` bound to an on-disk repo use.
+        std::mem::forget(root);
+        std::mem::forget(work);
+        (backend, id, c1)
+    }
+
+    #[tokio::test]
+    async fn list_tree_at_root_lists_immediate_entries_only() {
+        let (backend, id, c1) = ui1a_fixture_repo().await;
+
+        let entries = backend.list_tree(id, c1, "").await.unwrap().expect("the root tree must resolve");
+        let mut names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        names.sort();
+        assert_eq!(names, vec![("README.md", false), ("src", true)], "root listing must be one level deep, not recursive");
+    }
+
+    #[tokio::test]
+    async fn list_tree_at_a_nested_path_lists_that_directorys_own_entries() {
+        let (backend, id, c1) = ui1a_fixture_repo().await;
+
+        let entries = backend.list_tree(id, c1.clone(), "src").await.unwrap().expect("src must resolve as a directory");
+        let mut names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        names.sort();
+        assert_eq!(names, vec![("main.rs", false), ("nested", true)]);
+
+        let nested = backend.list_tree(id, c1, "src/nested").await.unwrap().expect("src/nested must resolve");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].name, "deep.rs");
+        assert!(!nested[0].is_dir);
+    }
+
+    #[tokio::test]
+    async fn list_tree_returns_none_for_a_path_that_does_not_exist() {
+        let (backend, id, c1) = ui1a_fixture_repo().await;
+
+        let result = backend.list_tree(id, c1, "does/not/exist").await.unwrap();
+        assert_eq!(result, None, "a nonexistent path is the normal case, not an error");
+    }
+
+    #[tokio::test]
+    async fn list_tree_returns_none_when_the_path_resolves_to_a_file_not_a_directory() {
+        let (backend, id, c1) = ui1a_fixture_repo().await;
+
+        let result = backend.list_tree(id, c1, "README.md").await.unwrap();
+        assert_eq!(result, None, "a file path is not a directory to list");
     }
 
     // ------------------------------------------------------------------
