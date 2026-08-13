@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getAccessToken, handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
 import { config } from "./config";
 import "./App.css";
@@ -18,8 +18,23 @@ function App() {
   // UI-1b's own DoD: "an authenticated call to a real backend route
   // proves the token round-trips." Runs once, on the redirect back from
   // Keycloak (`?code=&state=` present in the URL).
+  //
+  // `ranCallback` guards against a real bug found by hand, not a
+  // theoretical one: React StrictMode (dev mode only) intentionally
+  // double-invokes effects to surface impurity, and `handleCallback` is
+  // genuinely not safe to run twice concurrently -- both invocations
+  // start synchronously before either's first `await`, so the second
+  // one reads `sessionStorage` keys the first has already cleared and
+  // throws "invalid OAuth callback," even though the first invocation
+  // goes on to succeed. The visible symptom was a real, reproducible
+  // one: the authenticated view rendering correctly *alongside* a stale
+  // error message that never cleared. A `useRef` (not `useState`, which
+  // wouldn't be settled synchronously in time to block the second
+  // invocation) makes the guard itself synchronous.
+  const ranCallback = useRef(false);
   useEffect(() => {
-    if (!isCallback()) return;
+    if (!isCallback() || ranCallback.current) return;
+    ranCallback.current = true;
     handleCallback()
       .then(() => setAuthed(true))
       .catch((e: unknown) => setError(String(e)));
