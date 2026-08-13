@@ -1,0 +1,196 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, File, Folder } from "lucide-react";
+import { Link, useLocation, useParams } from "react-router";
+import { getBlob, getTree, type BlobContent, type TreeEntry } from "@/api";
+import { highlight } from "@/highlight";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+
+/// Builds `/repos/<id>/tree/<segments up to and including index i>` --
+/// every breadcrumb entry except the last (the current file/directory)
+/// always points to a *tree* listing, never a blob, even when the whole
+/// route itself is a blob route.
+function crumbHref(repoId: string, segments: string[], uptoIndex: number): string {
+  const path = segments.slice(0, uptoIndex + 1).join("/");
+  return `/repos/${repoId}/tree/${path}`;
+}
+
+export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
+  const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const path = splatPath ?? "";
+  const segments = path ? path.split("/") : [];
+
+  const [entries, setEntries] = useState<TreeEntry[] | null>(null);
+  const [blob, setBlob] = useState<BlobContent | null>(null);
+  const [highlighted, setHighlighted] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setNotFound(false);
+    setEntries(null);
+    setBlob(null);
+    setHighlighted(null);
+
+    (async () => {
+      try {
+        if (mode === "tree") {
+          const result = await getTree(repoId, path);
+          if (cancelled) return;
+          if (result === null) {
+            setNotFound(true);
+          } else {
+            setEntries(result);
+          }
+        } else {
+          const result = await getBlob(repoId, path);
+          if (cancelled) return;
+          if (result === null) {
+            setNotFound(true);
+          } else {
+            setBlob(result);
+            if (!result.is_binary && result.content !== undefined) {
+              setHighlighted(await highlight(result.content, path));
+            }
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId, mode, path]);
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <Breadcrumb className="mb-4">
+        <BreadcrumbList>
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to="/">Repositories</Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            {segments.length === 0 ? (
+              <BreadcrumbPage className="font-mono">{repoName}</BreadcrumbPage>
+            ) : (
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            )}
+          </BreadcrumbItem>
+          {segments.map((segment, i) => (
+            <span key={i} className="contents">
+              <BreadcrumbSeparator />
+              <BreadcrumbItem>
+                {i === segments.length - 1 ? (
+                  <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
+                ) : (
+                  <BreadcrumbLink asChild>
+                    <Link to={crumbHref(repoId, segments, i)} state={{ repoPath: repoName }} className="font-mono">
+                      {segment}
+                    </Link>
+                  </BreadcrumbLink>
+                )}
+              </BreadcrumbItem>
+            </span>
+          ))}
+        </BreadcrumbList>
+      </Breadcrumb>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {notFound && !error && (
+        <Alert className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Not found</AlertTitle>
+          <AlertDescription>This path doesn't exist in the repository.</AlertDescription>
+        </Alert>
+      )}
+
+      {loading && (
+        <div className="flex flex-col gap-2">
+          {[...Array(4)].map((_, i) => (
+            <Skeleton key={i} className="h-10 w-full rounded-lg" />
+          ))}
+        </div>
+      )}
+
+      {!loading && mode === "tree" && entries && (
+        <Card className="p-0">
+          <ul className="divide-y">
+            {entries
+              .slice()
+              .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+              .map((entry) => {
+                const entryPath = path ? `${path}/${entry.name}` : entry.name;
+                return (
+                  <li key={entry.oid + entry.name}>
+                    <Link
+                      to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}`}
+                      state={{ repoPath: repoName }}
+                      className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50"
+                    >
+                      {entry.is_dir ? (
+                        <Folder className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <File className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate font-mono text-sm">{entry.name}</span>
+                    </Link>
+                  </li>
+                );
+              })}
+            {entries.length === 0 && (
+              <li className="px-4 py-6 text-center text-sm text-muted-foreground">This directory is empty.</li>
+            )}
+          </ul>
+        </Card>
+      )}
+
+      {!loading && mode === "blob" && blob && (
+        <Card className="overflow-hidden p-0">
+          {blob.is_binary || highlighted === null ? (
+            <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+              {blob.is_binary ? `Binary file (${blob.size} bytes) — no preview available.` : "Loading preview…"}
+            </div>
+          ) : (
+            // shiki's own `codeToHtml` output -- real, sanitized-by-construction
+            // syntax-highlighted markup (it only ever emits styled spans
+            // around the escaped source text, never raw user HTML).
+            <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}
