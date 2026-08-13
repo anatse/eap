@@ -1,9 +1,15 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    // shadcn/ui's own generated components import via `@/lib/utils` etc.
+    alias: { '@': path.resolve(import.meta.dirname, './src') },
+  },
   server: {
     // UI-1b: `127.0.0.1`, not Vite's own default (`localhost`, which
     // resolves to `::1` here and leaves the server unreachable at

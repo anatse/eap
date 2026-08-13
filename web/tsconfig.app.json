@@ -16,6 +16,15 @@
     "noEmit": true,
     "jsx": "react-jsx",
 
+    /* shadcn/ui's own generated components import via "@/...".
+       `baseUrl` is deprecated in this TS version but still needed --
+       omitting it silently broke the shadcn CLI's own alias
+       resolution (it wrote a literal `./@/...` directory instead of
+       resolving to `./src/...`), confirmed by hand. */
+    "ignoreDeprecations": "6.0",
+    "baseUrl": ".",
+    "paths": { "@/*": ["./src/*"] },
+
     /* Linting */
     "noUnusedLocals": true,
     "noUnusedParameters": true,
