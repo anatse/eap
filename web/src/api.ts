@@ -161,6 +161,21 @@ export interface MrDiff {
   files: FileChange[];
 }
 
+/// A commit comment (P2-7) -- general (`file_path`/`line` both absent)
+/// or inline (both present). UI-4c anchors an MR's own inline comments
+/// at its source tip sha, the same real anchor `DiffView` already shows
+/// line numbers against.
+export interface CommitComment {
+  id: string;
+  repo_id: string;
+  sha: string;
+  author_subject: string;
+  body: string;
+  file_path?: string;
+  line?: number;
+  created_at: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -448,4 +463,20 @@ export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
 export async function listCheckRuns(repoId: string, sha: string): Promise<CheckRunInfo[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/check-runs`), "GET check runs");
   return (await res.json()) as CheckRunInfo[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/comments` -- every comment (general
+/// and inline) on this commit.
+export async function listComments(repoId: string, sha: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/comments`), "GET comments");
+  return (await res.json()) as CommitComment[];
+}
+
+/// `POST /repos/{id}/commits/{sha}/comments` -- `filePath`/`line` must
+/// both be set (an inline comment) or both omitted (a general one),
+/// enforced server-side.
+export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line });
+  await expectOk(res, "POST comment");
+  return (await res.json()) as CommitComment;
 }

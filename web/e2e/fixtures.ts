@@ -183,3 +183,72 @@ export async function seedRepoInOrg(accessToken: string, orgId: string): Promise
   const repo = (await res.json()) as { id: string };
   return { repoId: repo.id, repoPath };
 }
+
+export interface MrFixture {
+  repoId: string;
+  repoPath: string;
+  sourceBranch: string;
+  targetBranch: string;
+  /// A real line changed on `sourceBranch` (for a real "modified" diff
+  /// assertion) -- the file's own pre- and post-change content.
+  modifiedFile: string;
+  removedLine: string;
+  addedLine: string;
+  /// A brand-new file only `sourceBranch` has (for a real "added" diff
+  /// assertion, and UI-4b's own real-hunks-for-added-files fix).
+  addedFile: string;
+  addedFileContent: string;
+}
+
+/// Org-less (no `POST /orgs` step needed, unlike `seedRepoInOrg`) --
+/// an org-less repo's `AllowedUnscoped` read/write is open to any
+/// authenticated caller (`orgs.rs`'s own doc), so `demo`'s own real UI
+/// session can freely open a real MR against it without first needing
+/// any binding minted for that specific identity. `targetBranch` gets
+/// one real commit, `sourceBranch` branches from it with a real
+/// one-line change plus a real new file -- exactly the shape UI-4b's
+/// own diff viewer (modified + added, real hunks for both) needs.
+export async function seedMrFixture(): Promise<MrFixture> {
+  const token = await mintServiceAccountToken();
+  const repoPath = `e2e-mr-${Date.now()}`;
+  const targetBranch = "main";
+  const sourceBranch = "feature";
+  const modifiedFile = "main.rs";
+  const removedLine = 'println!("hello");';
+  const addedLine = 'println!("hello, world!");';
+  const addedFile = "lib.rs";
+  const addedFileContent = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}";
+
+  const createRes = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`failed to create the e2e MR fixture repo: HTTP ${createRes.status}`);
+  }
+  const repo = (await createRes.json()) as { id: string; disk_path: string };
+
+  const work = mkdtempSync(join(tmpdir(), "ui4c-e2e-"));
+  try {
+    git(["init", "-q", `--initial-branch=${targetBranch}`], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+
+    writeFileSync(join(work, modifiedFile), `fn main() {\n    ${removedLine}\n}\n`);
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", "base"], work);
+    git(["push", "-q", repo.disk_path, targetBranch], work);
+
+    git(["checkout", "-q", "-b", sourceBranch], work);
+    writeFileSync(join(work, modifiedFile), `fn main() {\n    ${addedLine}\n}\n`);
+    writeFileSync(join(work, addedFile), `${addedFileContent}\n`);
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", "feature work"], work);
+    git(["push", "-q", repo.disk_path, sourceBranch], work);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  return { repoId: repo.id, repoPath, sourceBranch, targetBranch, modifiedFile, removedLine, addedLine, addedFile, addedFileContent };
+}

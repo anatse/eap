@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileDiff as FileDiffIcon } from "lucide-react";
+import { ChevronDown, ChevronRight, FileDiff as FileDiffIcon, MessageSquarePlus } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import type { DiffHunk, FileChange, MrDiff } from "@/api";
+import { createComment, listComments, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 
 const KIND_LABEL: Record<FileChange["kind"], string> = {
@@ -13,24 +14,79 @@ const KIND_LABEL: Record<FileChange["kind"], string> = {
   copied: "copied",
 };
 
+interface ActiveCompose {
+  filePath: string;
+  line: number;
+}
+
 /// A real GitHub-style unified diff view over UI-4a's `MrDiff` -- one
 /// collapsible file per changed path, real syntax-highlighted hunks
 /// (shiki's own real TextMate grammars, the same engine `RepoBrowsePage`'s
 /// blob view already uses -- see `highlightLines`'s own doc for how a
 /// whole hunk's old-side/new-side snippet is highlighted once and split
-/// by line, rather than each line highlighted in isolation).
-export function DiffView({ diff }: { diff: MrDiff }) {
+/// by line, rather than each line highlighted in isolation), plus
+/// UI-4c's own inline comments -- real `commit_comments.rs` rows
+/// anchored at `sha` (an MR's own source tip), the same "file_path +
+/// line" primitive that route has carried since P2-7, just given a real
+/// UI for the first time here.
+export function DiffView({ diff, repoId, sha }: { diff: MrDiff; repoId: string; sha: string }) {
+  const [comments, setComments] = useState<CommitComment[] | null>(null);
+  const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listComments(repoId, sha)
+      .then((c) => {
+        if (!cancelled) setComments(c);
+      })
+      .catch(() => {
+        if (!cancelled) setComments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId, sha]);
+
+  function commentsFor(filePath: string, line: number): CommitComment[] {
+    return (comments ?? []).filter((c) => c.file_path === filePath && c.line === line);
+  }
+
+  async function submitComment(filePath: string, line: number, body: string) {
+    const created = await createComment(repoId, sha, body, filePath, line);
+    setComments((prev) => [...(prev ?? []), created]);
+    setActiveCompose(null);
+  }
+
+  function toggleCompose(filePath: string, line: number) {
+    setActiveCompose((prev) => (prev?.filePath === filePath && prev.line === line ? null : { filePath, line }));
+  }
+
   return (
     <div className="flex flex-col gap-3">
       {diff.files.map((file) => (
-        <FileDiffCard key={`${file.path}:${file.from ?? ""}`} file={file} />
+        <FileDiffCard
+          key={`${file.path}:${file.from ?? ""}`}
+          file={file}
+          commentsFor={commentsFor}
+          activeComposeLine={activeCompose?.filePath === file.path ? activeCompose.line : null}
+          onToggleCompose={(line) => toggleCompose(file.path, line)}
+          onSubmitComment={(line, body) => submitComment(file.path, line, body)}
+        />
       ))}
       {diff.files.length === 0 && <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>}
     </div>
   );
 }
 
-function FileDiffCard({ file }: { file: FileChange }) {
+interface FileDiffCardProps {
+  file: FileChange;
+  commentsFor: (filePath: string, line: number) => CommitComment[];
+  activeComposeLine: number | null;
+  onToggleCompose: (line: number) => void;
+  onSubmitComment: (line: number, body: string) => Promise<void>;
+}
+
+function FileDiffCard({ file, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
   const [collapsed, setCollapsed] = useState(false);
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
@@ -58,7 +114,7 @@ function FileDiffCard({ file }: { file: FileChange }) {
         ) : file.hunks.length === 0 ? (
           <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
         ) : (
-          <HunkTable file={file} />
+          <HunkTable file={file} commentsFor={commentsFor} activeComposeLine={activeComposeLine} onToggleCompose={onToggleCompose} onSubmitComment={onSubmitComment} />
         ))}
     </Card>
   );
@@ -69,7 +125,7 @@ interface HighlightedHunk {
   newLines: string[];
 }
 
-function HunkTable({ file }: { file: FileChange }) {
+function HunkTable({ file, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
   const [highlighted, setHighlighted] = useState<HighlightedHunk[] | null>(null);
 
   useEffect(() => {
@@ -93,14 +149,33 @@ function HunkTable({ file }: { file: FileChange }) {
     <table className="w-full border-collapse font-mono text-xs">
       <tbody>
         {file.hunks.map((hunk, hunkIndex) => (
-          <HunkRows key={hunkIndex} hunk={hunk} highlighted={highlighted?.[hunkIndex]} />
+          <HunkRows
+            key={hunkIndex}
+            hunk={hunk}
+            highlighted={highlighted?.[hunkIndex]}
+            filePath={file.path}
+            commentsFor={commentsFor}
+            activeComposeLine={activeComposeLine}
+            onToggleCompose={onToggleCompose}
+            onSubmitComment={onSubmitComment}
+          />
         ))}
       </tbody>
     </table>
   );
 }
 
-function HunkRows({ hunk, highlighted }: { hunk: DiffHunk; highlighted?: HighlightedHunk }) {
+interface HunkRowsProps {
+  hunk: DiffHunk;
+  highlighted?: HighlightedHunk;
+  filePath: string;
+  commentsFor: (filePath: string, line: number) => CommitComment[];
+  activeComposeLine: number | null;
+  onToggleCompose: (line: number) => void;
+  onSubmitComment: (line: number, body: string) => Promise<void>;
+}
+
+function HunkRows({ hunk, highlighted, filePath, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
   let oldIdx = 0;
@@ -109,13 +184,24 @@ function HunkRows({ hunk, highlighted }: { hunk: DiffHunk; highlighted?: Highlig
   return (
     <Fragment>
       <tr className="bg-muted/40 text-muted-foreground">
-        <td colSpan={3} className="px-2 py-1">
+        <td colSpan={4} className="px-2 py-1">
           @@ -{hunk.old_start},{hunk.old_lines} +{hunk.new_start},{hunk.new_lines} @@
         </td>
       </tr>
       {hunk.lines.map((line, lineIndex) => {
         const rowOldNum = line.kind !== "added" ? oldNum : null;
         const rowNewNum = line.kind !== "removed" ? newNum : null;
+        // Inline comments anchor on the *new*-side line number only --
+        // the backend's own `line` field (`commit_comments.rs`) has no
+        // old/new "side" concept, just "the line in the file as it
+        // exists at this sha," so a removed line (which doesn't exist
+        // in the file at this commit at all) has no line number that
+        // could mean anything there. A real bug found via browser
+        // verification, not assumed: using `rowNewNum ?? rowOldNum` let
+        // a removed line's old-number collide with an unrelated added
+        // line's new-number (e.g. both "2"), opening two compose boxes
+        // at once for what the UI treated as "the same line."
+        const anchorLine = rowNewNum;
         const html = line.kind === "removed" ? highlighted?.oldLines[oldIdx] : highlighted?.newLines[newIdx];
         if (line.kind !== "added") {
           oldNum++;
@@ -127,17 +213,92 @@ function HunkRows({ hunk, highlighted }: { hunk: DiffHunk; highlighted?: Highlig
         }
         const rowClass = line.kind === "added" ? "bg-green-50" : line.kind === "removed" ? "bg-red-50" : "";
         const marker = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+        const threadComments = anchorLine !== null ? commentsFor(filePath, anchorLine) : [];
+        const composing = anchorLine !== null && activeComposeLine === anchorLine;
+
         return (
-          <tr key={lineIndex} className={rowClass}>
-            <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowOldNum ?? ""}</td>
-            <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowNewNum ?? ""}</td>
-            <td className="whitespace-pre px-2">
-              <span className="mr-1 select-none text-muted-foreground">{marker}</span>
-              {html !== undefined ? <span dangerouslySetInnerHTML={{ __html: html }} /> : <span>{line.content}</span>}
-            </td>
-          </tr>
+          <Fragment key={lineIndex}>
+            <tr className={`${rowClass} group`}>
+              <td className="w-6 shrink-0 select-none px-1 text-center align-top">
+                {anchorLine !== null && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleCompose(anchorLine)}
+                    className="invisible text-muted-foreground hover:text-foreground group-hover:visible"
+                    title="Add comment"
+                  >
+                    <MessageSquarePlus className="size-3.5" />
+                  </button>
+                )}
+              </td>
+              <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowOldNum ?? ""}</td>
+              <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowNewNum ?? ""}</td>
+              <td className="whitespace-pre px-2">
+                <span className="mr-1 select-none text-muted-foreground">{marker}</span>
+                {html !== undefined ? <span dangerouslySetInnerHTML={{ __html: html }} /> : <span>{line.content}</span>}
+              </td>
+            </tr>
+            {(threadComments.length > 0 || composing) && (
+              <tr>
+                <td colSpan={4} className="border-t bg-background px-4 py-2">
+                  {threadComments.map((c) => (
+                    <div key={c.id} className="mb-2 rounded-md border p-2 text-xs">
+                      <p className="mb-1 font-mono font-medium">{c.author_subject}</p>
+                      <p className="whitespace-pre-wrap">{c.body}</p>
+                    </div>
+                  ))}
+                  {composing && anchorLine !== null && (
+                    <CommentComposer
+                      onCancel={() => onToggleCompose(anchorLine)}
+                      onSubmit={(body) => onSubmitComment(anchorLine, body)}
+                    />
+                  )}
+                </td>
+              </tr>
+            )}
+          </Fragment>
         );
       })}
     </Fragment>
+  );
+}
+
+function CommentComposer({ onCancel, onSubmit }: { onCancel: () => void; onSubmit: (body: string) => Promise<void> }) {
+  const [body, setBody] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit(body);
+      setBody("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <textarea
+        autoFocus
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        placeholder="Leave a comment"
+        className="min-h-16 w-full rounded-md border bg-background px-2 py-1.5 text-xs outline-none"
+      />
+      {error && <p className="text-xs text-destructive">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <Button variant="ghost" size="sm" onClick={onCancel} disabled={submitting}>
+          Cancel
+        </Button>
+        <Button size="sm" onClick={() => void submit()} disabled={submitting || !body.trim()}>
+          {submitting ? "Commenting…" : "Comment"}
+        </Button>
+      </div>
+    </div>
   );
 }

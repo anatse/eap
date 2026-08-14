@@ -9,6 +9,7 @@ import {
   listReviews,
   markMergeRequestReady,
   mergeMergeRequest,
+  submitReview,
   type CheckRunInfo,
   type MergeRequestInfo,
   type MrDiff,
@@ -47,6 +48,7 @@ export function MergeRequestDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
+  const [reviewPending, setReviewPending] = useState(false);
 
   async function load() {
     setError(null);
@@ -76,6 +78,19 @@ export function MergeRequestDetailPage() {
       setActionError(String(e));
     } finally {
       setActionPending(false);
+    }
+  }
+
+  async function submit(state: "approved" | "changes_requested") {
+    setReviewPending(true);
+    setActionError(null);
+    try {
+      await submitReview(repoId, mrId, state);
+      setReviews(await listReviews(repoId, mrId));
+    } catch (e) {
+      setActionError(String(e));
+    } finally {
+      setReviewPending(false);
     }
   }
 
@@ -185,7 +200,19 @@ export function MergeRequestDetailPage() {
             </div>
             <Separator />
             <div>
-              <h2 className="mb-2 text-sm font-medium">Reviews</h2>
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-sm font-medium">Reviews</h2>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => void submit("approved")}>
+                    <CheckCircle2 className="size-3.5 text-green-600" />
+                    Approve
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => void submit("changes_requested")}>
+                    <XCircle className="size-3.5 text-amber-600" />
+                    Request changes
+                  </Button>
+                </div>
+              </div>
               {reviews === null && <Skeleton className="h-6 w-full" />}
               {reviews && reviews.length === 0 && <p className="text-sm text-muted-foreground">No reviews yet.</p>}
               {reviews && reviews.length > 0 && (
@@ -210,7 +237,7 @@ export function MergeRequestDetailPage() {
               ))}
             </div>
           )}
-          {diff && <DiffView diff={diff} />}
+          {diff && <DiffView diff={diff} repoId={repoId} sha={diff.source_oid} />}
         </>
       )}
     </div>
