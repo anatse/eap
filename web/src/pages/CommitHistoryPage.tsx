@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, GitCommitHorizontal } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
-import { getCommits, type CommitInfo } from "@/api";
+import { getCommits, isNotFound, type CommitInfo } from "@/api";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -33,6 +33,14 @@ export function CommitHistoryPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The backend's own real reason text for a 404 (e.g. "this repository
+  // has no commits yet (HEAD is unborn)") -- a real, calm, expected
+  // state (found via a real user report against a genuinely empty
+  // repo), not the same thing as `error`, which is reserved for an
+  // actual failure. Before this, `getCommits` threw unconditionally on
+  // any 404, so this page had no way to distinguish the two and always
+  // showed its generic destructive "Something went wrong" alert.
+  const [notFoundReason, setNotFoundReason] = useState<string | null>(null);
 
   // A ref change is a new history, not a continuation -- reset and
   // refetch page one rather than appending onto the previous ref's list.
@@ -40,14 +48,19 @@ export function CommitHistoryPage() {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setNotFoundReason(null);
     setCommits([]);
     setNextCursor(undefined);
 
     getCommits(repoId, { ref: currentRef })
       .then((page) => {
         if (cancelled) return;
-        setCommits(page.commits);
-        setNextCursor(page.next_cursor);
+        if (isNotFound(page)) {
+          setNotFoundReason(page.reason);
+        } else {
+          setCommits(page.commits);
+          setNextCursor(page.next_cursor);
+        }
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(String(e));
@@ -66,8 +79,16 @@ export function CommitHistoryPage() {
     setLoadingMore(true);
     try {
       const page = await getCommits(repoId, { ref: currentRef, cursor: nextCursor });
-      setCommits((prev) => [...prev, ...page.commits]);
-      setNextCursor(page.next_cursor);
+      // A 404 here would mean the cursor's own commit vanished between
+      // page loads -- a real, if unlikely, failure worth surfacing as an
+      // error rather than silently treating a mid-pagination 404 the
+      // same as "never had any commits."
+      if (isNotFound(page)) {
+        setError(page.reason);
+      } else {
+        setCommits((prev) => [...prev, ...page.commits]);
+        setNextCursor(page.next_cursor);
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -118,6 +139,14 @@ export function CommitHistoryPage() {
         </Alert>
       )}
 
+      {notFoundReason && !error && (
+        <Alert className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Not found</AlertTitle>
+          <AlertDescription>{notFoundReason}</AlertDescription>
+        </Alert>
+      )}
+
       {loading && (
         <div className="flex flex-col gap-2">
           {[...Array(5)].map((_, i) => (
@@ -126,7 +155,7 @@ export function CommitHistoryPage() {
         </div>
       )}
 
-      {!loading && !error && (
+      {!loading && !error && !notFoundReason && (
         <Card className="p-0">
           <ul className="divide-y">
             {commits.map((commit) => (

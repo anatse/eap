@@ -218,6 +218,13 @@ export interface NotFound {
   reason: string;
 }
 
+/// Shared by every page checking a `T | NotFound` result (`RepoBrowsePage`,
+/// `CommitHistoryPage`) -- was duplicated per-page at first; promoted
+/// here once a second page needed the identical guard.
+export function isNotFound<T>(result: T | NotFound): result is NotFound {
+  return typeof result === "object" && result !== null && "reason" in result;
+}
+
 /// `path` is a tree-relative path with no leading slash (`""` for the
 /// repo root) -- matches `browse.rs::RefPathQuery`'s own convention.
 /// `ref` empty/omitted means the repository's own default branch, same
@@ -249,12 +256,21 @@ export async function getBlob(repoId: string, path: string, ref?: string): Promi
 /// UI-2a's `GET /repos/{id}/commits` -- a page of history, newest-first.
 /// `cursor`, when supplied, resumes from the previous page's own
 /// `next_cursor`. `ref` empty/omitted means the default branch.
-export async function getCommits(repoId: string, opts: { ref?: string; cursor?: string; limit?: number }): Promise<CommitLogPage> {
+/// Returns a `NotFound` (with the backend's own real reason text) on a
+/// 404 -- same "absence is a normal case, don't throw a scary error for
+/// it" contract `getTree`/`getBlob` already use, and a real gap found
+/// by a real user report against a genuinely empty repo: this function
+/// used to throw unconditionally on any non-2xx status, so `CommitHistoryPage`
+/// had no way to show anything but its generic "Something went wrong"
+/// alert for "this repository has no commits yet" -- a real, calm,
+/// expected state, not an error.
+export async function getCommits(repoId: string, opts: { ref?: string; cursor?: string; limit?: number }): Promise<CommitLogPage | NotFound> {
   const qs = new URLSearchParams();
   if (opts.ref) qs.set("ref", opts.ref);
   if (opts.cursor) qs.set("cursor", opts.cursor);
   if (opts.limit) qs.set("limit", String(opts.limit));
   const res = await apiFetch(`/repos/${repoId}/commits?${qs.toString()}`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "not found" };
   await expectOk(res, "GET commits");
   return (await res.json()) as CommitLogPage;
 }

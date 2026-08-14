@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, File, Folder, GitPullRequest, History, UserRound } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
-import { getBlob, getTree, type BlobContent, type NotFound, type TreeEntry } from "@/api";
+import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
@@ -29,10 +29,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 function crumbHref(repoId: string, segments: string[], uptoIndex: number, refQuery: string): string {
   const path = segments.slice(0, uptoIndex + 1).join("/");
   return `/repos/${repoId}/tree/${path}${refQuery}`;
-}
-
-function isNotFound<T>(result: T | NotFound): result is NotFound {
-  return typeof result === "object" && result !== null && "reason" in result;
 }
 
 export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
