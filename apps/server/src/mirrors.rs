@@ -3,20 +3,24 @@
 //! | route | requires |
 //! |---|---|
 //! | `POST /repos/{id}/mirrors` | `admin` on the repo |
+//! | `GET /repos/{id}/mirrors` | `admin` on the repo |
 //!
 //! `admin`, matching `branch_protection.rs`'s own reasoning: configuring
 //! a pull-mirror is a structural change to the repository (an external
 //! remote will now write objects/refs into it on a schedule this caller
 //! doesn't control moment-to-moment), the same class of decision
-//! `Action::Admin` already covers.
+//! `Action::Admin` already covers -- and `branch_protection.rs`'s own
+//! `list_rules` gates its list route the same way its create route does,
+//! the direct precedent followed here for `list_mirrors` too.
 //!
-//! Only `POST` for now — no list/delete route yet. `MirrorRepository`
-//! itself has everything a list/delete route would need
-//! (`list_all_mirrors` today is unscoped/global, used by the scheduler;
-//! a real per-repo list/delete route is a small, real, deliberately
-//! deferred addition, not a gap hidden behind "not yet implemented" —
-//! this task's own DoD is the scheduler + dedup + sync-lag baseline, not
-//! full CRUD).
+//! **UI-6's own real gap, closed here**: `GET` didn't exist at all until
+//! now -- `MirrorRepository::list_all_mirrors` (unscoped/global, used by
+//! the scheduler) was the only list query, and `POST`'s own response was
+//! the only way a caller ever saw a mirror's row, with no way to see it
+//! again afterward, let alone its `last_sync_status`/`last_synced_at`
+//! (real fields, populated by `mirror_scheduler.rs`, but with no route
+//! that ever returned them back out). Delete is still real, deliberately
+//! deferred scope -- not this task's own DoD ("mirror sync status").
 
 use crate::authn;
 use crate::state::AppState;
@@ -50,6 +54,12 @@ pub struct MirrorResponse {
     pub repo_id: Uuid,
     pub remote_url: String,
     pub credentials_secret_id: Option<Uuid>,
+    /// `None` on a mirror the scheduler hasn't attempted yet -- distinct
+    /// from a real `"success"`/`"error: ..."` string (`MirrorRepository`'s
+    /// own doc on `record_sync_result`), so a UI can tell "never synced"
+    /// from "synced and it worked" without guessing from a null timestamp.
+    pub last_sync_status: Option<String>,
+    pub last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<metadata::MirrorConfig> for MirrorResponse {
@@ -59,6 +69,8 @@ impl From<metadata::MirrorConfig> for MirrorResponse {
             repo_id: m.repo_id.as_uuid(),
             remote_url: m.remote_url,
             credentials_secret_id: m.credentials_secret_id.map(|s| s.as_uuid()),
+            last_sync_status: m.last_sync_status,
+            last_synced_at: m.last_synced_at,
         }
     }
 }
@@ -121,6 +133,17 @@ pub async fn create_mirror(
         .await
     {
         Ok(mirror) => (StatusCode::CREATED, Json(MirrorResponse::from(mirror))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn list_mirrors(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    match state.mirrors.list_mirrors_for_repo(repo_id).await {
+        Ok(mirrors) => Json(mirrors.into_iter().map(MirrorResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
 }

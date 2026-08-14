@@ -449,6 +449,37 @@ paths:
         "404":
           description: No such rule on this repository.
   /repos/{id}/mirrors:
+    get:
+      operationId: listMirrors
+      summary: List this repository's mirror configs, with sync status (UI-6).
+      description: >
+        Every mirror_config row on this repository, including
+        last_sync_status/last_synced_at as recorded by the scheduler
+        (mirror_scheduler.rs) after each attempt. Scoped to one repo,
+        unlike the scheduler's own unscoped list_all_mirrors.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: This repository's mirror configs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MirrorResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
     post:
       operationId: createMirror
       summary: Configure a pull-mirror for a repository (P3-7).
@@ -2320,6 +2351,14 @@ components:
         credentials_secret_id:
           type: string
           format: uuid
+          nullable: true
+        last_sync_status:
+          type: string
+          nullable: true
+          description: 'Null until the scheduler''s first sync attempt; "success" or "error: ..." after.'
+        last_synced_at:
+          type: string
+          format: date-time
           nullable: true
     CreateMergeRequestRequest:
       type: object

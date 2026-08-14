@@ -1,0 +1,187 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, CheckCircle2, GitFork, Plus, XCircle } from "lucide-react";
+import { Link, useLocation, useParams } from "react-router";
+import { createMirror, listMirrors, type MirrorInfo } from "@/api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+
+/// UI-6: admin (per-repo) view over `GET/POST /repos/{id}/mirrors` --
+/// `mirrors.rs`'s own doc: configuring/viewing a pull-mirror both
+/// require `admin` on this specific repo, not a platform-wide role, the
+/// same reason `list_mirrors_for_repo` is scoped to one repo rather than
+/// the scheduler's own unscoped global list.
+export function RepoMirrorsPage() {
+  const { repoId = "" } = useParams<{ repoId: string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [mirrors, setMirrors] = useState<MirrorInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  async function load() {
+    try {
+      setMirrors(await listMirrors(repoId));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">Repositories</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>Mirrors</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus className="size-3.5" />
+          New mirror
+        </Button>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {mirrors === null && !error && (
+        <div className="flex flex-col gap-2">
+          {[...Array(2)].map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      )}
+
+      {mirrors && (
+        <Card className="p-0">
+          <ul className="divide-y">
+            {mirrors.map((mirror) => (
+              <li key={mirror.id} className="flex items-center gap-3 px-4 py-3">
+                <GitFork className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-mono text-sm">{mirror.remote_url}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {mirror.last_synced_at ? `last synced ${new Date(mirror.last_synced_at).toLocaleString()}` : "never synced yet"}
+                  </p>
+                </div>
+                <SyncStatusBadge status={mirror.last_sync_status} />
+              </li>
+            ))}
+            {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No mirrors configured.</li>}
+          </ul>
+        </Card>
+      )}
+
+      <CreateMirrorDialog repoId={repoId} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+    </div>
+  );
+}
+
+/// `last_sync_status` is a free-form operator string (`"success"` or
+/// `"error: ..."`), not a closed enum (`MirrorRepository`'s own doc) --
+/// matched by prefix rather than exact equality.
+function SyncStatusBadge({ status }: { status?: string }) {
+  if (!status) {
+    return <Badge variant="outline">pending</Badge>;
+  }
+  if (status.startsWith("error")) {
+    return (
+      <Badge variant="outline" className="gap-1 text-red-700">
+        <XCircle className="size-3.5" />
+        {status}
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="gap-1 text-green-700">
+      <CheckCircle2 className="size-3.5" />
+      {status}
+    </Badge>
+  );
+}
+
+function CreateMirrorDialog({
+  repoId,
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => Promise<void>;
+}) {
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await createMirror(repoId, remoteUrl);
+      setRemoteUrl("");
+      onOpenChange(false);
+      await onCreated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New pull mirror</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder="https://example.com/upstream.git" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !remoteUrl.trim()}>
+            {submitting ? "Creating…" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

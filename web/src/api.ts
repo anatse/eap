@@ -176,6 +176,42 @@ export interface CommitComment {
   created_at: string;
 }
 
+/// UI-6: a `search::CommitHit`, re-checked against casbin per-hit by
+/// `search_api.rs` before it's ever returned -- every row this type
+/// describes is one the caller could already `git clone` and see for
+/// themselves, never a leak of a private repo's own commit history.
+export interface CommitHit {
+  repo_id: string;
+  sha: string;
+  message: string;
+  author_name: string;
+  author_email: string;
+  author_time: string;
+  score: number;
+}
+
+/// A live `cluster_node` row (`GET /cluster/nodes`) -- only ever
+/// includes nodes whose heartbeat is still fresh (`cluster_membership.rs`'s
+/// own `STALE_AFTER`), so every row here is a real, currently-live node,
+/// not a historical roster.
+export interface ClusterNode {
+  node_id: string;
+  joined_at: string;
+  last_heartbeat_at: string;
+}
+
+/// UI-6: `mirror_config`'s own real sync bookkeeping, over the wire for
+/// the first time -- `last_sync_status`/`last_synced_at` are both `null`
+/// until `mirror_scheduler.rs`'s own first sync attempt.
+export interface MirrorInfo {
+  id: string;
+  repo_id: string;
+  remote_url: string;
+  credentials_secret_id?: string;
+  last_sync_status?: string;
+  last_synced_at?: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -495,4 +531,41 @@ export async function createComment(repoId: string, sha: string, body: string, f
   const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line });
   await expectOk(res, "POST comment");
   return (await res.json()) as CommitComment;
+}
+
+/// `GET /search/commits?q=&repo_id=&limit=` (UI-6) -- `repo_id` scopes
+/// to one repository, `q must not be empty` server-side (empty is
+/// treated as "no query yet" client-side instead, see `SearchPage`).
+export async function searchCommits(q: string, opts?: { repoId?: string; limit?: number }): Promise<CommitHit[]> {
+  const qs = new URLSearchParams({ q });
+  if (opts?.repoId) qs.set("repo_id", opts.repoId);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
+  return (await res.json()) as CommitHit[];
+}
+
+/// `GET /cluster/nodes` (P3-4) -- every node whose heartbeat is still
+/// fresh, any authenticated caller.
+export async function listClusterNodes(): Promise<ClusterNode[]> {
+  const res = await expectOk(await apiFetch("/cluster/nodes"), "GET cluster nodes");
+  return (await res.json()) as ClusterNode[];
+}
+
+/// `GET /repos/{id}/mirrors` (UI-6) -- this repository's own mirror
+/// configs, with real sync status. Requires `admin` on the repo, same
+/// gate `createMirror` already needs.
+export async function listMirrors(repoId: string): Promise<MirrorInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors`), "GET mirrors");
+  return (await res.json()) as MirrorInfo[];
+}
+
+/// `POST /repos/{id}/mirrors` -- pull-direction only, `mirror_scheduler.rs`'s
+/// own doc; `credentials_secret_id` isn't taken here since minting a
+/// secret is a separate, deliberately unexposed call (`mirrors.rs`'s own
+/// "resolve, don't mint" doc) -- this UI only ever creates anonymous-remote
+/// mirrors.
+export async function createMirror(repoId: string, remoteUrl: string): Promise<MirrorInfo> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl });
+  await expectOk(res, "POST mirror");
+  return (await res.json()) as MirrorInfo;
 }

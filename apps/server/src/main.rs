@@ -441,7 +441,7 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
-        .route("/repos/{id}/mirrors", post(mirrors::create_mirror))
+        .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
         .route("/pats", post(pats::create_pat))
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
@@ -773,6 +773,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
@@ -2286,6 +2287,34 @@ mod tests {
         assert_eq!(created["remote_url"], "https://example.invalid/upstream.git");
         assert_eq!(created["repo_id"], repo_id);
         assert!(created["credentials_secret_id"].is_null(), "no credentials were given, so none should be stored");
+
+        // UI-6: GET .../mirrors is gated the same way (mallory still has
+        // no standing) and reports the real, just-created row back.
+        //
+        // Deliberately not asserting `last_sync_status`/`last_synced_at`
+        // are null here: `mirror_scheduler::run_once` scans
+        // `list_all_mirrors` -- unscoped, global, by design (its own
+        // module doc) -- against this same shared test database every
+        // other `#[tokio::test]` in this file also uses, and at least one
+        // (`three_concurrent_scheduler_replicas_sync_a_mirror_exactly_once_per_tick`)
+        // calls `run_once` directly rather than through `spawn_scheduler`'s
+        // 300s delay. A real, once-observed race under a full
+        // `cargo test --workspace` run: that unrelated test's own
+        // immediate sweep can reach this mirror's row before this
+        // assertion does, since Rust's test runner runs `#[tokio::test]`s
+        // in parallel. The "freshly created mirror has never synced"
+        // invariant is already covered without that race by
+        // `crates/metadata::mirror::tests::create_then_list_round_trips`,
+        // which asserts directly against `MirrorRepository` with no
+        // scheduler in the picture at all.
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/repos/{repo_id}/mirrors")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+
+        let (status, mirrors) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/mirrors")).await;
+        assert_eq!(status, StatusCode::OK);
+        let mirrors = mirrors.as_array().unwrap();
+        assert_eq!(mirrors.len(), 1);
+        assert_eq!(mirrors[0]["remote_url"], "https://example.invalid/upstream.git");
     }
 
     /// Same `AllowedUnscoped` gap `branch_protection_cannot_be_configured_on_an_org_less_repository`

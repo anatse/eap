@@ -1,4 +1,4 @@
-import { Building2, GitBranch, LogOut } from "lucide-react";
+import { Building2, GitBranch, LogOut, Search, Server } from "lucide-react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 
@@ -13,6 +13,14 @@ export function AppHeader({ onSignOut }: { onSignOut: () => void }) {
         <Link to="/orgs" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
           <Building2 className="size-4" />
           Organizations
+        </Link>
+        <Link to="/search" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
+          <Search className="size-4" />
+          Search
+        </Link>
+        <Link to="/cluster" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
+          <Server className="size-4" />
+          Cluster
         </Link>
       </div>
       <Button variant="ghost" size="sm" onClick={onSignOut}>

@@ -10,6 +10,9 @@ import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
 import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
 import { MergeRequestDetailPage } from "@/pages/MergeRequestDetailPage";
+import { SearchPage } from "@/pages/SearchPage";
+import { ClusterPage } from "@/pages/ClusterPage";
+import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -86,8 +89,11 @@ function App() {
         <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
         <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
         <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
+        <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
         <Route path="/orgs" element={<OrgsPage />} />
         <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
+        <Route path="/search" element={<SearchPage />} />
+        <Route path="/cluster" element={<ClusterPage />} />
       </Routes>
     </main>
   );

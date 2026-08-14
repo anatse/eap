@@ -79,6 +79,15 @@ pub trait MirrorRepository: Send + Sync {
     /// takes (`crates/metadata/src/lib.rs`'s own doc).
     async fn list_all_mirrors(&self) -> Result<Vec<MirrorConfig>>;
 
+    /// Every mirror config on one repository — UI-6's own real gap:
+    /// `list_all_mirrors` is the scheduler's unscoped discovery query,
+    /// never meant for a per-repo admin view (and never authorization-
+    /// checked against a single repo). A repo can have more than one
+    /// mirror config (this module's own top-of-file doc), so a status
+    /// dashboard needs the real list, not just the single row `POST`
+    /// happens to return at creation time.
+    async fn list_mirrors_for_repo(&self, repo_id: RepoId) -> Result<Vec<MirrorConfig>>;
+
     /// Records the outcome of the most recent sync attempt — `status` is a
     /// short human string (`"success"`, or `"error: <message>"`), not a
     /// closed enum: this is operator-facing bookkeeping, not something any
@@ -148,6 +157,18 @@ impl MirrorRepository for PostgresMirrorRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to list mirror configs: {e}")))?;
+        rows.into_iter().map(row_to_config).collect()
+    }
+
+    async fn list_mirrors_for_repo(&self, repo_id: RepoId) -> Result<Vec<MirrorConfig>> {
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, created_at \
+             FROM mirror_config WHERE repo_id = $1 ORDER BY id",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to list mirror configs for repo {repo_id}: {e}")))?;
         rows.into_iter().map(row_to_config).collect()
     }
 
@@ -236,5 +257,20 @@ mod tests {
         let mirrors = PostgresMirrorRepository::new(pool);
         let err = mirrors.record_sync_result(Uuid::new_v4(), "success", Utc::now()).await.unwrap_err();
         assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn list_mirrors_for_repo_is_scoped_to_one_repo_not_the_global_list() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_a = a_repo(&pool).await;
+        let repo_b = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+
+        let a_mirror = mirrors.create_mirror(Uuid::new_v4(), repo_a, MirrorDirection::Pull, "https://example.invalid/a.git", None).await.unwrap();
+        let _b_mirror = mirrors.create_mirror(Uuid::new_v4(), repo_b, MirrorDirection::Pull, "https://example.invalid/b.git", None).await.unwrap();
+
+        let for_a = mirrors.list_mirrors_for_repo(repo_a).await.unwrap();
+        assert_eq!(for_a.len(), 1, "repo_b's own mirror must not leak into repo_a's list");
+        assert_eq!(for_a[0].id, a_mirror.id);
     }
 }

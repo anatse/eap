@@ -301,3 +301,64 @@ export async function resolveCheckRun(repoId: string, sha: string): Promise<void
     throw new Error(`failed to resolve the e2e check run: HTTP ${res.status}`);
   }
 }
+
+/// UI-6: pushes a real commit through the real HTTP git transport,
+/// authenticated as `accessToken`'s own subject via a freshly minted
+/// PAT -- **not** a local disk-path push like every other fixture in
+/// this file. A real, load-bearing distinction found by hand while
+/// verifying the search UI: `hooks/post-receive` (installed on every
+/// repo at creation, `P0-5`) only calls back to publish
+/// `RepositoryUpdated` when `$APP_INTERNAL_CALLBACK_URL` is set in its
+/// environment -- which only the server's own smart-HTTP bridge does
+/// for a push that actually goes through it. A `git push` straight to
+/// the bare repo's own disk path (every other fixture here) never sets
+/// that variable, so the hook's own `if [ -n "$APP_INTERNAL_CALLBACK_URL" ]`
+/// guard silently no-ops -- by design (the hook must never gate a push
+/// on that callback succeeding), but it also means such a push can
+/// never reach the outbox -> Kafka -> search-indexer pipeline at all,
+/// confirmed against a real `search_index_freshness_lag_is_measured_for_real`
+/// Rust test, which pushes the identical way (`http://git:<pat>@...`)
+/// for the exact same reason.
+export async function seedSearchableCommit(accessToken: string): Promise<{ repoPath: string; uniqueTerm: string }> {
+  const patRes = await fetch(`${API_BASE}/pats`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: `ui6-e2e-${Date.now()}` }),
+  });
+  if (!patRes.ok) {
+    throw new Error(`failed to mint a PAT for the e2e search fixture: HTTP ${patRes.status}`);
+  }
+  const pat = (await patRes.json()) as { token: string };
+
+  const repoPath = `e2e-search-${Date.now()}`;
+  const createRes = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`failed to create the e2e search fixture repo: HTTP ${createRes.status}`);
+  }
+
+  // Short and alphabetic-only on purpose: tantivy's default tokenizer
+  // drops tokens over 40 chars (confirmed against its own source, see
+  // the Rust search-lag test's identical note), and a `-`/digit-heavy
+  // term risks being split across multiple tokens by the tokenizer in a
+  // way a single-word query wouldn't match as a whole.
+  const uniqueTerm = `uisixsearch${Date.now()}`;
+  const remoteUrl = `http://git:${pat.token}@127.0.0.1:8080/${repoPath}.git`;
+  const work = mkdtempSync(join(tmpdir(), "ui6-search-e2e-"));
+  try {
+    git(["init", "-q", "--initial-branch=main"], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+    writeFileSync(join(work, "a.txt"), "hello\n");
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", `commit about ${uniqueTerm}`], work);
+    git(["push", "-q", remoteUrl, "main"], work);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  return { repoPath, uniqueTerm };
+}
