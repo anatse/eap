@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, File, Folder, History, UserRound } from "lucide-react";
+import { AlertCircle, File, Folder, GitPullRequest, History, UserRound } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, type BlobContent, type NotFound, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -175,6 +175,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <History className="size-3.5 text-muted-foreground" />
             History
+          </Link>
+          <Link
+            to={`/repos/${repoId}/merge-requests`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <GitPullRequest className="size-3.5 text-muted-foreground" />
+            Merge requests
           </Link>
         </div>
       </div>

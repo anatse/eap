@@ -1,0 +1,218 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, CheckCircle2, CircleDot, GitMerge, Loader2, XCircle } from "lucide-react";
+import { Link, useLocation, useParams } from "react-router";
+import {
+  closeMergeRequest,
+  getMergeRequest,
+  getMrDiff,
+  listCheckRuns,
+  listReviews,
+  markMergeRequestReady,
+  mergeMergeRequest,
+  type CheckRunInfo,
+  type MergeRequestInfo,
+  type MrDiff,
+  type MrReviewInfo,
+} from "@/api";
+import { DiffView } from "@/components/DiffView";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
+
+const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "destructive"> = {
+  open: "default",
+  merged: "secondary",
+  closed: "destructive",
+};
+
+const CHECK_ICON: Record<string, React.ReactNode> = {
+  success: <CheckCircle2 className="size-3.5 text-green-600" />,
+  failure: <XCircle className="size-3.5 text-red-600" />,
+  error: <XCircle className="size-3.5 text-red-600" />,
+};
+
+export function MergeRequestDetailPage() {
+  const { repoId = "", mrId = "" } = useParams<{ repoId: string; mrId: string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [mr, setMr] = useState<MergeRequestInfo | null>(null);
+  const [diff, setDiff] = useState<MrDiff | null>(null);
+  const [reviews, setReviews] = useState<MrReviewInfo[] | null>(null);
+  const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState(false);
+
+  async function load() {
+    setError(null);
+    try {
+      const [mrData, reviewsData] = await Promise.all([getMergeRequest(repoId, mrId), listReviews(repoId, mrId)]);
+      setMr(mrData);
+      setReviews(reviewsData);
+      const diffData = await getMrDiff(repoId, mrId);
+      setDiff(diffData);
+      setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId, mrId]);
+
+  async function runAction(action: () => Promise<MergeRequestInfo>) {
+    setActionPending(true);
+    setActionError(null);
+    try {
+      setMr(await action());
+    } catch (e) {
+      setActionError(String(e));
+    } finally {
+      setActionPending(false);
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <Breadcrumb className="mb-4">
+        <BreadcrumbList>
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to="/">Repositories</Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono">
+                {repoName}
+              </Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to={`/repos/${repoId}/merge-requests`} state={{ repoPath: repoName }}>
+                Merge requests
+              </Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            <BreadcrumbPage>{mr?.title ?? "…"}</BreadcrumbPage>
+          </BreadcrumbItem>
+        </BreadcrumbList>
+      </Breadcrumb>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {!mr && !error && <Skeleton className="mb-4 h-24 w-full" />}
+
+      {mr && (
+        <>
+          <div className="mb-4 flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h1 className="text-lg font-medium">
+                {mr.title} {mr.is_draft && <span className="text-sm font-normal text-muted-foreground">(draft)</span>}
+              </h1>
+              <p className="mt-1 font-mono text-xs text-muted-foreground">
+                {mr.author_subject} wants to merge <span className="font-medium">{mr.source_branch}</span> into{" "}
+                <span className="font-medium">{mr.target_branch}</span>
+              </p>
+              {mr.description && <p className="mt-2 whitespace-pre-wrap text-sm">{mr.description}</p>}
+            </div>
+            <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"} className="shrink-0">
+              {mr.status}
+            </Badge>
+          </div>
+
+          {actionError && (
+            <Alert variant="destructive" className="mb-4">
+              <AlertDescription>{actionError}</AlertDescription>
+            </Alert>
+          )}
+
+          {mr.status === "open" && (
+            <div className="mb-4 flex gap-2">
+              {mr.is_draft && (
+                <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => markMergeRequestReady(repoId, mrId))}>
+                  Mark ready
+                </Button>
+              )}
+              <Button size="sm" disabled={actionPending || mr.is_draft} onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}>
+                <GitMerge className="size-3.5" />
+                Merge
+              </Button>
+              <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => closeMergeRequest(repoId, mrId))}>
+                Close
+              </Button>
+            </div>
+          )}
+
+          <Card className="mb-6 flex flex-col gap-4 p-4">
+            <div>
+              <h2 className="mb-2 text-sm font-medium">Checks</h2>
+              {checkRuns === null && <Skeleton className="h-6 w-full" />}
+              {checkRuns && checkRuns.length === 0 && <p className="text-sm text-muted-foreground">No checks reported for this commit.</p>}
+              {checkRuns && checkRuns.length > 0 && (
+                <ul className="flex flex-col gap-1.5">
+                  {checkRuns.map((run) => (
+                    <li key={run.id} className="flex items-center gap-2 text-sm">
+                      {run.status !== "completed" ? (
+                        <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                      ) : (
+                        (CHECK_ICON[run.conclusion ?? ""] ?? <CircleDot className="size-3.5 text-muted-foreground" />)
+                      )}
+                      <span className="font-mono">{run.context}</span>
+                      <span className="text-xs text-muted-foreground">{run.status === "completed" ? run.conclusion : run.status}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <Separator />
+            <div>
+              <h2 className="mb-2 text-sm font-medium">Reviews</h2>
+              {reviews === null && <Skeleton className="h-6 w-full" />}
+              {reviews && reviews.length === 0 && <p className="text-sm text-muted-foreground">No reviews yet.</p>}
+              {reviews && reviews.length > 0 && (
+                <ul className="flex flex-col gap-1.5">
+                  {reviews.map((r) => (
+                    <li key={r.id} className="flex items-center gap-2 text-sm">
+                      {r.state === "approved" ? <CheckCircle2 className="size-3.5 text-green-600" /> : <XCircle className="size-3.5 text-amber-600" />}
+                      <span className="font-mono">{r.reviewer_subject}</span>
+                      <span className="text-xs text-muted-foreground">{r.state === "approved" ? "approved" : "requested changes"}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </Card>
+
+          <h2 className="mb-2 text-sm font-medium">Changes</h2>
+          {diff === null && !error && (
+            <div className="flex flex-col gap-2">
+              {[...Array(2)].map((_, i) => (
+                <Skeleton key={i} className="h-24 w-full rounded-lg" />
+              ))}
+            </div>
+          )}
+          {diff && <DiffView diff={diff} />}
+        </>
+      )}
+    </div>
+  );
+}

@@ -421,13 +421,33 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
     use gix::object::tree::diff::ChangeDetached;
 
     match change {
+        // A real bug lived here, found 2026-08-14 via UI-4b's own diff
+        // viewer actually rendering an added file and showing "no
+        // content changes" for one with real content: both branches
+        // hardcoded `hunks: Vec::new()` unconditionally, even for a real
+        // text file, matching only `is_binary` -- so a brand-new text
+        // file's own real content never appeared in a diff at all. The
+        // pre-existing `diff_tree_matches_real_git_diff_name_status_...`
+        // test only ever asserted `old_oid`/`new_oid`/`kind` for these
+        // two cases, never `.hunks`, which is exactly why this shipped
+        // unnoticed since P2-3. Fixed the same way `Modification`
+        // already handles it: `text_hunks` against an empty old/new
+        // side respectively -- `similar::TextDiff` handles an empty side
+        // correctly (every real line reports as a real Insert/Delete),
+        // giving GitHub's own real behavior: an added file's diff shows
+        // its whole content as added lines, a deleted file's shows its
+        // whole content as removed lines.
         ChangeDetached::Addition { location, id, .. } => {
             let data = blob_data(repo, id)?;
-            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary: looks_binary(&data), hunks: Vec::new() })
+            let is_binary = looks_binary(&data);
+            let hunks = if is_binary { Vec::new() } else { text_hunks(&[], &data) };
+            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks })
         }
         ChangeDetached::Deletion { location, id, .. } => {
             let data = blob_data(repo, id)?;
-            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary: looks_binary(&data), hunks: Vec::new() })
+            let is_binary = looks_binary(&data);
+            let hunks = if is_binary { Vec::new() } else { text_hunks(&data, &[]) };
+            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks })
         }
         ChangeDetached::Modification { location, previous_id, id, .. } => {
             let old_data = blob_data(repo, previous_id)?;
@@ -2161,6 +2181,57 @@ mod tests {
         assert_eq!(removed, vec!["three"]);
         assert_eq!(added, vec!["THREE-CHANGED"]);
         assert!(context.contains(&"two") && context.contains(&"four"), "should carry real surrounding context: {context:?}");
+    }
+
+    /// A real bug, found 2026-08-14 via UI-4b's own diff viewer: an
+    /// Added/Deleted file's `hunks` were unconditionally empty, even for
+    /// a real text file, so a brand-new file's own real content never
+    /// showed up in a diff at all -- GitHub's own real behavior is that
+    /// an added file's whole content shows as added lines (and a
+    /// deleted file's whole content as removed lines).
+    #[tokio::test]
+    async fn diff_tree_reports_real_hunks_for_added_and_deleted_text_files() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("gone.txt"), "will be\ndeleted\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::remove_file(w.join("gone.txt")).unwrap();
+        std::fs::write(w.join("new.txt"), "brand\nnew\nfile\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let find = |path: &str| diff.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no change for {path}, got: {:#?}", diff.files));
+
+        let added = find("new.txt");
+        assert!(matches!(added.kind, ChangeKind::Added));
+        assert_eq!(added.hunks.len(), 1, "an added file should get one real hunk: {:?}", added.hunks);
+        let added_lines: Vec<&str> = added.hunks[0].lines.iter().map(|l| l.content.as_str()).collect();
+        assert_eq!(added_lines, vec!["brand", "new", "file"], "an added file's whole content should show as added lines");
+        assert!(added.hunks[0].lines.iter().all(|l| l.kind == DiffLineKind::Added));
+
+        let deleted = find("gone.txt");
+        assert!(matches!(deleted.kind, ChangeKind::Deleted));
+        assert_eq!(deleted.hunks.len(), 1, "a deleted file should get one real hunk: {:?}", deleted.hunks);
+        let deleted_lines: Vec<&str> = deleted.hunks[0].lines.iter().map(|l| l.content.as_str()).collect();
+        assert_eq!(deleted_lines, vec!["will be", "deleted"], "a deleted file's whole content should show as removed lines");
+        assert!(deleted.hunks[0].lines.iter().all(|l| l.kind == DiffLineKind::Removed));
     }
 
     // ------------------------------------------------------------------

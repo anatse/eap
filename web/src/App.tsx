@@ -8,6 +8,8 @@ import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
+import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
+import { MergeRequestDetailPage } from "@/pages/MergeRequestDetailPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -82,6 +84,8 @@ function App() {
         <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
         <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
         <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
+        <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
+        <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
         <Route path="/orgs" element={<OrgsPage />} />
         <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
       </Routes>

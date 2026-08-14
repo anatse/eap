@@ -54,3 +54,23 @@ export async function highlight(code: string, path: string): Promise<string> {
     theme: "github-dark",
   });
 }
+
+/// UI-4b: per-line highlighted HTML for a real code snippet -- shiki's
+/// own HTML renderer wraps each source line in its own `<span
+/// class="line">`, so highlighting the *whole* snippet at once (real
+/// multi-line context, e.g. a block comment spanning several lines
+/// highlights correctly) and then splitting by line afterward is both
+/// more correct and far cheaper than highlighting each line in
+/// isolation would be. `DiffView`'s own hunk renderer is the first
+/// caller: it reconstructs a hunk's old-side and new-side snippets
+/// (context+removed, context+added) and highlights each once, then
+/// looks up each diff row's own highlighted line by index.
+export async function highlightLines(code: string, path: string): Promise<string[]> {
+  const html = await codeToHtml(code, {
+    lang: languageForPath(path),
+    theme: "github-dark",
+  });
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const lineSpans = doc.querySelectorAll("code > .line");
+  return Array.from(lineSpans).map((el) => el.innerHTML);
+}

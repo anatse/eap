@@ -1,0 +1,231 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, GitPullRequest, Plus } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { createMergeRequest, getRefs, listMergeRequests, type MergeRequestInfo, type RefInfo } from "@/api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+
+const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "destructive"> = {
+  open: "default",
+  merged: "secondary",
+  closed: "destructive",
+};
+
+export function MergeRequestListPage() {
+  const { repoId = "" } = useParams<{ repoId: string }>();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [mrs, setMrs] = useState<MergeRequestInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  async function load() {
+    try {
+      setMrs(await listMergeRequests(repoId));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">Repositories</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>Merge requests</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus className="size-3.5" />
+          New merge request
+        </Button>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {mrs === null && !error && (
+        <div className="flex flex-col gap-2">
+          {[...Array(4)].map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      )}
+
+      {mrs && (
+        <Card className="p-0">
+          <ul className="divide-y">
+            {mrs.map((mr) => (
+              <li key={mr.id}>
+                <Link
+                  to={`/repos/${repoId}/merge-requests/${mr.id}`}
+                  state={{ repoPath: repoName }}
+                  className="flex items-center gap-3 px-4 py-3 hover:bg-muted/50"
+                >
+                  <GitPullRequest className="size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium">
+                      {mr.title}
+                      {mr.is_draft && <span className="ml-1.5 text-xs text-muted-foreground">(draft)</span>}
+                    </p>
+                    <p className="truncate font-mono text-xs text-muted-foreground">
+                      {mr.source_branch} → {mr.target_branch}
+                    </p>
+                  </div>
+                  <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"}>{mr.status}</Badge>
+                </Link>
+              </li>
+            ))}
+            {mrs.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No merge requests yet.</li>}
+          </ul>
+        </Card>
+      )}
+
+      <CreateMergeRequestDialog
+        repoId={repoId}
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={async (mr) => {
+          await load();
+          navigate(`/repos/${repoId}/merge-requests/${mr.id}`, { state: { repoPath: repoName } });
+        }}
+      />
+    </div>
+  );
+}
+
+function CreateMergeRequestDialog({
+  repoId,
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: (mr: MergeRequestInfo) => Promise<void>;
+}) {
+  const [refs, setRefs] = useState<RefInfo[] | null>(null);
+  const [sourceBranch, setSourceBranch] = useState("");
+  const [targetBranch, setTargetBranch] = useState("");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    getRefs(repoId)
+      .then(setRefs)
+      .catch((e: unknown) => setError(String(e)));
+  }, [open, repoId]);
+
+  const branches = (refs ?? []).filter((r) => r.name.startsWith("refs/heads/")).map((r) => r.name.replace("refs/heads/", ""));
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      const mr = await createMergeRequest(repoId, { sourceBranch, targetBranch, title, description });
+      setTitle("");
+      setDescription("");
+      onOpenChange(false);
+      await onCreated(mr);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New merge request</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-2">
+            <Select value={sourceBranch} onValueChange={setSourceBranch}>
+              <SelectTrigger size="sm" className="flex-1">
+                <SelectValue placeholder="Source branch" />
+              </SelectTrigger>
+              <SelectContent>
+                {branches.map((b) => (
+                  <SelectItem key={b} value={b}>
+                    {b}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <span className="text-sm text-muted-foreground">→</span>
+            <Select value={targetBranch} onValueChange={setTargetBranch}>
+              <SelectTrigger size="sm" className="flex-1">
+                <SelectValue placeholder="Target branch" />
+              </SelectTrigger>
+              <SelectContent>
+                {branches.map((b) => (
+                  <SelectItem key={b} value={b}>
+                    {b}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <textarea
+            placeholder="Description (optional)"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="min-h-20 rounded-md border bg-transparent px-3 py-2 text-sm outline-none"
+          />
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !sourceBranch || !targetBranch || !title || sourceBranch === targetBranch}>
+            {submitting ? "Creating…" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

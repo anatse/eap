@@ -86,6 +86,81 @@ export interface BranchProtectionRule {
   required_approvals: number;
 }
 
+export interface MergeRequestInfo {
+  id: string;
+  target_repo_id: string;
+  target_branch: string;
+  source_repo_id: string;
+  source_branch: string;
+  title: string;
+  description: string;
+  author_subject: string;
+  status: string;
+  is_draft: boolean;
+  merge_commit_oid?: string;
+  created_at: string;
+  updated_at: string;
+  merged_at?: string;
+  closed_at?: string;
+}
+
+export interface MrReviewInfo {
+  id: string;
+  mr_id: string;
+  reviewer_subject: string;
+  state: string;
+  submitted_at: string;
+}
+
+export interface CheckRunInfo {
+  id: string;
+  repo_id: string;
+  sha: string;
+  context: string;
+  status: string;
+  conclusion?: string;
+  details_json: unknown;
+  target_url?: string;
+  annotations: { file: string; line: number; message: string }[];
+  created_at: string;
+  updated_at: string;
+}
+
+/// One line of a diff hunk -- `kind` is `"context"` / `"added"` /
+/// `"removed"`, matching `DiffLineResponse`'s own real values 1:1.
+export interface DiffLine {
+  kind: "context" | "added" | "removed";
+  content: string;
+}
+
+export interface DiffHunk {
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: DiffLine[];
+}
+
+/// A real Rust enum (`ChangeKindResponse`) flattened via `#[serde(tag =
+/// "kind")]` -- `from`/`similarity_percent` are present only when `kind`
+/// is `"renamed"` or `"copied"`, matching the backend's own real shape.
+export interface FileChange {
+  path: string;
+  kind: "added" | "deleted" | "modified" | "renamed" | "copied";
+  from?: string;
+  similarity_percent?: number;
+  old_oid?: string;
+  new_oid?: string;
+  is_binary: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface MrDiff {
+  target_oid: string;
+  source_oid: string;
+  files: FileChange[];
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -288,4 +363,89 @@ export async function createBranchProtectionRule(
 export async function deleteBranchProtectionRule(repoId: string, ruleId: string): Promise<void> {
   const res = await apiMutate(`/repos/${repoId}/branch-protection/${ruleId}`, "DELETE");
   await expectOk(res, "DELETE branch protection");
+}
+
+/// `GET /repos/{id}/merge-requests` -- every MR against this repo (as
+/// target), newest first per the backend's own default ordering.
+export async function listMergeRequests(repoId: string): Promise<MergeRequestInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests`), "GET merge requests");
+  return (await res.json()) as MergeRequestInfo[];
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}`.
+export async function getMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}`), "GET merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests` -- `sourceRepoId` defaults to
+/// `repoId` (the overwhelmingly common same-repo case); pass a different
+/// id for a cross-fork MR.
+export async function createMergeRequest(
+  repoId: string,
+  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean },
+): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests`, "POST", {
+    source_repo_id: opts.sourceRepoId ?? repoId,
+    source_branch: opts.sourceBranch,
+    target_branch: opts.targetBranch,
+    title: opts.title,
+    description: opts.description ?? "",
+    draft: opts.draft ?? false,
+  });
+  await expectOk(res, "POST merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/close`.
+export async function closeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/close`, "POST");
+  await expectOk(res, "POST close merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/mark-ready`.
+export async function markMergeRequestReady(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/mark-ready`, "POST");
+  await expectOk(res, "POST mark ready");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/merge`.
+export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+  await expectOk(res, "POST merge");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/reviews`.
+export async function listReviews(repoId: string, mrId: string): Promise<MrReviewInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/reviews`), "GET reviews");
+  return (await res.json()) as MrReviewInfo[];
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/reviews` -- `state` is
+/// `"approved"` or `"changes_requested"`. Upserts on `(mr_id,
+/// reviewer_subject)`: a caller's later review supersedes their own
+/// earlier one, the backend's own real GitHub-matching semantics.
+export async function submitReview(repoId: string, mrId: string, mrState: "approved" | "changes_requested"): Promise<MrReviewInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/reviews`, "POST", { state: mrState });
+  await expectOk(res, "POST review");
+  return (await res.json()) as MrReviewInfo;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
+/// content between this MR's target and source tips.
+export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff`), "GET diff");
+  return (await res.json()) as MrDiff;
+}
+
+/// `GET /repos/{id}/commits/{sha}/check-runs` -- every check run
+/// reported against a commit, most recently updated first. Called with
+/// an MR's own `source_oid` (from `getMrDiff`) for that MR's own
+/// check-run status.
+export async function listCheckRuns(repoId: string, sha: string): Promise<CheckRunInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/check-runs`), "GET check runs");
+  return (await res.json()) as CheckRunInfo[];
 }
