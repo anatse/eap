@@ -198,6 +198,11 @@ export interface MrFixture {
   /// assertion, and UI-4b's own real-hunks-for-added-files fix).
   addedFile: string;
   addedFileContent: string;
+  /// The real commit `sourceBranch` points at -- the same sha the diff
+  /// viewer resolves as `source_oid`, and what a real check-run report
+  /// (UI-5) must be filed against for its annotations to land on this
+  /// MR's own diff at all.
+  sourceOid: string;
 }
 
 /// Org-less (no `POST /orgs` step needed, unlike `seedRepoInOrg`) --
@@ -230,6 +235,7 @@ export async function seedMrFixture(): Promise<MrFixture> {
   const repo = (await createRes.json()) as { id: string; disk_path: string };
 
   const work = mkdtempSync(join(tmpdir(), "ui4c-e2e-"));
+  let sourceOid = "";
   try {
     git(["init", "-q", `--initial-branch=${targetBranch}`], work);
     git(["config", "user.email", "e2e@example.com"], work);
@@ -246,9 +252,52 @@ export async function seedMrFixture(): Promise<MrFixture> {
     git(["add", "-A"], work);
     git(["commit", "-q", "-m", "feature work"], work);
     git(["push", "-q", repo.disk_path, sourceBranch], work);
+    sourceOid = execFileSync("git", ["rev-parse", "HEAD"], { cwd: work }).toString().trim();
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 
-  return { repoId: repo.id, repoPath, sourceBranch, targetBranch, modifiedFile, removedLine, addedLine, addedFile, addedFileContent };
+  return { repoId: repo.id, repoPath, sourceBranch, targetBranch, modifiedFile, removedLine, addedLine, addedFile, addedFileContent, sourceOid };
+}
+
+/// UI-5: reports a real, failed check run (with a real file/line
+/// annotation) against `sha` through the real `POST
+/// .../check-runs` route -- `check_runs.rs`'s own doc: authorization is
+/// just `write` on the repo, the same standing a real CI credential
+/// would hold, so the same service-account token every other fixture in
+/// this file uses is enough.
+export async function reportFailingCheckRun(repoId: string, sha: string, file: string, line: number, message: string): Promise<void> {
+  const token = await mintServiceAccountToken();
+  const res = await fetch(`${API_BASE}/repos/${repoId}/commits/${sha}/check-runs`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      context: "lint",
+      status: "completed",
+      conclusion: "failure",
+      details_json: { summary: "1 error, 0 warnings" },
+      annotations: [{ file, line, message }],
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`failed to report the e2e failing check run: HTTP ${res.status}`);
+  }
+}
+
+/// Re-reports the exact same `(repo, sha, context)` check as green --
+/// `check_runs.rs`'s own upsert semantics mean this replaces the failing
+/// report in place (annotations included), the same "fixed the lint
+/// error, CI re-ran" shape a real repo would see, and what
+/// `merge_gate.rs`'s own `CheckState::Failing` needs cleared before a
+/// merge blocked on it can go through.
+export async function resolveCheckRun(repoId: string, sha: string): Promise<void> {
+  const token = await mintServiceAccountToken();
+  const res = await fetch(`${API_BASE}/repos/${repoId}/commits/${sha}/check-runs`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ context: "lint", status: "completed", conclusion: "success" }),
+  });
+  if (!res.ok) {
+    throw new Error(`failed to resolve the e2e check run: HTTP ${res.status}`);
+  }
 }

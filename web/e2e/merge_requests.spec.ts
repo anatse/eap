@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedMrFixture } from "./fixtures";
+import { reportFailingCheckRun, resolveCheckRun, seedMrFixture } from "./fixtures";
 
 // UI-4c DoD: a formal, committed Playwright spec covering the full MR
 // review flow end to end -- create, real diff (modified + added files,
@@ -9,6 +9,12 @@ import { seedMrFixture } from "./fixtures";
 
 test("full merge request review flow: create, diff, review, inline comment, merge", async ({ page }) => {
   const fixture = await seedMrFixture();
+
+  // UI-5: a real, failed check run reported against the MR's own source
+  // tip, with a real file/line annotation on the added file's own first
+  // line -- exercised before the MR even exists in the UI, the same way
+  // a real CI webhook would race ahead of a human opening the MR.
+  await reportFailingCheckRun(fixture.repoId, fixture.sourceOid, fixture.addedFile, 1, "unused parameter `a`");
 
   await page.goto("/");
   await Promise.all([
@@ -42,6 +48,19 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await expect(page.getByText("No content changes.")).not.toBeVisible();
   await expect(page.getByText(fixture.addedFileContent.split("\n")[0])).toBeVisible();
 
+  // --- UI-5: the failed check's own status, its `details_json` behind a
+  // "Details" toggle, and its annotation rendered inline on the exact
+  // diff line it targets ---
+  const checkRow = page.locator("li", { hasText: "lint" });
+  await expect(checkRow.getByText("lint", { exact: true })).toBeVisible();
+  await expect(checkRow.getByText("failure", { exact: true })).toBeVisible();
+  await expect(page.getByText("unused parameter `a`")).toBeVisible();
+  await expect(page.getByText("1 error, 0 warnings")).not.toBeVisible();
+  await page.getByRole("button", { name: "Details" }).click();
+  await expect(page.getByText("1 error, 0 warnings")).toBeVisible();
+  await page.getByRole("button", { name: "Hide details" }).click();
+  await expect(page.getByText("1 error, 0 warnings")).not.toBeVisible();
+
   // --- Review: approve, then request changes (upsert, not a duplicate row) ---
   await expect(page.getByText("No reviews yet.")).toBeVisible();
   await page.getByRole("button", { name: "Approve" }).click();
@@ -70,7 +89,19 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await page.reload();
   await expect(page.getByText("Nice change.")).toBeVisible();
 
-  // --- Merge ---
+  // --- UI-5: the merge gate itself really blocks on the still-failing
+  // check (`merge_gate.rs`'s own `CheckState::Failing` reason), not just
+  // a UI-level nicety ---
+  await page.getByRole("button", { name: "Merge", exact: true }).click();
+  await expect(page.getByText(/merge gate blocked.*a required check is failing/)).toBeVisible();
+
+  // Re-report the same check as green (a real upsert, same `(repo, sha,
+  // context)`) and confirm the gate clears -- a real "fixed the lint
+  // error, CI re-ran" flow, not just deleting the failure out from under
+  // the test.
+  await resolveCheckRun(fixture.repoId, fixture.sourceOid);
+  await page.reload();
+  await expect(checkRow.getByText("success", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Merge", exact: true }).click();
   await expect(page.getByText("merged", { exact: true })).toBeVisible();
 });

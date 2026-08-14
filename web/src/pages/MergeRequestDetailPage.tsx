@@ -33,8 +33,17 @@ const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "dest
 const CHECK_ICON: Record<string, React.ReactNode> = {
   success: <CheckCircle2 className="size-3.5 text-green-600" />,
   failure: <XCircle className="size-3.5 text-red-600" />,
-  error: <XCircle className="size-3.5 text-red-600" />,
 };
+
+/// `details_json` defaults to a bare `null` (see `ReportCheckRunRequest`'s
+/// own `#[serde(default)]`) whenever a caller doesn't report any -- worth
+/// hiding the "Details" toggle entirely rather than showing an expandable
+/// panel for `null` or `{}`.
+function hasDetails(v: unknown): boolean {
+  if (v === null || v === undefined) return false;
+  if (typeof v === "object") return Object.keys(v as object).length > 0;
+  return true;
+}
 
 export function MergeRequestDetailPage() {
   const { repoId = "", mrId = "" } = useParams<{ repoId: string; mrId: string }>();
@@ -49,6 +58,7 @@ export function MergeRequestDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [reviewPending, setReviewPending] = useState(false);
+  const [expandedCheck, setExpandedCheck] = useState<string | null>(null);
 
   async function load() {
     setError(null);
@@ -184,17 +194,35 @@ export function MergeRequestDetailPage() {
               {checkRuns && checkRuns.length === 0 && <p className="text-sm text-muted-foreground">No checks reported for this commit.</p>}
               {checkRuns && checkRuns.length > 0 && (
                 <ul className="flex flex-col gap-1.5">
-                  {checkRuns.map((run) => (
-                    <li key={run.id} className="flex items-center gap-2 text-sm">
-                      {run.status !== "completed" ? (
-                        <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-                      ) : (
-                        (CHECK_ICON[run.conclusion ?? ""] ?? <CircleDot className="size-3.5 text-muted-foreground" />)
-                      )}
-                      <span className="font-mono">{run.context}</span>
-                      <span className="text-xs text-muted-foreground">{run.status === "completed" ? run.conclusion : run.status}</span>
-                    </li>
-                  ))}
+                  {checkRuns.map((run) => {
+                    const showDetails = run.status === "completed" && run.conclusion === "failure" && hasDetails(run.details_json);
+                    const expanded = expandedCheck === run.id;
+                    return (
+                      <li key={run.id} className="flex flex-col gap-1 text-sm">
+                        <div className="flex items-center gap-2">
+                          {run.status !== "completed" ? (
+                            <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                          ) : (
+                            (CHECK_ICON[run.conclusion ?? ""] ?? <CircleDot className="size-3.5 text-muted-foreground" />)
+                          )}
+                          <span className="font-mono">{run.context}</span>
+                          <span className="text-xs text-muted-foreground">{run.status === "completed" ? run.conclusion : run.status}</span>
+                          {showDetails && (
+                            <button
+                              type="button"
+                              className="ml-auto text-xs text-muted-foreground underline hover:text-foreground"
+                              onClick={() => setExpandedCheck((prev) => (prev === run.id ? null : run.id))}
+                            >
+                              {expanded ? "Hide details" : "Details"}
+                            </button>
+                          )}
+                        </div>
+                        {showDetails && expanded && (
+                          <pre className="overflow-x-auto rounded-md border bg-muted/30 p-2 text-xs">{JSON.stringify(run.details_json, null, 2)}</pre>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -237,7 +265,7 @@ export function MergeRequestDetailPage() {
               ))}
             </div>
           )}
-          {diff && <DiffView diff={diff} repoId={repoId} sha={diff.source_oid} />}
+          {diff && <DiffView diff={diff} repoId={repoId} sha={diff.source_oid} checkRuns={checkRuns} />}
         </>
       )}
     </div>

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileDiff as FileDiffIcon, MessageSquarePlus } from "lucide-react";
+import { ChevronDown, ChevronRight, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, listComments, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
+import { createComment, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -19,6 +19,11 @@ interface ActiveCompose {
   line: number;
 }
 
+interface DiffAnnotation {
+  context: string;
+  message: string;
+}
+
 /// A real GitHub-style unified diff view over UI-4a's `MrDiff` -- one
 /// collapsible file per changed path, real syntax-highlighted hunks
 /// (shiki's own real TextMate grammars, the same engine `RepoBrowsePage`'s
@@ -29,7 +34,7 @@ interface ActiveCompose {
 /// anchored at `sha` (an MR's own source tip), the same "file_path +
 /// line" primitive that route has carried since P2-7, just given a real
 /// UI for the first time here.
-export function DiffView({ diff, repoId, sha }: { diff: MrDiff; repoId: string; sha: string }) {
+export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
 
@@ -51,6 +56,20 @@ export function DiffView({ diff, repoId, sha }: { diff: MrDiff; repoId: string; 
     return (comments ?? []).filter((c) => c.file_path === filePath && c.line === line);
   }
 
+  // UI-5: only a *failed* check's own findings are worth flagging inline
+  // -- mirrors GitHub's own "Files changed" annotations. `annotations`
+  // on `metadata::CheckRun` are keyed the same way inline comments are
+  // (file_path + the line as it exists at `sha`), so they thread onto
+  // the diff through the exact same new-side `anchorLine` `HunkRows`
+  // already computes for comments below.
+  function annotationsFor(filePath: string, line: number): DiffAnnotation[] {
+    return (checkRuns ?? [])
+      .filter((run) => run.conclusion === "failure")
+      .flatMap((run) =>
+        run.annotations.filter((a) => a.file === filePath && a.line === line).map((a) => ({ context: run.context, message: a.message })),
+      );
+  }
+
   async function submitComment(filePath: string, line: number, body: string) {
     const created = await createComment(repoId, sha, body, filePath, line);
     setComments((prev) => [...(prev ?? []), created]);
@@ -68,6 +87,7 @@ export function DiffView({ diff, repoId, sha }: { diff: MrDiff; repoId: string; 
           key={`${file.path}:${file.from ?? ""}`}
           file={file}
           commentsFor={commentsFor}
+          annotationsFor={annotationsFor}
           activeComposeLine={activeCompose?.filePath === file.path ? activeCompose.line : null}
           onToggleCompose={(line) => toggleCompose(file.path, line)}
           onSubmitComment={(line, body) => submitComment(file.path, line, body)}
@@ -81,12 +101,13 @@ export function DiffView({ diff, repoId, sha }: { diff: MrDiff; repoId: string; 
 interface FileDiffCardProps {
   file: FileChange;
   commentsFor: (filePath: string, line: number) => CommitComment[];
+  annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
   activeComposeLine: number | null;
   onToggleCompose: (line: number) => void;
   onSubmitComment: (line: number, body: string) => Promise<void>;
 }
 
-function FileDiffCard({ file, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
+function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
   const [collapsed, setCollapsed] = useState(false);
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
@@ -114,7 +135,14 @@ function FileDiffCard({ file, commentsFor, activeComposeLine, onToggleCompose, o
         ) : file.hunks.length === 0 ? (
           <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
         ) : (
-          <HunkTable file={file} commentsFor={commentsFor} activeComposeLine={activeComposeLine} onToggleCompose={onToggleCompose} onSubmitComment={onSubmitComment} />
+          <HunkTable
+            file={file}
+            commentsFor={commentsFor}
+            annotationsFor={annotationsFor}
+            activeComposeLine={activeComposeLine}
+            onToggleCompose={onToggleCompose}
+            onSubmitComment={onSubmitComment}
+          />
         ))}
     </Card>
   );
@@ -125,7 +153,7 @@ interface HighlightedHunk {
   newLines: string[];
 }
 
-function HunkTable({ file, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
+function HunkTable({ file, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
   const [highlighted, setHighlighted] = useState<HighlightedHunk[] | null>(null);
 
   useEffect(() => {
@@ -155,6 +183,7 @@ function HunkTable({ file, commentsFor, activeComposeLine, onToggleCompose, onSu
             highlighted={highlighted?.[hunkIndex]}
             filePath={file.path}
             commentsFor={commentsFor}
+            annotationsFor={annotationsFor}
             activeComposeLine={activeComposeLine}
             onToggleCompose={onToggleCompose}
             onSubmitComment={onSubmitComment}
@@ -170,12 +199,13 @@ interface HunkRowsProps {
   highlighted?: HighlightedHunk;
   filePath: string;
   commentsFor: (filePath: string, line: number) => CommitComment[];
+  annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
   activeComposeLine: number | null;
   onToggleCompose: (line: number) => void;
   onSubmitComment: (line: number, body: string) => Promise<void>;
 }
 
-function HunkRows({ hunk, highlighted, filePath, commentsFor, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
+function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
   let oldIdx = 0;
@@ -214,6 +244,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, activeComposeLine,
         const rowClass = line.kind === "added" ? "bg-green-50" : line.kind === "removed" ? "bg-red-50" : "";
         const marker = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
         const threadComments = anchorLine !== null ? commentsFor(filePath, anchorLine) : [];
+        const lineAnnotations = anchorLine !== null ? annotationsFor(filePath, anchorLine) : [];
         const composing = anchorLine !== null && activeComposeLine === anchorLine;
 
         return (
@@ -238,9 +269,18 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, activeComposeLine,
                 {html !== undefined ? <span dangerouslySetInnerHTML={{ __html: html }} /> : <span>{line.content}</span>}
               </td>
             </tr>
-            {(threadComments.length > 0 || composing) && (
+            {(threadComments.length > 0 || composing || lineAnnotations.length > 0) && (
               <tr>
                 <td colSpan={4} className="border-t bg-background px-4 py-2">
+                  {lineAnnotations.map((a, i) => (
+                    <div key={i} className="mb-2 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-2 text-xs">
+                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-red-600" />
+                      <div className="min-w-0">
+                        <p className="font-mono font-medium text-red-700">{a.context}</p>
+                        <p className="whitespace-pre-wrap text-red-900">{a.message}</p>
+                      </div>
+                    </div>
+                  ))}
                   {threadComments.map((c) => (
                     <div key={c.id} className="mb-2 rounded-md border p-2 text-xs">
                       <p className="mb-1 font-mono font-medium">{c.author_subject}</p>
