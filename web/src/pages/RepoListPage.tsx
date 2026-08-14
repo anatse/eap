@@ -64,7 +64,7 @@ export function RepoListPage() {
               <li key={repo.id}>
                 <Link
                   to={`/repos/${repo.id}/tree`}
-                  state={{ repoPath: repo.path }}
+                  state={{ repoPath: repo.path, orgId: repo.org_id }}
                   className="flex items-center gap-3 px-4 py-3 hover:bg-muted/50"
                 >
                   <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />

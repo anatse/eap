@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, ChevronDown, ChevronRight, FolderGit2, ShieldCheck } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight, ExternalLink, FolderGit2 } from "lucide-react";
+import { Link } from "react-router";
 import { listRepos, type RepoSummary } from "@/api";
 import { BranchProtectionPanel } from "@/components/BranchProtectionPanel";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -46,20 +47,29 @@ export function OrgReposPanel({ orgId }: { orgId: string }) {
         <ul className="divide-y rounded-lg border">
           {repos.map((repo) => (
             <li key={repo.id}>
-              <button
-                type="button"
-                onClick={() => setExpandedId((id) => (id === repo.id ? null : repo.id))}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted/50"
-              >
-                {expandedId === repo.id ? (
-                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                ) : (
-                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate font-mono">{repo.path}</span>
-                <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" />
-              </button>
+              <div className="flex items-center gap-2 px-3 py-2 text-sm hover:bg-muted/50">
+                <button
+                  type="button"
+                  onClick={() => setExpandedId((id) => (id === repo.id ? null : repo.id))}
+                  className="flex flex-1 items-center gap-2 text-left"
+                >
+                  {expandedId === repo.id ? (
+                    <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate font-mono">{repo.path}</span>
+                </button>
+                <Link
+                  to={`/repos/${repo.id}/tree`}
+                  state={{ repoPath: repo.path, orgId: repo.org_id }}
+                  title="Browse files"
+                  className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground"
+                >
+                  <ExternalLink className="size-3.5" />
+                </Link>
+              </div>
               {expandedId === repo.id && <BranchProtectionPanel repoId={repo.id} />}
             </li>
           ))}

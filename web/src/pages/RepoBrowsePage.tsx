@@ -4,6 +4,7 @@ import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, type BlobContent, type NotFound, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
+import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -38,7 +39,8 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const locationState = location.state as { repoPath?: string; orgId?: string } | null;
+  const repoName = locationState?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const path = splatPath ?? "";
   const segments = path ? path.split("/") : [];
   const currentRef = searchParams.get("ref") ?? "";
@@ -54,6 +56,13 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   // genuinely broken link.
   const [notFoundReason, setNotFoundReason] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Distinguishes "this repository has no commits yet" (GitHub's own
+  // "Quick setup" page is the right response) from any other 404 (a
+  // genuinely wrong path deeper in the tree, where setup instructions
+  // would be actively misleading) -- checked by the backend's own real
+  // reason text (`browse.rs`'s unborn-HEAD branch), not by path alone,
+  // and only ever shown at the repo's own root.
+  const isEmptyRepoAtRoot = mode === "tree" && path === "" && (notFoundReason?.includes("no commits yet") ?? false);
   const [loading, setLoading] = useState(true);
   const [showBlame, setShowBlame] = useState(false);
 
@@ -178,12 +187,17 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         </Alert>
       )}
 
-      {notFoundReason && !error && (
-        <Alert className="mb-4">
-          <AlertCircle />
-          <AlertTitle>Not found</AlertTitle>
-          <AlertDescription>{notFoundReason}</AlertDescription>
-        </Alert>
+      {notFoundReason && !error && isEmptyRepoAtRoot ? (
+        <EmptyRepoSetup repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
+      ) : (
+        notFoundReason &&
+        !error && (
+          <Alert className="mb-4">
+            <AlertCircle />
+            <AlertTitle>Not found</AlertTitle>
+            <AlertDescription>{notFoundReason}</AlertDescription>
+          </Alert>
+        )
       )}
 
       {loading && (

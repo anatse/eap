@@ -59,7 +59,23 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await bindingRow.getByTitle("Remove binding").click();
   await expect(page.getByText(fakeSubject)).not.toBeVisible();
 
+  // --- Quick setup: this seeded repo was never pushed to, so it's a
+  // real, naturally-empty repository -- GitHub's own "Quick setup" page
+  // is what should render, with a real, correctly org-qualified clone
+  // URL, not a generic "not found" error.
+  await expect(page.getByText(repoPath)).toBeVisible();
+  await page.getByTitle("Browse files").click();
+  await expect(page).toHaveURL(/\/tree$/);
+  await expect(page.getByRole("heading", { name: "Quick setup" })).toBeVisible();
+  const cloneUrl = `http://127.0.0.1:8080/${orgSlug}/${repoPath}.git`;
+  await expect(page.getByText(cloneUrl, { exact: true })).toBeVisible();
+  // Both the "create a new repository" and "push an existing repository"
+  // command blocks legitimately contain their own `git remote add
+  // origin <url>` line -- assert there are two, not one specific match.
+  await expect(page.getByText(`git remote add origin ${cloneUrl}`)).toHaveCount(2);
+
   // --- Branch protection: reached from the org's own repo list ---
+  await page.goBack();
   await expect(page.getByText(repoPath)).toBeVisible();
   await page.getByText(repoPath).click();
   await expect(page.getByText("No protection rules on this repo.")).toBeVisible();
