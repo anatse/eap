@@ -51,6 +51,11 @@ regex = "1.11.3"
 # requests against the test server).
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring"] }
+# `server_tls.rs`'s own "load a persisted cert/key back from PEM" half —
+# `rcgen` only ever writes PEM, and rustls itself only speaks DER, so
+# something has to bridge a re-loaded cert/key back to the DER
+# `ServerConfig::with_single_cert` wants.
+rustls-pemfile = "2.2.0"
 rustls-pki-types = "1.15.1"
 search = { workspace = true }
 # P3-6: the SSH host key's own generation (`PrivateKey::random`) needs an

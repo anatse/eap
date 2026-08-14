@@ -1,7 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { getOrg } from "@/api";
-import { config } from "@/config";
+import { CloneUrls } from "@/components/CloneUrls";
 import { Button } from "@/components/ui/button";
 
 function CopyButton({ text }: { text: string }) {
@@ -34,37 +33,13 @@ function CodeBlock({ code }: { code: string }) {
 /// GitHub's own "Quick setup" empty-repository page, the same shape --
 /// shown only at a repo's own root once `browse.rs`'s "no commits yet"
 /// 404 is the reason (checked by the caller, `RepoBrowsePage`), never
-/// for a genuinely wrong sub-path. The real clone URL is built from
-/// this repo's own org path (`GET /orgs/{id}` for an org-scoped repo,
-/// dots replaced with slashes, matching `resolve_org_qualified_path`'s
-/// own real address format) or just its own path for an org-less one --
-/// falls back to a generic placeholder when `repoPath` isn't known
-/// (e.g. a direct link/bookmark with no router state), the same "no
-/// GET /repos/{id} yet" scope limit UI-1c's own friendly-name fallback
-/// already accepted.
+/// for a genuinely wrong sub-path. The clone URL (HTTPS or SSH, UI-7's
+/// own toggle) comes from the shared `CloneUrls` component -- falls back
+/// to a generic placeholder when `repoPath` isn't known (e.g. a direct
+/// link/bookmark with no router state), the same "no `GET /repos/{id}`
+/// yet" scope limit UI-1c's own friendly-name fallback already accepted.
 export function EmptyRepoSetup({ repoPath, orgId }: { repoPath?: string; orgId?: string }) {
-  const [cloneUrl, setCloneUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!repoPath) return;
-    if (!orgId) {
-      setCloneUrl(`${config.apiBaseUrl}/${repoPath}.git`);
-      return;
-    }
-    getOrg(orgId)
-      .then((org) => {
-        if (!cancelled) setCloneUrl(`${config.apiBaseUrl}/${org.path.replace(/\./g, "/")}/${repoPath}.git`);
-      })
-      .catch(() => {
-        if (!cancelled) setCloneUrl(`${config.apiBaseUrl}/${repoPath}.git`);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [repoPath, orgId]);
-
-  const url = cloneUrl ?? "<clone URL>";
+  const [url, setUrl] = useState("<clone URL>");
   const projectName = repoPath ?? "my-project";
 
   return (
@@ -73,7 +48,7 @@ export function EmptyRepoSetup({ repoPath, orgId }: { repoPath?: string; orgId?:
       <p className="mb-4 text-sm text-muted-foreground">This repository is empty. Get started by pushing an existing repository, or creating a new one.</p>
 
       <div className="mb-6">
-        <CodeBlock code={url} />
+        <CloneUrls repoPath={repoPath} orgId={orgId} onUrlChange={setUrl} />
       </div>
 
       <h3 className="mb-1.5 text-sm font-medium">…or create a new repository on the command line</h3>

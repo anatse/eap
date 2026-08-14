@@ -8,7 +8,7 @@
 // this project already follows.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -384,4 +384,19 @@ export async function seedSearchableCommit(accessToken: string): Promise<{ repoP
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   throw new Error(`e2e search fixture: "${uniqueTerm}" was not indexed within 45s`);
+}
+
+/// UI-7: a real ed25519 keypair via the real `ssh-keygen` CLI (matching
+/// the Rust suite's own `crates/auth::ssh_key` tests, which drive the
+/// same binary for the identical reason: a hand-rolled key generator
+/// could produce a key `PublicKey::from_openssh` -- real OpenSSH parsing
+/// -- accepts but no real `ssh` client ever would). Returns the private
+/// key's own path (for `GIT_SSH_COMMAND`) and the public key's real
+/// `ssh-ed25519 AAAA... comment` line (for the registration form).
+export function generateSshKeypair(): { dir: string; privateKeyPath: string; publicKeyOpenssh: string } {
+  const dir = mkdtempSync(join(tmpdir(), "ui7-ssh-key-"));
+  const privateKeyPath = join(dir, "id_ed25519");
+  execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", privateKeyPath, "-C", "e2e-ssh-key"], { stdio: "pipe" });
+  const publicKeyOpenssh = readFileSync(`${privateKeyPath}.pub`, "utf8").trim();
+  return { dir, privateKeyPath, publicKeyOpenssh };
 }

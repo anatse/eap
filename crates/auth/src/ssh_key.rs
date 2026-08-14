@@ -27,12 +27,31 @@ pub struct SshPublicKey {
     pub fingerprint: String,
     pub public_key_openssh: String,
     pub created_at: DateTime<Utc>,
+    /// `None` for an active key. `list_for_subject`'s own doc says
+    /// revoked keys "stay visible so an owner can [see them]" — this
+    /// field is what actually lets a caller tell the two apart; before
+    /// it existed, `apps/server::ssh_keys::SshKeyResponse` had no way to
+    /// carry that distinction either, so a revoked key looked identical
+    /// to an active one over the API (found live: `SshKeysPage`'s own
+    /// delete button appeared to silently do nothing, since the
+    /// "revoked" row kept reappearing in the very next `GET /ssh-keys`
+    /// with nothing to mark it different).
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
-type Row = (Uuid, String, String, String, String, String, DateTime<Utc>);
+type Row = (Uuid, String, String, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>);
 
 fn row_to_key(row: Row) -> SshPublicKey {
-    SshPublicKey { id: row.0, subject: row.1, name: row.2, key_type: row.3, fingerprint: row.4, public_key_openssh: row.5, created_at: row.6 }
+    SshPublicKey {
+        id: row.0,
+        subject: row.1,
+        name: row.2,
+        key_type: row.3,
+        fingerprint: row.4,
+        public_key_openssh: row.5,
+        created_at: row.6,
+        revoked_at: row.7,
+    }
 }
 
 /// Same classification `pat::lookup_error` uses, for the same reason —
@@ -64,7 +83,7 @@ pub async fn register(pool: &PgPool, subject: &str, name: &str, key_type: &str, 
     let id = Uuid::new_v4();
     let row: Row = sqlx::query_as(
         "INSERT INTO ssh_public_key (id, subject, name, key_type, fingerprint, public_key_openssh) VALUES ($1, $2, $3, $4, $5, $6) \
-         RETURNING id, subject, name, key_type, fingerprint, public_key_openssh, created_at",
+         RETURNING id, subject, name, key_type, fingerprint, public_key_openssh, created_at, revoked_at",
     )
     .bind(id)
     .bind(subject)
@@ -90,7 +109,7 @@ pub async fn register(pool: &PgPool, subject: &str, name: &str, key_type: &str, 
 /// dropped from the list).
 pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<SshPublicKey>> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, subject, name, key_type, fingerprint, public_key_openssh, created_at \
+        "SELECT id, subject, name, key_type, fingerprint, public_key_openssh, created_at, revoked_at \
          FROM ssh_public_key WHERE subject = $1 ORDER BY created_at DESC",
     )
     .bind(subject)

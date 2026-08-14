@@ -44,6 +44,7 @@ mod role_bindings;
 mod search_api;
 mod search_indexer;
 mod secrets_audit;
+mod server_tls;
 mod ssh_keys;
 mod ssh_server;
 mod state;
@@ -263,11 +264,16 @@ async fn main() {
     // Bind *before* building state: the post-receive hook callback URL
     // (state.rs) needs our real bound loopback address/port, which we
     // only know once the socket is actually bound.
-    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr)
-        .await
-        .unwrap_or_else(|e| panic!("failed to bind {}: {e}", cfg.bind_addr));
-    let bound_addr = listener.local_addr().unwrap();
-    tracing::info!(addr = %bound_addr, "listening");
+    //
+    // A std listener, not tokio's directly (unlike before `tls_enabled`
+    // existed): `axum_server::tls_rustls::from_tcp_rustls` (the TLS path
+    // below) wants a `std::net::TcpListener`, the same shape the SSH
+    // listener already binds with; the plain-HTTP path converts it with
+    // `tokio::net::TcpListener::from_std` instead of binding twice.
+    let std_listener = std::net::TcpListener::bind(&cfg.bind_addr).unwrap_or_else(|e| panic!("failed to bind {}: {e}", cfg.bind_addr));
+    std_listener.set_nonblocking(true).expect("failed to set the main listener non-blocking");
+    let bound_addr = std_listener.local_addr().unwrap();
+    tracing::info!(addr = %bound_addr, tls = cfg.tls_enabled, "listening");
 
     // Cross-architecture review Finding 1 (2026-07-28): `/internal/hooks/*`
     // used to share this same public listener with no auth at all — an
@@ -414,9 +420,15 @@ async fn main() {
         }
     });
 
-    axum::serve(listener, build_app(state))
-        .await
-        .expect("server error");
+    if cfg.tls_enabled {
+        let tls_config = server_tls::load_or_generate(Path::new(&cfg.tls_cert_path), Path::new(&cfg.tls_key_path));
+        let server = axum_server::tls_rustls::from_tcp_rustls(std_listener, axum_server::tls_rustls::RustlsConfig::from_config(tls_config))
+            .unwrap_or_else(|e| panic!("failed to build the main listener's TLS server: {e}"));
+        server.serve(build_app(state).into_make_service()).await.expect("server error");
+    } else {
+        let tokio_listener = tokio::net::TcpListener::from_std(std_listener).expect("failed to adopt the main listener into tokio");
+        axum::serve(tokio_listener, build_app(state)).await.expect("server error");
+    }
 }
 
 /// Builds the app's route table, separate from binding/serving, so it can

@@ -2206,6 +2206,11 @@ components:
         created_at:
           type: string
           format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Null for an active key. list_ssh_keys still returns revoked keys, so this is the only way to tell them apart.
     CreateOrgRequest:
       type: object
       required: [name, slug]

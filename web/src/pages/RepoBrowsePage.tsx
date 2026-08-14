@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, File, Folder, GitFork, GitPullRequest, History, UserRound } from "lucide-react";
+import { AlertCircle, Code, File, Folder, GitFork, GitPullRequest, History, UserRound } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
+import { CloneUrls } from "@/components/CloneUrls";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,6 +18,7 @@ import {
 } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 
 /// Builds `/repos/<id>/tree/<segments up to and including index i>` --
@@ -61,6 +63,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const isEmptyRepoAtRoot = mode === "tree" && path === "" && (notFoundReason?.includes("no commits yet") ?? false);
   const [loading, setLoading] = useState(true);
   const [showBlame, setShowBlame] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
 
   // A different file (or a different ref) is a different blame -- drop
   // back to the regular highlighted view rather than showing stale
@@ -164,6 +167,10 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             // breadcrumb-state gap was.
             onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
           />
+          <Button variant="outline" size="sm" className="h-8" onClick={() => setCloneOpen(true)}>
+            <Code className="size-3.5 text-muted-foreground" />
+            Code
+          </Button>
           <Link
             to={`/repos/${repoId}/commits${refQuery}`}
             state={{ repoPath: repoName }}
@@ -280,6 +287,15 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           </Card>
         </>
       )}
+
+      <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Clone {repoName}</DialogTitle>
+          </DialogHeader>
+          <CloneUrls repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

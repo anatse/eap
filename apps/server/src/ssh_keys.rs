@@ -50,11 +50,15 @@ pub struct SshKeyResponse {
     pub key_type: String,
     pub fingerprint: String,
     pub created_at: DateTime<Utc>,
+    /// `None` for an active key -- `list_ssh_keys` intentionally still
+    /// returns revoked ones (`auth::ssh_key::list_for_subject`'s own
+    /// doc), so this is the only way a caller can tell them apart.
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 impl From<auth::ssh_key::SshPublicKey> for SshKeyResponse {
     fn from(key: auth::ssh_key::SshPublicKey) -> Self {
-        Self { id: key.id, name: key.name, key_type: key.key_type, fingerprint: key.fingerprint, created_at: key.created_at }
+        Self { id: key.id, name: key.name, key_type: key.key_type, fingerprint: key.fingerprint, created_at: key.created_at, revoked_at: key.revoked_at }
     }
 }
 

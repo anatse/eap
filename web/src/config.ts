@@ -12,6 +12,12 @@ export const config = {
     import.meta.env.VITE_KEYCLOAK_ISSUER ??
     "http://127.0.0.1:8081/realms/platform",
   keycloakClientId: import.meta.env.VITE_KEYCLOAK_CLIENT_ID ?? "platform-web",
+  // `AppConfig::ssh_bind_addr`'s own host:port (P3-6) -- the backend has
+  // no API exposing this (it's deployment config, not application
+  // state), so the frontend needs its own copy, same as every other
+  // `VITE_*` value in this file. `127.0.0.1:2233` matches
+  // `AppConfig::default`'s own real default.
+  sshCloneHost: import.meta.env.VITE_SSH_CLONE_HOST ?? "127.0.0.1:2233",
   // Must exactly match a `redirectUris`/`webOrigins` entry on the
   // `platform-web` Keycloak client -- also why this app must be loaded
   // via `http://127.0.0.1:5173`, not `http://localhost:5173`.

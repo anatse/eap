@@ -13,6 +13,7 @@ import { MergeRequestDetailPage } from "@/pages/MergeRequestDetailPage";
 import { SearchPage } from "@/pages/SearchPage";
 import { ClusterPage } from "@/pages/ClusterPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
+import { SshKeysPage } from "@/pages/SshKeysPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -94,6 +95,7 @@ function App() {
         <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
         <Route path="/search" element={<SearchPage />} />
         <Route path="/cluster" element={<ClusterPage />} />
+        <Route path="/ssh-keys" element={<SshKeysPage />} />
       </Routes>
     </main>
   );

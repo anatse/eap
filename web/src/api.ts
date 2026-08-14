@@ -212,6 +212,21 @@ export interface MirrorInfo {
   last_synced_at?: string;
 }
 
+/// A registered SSH public key (P3-6, `ssh_keys.rs`) -- `fingerprint` is
+/// always server-derived from the key material itself, never trusted
+/// from the client (`ssh_keys.rs`'s own doc).
+export interface SshKeyInfo {
+  id: string;
+  name: string;
+  key_type: string;
+  fingerprint: string;
+  created_at: string;
+  /// Absent/undefined for an active key. `listSshKeys` intentionally
+  /// still returns revoked ones (an audit trail, not just "my active
+  /// keys"), so this is the only way to tell them apart.
+  revoked_at?: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -568,4 +583,27 @@ export async function createMirror(repoId: string, remoteUrl: string): Promise<M
   const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl });
   await expectOk(res, "POST mirror");
   return (await res.json()) as MirrorInfo;
+}
+
+/// `GET /ssh-keys` (P3-6) -- the caller's own keys, including revoked
+/// ones (`ssh_keys.rs`'s own doc), scoped by the Bearer token's subject
+/// server-side.
+export async function listSshKeys(): Promise<SshKeyInfo[]> {
+  const res = await expectOk(await apiFetch("/ssh-keys"), "GET ssh keys");
+  return (await res.json()) as SshKeyInfo[];
+}
+
+/// `POST /ssh-keys` -- `publicKeyOpenssh` is a full `"ssh-ed25519 AAAA... comment"`
+/// line; the fingerprint is always derived server-side, never taken from
+/// the client.
+export async function registerSshKey(name: string, publicKeyOpenssh: string): Promise<SshKeyInfo> {
+  const res = await apiMutate("/ssh-keys", "POST", { name, public_key_openssh: publicKeyOpenssh });
+  await expectOk(res, "POST ssh key");
+  return (await res.json()) as SshKeyInfo;
+}
+
+/// `DELETE /ssh-keys/{id}` -- immediate, no cache/TTL delay (`ssh_keys.rs`'s
+/// own doc): a revoked key stops authenticating on its very next attempt.
+export async function revokeSshKey(id: string): Promise<void> {
+  await expectOk(await apiMutate(`/ssh-keys/${id}`, "DELETE"), "DELETE ssh key");
 }

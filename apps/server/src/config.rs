@@ -84,6 +84,22 @@ pub struct AppConfig {
     /// `<name>` stream of type `traces` and one of type `logs` from the
     /// same `stream-name` gRPC metadata header).
     pub otlp_stream_name: String,
+    /// Native TLS termination on the *main* listener (`bind_addr` above),
+    /// off by default. `ARCHITECTURE.md`'s own deployment diagram assumes
+    /// a real deployment terminates TLS upstream, at an nginx-class
+    /// gateway — this flag is the one path that doesn't exist there: a
+    /// self-contained "the site itself speaks HTTPS" mode for
+    /// environments (this sandbox included) that never stood that gateway
+    /// up. Every existing test/demo script talks plain HTTP, so this
+    /// defaults `false` rather than changing any of their behavior.
+    pub tls_enabled: bool,
+    /// Where the main listener's TLS cert/key are persisted across
+    /// restarts — same "generate once, reuse" reasoning `ssh_host_key_path`
+    /// already established (a fresh self-signed cert every boot would
+    /// mean re-trusting/re-clicking-through a browser warning every
+    /// restart, not just once). Only read when `tls_enabled` is true.
+    pub tls_cert_path: String,
+    pub tls_key_path: String,
 }
 
 impl Default for AppConfig {
@@ -107,6 +123,9 @@ impl Default for AppConfig {
             otlp_auth_password: "Platform-Dev-Obs1!".to_string(),
             otlp_organization: "default".to_string(),
             otlp_stream_name: "platform_server".to_string(),
+            tls_enabled: false,
+            tls_cert_path: "./data/server_tls_cert.pem".to_string(),
+            tls_key_path: "./data/server_tls_key.pem".to_string(),
         }
     }
 }
@@ -150,6 +169,9 @@ mod tests {
         assert_eq!(cfg.otlp_auth_password, "Platform-Dev-Obs1!");
         assert_eq!(cfg.otlp_organization, "default");
         assert_eq!(cfg.otlp_stream_name, "platform_server");
+        assert!(!cfg.tls_enabled);
+        assert_eq!(cfg.tls_cert_path, "./data/server_tls_cert.pem");
+        assert_eq!(cfg.tls_key_path, "./data/server_tls_key.pem");
     }
 
     #[test]
