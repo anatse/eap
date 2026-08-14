@@ -562,6 +562,28 @@ pub async fn list_reviews(State(state): State<AppState>, headers: HeaderMap, Pat
 /// are never consulted once one is found.
 const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 
+/// Resolves both sides of an MR's diff: the target branch's real tip in
+/// its own repo, and the source branch's real tip -- either resolved
+/// directly (a same-repo MR) or imported into the target's own store
+/// first (a cross-fork MR, since `diff_tree`/blob reads are scoped to
+/// one `RepoId` and a fork's tip isn't a real object in its upstream's
+/// own store without a real transfer first, §4.6). Shared by
+/// `get_codeowners_for_mr` (UI-4a's own first caller, extracted from it
+/// rather than duplicated) and `get_mr_diff` -- both need exactly this,
+/// and diverging would risk the two disagreeing about which two commits
+/// an MR's diff is even between.
+async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
+    let target_tip = resolve_branch_tip(state, target_repo_id, &mr.target_branch).await?;
+    let source_tip = if mr.source_repo_id == target_repo_id {
+        resolve_branch_tip(state, mr.source_repo_id, &mr.source_branch).await?
+    } else {
+        let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+        let dest_ref = format!("refs/mr-source/{mr_id}");
+        state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await?
+    };
+    Ok((target_tip, source_tip))
+}
+
 async fn read_codeowners(state: &AppState, repo_id: RepoId, commit: Oid) -> Result<Option<String>, Error> {
     for path in CODEOWNERS_LOCATIONS {
         if let Some(bytes) = state.git_backend.read_blob_at_path(repo_id, commit.clone(), path).await? {
@@ -597,25 +619,9 @@ pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: Heade
         Err(e) => return error_response(e),
     };
 
-    let target_tip = match resolve_branch_tip(&state, target_repo_id, &mr.target_branch).await {
-        Ok(oid) => oid,
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
         Err(e) => return error_response(e),
-    };
-    let source_tip = if mr.source_repo_id == target_repo_id {
-        match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
-            Ok(oid) => oid,
-            Err(e) => return error_response(e),
-        }
-    } else {
-        // Same reason `merge_merge_request` needs this: `diff_tree` is
-        // scoped to one RepoId, and a fork's tip isn't resolvable in its
-        // upstream's own store without a real transfer first (§4.6).
-        let source_ref_name = format!("refs/heads/{}", mr.source_branch);
-        let dest_ref = format!("refs/mr-source/{mr_id}");
-        match state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
-            Ok(oid) => oid,
-            Err(e) => return error_response(e),
-        }
     };
 
     let diff = match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip).await {
@@ -634,4 +640,131 @@ pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: Heade
     let required_reviewers = codeowners::required_reviewers(&rules, &changed_paths);
 
     Json(CodeownersForMrResponse { required_reviewers, routed, codeowners_file_found }).into_response()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChangeKindResponse {
+    Added,
+    Deleted,
+    Modified,
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
+}
+
+impl From<git::ChangeKind> for ChangeKindResponse {
+    fn from(kind: git::ChangeKind) -> Self {
+        match kind {
+            git::ChangeKind::Added => Self::Added,
+            git::ChangeKind::Deleted => Self::Deleted,
+            git::ChangeKind::Modified => Self::Modified,
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiffLineResponse {
+    /// `"context"` / `"added"` / `"removed"` -- same `&'static str`
+    /// convention `CheckRunResponse::status`/`conclusion` already use for
+    /// a fixed-set-of-values enum, rather than a second serde tag scheme
+    /// alongside `ChangeKindResponse`'s (which needs one, since its
+    /// variants carry data and this one's don't).
+    pub kind: &'static str,
+    pub content: String,
+}
+
+impl From<git::DiffLine> for DiffLineResponse {
+    fn from(line: git::DiffLine) -> Self {
+        let kind = match line.kind {
+            git::DiffLineKind::Context => "context",
+            git::DiffLineKind::Added => "added",
+            git::DiffLineKind::Removed => "removed",
+        };
+        Self { kind, content: line.content }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiffHunkResponse {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLineResponse>,
+}
+
+impl From<git::DiffHunk> for DiffHunkResponse {
+    fn from(hunk: git::DiffHunk) -> Self {
+        Self {
+            old_start: hunk.old_start,
+            old_lines: hunk.old_lines,
+            new_start: hunk.new_start,
+            new_lines: hunk.new_lines,
+            lines: hunk.lines.into_iter().map(DiffLineResponse::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileChangeResponse {
+    pub path: String,
+    #[serde(flatten)]
+    pub kind: ChangeKindResponse,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunkResponse>,
+}
+
+impl From<git::FileChange> for FileChangeResponse {
+    fn from(change: git::FileChange) -> Self {
+        Self {
+            path: change.path,
+            kind: change.kind.into(),
+            old_oid: change.old_oid.map(|o| o.to_string()),
+            new_oid: change.new_oid.map(|o| o.to_string()),
+            is_binary: change.is_binary,
+            hunks: change.hunks.into_iter().map(DiffHunkResponse::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MrDiffResponse {
+    pub target_oid: String,
+    pub source_oid: String,
+    pub files: Vec<FileChangeResponse>,
+}
+
+/// `GET /repos/{id}/merge-requests/{mr_id}/diff` (UI-4a) — the one real
+/// gap UI-4's own entry check found: `GitBackend::diff_tree` (P2-3) has
+/// been a real, tested primitive since Phase 2, and `get_codeowners_for_mr`
+/// already computes an MR's diff internally for its own changed-paths
+/// list, but nothing ever exposed the actual diff *content* to a caller.
+/// Shares `resolve_mr_diff_tips` with that handler, so the two can never
+/// disagree about which two commits an MR's diff is between.
+pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
+        return response;
+    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
+
+    match state.git_backend.diff_tree(target_repo_id, target_tip.clone(), source_tip.clone()).await {
+        Ok(diff) => {
+            let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
+            Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files }).into_response()
+        }
+        Err(e) => error_response(e),
+    }
 }

@@ -485,6 +485,8 @@ fn build_app(state: AppState) -> Router {
             get(merge_requests::list_reviews).post(merge_requests::submit_review),
         )
         .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
+        // UI-4a: real diff content for an MR (`merge_requests::get_mr_diff`).
+        .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
         // P2-8: inbound Check Run API (`check_runs.rs`).
         .route(
             "/repos/{id}/commits/{sha}/check-runs",
@@ -790,6 +792,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
         RouteSpec {
             method: "POST",
@@ -5482,6 +5485,72 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{owners}");
             assert_eq!(owners["codeowners_file_found"], false);
             assert_eq!(owners["required_reviewers"], serde_json::json!([]));
+        }
+
+        /// **UI-4a's own headline test.** A real modified file (real
+        /// hunks, not a hand-fed diff) plus a real added file, diffed
+        /// through the real HTTP route.
+        #[tokio::test]
+        async fn get_mr_diff_returns_the_real_changed_content() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(work_dir.path().join("new.txt"), "brand new\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "feature work"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+            assert_eq!(status, StatusCode::OK, "{diff}");
+            assert!(diff["target_oid"].as_str().unwrap().len() == 40, "expected a real 40-char sha, got {diff}");
+            assert_ne!(diff["target_oid"], diff["source_oid"]);
+
+            let files = diff["files"].as_array().unwrap();
+            let f_txt = files.iter().find(|f| f["path"] == "f.txt").expect("f.txt must be in the diff");
+            assert_eq!(f_txt["kind"], "modified");
+            assert_eq!(f_txt["is_binary"], false);
+            let hunks = f_txt["hunks"].as_array().unwrap();
+            assert!(!hunks.is_empty(), "a real one-line change must produce at least one real hunk");
+            let all_lines: Vec<String> = hunks
+                .iter()
+                .flat_map(|h| h["lines"].as_array().unwrap())
+                .map(|l| format!("{}:{}", l["kind"].as_str().unwrap(), l["content"].as_str().unwrap()))
+                .collect();
+            assert!(all_lines.contains(&"removed:two".to_string()), "expected a real removed line, got {all_lines:?}");
+            assert!(all_lines.contains(&"added:TWO".to_string()), "expected a real added line, got {all_lines:?}");
+
+            let new_txt = files.iter().find(|f| f["path"] == "new.txt").expect("new.txt must be in the diff");
+            assert_eq!(new_txt["kind"], "added");
+            assert!(new_txt["old_oid"].is_null(), "an added file has no old_oid");
+            assert!(new_txt["new_oid"].is_string());
+
+            // Unauthenticated -> 401.
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 
         #[tokio::test]

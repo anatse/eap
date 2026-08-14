@@ -1466,6 +1466,46 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/diff:
+    get:
+      operationId: getMergeRequestDiff
+      summary: The real diff content between this merge request's target and source tips (UI-4a).
+      description: >
+        Computed live via GitBackend::diff_tree, the same tip-resolution
+        `GET .../codeowners` already uses (a cross-fork MR's source tip
+        is imported into the target repo's own store first, since
+        diff_tree is scoped to one repository). One FileChangeResponse
+        per changed path, each carrying real unified-diff-shaped hunks —
+        no translation layer needed by a diff-viewer UI.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The diff.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MrDiffResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
   /repos/{id}/commits/{sha}/check-runs:
     get:
       operationId: listCheckRuns
@@ -2413,6 +2453,76 @@ components:
             Distinguishes "no CODEOWNERS file at any standard location"
             from "found, but nothing matched" -- required_reviewers is
             empty in both cases.
+    DiffLineResponse:
+      type: object
+      required: [kind, content]
+      properties:
+        kind:
+          type: string
+          enum: [context, added, removed]
+        content:
+          type: string
+    DiffHunkResponse:
+      type: object
+      required: [old_start, old_lines, new_start, new_lines, lines]
+      properties:
+        old_start:
+          type: integer
+        old_lines:
+          type: integer
+        new_start:
+          type: integer
+        new_lines:
+          type: integer
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiffLineResponse"
+    FileChangeResponse:
+      type: object
+      required: [path, kind, is_binary, hunks]
+      properties:
+        path:
+          type: string
+        kind:
+          type: string
+          enum: [added, deleted, modified, renamed, copied]
+          description: Discriminant of a real Rust enum flattened into this object -- renamed/copied also carry `from`/`similarity_percent`.
+        from:
+          type: string
+          description: Present only when kind is renamed or copied -- the path this change was renamed/copied from.
+        similarity_percent:
+          type: integer
+          description: Present only when kind is renamed or copied -- gix's own rewrite-detection confidence, 0-100.
+        old_oid:
+          type: string
+          nullable: true
+          description: Absent for an Added change.
+        new_oid:
+          type: string
+          nullable: true
+          description: Absent for a Deleted change.
+        is_binary:
+          type: boolean
+        hunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiffHunkResponse"
+          description: Empty for a binary file, or a rename/copy with no content change.
+    MrDiffResponse:
+      type: object
+      required: [target_oid, source_oid, files]
+      properties:
+        target_oid:
+          type: string
+          description: The target branch's real tip this diff was computed against.
+        source_oid:
+          type: string
+          description: The source branch's real tip -- for a cross-fork MR, this is the imported commit's own oid in the target repo's store, not the fork's own local oid (the same object, reached through a different repository).
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileChangeResponse"
     AnnotationRequest:
       type: object
       required: [file, line, message]
