@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateSshKeypair, seedBrowseFixture } from "./fixtures";
+import { API_BASE, generateSshKeypair, seedBrowseFixture } from "./fixtures";
 
 // UI-7 DoD: SSH clone URLs surfaced in the UI, and SSH public-key
 // self-service management -- both driven from the real UI against the
@@ -46,7 +46,7 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     await page.getByRole("link", { name: fixture.repoPath }).click();
     await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
     await page.getByRole("button", { name: "Code", exact: true }).click();
-    await expect(page.getByText(`http://127.0.0.1:8080/${fixture.repoPath}.git`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`${API_BASE}/${fixture.repoPath}.git`, { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "SSH", exact: true }).click();
     const sshUrl = `ssh://git@127.0.0.1:2233/${fixture.repoPath}.git`;
     await expect(page.getByText(sshUrl, { exact: true })).toBeVisible();

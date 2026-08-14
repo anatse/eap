@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedRepoInOrg, seedSearchableCommit } from "./fixtures";
+import { API_BASE, seedRepoInOrg, seedSearchableCommit } from "./fixtures";
 
 // UI-6 DoD: code search results, mirror sync status, node/health
 // dashboards -- all driven from the real UI against the real backend.
@@ -40,7 +40,7 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   // --- Cluster nodes: the real demo server's own live heartbeat row ---
   await page.getByRole("link", { name: "Cluster", exact: true }).click();
   await expect(page).toHaveURL(/\/cluster$/);
-  const nodesRes = await fetch("http://127.0.0.1:8080/cluster/nodes", { headers: { Authorization: `Bearer ${accessToken}` } });
+  const nodesRes = await fetch(`${API_BASE}/cluster/nodes`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const nodes = (await nodesRes.json()) as { node_id: string }[];
   expect(nodes.length).toBeGreaterThan(0);
   await expect(page.getByText(nodes[0].node_id, { exact: true })).toBeVisible();
@@ -59,7 +59,7 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const orgsRes = await fetch("http://127.0.0.1:8080/orgs", { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);
   if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);

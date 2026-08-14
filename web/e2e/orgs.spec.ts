@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedRepoInOrg } from "./fixtures";
+import { API_BASE, seedRepoInOrg } from "./fixtures";
 
 // UI-3c DoD: a formal, committed Playwright spec covering the org tree,
 // role bindings, and branch protection rules, all driven from the real
@@ -36,7 +36,7 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   // user (their own token, not a service-account shortcut) -- no
   // repo-creation UI exists yet, a named scope limit, not a workaround.
   const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
-  const orgsRes = await fetch("http://127.0.0.1:8080/orgs", { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);
   if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
@@ -67,7 +67,7 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await page.getByTitle("Browse files").click();
   await expect(page).toHaveURL(/\/tree$/);
   await expect(page.getByRole("heading", { name: "Quick setup" })).toBeVisible();
-  const cloneUrl = `http://127.0.0.1:8080/${orgSlug}/${repoPath}.git`;
+  const cloneUrl = `${API_BASE}/${orgSlug}/${repoPath}.git`;
   await expect(page.getByText(cloneUrl, { exact: true })).toBeVisible();
   // Both the "create a new repository" and "push an existing repository"
   // command blocks legitimately contain their own `git remote add

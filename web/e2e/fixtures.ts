@@ -12,8 +12,26 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// UI-7: `apps/server` now runs with a self-signed dev TLS cert
+// (`APP_TLS_ENABLED=true`, see `server_tls.rs`'s own doc). Playwright's
+// own `ignoreHTTPSErrors` config (`playwright.config.ts`) only covers
+// requests the *browser* makes -- every `fetch()` in this file and in
+// the spec files that import it runs in Node itself, outside the
+// browser, and Node's own TLS stack rejects a self-signed cert by
+// default (`fetch failed: self-signed certificate`, found by hand the
+// first time this ran after HTTPS was turned on). Disabling verification
+// process-wide is the right scope here, not a narrower per-request
+// workaround: this is a real self-signed *dev* cert with no CA behind
+// it at all, the same "not a security boundary that matters here" case
+// `curl -k`/a real user's own one-time browser warning already accept
+// for the identical cert.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+
 const KEYCLOAK_TOKEN_URL = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token";
-const API_BASE = "http://127.0.0.1:8080";
+// Keycloak itself is deliberately not part of UI-7's HTTPS switch (its
+// own doc: "a separate dev-infra container, out of this app's own TLS
+// scope") -- only the app + API moved to HTTPS.
+export const API_BASE = "https://127.0.0.1:8080";
 
 async function mintServiceAccountToken(): Promise<string> {
   const res = await fetch(KEYCLOAK_TOKEN_URL, {
@@ -346,7 +364,13 @@ export async function seedSearchableCommit(accessToken: string): Promise<{ repoP
   // term risks being split across multiple tokens by the tokenizer in a
   // way a single-word query wouldn't match as a whole.
   const uniqueTerm = `uisixsearch${Date.now()}`;
-  const remoteUrl = `http://git:${pat.token}@127.0.0.1:8080/${repoPath}.git`;
+  // `API_BASE`, not a hardcoded scheme -- UI-7's own self-signed TLS
+  // cert means a real `git push` against it needs `http.sslVerify=false`
+  // too (git validates certs against the system trust store on its own,
+  // independent of Node's `NODE_TLS_REJECT_UNAUTHORIZED` above), the
+  // same "not a security boundary that matters here" exception every
+  // other client of this dev cert already gets.
+  const remoteUrl = `${API_BASE.replace("://", `://git:${pat.token}@`)}/${repoPath}.git`;
   const work = mkdtempSync(join(tmpdir(), "ui6-search-e2e-"));
   try {
     git(["init", "-q", "--initial-branch=main"], work);
@@ -355,7 +379,7 @@ export async function seedSearchableCommit(accessToken: string): Promise<{ repoP
     writeFileSync(join(work, "a.txt"), "hello\n");
     git(["add", "-A"], work);
     git(["commit", "-q", "-m", `commit about ${uniqueTerm}`], work);
-    git(["push", "-q", remoteUrl, "main"], work);
+    git(["-c", "http.sslVerify=false", "push", "-q", remoteUrl, "main"], work);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
