@@ -54,14 +54,26 @@ const MAX_LIMIT: i64 = 200;
 
 /// Spawns the background consumer loop, for the life of the process — the
 /// same shape as `outbox::spawn_relay`/`policy_relay::spawn_consumer`.
-/// `"audit-service"` is a shared (not per-node) `group.id` deliberately —
-/// unlike `policy_relay`'s broadcast requirement, an audit row should be
+/// `group_id` is a shared (not per-node) `group.id` deliberately — unlike
+/// `policy_relay`'s broadcast requirement, an audit row should be
 /// written exactly once per event, not once per node, so this is a normal
-/// load-balanced Kafka consumer group.
-pub fn spawn_consumer(brokers: &str, db_pool: PgPool) -> tokio::task::JoinHandle<()> {
+/// load-balanced Kafka consumer group. Real production always passes the
+/// literal `"audit-service"` (`main()`'s own call), so every real cluster
+/// node shares one group as designed; a caller is responsible for its own
+/// isolation otherwise — see this function's own callers in `#[cfg(test)]`
+/// code for why a shared literal there is a real, previously-diagnosed-as-
+/// "just flaky" bug: every `#[tokio::test]` that joined the identical
+/// hardcoded name competed with every other one running concurrently in
+/// the same test binary (Kafka only ever assigns one of the topics' own
+/// single partitions to one group member at a time), each join/leave
+/// forcing a real rebalance the group might not stabilize from before a
+/// short test's own deadline — found by hand: still reproduced with zero
+/// other consumers of this group anywhere *except* two of this crate's
+/// own tests running in parallel against each other.
+pub fn spawn_consumer(brokers: &str, db_pool: PgPool, group_id: &str) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
-        .set("group.id", "audit-service")
+        .set("group.id", group_id)
         // "earliest": an audit trail's whole point is completeness: a node
         // (re)starting must not silently skip events published while it
         // was down, unlike `policy_relay`'s in-memory-cache case where
@@ -235,12 +247,16 @@ mod tests {
     #[tokio::test]
     async fn every_domain_event_topic_produces_an_audit_row() {
         let pool = test_support::ephemeral_db_pool().await;
-        spawn_consumer(BROKERS, pool.clone());
+        // A fresh group id per test, not the real production literal --
+        // see spawn_consumer's own doc: sharing "audit-service" here
+        // means competing for single-partition-topic assignment against
+        // every other test doing the identical thing, a real, previously
+        // misdiagnosed source of this test's own flakiness.
+        spawn_consumer(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
         let producer = test_producer();
 
-        // Give the (shared-group-id) consumer a moment to join before
-        // publishing -- same reasoning used throughout this workspace's
-        // Kafka tests.
+        // Give the consumer a moment to join before publishing -- same
+        // reasoning used throughout this workspace's Kafka tests.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let marker = Uuid::new_v4().simple().to_string();
@@ -265,7 +281,12 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_domain_event_is_dead_lettered_and_processing_continues() {
         let pool = test_support::ephemeral_db_pool().await;
-        spawn_consumer(BROKERS, pool.clone());
+        // A fresh group id per test, not the real production literal --
+        // see spawn_consumer's own doc: sharing "audit-service" here
+        // means competing for single-partition-topic assignment against
+        // every other test doing the identical thing, a real, previously
+        // misdiagnosed source of this test's own flakiness.
+        spawn_consumer(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
         let producer = test_producer();
         tokio::time::sleep(Duration::from_millis(500)).await;
 

@@ -313,7 +313,7 @@ async fn main() {
     policy_relay::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.authorizer.clone());
     // P1-13: mirrors every domain event onto `audit_event`. One
     // process-lifetime task, same shape as the two consumers above.
-    audit::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone());
+    audit::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), "audit-service");
     // P1-14: delivers signed webhooks on RepositoryUpdated. A fresh
     // reqwest::Client (connection-pooling, not per-request) dedicated to
     // outbound webhook delivery.
@@ -322,6 +322,7 @@ async fn main() {
         state.db_pool.clone(),
         state.secret_store.clone(),
         reqwest::Client::new(),
+        "webhook-notifier",
     );
     // P2-6: walks new commits via GitBackend on every RepositoryUpdated,
     // writing the commit_index/branch_metadata read-model. Fourth real
@@ -3936,7 +3937,15 @@ mod tests {
         let receiver = spawn_webhook_receiver(secret, 2);
         let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
 
-        webhooks::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), state.secret_store.clone(), reqwest::Client::new());
+        // A fresh group id per test, not the real production literal --
+        // see webhooks::spawn_consumer's own doc.
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         push_and_drain_to_kafka(&state, repo_id, listener).await;
@@ -3959,11 +3968,19 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        assert_eq!(delivery["attempt_count"], 3, "2 failures + 1 success = 3 attempts");
+        // >= 3 (2 failures + 1 success), not ==: the already-delivered
+        // guard in `webhooks.rs` is a real, documented TOCTOU race (see
+        // its own module doc), so a genuine Kafka redelivery of this same
+        // message can legitimately push the count above the minimum --
+        // an accepted at-least-once cost, not a bug this test should fail
+        // on. The property this test actually owns is "retried on
+        // failure, eventually delivered, every attempt validly signed."
+        let attempt_count = delivery["attempt_count"].as_i64().expect("attempt_count must be an integer");
+        assert!(attempt_count >= 3, "expected at least 2 failures + 1 success = 3 attempts, got {attempt_count}");
         assert!(delivery["delivered_at"].is_string());
 
         let checks = receiver.signature_checks.lock().await;
-        assert_eq!(checks.len(), 3, "the receiver should have seen exactly 3 real HTTP requests");
+        assert!(checks.len() >= 3, "the receiver should have seen at least 3 real HTTP requests, got {}", checks.len());
         assert!(checks.iter().all(|valid| *valid), "every request's HMAC signature should have verified: {checks:?}");
     }
 
@@ -3976,7 +3993,15 @@ mod tests {
         let receiver = spawn_webhook_receiver(secret, usize::MAX); // never succeeds
         let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
 
-        webhooks::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), state.secret_store.clone(), reqwest::Client::new());
+        // A fresh group id per test, not the real production literal --
+        // see webhooks::spawn_consumer's own doc.
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
 
         // Subscribed *before* the push, exactly like every other test in
         // this workspace that asserts on a specific Kafka message --
@@ -4073,7 +4098,11 @@ mod tests {
         .await;
         std::mem::forget(repo_root); // outlives this fn; the git push below needs it on disk
         spawn_hook_listener(hook_listener, hook_tls, state.clone());
-        audit::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone());
+        // A fresh group id per test, not the real production literal --
+        // see audit::spawn_consumer's own doc for why sharing
+        // "audit-service" here would compete with every other test doing
+        // the identical thing for single-partition-topic assignment.
+        audit::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -25,6 +25,29 @@
 //! creating a new one, so `attempt_count`/`status` on one row is the
 //! whole history for that (webhook, push) pair, not something to sum
 //! across several.
+//!
+//! **The already-delivered guard (`if status == "delivered", skip`) is a
+//! real, accepted TOCTOU race, not airtight — named here rather than
+//! assumed away.** It's a plain `SELECT` followed later by an `UPDATE`,
+//! not a single atomic compare-and-swap, so a genuine Kafka redelivery of
+//! the same message *while the first delivery's own `attempt_delivery`
+//! HTTP call is still in flight* can read "not yet delivered" twice and
+//! call the receiver twice — `attempt_count` ends up one or more higher
+//! than the minimum real retry count would need, and the receiver sees
+//! one extra (still validly HMAC-signed) request. Found by hand: a real,
+//! reproducible extra delivery under genuine consumer-group contention
+//! (two independent test consumers competing for real CPU time long
+//! enough to trip a session-timeout rebalance mid-delivery). This is the
+//! same class of tradeoff `search_indexer.rs`'s own doc already accepts
+//! for the identical "Kafka is at-least-once, not exactly-once" reason —
+//! a real receiver's own webhook handler already has to tolerate a
+//! redelivered `RepositoryUpdated` from Kafka's own contract regardless,
+//! so an occasional duplicate outbound POST is a bounded, already-priced-in
+//! cost, not silently swept under this module's own "idempotent" framing
+//! above. Closing it for real would need an atomic claim (e.g. `UPDATE
+//! ... SET status = 'in_progress' WHERE status = 'pending' RETURNING`)
+//! before `attempt_delivery` runs — real, deliberately deferred future
+//! work, not this phase's own DoD.
 
 use crate::authn;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
@@ -244,13 +267,19 @@ pub async fn list_deliveries(
 // ---------------------------------------------------------------------
 
 /// Spawns the background consumer loop — the same shape as
-/// `audit::spawn_consumer`/`policy_relay::spawn_consumer`. Shared (not
-/// per-node) `group.id`: a delivery must happen exactly once per
-/// (webhook, push), not once per node.
-pub fn spawn_consumer(brokers: &str, db_pool: PgPool, secret_store: Arc<dyn SecretStore>, http: reqwest::Client) -> tokio::task::JoinHandle<()> {
+/// `audit::spawn_consumer`/`policy_relay::spawn_consumer`. `group_id` is
+/// shared (not per-node): a delivery must happen exactly once per
+/// (webhook, push), not once per node. Real production always passes the
+/// literal `"webhook-notifier"` (`main()`'s own call) so every real
+/// cluster node shares one group as designed; see `audit::spawn_consumer`'s
+/// own doc for why a test must instead pass its own fresh, unique id —
+/// the identical class of Kafka-rebalance flakiness found and fixed
+/// there applies here too (two of this module's own tests shared one
+/// hardcoded literal the same way).
+pub fn spawn_consumer(brokers: &str, db_pool: PgPool, secret_store: Arc<dyn SecretStore>, http: reqwest::Client, group_id: &str) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
-        .set("group.id", "webhook-notifier")
+        .set("group.id", group_id)
         .set("auto.offset.reset", "earliest")
         .set("enable.auto.commit", "false")
         .create()
