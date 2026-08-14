@@ -1,0 +1,74 @@
+import { test, expect } from "@playwright/test";
+import { seedHistoryFixture } from "./fixtures";
+
+// UI-2c DoD: a formal, committed Playwright spec covering commit-history
+// pagination, ref switching, and blame -- extending UI-1c's own
+// browse.spec.ts login-through-browse coverage rather than duplicating
+// it. Real Keycloak login, a real fixture repo (three real distinct
+// authors on one file, a real branch and tag, and enough real commits
+// on main to force a genuine second page of history) seeded via real
+// `git`/REST calls, no mocks.
+
+test("ref switcher, paginated commit history, and per-line blame all reflect real repository state", async ({ page }) => {
+  const fixture = await seedHistoryFixture();
+
+  await page.goto("/");
+  await Promise.all([
+    page.waitForURL(/127\.0\.0\.1:8081/),
+    page.getByRole("button", { name: "Sign in" }).click(),
+  ]);
+  await page.fill("#username", "demo");
+  await page.fill("#password", "Demo-Password-1!");
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
+
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
+
+  // --- Ref switcher: real branches and tags, real navigation ---
+  await page.locator('[data-slot="select-trigger"]').click();
+  const options = page.locator('[data-slot="select-item"]');
+  await expect(options).toHaveCount(3);
+  const optionTexts = await options.allTextContents();
+  for (const expected of ["main", fixture.branchName, fixture.tagName]) {
+    expect(optionTexts.some((t) => t.includes(expected)), `expected one option to contain ${expected}, got ${JSON.stringify(optionTexts)}`).toBe(true);
+  }
+  await options.filter({ hasText: fixture.branchName }).click();
+  await expect(page).toHaveURL(new RegExp(`ref=${fixture.branchName}`));
+
+  // Switch back to main via the switcher (not a direct URL edit) before
+  // moving on to history/blame, which both assume main's own commits.
+  await page.locator('[data-slot="select-trigger"]').click();
+  await page.getByRole("option", { name: "main", exact: true }).click();
+  await expect(page).toHaveURL(/ref=main/);
+
+  // --- Commit history: newest-first, real cursor pagination ---
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits`));
+  await expect(page.getByText("extra commit 31").first()).toBeVisible();
+
+  const rowsPageOne = page.locator('[data-slot="card"] li');
+  await expect(rowsPageOne).toHaveCount(30);
+
+  await page.getByRole("button", { name: "Load more" }).click();
+  await expect(rowsPageOne).toHaveCount(fixture.totalCommits);
+  await expect(page.getByText("Alice adds a line")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Load more" })).not.toBeVisible();
+
+  // --- Blame: real per-line attribution across three real commits ---
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree`));
+  await page.getByRole("link", { name: fixture.blameFile }).click();
+  await expect(page).toHaveURL(new RegExp(`/blob/${fixture.blameFile}`));
+
+  await page.getByRole("button", { name: "Blame", exact: true }).click();
+  const blameRows = page.locator("table tbody tr");
+  await expect(blameRows).toHaveCount(fixture.blameAuthors.length);
+  for (const [i, author] of fixture.blameAuthors.entries()) {
+    await expect(blameRows.nth(i)).toContainText(author);
+    await expect(blameRows.nth(i)).toContainText(`line by ${author}`);
+  }
+
+  await page.getByRole("button", { name: "Hide blame" }).click();
+  await expect(page.locator("table")).toHaveCount(0);
+});

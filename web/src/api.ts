@@ -51,6 +51,15 @@ export interface RefInfo {
   target: string;
 }
 
+export interface BlameLine {
+  oid: string;
+  author: Signature;
+  author_time: string;
+  summary: string;
+  line_number: number;
+  content: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -115,4 +124,16 @@ export async function getRefs(repoId: string): Promise<RefInfo[]> {
   const res = await apiFetch(`/repos/${repoId}/refs`);
   await expectOk(res, "GET refs");
   return (await res.json()) as RefInfo[];
+}
+
+/// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
+/// exists at `ref`. `null` on a 404, same "absence is a normal case"
+/// contract as `getTree`/`getBlob`.
+export async function getBlame(repoId: string, path: string, ref?: string): Promise<BlameLine[] | null> {
+  const qs = new URLSearchParams({ path });
+  if (ref) qs.set("ref", ref);
+  const res = await apiFetch(`/repos/${repoId}/blame?${qs.toString()}`);
+  if (res.status === 404) return null;
+  await expectOk(res, "GET blame");
+  return (await res.json()) as BlameLine[];
 }

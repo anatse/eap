@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, File, Folder, History } from "lucide-react";
+import { AlertCircle, File, Folder, History, UserRound } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
+import { BlameView } from "@/components/BlameView";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -13,6 +14,7 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -44,6 +46,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [showBlame, setShowBlame] = useState(false);
+
+  // A different file (or a different ref) is a different blame -- drop
+  // back to the regular highlighted view rather than showing stale
+  // attribution for whatever file/ref used to be on screen.
+  useEffect(() => {
+    setShowBlame(false);
+  }, [repoId, path, currentRef]);
 
   useEffect(() => {
     let cancelled = false;
@@ -208,18 +218,32 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       )}
 
       {!loading && mode === "blob" && blob && (
-        <Card className="overflow-hidden p-0">
-          {blob.is_binary || highlighted === null ? (
-            <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-              {blob.is_binary ? `Binary file (${blob.size} bytes) — no preview available.` : "Loading preview…"}
+        <>
+          {!blob.is_binary && (
+            <div className="mb-2 flex justify-end">
+              <Button variant="outline" size="sm" onClick={() => setShowBlame((v) => !v)}>
+                <UserRound className="size-3.5 text-muted-foreground" />
+                {showBlame ? "Hide blame" : "Blame"}
+              </Button>
             </div>
-          ) : (
-            // shiki's own `codeToHtml` output -- real, sanitized-by-construction
-            // syntax-highlighted markup (it only ever emits styled spans
-            // around the escaped source text, never raw user HTML).
-            <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
           )}
-        </Card>
+          <Card className="overflow-hidden p-0">
+            {blob.is_binary ? (
+              <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+                Binary file ({blob.size} bytes) — no preview available.
+              </div>
+            ) : showBlame ? (
+              <BlameView repoId={repoId} path={path} refName={currentRef} />
+            ) : highlighted === null ? (
+              <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
+            ) : (
+              // shiki's own `codeToHtml` output -- real, sanitized-by-construction
+              // syntax-highlighted markup (it only ever emits styled spans
+              // around the escaped source text, never raw user HTML).
+              <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
+            )}
+          </Card>
+        </>
       )}
     </div>
   );

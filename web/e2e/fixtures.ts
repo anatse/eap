@@ -80,3 +80,82 @@ export async function seedBrowseFixture(): Promise<BrowseFixture> {
 
   return { repoId: repo.id, repoPath };
 }
+
+export interface HistoryFixture {
+  repoId: string;
+  repoPath: string;
+  blameFile: string;
+  branchName: string;
+  tagName: string;
+  /// Real, distinct authors of the first three commits, one per line of
+  /// `blameFile` -- a real, non-trivial blame (three different commits)
+  /// rather than a single-author file that couldn't tell a broken
+  /// per-line attribution from a "just returns the last commit" bug.
+  blameAuthors: string[];
+  /// Total commits on `main` -- deliberately over the backend's own
+  /// default page size (30) so the history page's own "Load more" has
+  /// something real to load, not just an empty no-op button.
+  totalCommits: number;
+}
+
+/// Seeds a repository shaped for UI-2c's own DoD: a real multi-author
+/// blame on one file, a real branch and tag for the ref switcher, and
+/// enough real commits on `main` to force a second real page of history.
+export async function seedHistoryFixture(): Promise<HistoryFixture> {
+  const token = await mintServiceAccountToken();
+  const repoPath = `e2e-history-${Date.now()}`;
+  const blameFile = "blame.txt";
+  const branchName = "feature-x";
+  const tagName = "v1.0.0";
+  const blameAuthors = ["Alice", "Bob", "Carol"];
+
+  const createRes = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`failed to create the e2e fixture repo: HTTP ${createRes.status}`);
+  }
+  const repo = (await createRes.json()) as { id: string; disk_path: string };
+
+  const work = mkdtempSync(join(tmpdir(), "ui2c-e2e-"));
+  try {
+    git(["init", "-q", "--initial-branch=main"], work);
+
+    // Three real commits, three real authors, each adding one line --
+    // exactly what a real per-line blame needs to prove it isn't just
+    // reporting the file's single latest commit for every line.
+    let lines = "";
+    for (const author of blameAuthors) {
+      git(["config", "user.email", `${author.toLowerCase()}@example.com`], work);
+      git(["config", "user.name", author], work);
+      lines += `line by ${author}\n`;
+      writeFileSync(join(work, blameFile), lines);
+      git(["add", blameFile], work);
+      git(["commit", "-q", "-m", `${author} adds a line`], work);
+    }
+    git(["push", "-q", repo.disk_path, "main"], work);
+
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+    git(["branch", branchName], work);
+    git(["push", "-q", repo.disk_path, branchName], work);
+    git(["tag", tagName], work);
+    git(["push", "-q", repo.disk_path, tagName], work);
+
+    // Enough further commits on main to exceed the backend's own default
+    // history page size (30) by a real margin.
+    const extraCommits = 32;
+    for (let i = 0; i < extraCommits; i++) {
+      writeFileSync(join(work, `extra-${i}.txt`), `commit ${i}\n`);
+      git(["add", `extra-${i}.txt`], work);
+      git(["commit", "-q", "-m", `extra commit ${i}`], work);
+    }
+    git(["push", "-q", repo.disk_path, "main"], work);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  return { repoId: repo.id, repoPath, blameFile, branchName, tagName, blameAuthors, totalCommits: blameAuthors.length + 32 };
+}
