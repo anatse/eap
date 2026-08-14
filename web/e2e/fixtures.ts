@@ -360,5 +360,28 @@ export async function seedSearchableCommit(accessToken: string): Promise<{ repoP
     rmSync(work, { recursive: true, force: true });
   }
 
-  return { repoPath, uniqueTerm };
+  // Polls the real search API directly, rather than returning
+  // immediately and letting the caller's own UI interaction race the
+  // indexing pipeline. `SearchPage` fires exactly one query per Enter
+  // press -- it doesn't retry on its own -- so if the UI's own query
+  // landed before indexing finished, it would render "No matches." once
+  // and never ask again, and no amount of extra `toBeVisible` timeout on
+  // that same stale render would help (found by hand: a spec asserting
+  // a long `toBeVisible` timeout on the search result still failed,
+  // because the underlying request had already come back empty).
+  // 45s, generous on purpose -- same reasoning the Rust
+  // `search_index_freshness_lag_is_measured_for_real` test's own 60s
+  // documents: under a full e2e run every browser/worker adds real CPU
+  // contention on top of the outbox-relay/Kafka/commit_log-walk latency
+  // itself, and it's shared with whatever else is pushing concurrently.
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const res = await fetch(`${API_BASE}/search/commits?q=${uniqueTerm}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const hits = (await res.json()) as unknown[];
+    if (Array.isArray(hits) && hits.length > 0) {
+      return { repoPath, uniqueTerm };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(`e2e search fixture: "${uniqueTerm}" was not indexed within 45s`);
 }

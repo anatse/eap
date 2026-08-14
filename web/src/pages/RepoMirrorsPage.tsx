@@ -111,16 +111,20 @@ export function RepoMirrorsPage() {
 
 /// `last_sync_status` is a free-form operator string (`"success"` or
 /// `"error: ..."`), not a closed enum (`MirrorRepository`'s own doc) --
-/// matched by prefix rather than exact equality.
+/// matched by prefix rather than exact equality. An error string is real
+/// `git` stderr output, unbounded in length (found live: a real failed
+/// fetch's own message overflowed the card entirely) -- truncated with
+/// an ellipsis and the full text on hover via `title`, rather than left
+/// to grow the badge past the row.
 function SyncStatusBadge({ status }: { status?: string }) {
   if (!status) {
     return <Badge variant="outline">pending</Badge>;
   }
   if (status.startsWith("error")) {
     return (
-      <Badge variant="outline" className="gap-1 text-red-700">
-        <XCircle className="size-3.5" />
-        {status}
+      <Badge variant="outline" title={status} className="max-w-60 gap-1 text-ellipsis text-red-700">
+        <XCircle className="size-3.5 shrink-0" />
+        <span className="truncate">{status}</span>
       </Badge>
     );
   }

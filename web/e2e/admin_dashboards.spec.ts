@@ -24,16 +24,17 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   // transport (the only path that reaches the outbox/Kafka/search-indexer
   // pipeline at all -- see seedSearchableCommit's own doc), found by a
   // real tantivy query issued from the real UI ---
+  // `seedSearchableCommit` itself polls the real search API until the
+  // pushed commit is indexed (see its own doc for why the UI side can't
+  // just wait longer instead -- `SearchPage` fires one query per Enter
+  // press, doesn't retry, so the query below is guaranteed to land after
+  // indexing is already done, not race it).
   const { repoPath, uniqueTerm } = await seedSearchableCommit(accessToken!);
   await page.getByRole("link", { name: "Search", exact: true }).click();
   await expect(page).toHaveURL(/\/search$/);
   await page.getByPlaceholder("Search commit messages…").fill(uniqueTerm);
   await page.keyboard.press("Enter");
-  // Generous: indexing is real, asynchronous pipeline latency (outbox
-  // relay -> Kafka -> search_indexer's own commit_log walk), not
-  // instantaneous -- confirmed by hand to typically land within ~1-2s,
-  // but this is a shared broker under a full e2e run.
-  await expect(page.getByText(uniqueTerm, { exact: false }).first()).toBeVisible({ timeout: 20000 });
+  await expect(page.getByText(uniqueTerm, { exact: false }).first()).toBeVisible();
   await expect(page.getByText(repoPath, { exact: true })).toBeVisible();
 
   // --- Cluster nodes: the real demo server's own live heartbeat row ---
