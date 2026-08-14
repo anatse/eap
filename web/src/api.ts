@@ -60,15 +60,37 @@ export interface BlameLine {
   content: string;
 }
 
+export interface OrgSummary {
+  id: string;
+  parent_id?: string;
+  name: string;
+  slug: string;
+  path: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
   });
 }
 
+/// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
+/// prior slice only ever needed `apiFetch`'s plain `GET`.
+async function apiMutate(path: string, method: "POST" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
+  return fetch(`${config.apiBaseUrl}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${getAccessToken() ?? ""}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
 async function expectOk(res: Response, what: string): Promise<Response> {
   if (!res.ok) {
-    throw new Error(`${what} -> HTTP ${res.status}`);
+    const text = await res.text().catch(() => "");
+    throw new Error(`${what} -> HTTP ${res.status}${text ? `: ${text}` : ""}`);
   }
   return res;
 }
@@ -136,4 +158,44 @@ export async function getBlame(repoId: string, path: string, ref?: string): Prom
   if (res.status === 404) return null;
   await expectOk(res, "GET blame");
   return (await res.json()) as BlameLine[];
+}
+
+/// UI-3a's `GET /orgs` -- every root org the caller may read. The org
+/// tree's own entry point; a UI expands a root via `getOrgDescendants`.
+export async function listOrgs(): Promise<OrgSummary[]> {
+  const res = await expectOk(await apiFetch("/orgs"), "GET /orgs");
+  return (await res.json()) as OrgSummary[];
+}
+
+/// `GET /orgs/{id}/descendants` -- every node strictly below `orgId`, at
+/// any depth, root-first -- a full subtree in one call, not one call per
+/// tree level.
+export async function getOrgDescendants(orgId: string): Promise<OrgSummary[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/descendants`), "GET org descendants");
+  return (await res.json()) as OrgSummary[];
+}
+
+/// `POST /orgs` -- `parentId` omitted creates a root org (open to any
+/// authenticated caller, auto-granted Owner); otherwise requires `admin`
+/// on `parentId`, enforced server-side.
+export async function createOrg(name: string, slug: string, parentId?: string): Promise<OrgSummary> {
+  const res = await apiMutate("/orgs", "POST", { name, slug, parent_id: parentId });
+  await expectOk(res, "POST /orgs");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `PATCH /orgs/{id}` -- renames (changes the slug of) an org in place.
+export async function renameOrg(orgId: string, slug: string): Promise<OrgSummary> {
+  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", { slug });
+  await expectOk(res, "PATCH org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `POST /orgs/{id}/move` -- re-parents an org. Moving to the root is not
+/// supported by the backend (see `orgs.rs`'s own doc) -- `newParentId` is
+/// required here, not optional.
+export async function moveOrg(orgId: string, newParentId: string): Promise<OrgSummary> {
+  const res = await apiMutate(`/orgs/${orgId}/move`, "POST", { parent_id: newParentId });
+  await expectOk(res, "POST org move");
+  return (await res.json()) as OrgSummary;
 }
