@@ -234,6 +234,128 @@ paths:
           description: Authenticated, but lacks read on this repository.
         "404":
           description: path does not exist in this tree.
+  /repos/{id}/commits:
+    get:
+      operationId: getCommits
+      summary: A page of commit history, newest-first (UI-2a).
+      description: >
+        `ref` resolves the same way GET /repos/{id}/tree's does (default the
+        repository's own default branch). `cursor`, when supplied, overrides
+        `ref` as the walk's own starting point — pass back the previous
+        page's `next_cursor` to fetch the next page. `limit` defaults to 30,
+        capped at 200.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: ref
+          in: query
+          required: false
+          schema:
+            type: string
+            default: ""
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 30
+      responses:
+        "200":
+          description: A page of commits, plus a cursor for the next page if there is one.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitLogResponse"
+        "400":
+          description: ref/cursor is not a known ref and not a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+  /repos/{id}/refs:
+    get:
+      operationId: getRefs
+      summary: List every branch and tag (UI-2a).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Every ref, with its target commit sha.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RefResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+  /repos/{id}/blame:
+    get:
+      operationId: getBlame
+      summary: Full-file blame at a ref (UI-2a).
+      description: >
+        Same ref resolution as GET /repos/{id}/tree. One BlameLineResponse
+        per line of `path` as it exists at that ref, in file order.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: ref
+          in: query
+          required: false
+          schema:
+            type: string
+            default: ""
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The file's blame, one entry per line.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BlameLineResponse"
+        "400":
+          description: ref is not a known ref and not a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: path does not exist at this ref.
   /repos/{id}/branch-protection:
     get:
       operationId: listBranchProtection
@@ -1867,6 +1989,78 @@ components:
           type: string
           nullable: true
           description: The UTF-8 text content, absent when is_binary is true.
+    SignatureResponse:
+      type: object
+      required: [name, email]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+    CommitInfoResponse:
+      type: object
+      required: [oid, parents, author, author_time, committer, committer_time, message]
+      properties:
+        oid:
+          type: string
+        parents:
+          type: array
+          items:
+            type: string
+        author:
+          $ref: "#/components/schemas/SignatureResponse"
+        author_time:
+          type: string
+          format: date-time
+        committer:
+          $ref: "#/components/schemas/SignatureResponse"
+        committer_time:
+          type: string
+          format: date-time
+        message:
+          type: string
+    CommitLogResponse:
+      type: object
+      required: [commits]
+      properties:
+        commits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommitInfoResponse"
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass back as `cursor` to fetch the next page. Absent when this page reached a root commit.
+    RefResponse:
+      type: object
+      required: [name, target]
+      properties:
+        name:
+          type: string
+          description: The full ref name, e.g. refs/heads/main or refs/tags/v1.0.0.
+        target:
+          type: string
+          description: The commit sha this ref currently points to.
+    BlameLineResponse:
+      type: object
+      required: [oid, author, author_time, summary, line_number, content]
+      properties:
+        oid:
+          type: string
+          description: The commit that introduced this line.
+        author:
+          $ref: "#/components/schemas/SignatureResponse"
+        author_time:
+          type: string
+          format: date-time
+        summary:
+          type: string
+          description: That commit's own subject line.
+        line_number:
+          type: integer
+          description: 1-indexed position in the file as it exists at the blamed ref.
+        content:
+          type: string
     CreatePatRequest:
       type: object
       required: [name]

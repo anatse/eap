@@ -75,7 +75,7 @@ pub struct BlobResponse {
 /// param was omitted) resolves to this repository's own real default
 /// branch via `resolve_head`, the same lookup P2-6's indexer already
 /// uses to answer "what does HEAD actually point to."
-async fn resolve_ref(git_backend: &dyn GitBackend, id: RepoId, rref: &str) -> Result<Oid, Response> {
+pub(crate) async fn resolve_ref(git_backend: &dyn GitBackend, id: RepoId, rref: &str) -> Result<Oid, Response> {
     let rref = if rref.is_empty() {
         match git_backend.resolve_head(id).await {
             Ok(Some(branch)) => branch,

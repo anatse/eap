@@ -25,6 +25,7 @@ mod codeowners;
 mod failure_summary;
 mod gc;
 mod git_http;
+mod history;
 mod hooks;
 mod indexer;
 mod internal_tls;
@@ -429,6 +430,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/fork", post(repos::fork_repo))
         .route("/repos/{id}/tree", get(browse::get_tree))
         .route("/repos/{id}/blob", get(browse::get_blob))
+        // UI-2a: commit history, ref listing, blame (`history.rs`).
+        .route("/repos/{id}/commits", get(history::get_commits))
+        .route("/repos/{id}/refs", get(history::get_refs))
+        .route("/repos/{id}/blame", get(history::get_blame))
         // P1-7: branch protection admin API (`branch_protection.rs`).
         .route(
             "/repos/{id}/branch-protection",
@@ -739,6 +744,9 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/refs", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/blame", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
         RouteSpec { method: "GET", path: "/ssh-keys", body: None },
@@ -7611,6 +7619,133 @@ mod tests {
 
         // Unauthenticated -> 401.
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/tree")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_commits_paginates_a_real_history_newest_first() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("historytest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        for i in 0..5 {
+            std::fs::write(work.path().join("f.txt"), format!("v{i}\n")).unwrap();
+            run_git(&["add", "f.txt"], w).await;
+            run_git(&["commit", "-m", &format!("commit {i}")], w).await;
+            run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        }
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        // Page one, ref omitted (must resolve the real default branch),
+        // limit smaller than total history.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits?limit=3")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let commits = body["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        let messages: Vec<&str> = commits.iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+        assert_eq!(messages, vec!["commit 4", "commit 3", "commit 2"], "must be newest-first");
+        let next_cursor = body["next_cursor"].as_str().expect("a 5-commit history paged at 3 must have a next_cursor");
+
+        // Page two, resuming from the cursor -- no gap, no overlap.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits?cursor={next_cursor}&limit=3")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let commits = body["commits"].as_array().unwrap();
+        let messages: Vec<&str> = commits.iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+        assert_eq!(messages, vec!["commit 1", "commit 0"]);
+        assert!(body["next_cursor"].is_null(), "the walk reached a root commit -- there is no further page");
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/commits")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_refs_lists_real_branches_and_tags() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("refstest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        run_git(&["tag", "v1.0.0"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "v1.0.0"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/refs")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let names: Vec<String> = body.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.contains(&"refs/heads/main".to_string()), "got {names:?}");
+        assert!(names.contains(&"refs/tags/v1.0.0".to_string()), "got {names:?}");
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/refs")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_blame_attributes_real_lines_to_the_real_commits_that_introduced_them() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("blametest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "first line"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        std::fs::write(work.path().join("f.txt"), b"one\ntwo\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "second line"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blame?ref=main&path=f.txt")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let lines = body.as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["content"], "one");
+        assert_eq!(lines[0]["summary"], "first line");
+        assert_eq!(lines[1]["content"], "two");
+        assert_eq!(lines[1]["summary"], "second line");
+        assert_ne!(lines[0]["oid"], lines[1]["oid"], "the two lines were introduced by two different real commits");
+
+        // A path that doesn't exist -> 404, not an error.
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blame?ref=main&path=nope.txt")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/blame?path=f.txt")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

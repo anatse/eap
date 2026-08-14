@@ -28,7 +28,7 @@
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
 | UI-1 | App shell, auth, repo browse `[UI-1]` | DONE | Login (dev auth → Keycloak), repo list, file tree, blob view with syntax highlighting; e2e test against the real REST API. See sub-decomposition below. |
-| UI-2 | Commit history, blame, branch/tag views `[UI-2]` | TODO | History pagination, blame view, ref switcher; performance acceptable on a large-history repo. |
+| UI-2 | Commit history, blame, branch/tag views `[UI-2]` | DOING | History pagination, blame view, ref switcher; performance acceptable on a large-history repo. See sub-decomposition below. |
 | UI-3 | Org/admin console `[UI-3]` | TODO | Admins manage the org tree, role bindings, and protection rules entirely from the UI. |
 | UI-4 | Diff & review UI `[UI-4]` | TODO | Full MR review flow — diff, inline comments, approve/request-changes, check-run status — driven end-to-end in a demo. |
 | UI-5 | Check-run / CI status surfacing `[UI-5]` | TODO | Failed check `details_json` + file/line annotations render inline on the diff. |
@@ -43,3 +43,13 @@
 | UI-1c | Repo browse UI + e2e test | DONE | `RepoBrowsePage` (tree + blob modes, `/repos/:id/tree/*` and `/repos/:id/blob/*` via `react-router`) — breadcrumb navigation, click-to-expand directories, shiki-highlighted blob view, binary-file "no preview" path. A committed `@playwright/test` spec (`web/e2e/browse.spec.ts` + `web/e2e/fixtures.ts`) drives real Chromium and Firefox through real Keycloak login → real `GET /repos`/`tree`/`blob` calls against a real fixture repo seeded via real `git`/REST calls (no mocks) — login through nested-directory navigation, syntax-highlighted content, binary-file handling, and breadcrumb-back, all asserted. Formalizes UI-1b's own throwaway verification script, using precise `getByRole` selectors throughout per that script's own "ambiguous `text=` selector" lesson. Both browser projects pass; `npm run build`/`npm run lint` clean. |
 
 **Ordering:** UI-1a → UI-1b → UI-1c, strictly sequential (each is a real dependency of the next: the frontend can't authenticate without the Keycloak client UI-1a adds, and can't browse without the routes UI-1a adds).
+
+### UI-2 sub-decomposition (session-sized slices, same shape as UI-1's)
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| UI-2a | Backend groundwork | DONE | `GitBackend::commit_log_page` (new — cursor-paginated, lazy `gix` rev-walk sorted newest-first, stops at `limit` without ever walking the rest of history, so a page costs the same against a huge history as a small one) and `GitBackend::blame` (new — real `git blame --porcelain` subprocess, since no `gix` blame support exists in this crate's dependency version; parsed against a real captured porcelain sample, not the man page, including the discovery that `git`'s "no such path" error is locale-dependent — sidestepped entirely by checking existence through the already-tested `read_blob_at_path` instead of parsing stderr). `GET /repos/{id}/commits` (cursor pagination, `next_cursor` via the standard "fetch limit+1, peek" shape), `GET /repos/{id}/refs` (first HTTP exposure of the long-existing `list_refs`), `GET /repos/{id}/blame` — all three in new `apps/server/src/history.rs`, `Action::Read`-gated, added to `GATED_ROUTES`/`openapi.yaml`. 6 new `crates/git` tests + 3 new `apps/server` functional tests, all real (real multi-commit fixture repos, real `git blame` subprocess output asserted line-by-line). |
+| UI-2b | Frontend: history page + ref switcher | TODO | A commit-history page (paginated list, "load more" wired to `next_cursor`) and a branch/tag switcher wired into the existing tree/blob browse pages (`GET /repos/{id}/refs`). |
+| UI-2c | Frontend: blame view + e2e test | TODO | A blame view (gutter showing commit/author/date per line) for `RepoBrowsePage`'s blob mode, plus a formal committed Playwright e2e test extending UI-1c's own, covering history pagination, ref switching, and blame. |
+
+**Ordering:** UI-2a → UI-2b → UI-2c, same reasoning as UI-1's own sequencing — the frontend slices are real dependencies of the routes UI-2a adds.

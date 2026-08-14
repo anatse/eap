@@ -7,9 +7,9 @@
 //! for why and which task owns each.
 
 use crate::{
-    ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend, MergeResult,
-    MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials, Signature, TreeDiff,
-    TreeEntry,
+    BlameLine, ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend,
+    MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
+    Signature, TreeDiff, TreeEntry,
 };
 use crate::Ref;
 use async_trait::async_trait;
@@ -716,6 +716,136 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         }
 
         Ok(commits)
+    }
+
+    async fn commit_log_page(&self, id: RepoId, start: Oid, limit: usize) -> Result<Vec<CommitInfo>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+        let start_id = gix::ObjectId::from_hex(start.as_str().as_bytes())
+            .map_err(|e| Error::InvalidInput(format!("invalid oid {start}: {e}")))?;
+        let walk = repo
+            .rev_walk([start_id])
+            .sorting(gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst));
+
+        let mut commits = Vec::new();
+        for info in walk.all().map_err(|e| Error::Other(format!("failed to start the commit walk from {start}: {e}")))?.take(limit) {
+            let info = info.map_err(|e| Error::Other(format!("commit walk from {start} failed: {e}")))?;
+            let commit = info.object().map_err(|e| Error::Other(format!("failed to load commit {}: {e}", info.id)))?;
+
+            let author = commit.author().map_err(|e| Error::Other(format!("commit {} has a malformed author: {e}", info.id)))?;
+            let committer = commit.committer().map_err(|e| Error::Other(format!("commit {} has a malformed committer: {e}", info.id)))?;
+            let author_time = author.time().map_err(|e| Error::Other(format!("commit {} has a malformed author timestamp: {e}", info.id)))?;
+            let committer_time =
+                committer.time().map_err(|e| Error::Other(format!("commit {} has a malformed committer timestamp: {e}", info.id)))?;
+            let message = commit.message_raw_sloppy().to_string();
+
+            let parents: Vec<Oid> = info.parent_ids().map(|id| Oid::new(id.to_string())).collect::<Result<Vec<_>>>()?;
+
+            commits.push(CommitInfo {
+                oid: Oid::new(info.id.to_string())?,
+                parents,
+                author: Signature { name: author.name.to_string(), email: author.email.to_string() },
+                author_time: chrono::DateTime::from_timestamp(author_time.seconds, 0)
+                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range author timestamp", info.id)))?,
+                committer: Signature { name: committer.name.to_string(), email: committer.email.to_string() },
+                committer_time: chrono::DateTime::from_timestamp(committer_time.seconds, 0)
+                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range committer timestamp", info.id)))?,
+                message,
+            });
+        }
+
+        Ok(commits)
+    }
+
+    async fn blame(&self, id: RepoId, commit: Oid, path: &str) -> Result<Option<Vec<BlameLine>>> {
+        let dir = self.storage.repo_dir(id);
+
+        // Existence is checked through the already-tested `read_blob_at_path`
+        // rather than by pattern-matching `git blame`'s own stderr: that
+        // message is locale-dependent (confirmed for real against this
+        // machine's own git — it prints in Russian, not English, under this
+        // environment's locale), so parsing it to distinguish "no such path"
+        // from any other failure would be fragile in a way this reuse isn't.
+        if self.read_blob_at_path(id, commit.clone(), path).await?.is_none() {
+            return Ok(None);
+        }
+
+        let output = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "blame", "--porcelain", commit.as_str(), "--"])
+            .arg(path)
+            .current_dir(&dir)
+            // Deterministic, English `Err` messages if this still somehow
+            // fails despite the path existing a moment ago (e.g. a real
+            // internal error) -- not relied on for the None-vs-error
+            // distinction itself, only for making a genuine failure's
+            // message legible in a server log.
+            .env("LC_ALL", "C")
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git blame --porcelain {commit} -- {path} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut authors: std::collections::HashMap<String, (Signature, i64, String)> = std::collections::HashMap::new();
+        let mut lines = Vec::new();
+        let mut cur_sha = String::new();
+        let mut cur_final_lineno = 0usize;
+
+        for line in stdout.lines() {
+            if let Some(content) = line.strip_prefix('\t') {
+                let (author, author_time_secs, summary) = authors.get(&cur_sha).cloned().ok_or_else(|| {
+                    Error::Other(format!("git blame porcelain output referenced commit {cur_sha} before describing it"))
+                })?;
+                let author_time = chrono::DateTime::from_timestamp(author_time_secs, 0)
+                    .ok_or_else(|| Error::Other(format!("commit {cur_sha} has an out-of-range author timestamp")))?;
+                lines.push(BlameLine {
+                    oid: Oid::new(cur_sha.clone())?,
+                    author,
+                    author_time,
+                    summary,
+                    line_number: cur_final_lineno,
+                    content: content.to_string(),
+                });
+                continue;
+            }
+
+            let mut parts = line.splitn(2, ' ');
+            let first = parts.next().unwrap_or("");
+            let is_header = first.len() == 40 && first.bytes().all(|b| b.is_ascii_hexdigit());
+            if is_header {
+                let rest = parts.next().unwrap_or("");
+                let final_lineno: usize = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .ok_or_else(|| Error::Other(format!("malformed git blame porcelain header line: {line:?}")))?
+                    .parse()
+                    .map_err(|e| Error::Other(format!("malformed final line number in {line:?}: {e}")))?;
+                cur_sha = first.to_string();
+                cur_final_lineno = final_lineno;
+                authors.entry(cur_sha.clone()).or_insert_with(|| (Signature { name: String::new(), email: String::new() }, 0, String::new()));
+            } else {
+                let value = parts.next().unwrap_or("");
+                let entry = authors
+                    .get_mut(&cur_sha)
+                    .ok_or_else(|| Error::Other(format!("git blame porcelain metadata line before any header: {line:?}")))?;
+                match first {
+                    "author" => entry.0.name = value.to_string(),
+                    "author-mail" => entry.0.email = value.trim_matches(|c| c == '<' || c == '>').to_string(),
+                    "author-time" => {
+                        entry.1 = value.parse().map_err(|e| Error::Other(format!("malformed author-time in {line:?}: {e}")))?
+                    }
+                    "summary" => entry.2 = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(Some(lines))
     }
 
     async fn resolve_head(&self, id: RepoId) -> Result<Option<String>> {
@@ -2524,5 +2654,123 @@ mod tests {
 
         let head = backend.resolve_head(id).await.unwrap();
         assert_eq!(head, Some("main".to_string()), "pushing a second branch must not change what HEAD symbolically points to");
+    }
+
+    // ------------------------------------------------------------------
+    // UI-2a: commit_log_page, blame
+    // ------------------------------------------------------------------
+
+    /// Five real, linear commits (`c1`..`c5`, oldest to newest) touching
+    /// `f.txt` — enough to exercise real pagination (page size < total
+    /// history) and a real, non-trivial blame (three different commits
+    /// each touching a different line of the final file).
+    async fn ui2a_fixture_repo() -> (GitBinaryBackend<LocalFilesystemRepositoryStorage>, RepoId, Vec<Oid>) {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        let mut oids = Vec::new();
+        std::fs::write(w.join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "commit 1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        oids.push(Oid::new(rev_parse(w, "main").await).unwrap());
+
+        std::fs::write(w.join("f.txt"), b"one\ntwo\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "commit 2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        oids.push(Oid::new(rev_parse(w, "main").await).unwrap());
+
+        for i in 3..=5 {
+            std::fs::write(w.join(format!("extra{i}.txt")), format!("commit {i}\n")).unwrap();
+            run_git(&["add", "-A"], w).await;
+            run_git(&["commit", "-m", &format!("commit {i}")], w).await;
+            run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+            oids.push(Oid::new(rev_parse(w, "main").await).unwrap());
+        }
+
+        std::mem::forget(root);
+        std::mem::forget(work);
+        (backend, id, oids)
+    }
+
+    #[tokio::test]
+    async fn commit_log_page_returns_the_most_recent_commits_newest_first() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+        let tip = oids[4].clone();
+
+        let page = backend.commit_log_page(id, tip, 3).await.unwrap();
+        let page_oids: Vec<Oid> = page.iter().map(|c| c.oid.clone()).collect();
+        assert_eq!(page_oids, vec![oids[4].clone(), oids[3].clone(), oids[2].clone()], "must be newest-first, matching git log's own default order");
+    }
+
+    #[tokio::test]
+    async fn commit_log_page_can_resume_from_an_earlier_commit_for_the_next_page() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+
+        // Page 1: newest 3. Page 2: resume from the oldest commit page 1
+        // returned's own parent -- the cursor-pagination shape
+        // `apps/server`'s HTTP handler builds on top of this primitive.
+        let page1 = backend.commit_log_page(id, oids[4].clone(), 3).await.unwrap();
+        let last_of_page1 = page1.last().unwrap();
+        assert_eq!(last_of_page1.parents.len(), 1);
+        let page2 = backend.commit_log_page(id, last_of_page1.parents[0].clone(), 3).await.unwrap();
+        let page2_oids: Vec<Oid> = page2.iter().map(|c| c.oid.clone()).collect();
+        assert_eq!(page2_oids, vec![oids[1].clone(), oids[0].clone()], "page 2 must continue exactly where page 1 left off, with no gap or overlap");
+    }
+
+    #[tokio::test]
+    async fn commit_log_page_never_returns_more_than_the_requested_limit() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+        let page = backend.commit_log_page(id, oids[4].clone(), 2).await.unwrap();
+        assert_eq!(page.len(), 2, "a limit of 2 against a 5-commit history must stop at exactly 2, not walk the rest");
+    }
+
+    #[tokio::test]
+    async fn blame_attributes_each_line_to_the_real_commit_that_introduced_it() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+        let tip = oids[4].clone();
+
+        let lines = backend.blame(id, tip, "f.txt").await.unwrap().expect("f.txt exists at the tip");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].oid, oids[0], "line 1 (\"one\") was introduced by commit 1");
+        assert_eq!(lines[0].line_number, 1);
+        assert_eq!(lines[0].content, "one");
+        assert_eq!(lines[0].author.name, "Test");
+        assert_eq!(lines[0].author.email, "test@example.com");
+        assert_eq!(lines[0].summary, "commit 1");
+        assert_eq!(lines[1].oid, oids[1], "line 2 (\"two\") was introduced by commit 2, not commit 1");
+        assert_eq!(lines[1].line_number, 2);
+        assert_eq!(lines[1].content, "two");
+    }
+
+    #[tokio::test]
+    async fn blame_returns_none_for_a_path_that_does_not_exist_at_that_commit() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+        let result = backend.blame(id, oids[4].clone(), "does-not-exist.txt").await.unwrap();
+        assert_eq!(result, None, "a nonexistent path is the normal case, not an error");
+    }
+
+    #[tokio::test]
+    async fn blame_at_an_earlier_commit_only_attributes_lines_that_existed_then() {
+        let (backend, id, oids) = ui2a_fixture_repo().await;
+
+        // At commit 1, f.txt had only ever had its first line -- blaming
+        // it *at that commit* (not at the tip) must reflect the file as it
+        // was then, not the file's later, five-commits-later shape.
+        let lines = backend.blame(id, oids[0].clone(), "f.txt").await.unwrap().expect("f.txt exists at commit 1");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].oid, oids[0]);
+        assert_eq!(lines[0].content, "one");
     }
 }

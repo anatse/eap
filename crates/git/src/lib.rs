@@ -156,6 +156,22 @@ pub struct TreeEntry {
     pub is_dir: bool,
 }
 
+/// One line of a file at a given commit, as [`GitBackend::blame`] attributes
+/// it — `line_number` is that line's 1-indexed position in the file at
+/// `commit` (not at the commit that introduced it), so a straight iteration
+/// over the returned `Vec` reconstructs the file top to bottom, one
+/// [`CommitInfo`]-shaped attribution per line, the shape a blame-view UI
+/// gutter needs directly without any client-side re-sorting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub oid: Oid,
+    pub author: Signature,
+    pub author_time: chrono::DateTime<chrono::Utc>,
+    pub summary: String,
+    pub line_number: usize,
+    pub content: String,
+}
+
 /// The result of [`GitBackend::rebase`] — either every commit in the
 /// replayed range landed, or the first one that conflicted stopped it,
 /// matching `git rebase`'s own "stop at the first conflict" behavior
@@ -258,6 +274,35 @@ pub trait GitBackend: Send + Sync {
     /// indexer upserts each row independently, so order is not a
     /// correctness property this method needs to guarantee.
     async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>>;
+    /// Implemented for UI-2a (`tasks/ui-workstream.md`) — a real page of
+    /// history for a commit-list UI, not `commit_log`'s own "the entire
+    /// range" shape. Walks from `start` (inclusive) newest-first by commit
+    /// time (`gix`'s `Sorting::ByCommitTime(NewestFirst)`, matching `git
+    /// log`'s own default order — `commit_log` itself deliberately leaves
+    /// order unspecified since its only callers, the commit/search
+    /// indexers, upsert each row independently and never depended on it)
+    /// and stops lazily after `limit` commits — the walk never touches a
+    /// commit beyond what one page needs, so a page request against a
+    /// repository with a million-commit history costs the same as one
+    /// against a ten-commit repository: `tasks/ui-workstream.md`'s own
+    /// "performance acceptable on a large-history repo" requirement for
+    /// UI-2, met by construction rather than by later optimization.
+    /// Pagination itself is cursor-based at the HTTP layer (`apps/server`):
+    /// a caller wanting the next page re-calls with `start` set to the last
+    /// commit's own parent, not with an offset this method has no concept
+    /// of.
+    async fn commit_log_page(&self, id: RepoId, start: Oid, limit: usize) -> Result<Vec<CommitInfo>>;
+    /// Implemented for UI-2a — full-file blame of `path` as it exists at
+    /// `commit`, one [`BlameLine`] per line, in file order. `Ok(None)` when
+    /// `path` doesn't exist at `commit` — the same "absence is normal, not
+    /// an error" contract `list_tree`/`read_blob_at_path` already use.
+    /// Shells out to the real `git blame --porcelain` (no `gix` blame
+    /// support exists in the version this crate depends on — the same
+    /// "real `git` subprocess when `gix` doesn't cover it" fallback this
+    /// backend already uses for e.g. `merge_trees`/`rebase`), parsed
+    /// against `git`'s own documented porcelain format rather than the
+    /// human-readable default.
+    async fn blame(&self, id: RepoId, commit: Oid, path: &str) -> Result<Option<Vec<BlameLine>>>;
     /// Implemented for P2-6 — the short branch name (`"main"`, not
     /// `"refs/heads/main"`) `HEAD` currently points to, or `Ok(None)` if
     /// `HEAD` is detached or unborn (a freshly `git init --bare`'d repo
