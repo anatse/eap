@@ -29,7 +29,7 @@
 |---|---|---|---|
 | UI-1 | App shell, auth, repo browse `[UI-1]` | DONE | Login (dev auth → Keycloak), repo list, file tree, blob view with syntax highlighting; e2e test against the real REST API. See sub-decomposition below. |
 | UI-2 | Commit history, blame, branch/tag views `[UI-2]` | DONE | History pagination, blame view, ref switcher; performance acceptable on a large-history repo. See sub-decomposition below. |
-| UI-3 | Org/admin console `[UI-3]` | TODO | Admins manage the org tree, role bindings, and protection rules entirely from the UI. |
+| UI-3 | Org/admin console `[UI-3]` | DOING | Admins manage the org tree, role bindings, and protection rules entirely from the UI. See sub-decomposition below. |
 | UI-4 | Diff & review UI `[UI-4]` | TODO | Full MR review flow — diff, inline comments, approve/request-changes, check-run status — driven end-to-end in a demo. |
 | UI-5 | Check-run / CI status surfacing `[UI-5]` | TODO | Failed check `details_json` + file/line annotations render inline on the diff. |
 | UI-6 | Search UI, mirror status, admin dashboards `[UI-6]` | TODO | Code search results, mirror sync status, node/health dashboards. |
@@ -53,3 +53,15 @@
 | UI-2c | Frontend: blame view + e2e test | DONE | `BlameView` — a per-line commit/author gutter (collapsed across consecutive same-commit runs, matching real `git blame`/GitHub's own rendering) toggled into `RepoBrowsePage`'s blob mode via a "Blame"/"Hide blame" button, over `GET /repos/{id}/blame`. A new, formal, committed `web/e2e/history.spec.ts` (+ `seedHistoryFixture` in `fixtures.ts`) extends UI-1c's own `browse.spec.ts` coverage — real ref switcher (branch/tag list, real navigation), real cursor-paginated history (35 real commits, a real "Load more" click crossing the backend's own 30-commit default page), and real three-author per-line blame, all against a real seeded fixture repo. Both specs pass on Chromium and Firefox. |
 
 **Ordering:** UI-2a → UI-2b → UI-2c, same reasoning as UI-1's own sequencing — the frontend slices are real dependencies of the routes UI-2a adds.
+
+### UI-3 sub-decomposition (session-sized slices, same shape as UI-1's/UI-2's)
+
+**Entry check, same discipline as UI-1's/UI-2's own:** surveyed `orgs.rs`/`role_bindings.rs`/`branch_protection.rs` against UI-3's DoD ("org tree, role bindings, protection rules, entirely from the UI"). Nearly everything already exists and is well-shaped — `POST/GET/PATCH /orgs/{id}`, `GET /orgs/{id}/descendants` (a full subtree in one call, not per-level), `GET/POST/DELETE /orgs/{id}/role-bindings`, `GET/POST/DELETE /repos/{id}/branch-protection`. **One real, load-bearing gap found**: no route let a caller discover which orgs exist at all — `list_descendants`/`list_ancestors` both need a starting `id` the caller must already know. Closed in UI-3a.
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| UI-3a | Backend groundwork | DONE | `OrganizationRepository::list_root_organizations` (new — every `parent_id IS NULL` node, the org tree's missing discovery entry point) + `GET /orgs` (casbin-filtered per root org, the third real adopter of the "ACL-filter at the query boundary" shape `list_repos`/`search_commits` established), `Action::Read`-gated, added to `GATED_ROUTES`/`openapi.yaml`. A real test-infrastructure bug found and fixed along the way, not specific to this task: `test_support::ephemeral_db_pool` is one real database shared by *every* test in a binary (memoized once, not recreated per test) with tests running concurrently by default — an exact-count assertion (`roots.len() == 2`) in this task's own first-cut test failed under the full workspace suite despite passing in isolation, because other concurrently-running tests' own root orgs are real, expected noise. Fixed by asserting membership, not a count, matching the convention `list_repos_returns_only_repositories_the_caller_can_read` (UI-1a) already used correctly. |
+| UI-3b | Frontend: org tree + org admin | TODO | An org tree view (`GET /orgs` roots, `GET /orgs/{id}/descendants` for a full subtree per expand) with create/rename/move wired to their existing routes. |
+| UI-3c | Frontend: role bindings + protection rules + e2e test | TODO | A role-bindings panel (list/create/delete per org, over the existing `role_bindings.rs` routes) and a branch-protection rules panel (per repo, reached from an org's own repo list — `GET /repos` filtered client-side by `org_id`, no new endpoint), plus a formal committed Playwright e2e test. |
+
+**Ordering:** UI-3a → UI-3b → UI-3c, same reasoning as UI-1's/UI-2's own sequencing.

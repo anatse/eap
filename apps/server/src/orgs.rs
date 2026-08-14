@@ -184,6 +184,33 @@ pub async fn create_org(
     (StatusCode::CREATED, Json(OrgResponse::from(org))).into_response()
 }
 
+/// `GET /orgs` (UI-3a) — every root org the caller may `Read`, casbin-
+/// re-checked per org, the same "ACL-filter at the query boundary" shape
+/// `repos::list_repos` (UI-1a) and `search_api::search_commits` (P3-5)
+/// already established. The org tree's own entry point: a UI can't call
+/// `list_descendants`/`list_ancestors` without already knowing an org id,
+/// and nothing before this let a caller discover one from scratch.
+pub async fn list_orgs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let roots = match state.organizations.list_root_organizations().await {
+        Ok(roots) => roots,
+        Err(e) => return error_response(e),
+    };
+
+    let mut orgs = Vec::with_capacity(roots.len());
+    for org in roots {
+        if state.authorizer.enforce(&claims, Resource::Organization(org.id), Action::Read).await.is_ok() {
+            orgs.push(OrgResponse::from(org));
+        }
+    }
+
+    Json(orgs).into_response()
+}
+
 pub async fn get_org(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
     let id = OrgId::new(id);
     if let Err(response) = authorize(&state, &headers, id, Action::Read).await {

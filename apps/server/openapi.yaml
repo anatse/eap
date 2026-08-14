@@ -578,6 +578,29 @@ paths:
         "404":
           description: No such key owned by this caller.
   /orgs:
+    get:
+      operationId: listOrgs
+      summary: List every root org the caller may read (UI-3a).
+      description: >
+        The org tree's own discovery entry point — casbin-re-checked per
+        root org (Action::Read), the same "ACL-filter at the query
+        boundary" shape GET /repos already established. Only root nodes
+        (parent_id null); a caller wanting a root's subtree calls GET
+        /orgs/{id}/descendants next.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The root orgs this caller may read.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgResponse"
+        "401":
+          description: Missing or invalid credentials.
     post:
       operationId: createOrg
       summary: Create an org node — a root (`parent_id` null) or a sub-org.

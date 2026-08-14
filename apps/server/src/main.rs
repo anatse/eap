@@ -446,7 +446,8 @@ fn build_app(state: AppState) -> Router {
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
         .route("/ssh-keys/{id}", axum::routing::delete(ssh_keys::revoke_ssh_key))
-        .route("/orgs", post(orgs::create_org))
+        // UI-3a: org-tree discovery entry point (`orgs::list_orgs`).
+        .route("/orgs", get(orgs::list_orgs).post(orgs::create_org))
         .route("/orgs/{id}", get(orgs::get_org).patch(orgs::rename_org))
         .route("/orgs/{id}/descendants", get(orgs::list_descendants))
         .route("/orgs/{id}/ancestors", get(orgs::list_ancestors))
@@ -752,6 +753,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/ssh-keys", body: None },
         RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },
         RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
+        RouteSpec { method: "GET", path: "/orgs", body: None },
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
@@ -7549,6 +7551,61 @@ mod tests {
         assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "alice must not see a repo she cannot read, got {body}");
 
         let (unauth_status, _) = get_json_as(&app, None, "/repos").await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn list_orgs_returns_only_root_orgs_the_caller_can_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org, None, "Readable Org", common::OrgSlug::new(format!("readable_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let unreadable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org, None, "Other Org", common::OrgSlug::new(format!("other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+
+        // A child of the readable org, even though alice can read it via
+        // inheritance -- `list_orgs` is roots only, a child surfaces
+        // through `GET /orgs/{id}/descendants` instead.
+        let child_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(child_org, Some(readable_org), "Child Org", common::OrgSlug::new(format!("child_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        // `authz_test_state` shares a real database across every test in
+        // this binary (see `test_support::ephemeral_db_pool`'s own doc),
+        // and tests run concurrently by default -- other tests' own root
+        // orgs (including ones also bound to "alice", the standard
+        // fixture subject used throughout this file) are real, expected
+        // noise in this response, so assertions below check membership,
+        // never an exact count.
+        let (status, body) = get_json_as(&app, Some(&alice), "/orgs").await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let orgs = body.as_array().unwrap();
+        let ids: Vec<String> = orgs.iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&readable_org.as_uuid().to_string()), "alice must see the root org she can read, got {body}");
+        assert!(!ids.contains(&unreadable_org.as_uuid().to_string()), "alice must not see a root org she cannot read, got {body}");
+        assert!(!ids.contains(&child_org.as_uuid().to_string()), "list_orgs must only return roots, never a readable root's own child, got {body}");
+
+        let (unauth_status, _) = get_json_as(&app, None, "/orgs").await;
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     }
 

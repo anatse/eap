@@ -56,6 +56,15 @@ pub trait OrganizationRepository: Send + Sync {
     /// All nodes strictly above `id` in the tree, root-first — the shape
     /// P1-5's most-specific-wins resolution walks.
     async fn list_ancestors(&self, id: OrgId) -> Result<Vec<Organization>>;
+    /// Every root org (`parent_id IS NULL`) — the one entry point the org
+    /// tree was missing before UI-3a: `list_descendants`/`list_ancestors`
+    /// both need a starting `id` a caller must already know, but nothing
+    /// let a caller discover which orgs exist at all in the first place.
+    /// Same flat-sweep shape `list_all_repository_ids` (P3-3) already
+    /// established for the analogous "no scoping to filter by yet" case —
+    /// the HTTP route re-checks `Action::Read` per org, same as
+    /// `repos::list_repos` does per repo.
+    async fn list_root_organizations(&self) -> Result<Vec<Organization>>;
 }
 
 pub struct PostgresOrganizationRepository {
@@ -173,6 +182,18 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         )
         .bind(&org.path)
         .bind(id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        rows.into_iter().map(row_to_organization).collect()
+    }
+
+    async fn list_root_organizations(&self) -> Result<Vec<Organization>> {
+        let rows: Vec<OrganizationRow> = sqlx::query_as(
+            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+             WHERE parent_id IS NULL ORDER BY path",
+        )
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -341,5 +362,29 @@ mod tests {
 
         let root_ancestors = repo.list_ancestors(acme).await.unwrap();
         assert!(root_ancestors.is_empty(), "a root org has no ancestors");
+    }
+
+    #[tokio::test]
+    async fn list_root_organizations_returns_only_parentless_nodes() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let acme = OrgId::generate();
+        repo.create_organization(acme, None, "Acme", unique_slug("acme")).await.unwrap();
+        let globex = OrgId::generate();
+        repo.create_organization(globex, None, "Globex", unique_slug("globex")).await.unwrap();
+        // A child of a root must not itself show up as a root.
+        let platform = OrgId::generate();
+        repo.create_organization(platform, Some(acme), "Platform", unique_slug("platform")).await.unwrap();
+
+        // `ephemeral_db_pool` is one real database shared by every test in
+        // this binary (memoized, not recreated per test — see its own
+        // doc), and tests run concurrently by default, so other tests'
+        // own root orgs are real, expected noise here -- checked by
+        // membership, not an exact count.
+        let roots: Vec<OrgId> = repo.list_root_organizations().await.unwrap().iter().map(|o| o.id).collect();
+        assert!(roots.contains(&acme), "expected acme among the roots, got {roots:?}");
+        assert!(roots.contains(&globex), "expected globex among the roots, got {roots:?}");
+        assert!(!roots.contains(&platform), "a child org must not be listed as a root");
     }
 }
