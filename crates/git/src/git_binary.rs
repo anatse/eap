@@ -852,10 +852,30 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let dir = self.storage.repo_dir(id);
         let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
 
-        let head_name = repo.head_name().map_err(|e| Error::Other(format!("failed to resolve HEAD in {}: {e}", dir.display())))?;
-        let Some(head_name) = head_name else { return Ok(None) };
+        // A real bug lived here, found 2026-08-14 against a genuinely
+        // empty repo (created, never pushed to): `head_name()` (used
+        // before this fix) calls `Head::referent_name()`, which returns
+        // the symbolic HEAD's *target name* for both the `Symbolic` kind
+        // (a real branch) **and** the `Unborn` kind (a freshly
+        // initialized repo's HEAD nominally names `refs/heads/main`
+        // before that ref has ever been created) -- so a repo with zero
+        // commits reported `Some("main")` here, exactly as if `main`
+        // were a real, existing branch. Every caller of this method
+        // trusted that `Some` meant "this branch exists," so
+        // `browse.rs::resolve_ref` went on to search `list_refs()` for a
+        // ref that could never be there, fell through to parsing `"main"`
+        // as a raw oid, and failed with a confusing `400: "main" is not
+        // a known ref or a valid oid` -- instead of the honest `404` an
+        // empty repository should produce. `Head::is_unborn()` is the
+        // real distinction gix itself draws between these two cases; use
+        // it instead of trusting a name alone.
+        let head = repo.head().map_err(|e| Error::Other(format!("failed to resolve HEAD in {}: {e}", dir.display())))?;
+        if head.is_unborn() {
+            return Ok(None);
+        }
+        let Some(referent_name) = head.referent_name() else { return Ok(None) }; // detached HEAD
 
-        Ok(head_name.as_bstr().to_string().strip_prefix("refs/heads/").map(str::to_string))
+        Ok(referent_name.as_bstr().to_string().strip_prefix("refs/heads/").map(str::to_string))
     }
 
     /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
@@ -2600,11 +2620,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_head_returns_the_real_branch_head_points_to() {
-        // `create_repo` runs `git init --bare --initial-branch=main`, so
-        // HEAD is a real symbolic ref at `refs/heads/main` from the
-        // moment the repo exists -- that is the actual fact this test
-        // checks, not an assumption about what a later push does to it.
+    async fn resolve_head_returns_none_for_a_freshly_created_repo_with_no_commits_yet() {
+        // A real bug, not a theoretical one (found 2026-08-14 via a real
+        // empty repo hitting a real, confusing 400 through the browse
+        // API): `create_repo` runs `git init --bare --initial-branch=main`,
+        // which makes HEAD a symbolic ref *naming* `refs/heads/main` --
+        // but that ref doesn't exist as a real branch until something is
+        // actually pushed. `resolve_head` must report this as `None`
+        // ("no default branch yet," the same "absence is normal" contract
+        // every other method on this trait already uses), not as
+        // `Some("main")` -- which would claim a branch exists when it
+        // doesn't, exactly what `browse.rs::resolve_ref` was trusting
+        // before this fix.
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+
+        let head = backend.resolve_head(id).await.unwrap();
+        assert_eq!(head, None, "an unborn HEAD (no commits pushed yet) must not be reported as a real branch");
+    }
+
+    #[tokio::test]
+    async fn resolve_head_returns_the_real_branch_head_points_to_once_it_actually_exists() {
+        // The companion case to the unborn test above: once a real
+        // commit is pushed to `main`, HEAD's own symbolic target becomes
+        // a real, resolvable branch, and *now* `Some("main")` is the
+        // correct answer.
         let root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));

@@ -7679,6 +7679,36 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// A real bug, found 2026-08-14 via the actual UI hitting it against a
+    /// real repo created (via `POST /repos`) but never pushed to: with
+    /// `ref` omitted, `resolve_ref` fell back to `resolve_head`, which
+    /// reported `Some("main")` for a repo whose `main` branch didn't
+    /// actually exist yet (gix's own `Head::referent_name()` names an
+    /// unborn HEAD's *target*, not just a real branch's) -- so the route
+    /// went on to search for a `"main"` ref that could never be found and
+    /// failed with a confusing `400: "main" is not a known ref or a valid
+    /// oid` instead of a clean 404. Fixed in `crates/git`'s own
+    /// `resolve_head` (now checks `Head::is_unborn()`); this is the
+    /// HTTP-level proof the fix actually closes the loop end to end.
+    #[tokio::test]
+    async fn get_tree_on_a_freshly_created_repo_with_no_commits_returns_a_clean_404_not_a_400() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &format!("emptytest-{}", Uuid::new_v4().simple())).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an empty repo's tree (ref omitted) must 404 cleanly, not 400 -- body: {body}");
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "same fix, same route shape, for commit history -- body: {body}");
+    }
+
     #[tokio::test]
     async fn get_commits_paginates_a_real_history_newest_first() {
         let repo_root = tempfile::tempdir().unwrap();
