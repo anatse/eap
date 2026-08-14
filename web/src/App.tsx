@@ -5,6 +5,7 @@ import { handleCallback, isAuthenticated, isCallback, login, logout } from "./au
 import { AppHeader } from "@/components/AppHeader";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
+import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -78,6 +79,7 @@ function App() {
         <Route path="/" element={<RepoListPage />} />
         <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
         <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
+        <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
       </Routes>
     </main>
   );

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, File, Folder } from "lucide-react";
-import { Link, useLocation, useParams } from "react-router";
+import { AlertCircle, File, Folder, History } from "lucide-react";
+import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
+import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   Breadcrumb,
@@ -18,18 +19,24 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// Builds `/repos/<id>/tree/<segments up to and including index i>` --
 /// every breadcrumb entry except the last (the current file/directory)
 /// always points to a *tree* listing, never a blob, even when the whole
-/// route itself is a blob route.
-function crumbHref(repoId: string, segments: string[], uptoIndex: number): string {
+/// route itself is a blob route. `refQuery` (already `""` or `"?ref=..."`)
+/// propagates the currently-selected ref across every internal link, so
+/// browsing a non-default branch/tag stays on that ref through tree
+/// navigation instead of silently snapping back to the default.
+function crumbHref(repoId: string, segments: string[], uptoIndex: number, refQuery: string): string {
   const path = segments.slice(0, uptoIndex + 1).join("/");
-  return `/repos/${repoId}/tree/${path}`;
+  return `/repos/${repoId}/tree/${path}${refQuery}`;
 }
 
 export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const path = splatPath ?? "";
   const segments = path ? path.split("/") : [];
+  const currentRef = searchParams.get("ref") ?? "";
+  const refQuery = currentRef ? `?ref=${encodeURIComponent(currentRef)}` : "";
 
   const [entries, setEntries] = useState<TreeEntry[] | null>(null);
   const [blob, setBlob] = useState<BlobContent | null>(null);
@@ -50,7 +57,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     (async () => {
       try {
         if (mode === "tree") {
-          const result = await getTree(repoId, path);
+          const result = await getTree(repoId, path, currentRef);
           if (cancelled) return;
           if (result === null) {
             setNotFound(true);
@@ -58,7 +65,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             setEntries(result);
           }
         } else {
-          const result = await getBlob(repoId, path);
+          const result = await getBlob(repoId, path, currentRef);
           if (cancelled) return;
           if (result === null) {
             setNotFound(true);
@@ -79,47 +86,70 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     return () => {
       cancelled = true;
     };
-  }, [repoId, mode, path]);
+  }, [repoId, mode, path, currentRef]);
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <Breadcrumb className="mb-4">
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to="/">Repositories</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            {segments.length === 0 ? (
-              <BreadcrumbPage className="font-mono">{repoName}</BreadcrumbPage>
-            ) : (
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono">
-                  {repoName}
-                </Link>
+                <Link to="/">Repositories</Link>
               </BreadcrumbLink>
-            )}
-          </BreadcrumbItem>
-          {segments.map((segment, i) => (
-            <span key={i} className="contents">
-              <BreadcrumbSeparator />
-              <BreadcrumbItem>
-                {i === segments.length - 1 ? (
-                  <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
-                ) : (
-                  <BreadcrumbLink asChild>
-                    <Link to={crumbHref(repoId, segments, i)} state={{ repoPath: repoName }} className="font-mono">
-                      {segment}
-                    </Link>
-                  </BreadcrumbLink>
-                )}
-              </BreadcrumbItem>
-            </span>
-          ))}
-        </BreadcrumbList>
-      </Breadcrumb>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              {segments.length === 0 ? (
+                <BreadcrumbPage className="font-mono">{repoName}</BreadcrumbPage>
+              ) : (
+                <BreadcrumbLink asChild>
+                  <Link to={`/repos/${repoId}/tree${refQuery}`} state={{ repoPath: repoName }} className="font-mono">
+                    {repoName}
+                  </Link>
+                </BreadcrumbLink>
+              )}
+            </BreadcrumbItem>
+            {segments.map((segment, i) => (
+              <span key={i} className="contents">
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>
+                  {i === segments.length - 1 ? (
+                    <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
+                  ) : (
+                    <BreadcrumbLink asChild>
+                      <Link to={crumbHref(repoId, segments, i, refQuery)} state={{ repoPath: repoName }} className="font-mono">
+                        {segment}
+                      </Link>
+                    </BreadcrumbLink>
+                  )}
+                </BreadcrumbItem>
+              </span>
+            ))}
+          </BreadcrumbList>
+        </Breadcrumb>
+        <div className="flex shrink-0 items-center gap-2">
+          <RefSwitcher
+            repoId={repoId}
+            currentRef={currentRef}
+            // `setSearchParams` navigates but does not carry `location.state`
+            // forward on its own (a real gap found by hand, not assumed) --
+            // without forwarding it explicitly here, switching branches
+            // drops the friendly repo name and the breadcrumb falls back to
+            // the truncated-UUID display, same class of bug UI-1c's own
+            // breadcrumb-state gap was.
+            onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
+          />
+          <Link
+            to={`/repos/${repoId}/commits${refQuery}`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <History className="size-3.5 text-muted-foreground" />
+            History
+          </Link>
+        </div>
+      </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -156,7 +186,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                 return (
                   <li key={entry.oid + entry.name}>
                     <Link
-                      to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}`}
+                      to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}${refQuery}`}
                       state={{ repoPath: repoName }}
                       className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50"
                     >

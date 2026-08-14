@@ -26,6 +26,31 @@ export interface BlobContent {
   content?: string;
 }
 
+export interface Signature {
+  name: string;
+  email: string;
+}
+
+export interface CommitInfo {
+  oid: string;
+  parents: string[];
+  author: Signature;
+  author_time: string;
+  committer: Signature;
+  committer_time: string;
+  message: string;
+}
+
+export interface CommitLogPage {
+  commits: CommitInfo[];
+  next_cursor?: string;
+}
+
+export interface RefInfo {
+  name: string;
+  target: string;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -46,12 +71,15 @@ export async function listRepos(): Promise<RepoSummary[]> {
 
 /// `path` is a tree-relative path with no leading slash (`""` for the
 /// repo root) -- matches `browse.rs::RefPathQuery`'s own convention.
-/// Returns `null` on a 404 (path doesn't exist, or isn't a directory) --
-/// same "absence is a normal case" contract the backend route itself
-/// documents, not an error a caller should have to catch.
-export async function getTree(repoId: string, path: string): Promise<TreeEntry[] | null> {
+/// `ref` empty/omitted means the repository's own default branch, same
+/// contract as the backend route itself. Returns `null` on a 404 (path
+/// doesn't exist, or isn't a directory) -- same "absence is a normal
+/// case" contract the backend route itself documents, not an error a
+/// caller should have to catch.
+export async function getTree(repoId: string, path: string, ref?: string): Promise<TreeEntry[] | null> {
   const qs = new URLSearchParams();
   if (path) qs.set("path", path);
+  if (ref) qs.set("ref", ref);
   const res = await apiFetch(`/repos/${repoId}/tree?${qs.toString()}`);
   if (res.status === 404) return null;
   await expectOk(res, "GET tree");
@@ -59,10 +87,32 @@ export async function getTree(repoId: string, path: string): Promise<TreeEntry[]
 }
 
 /// `null` on a 404, same reasoning as `getTree`.
-export async function getBlob(repoId: string, path: string): Promise<BlobContent | null> {
+export async function getBlob(repoId: string, path: string, ref?: string): Promise<BlobContent | null> {
   const qs = new URLSearchParams({ path });
+  if (ref) qs.set("ref", ref);
   const res = await apiFetch(`/repos/${repoId}/blob?${qs.toString()}`);
   if (res.status === 404) return null;
   await expectOk(res, "GET blob");
   return (await res.json()) as BlobContent;
+}
+
+/// UI-2a's `GET /repos/{id}/commits` -- a page of history, newest-first.
+/// `cursor`, when supplied, resumes from the previous page's own
+/// `next_cursor`. `ref` empty/omitted means the default branch.
+export async function getCommits(repoId: string, opts: { ref?: string; cursor?: string; limit?: number }): Promise<CommitLogPage> {
+  const qs = new URLSearchParams();
+  if (opts.ref) qs.set("ref", opts.ref);
+  if (opts.cursor) qs.set("cursor", opts.cursor);
+  if (opts.limit) qs.set("limit", String(opts.limit));
+  const res = await apiFetch(`/repos/${repoId}/commits?${qs.toString()}`);
+  await expectOk(res, "GET commits");
+  return (await res.json()) as CommitLogPage;
+}
+
+/// UI-2a's `GET /repos/{id}/refs` -- every branch and tag, for a ref
+/// switcher.
+export async function getRefs(repoId: string): Promise<RefInfo[]> {
+  const res = await apiFetch(`/repos/${repoId}/refs`);
+  await expectOk(res, "GET refs");
+  return (await res.json()) as RefInfo[];
 }
