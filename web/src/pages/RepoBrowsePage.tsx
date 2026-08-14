@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, File, Folder, History, UserRound } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
-import { getBlob, getTree, type BlobContent, type TreeEntry } from "@/api";
+import { getBlob, getTree, type BlobContent, type NotFound, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
 import { RefSwitcher } from "@/components/RefSwitcher";
@@ -30,6 +30,10 @@ function crumbHref(repoId: string, segments: string[], uptoIndex: number, refQue
   return `/repos/${repoId}/tree/${path}${refQuery}`;
 }
 
+function isNotFound<T>(result: T | NotFound): result is NotFound {
+  return typeof result === "object" && result !== null && "reason" in result;
+}
+
 export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
   const location = useLocation();
@@ -43,7 +47,12 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const [entries, setEntries] = useState<TreeEntry[] | null>(null);
   const [blob, setBlob] = useState<BlobContent | null>(null);
   const [highlighted, setHighlighted] = useState<string | null>(null);
-  const [notFound, setNotFound] = useState(false);
+  // The backend's own real reason text (e.g. "this repository has no
+  // commits yet (HEAD is unborn)" vs. "path not found, or not a
+  // directory") -- surfaced directly rather than collapsed into one
+  // generic message, so an empty repository doesn't look identical to a
+  // genuinely broken link.
+  const [notFoundReason, setNotFoundReason] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [showBlame, setShowBlame] = useState(false);
@@ -59,7 +68,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setNotFound(false);
+    setNotFoundReason(null);
     setEntries(null);
     setBlob(null);
     setHighlighted(null);
@@ -69,16 +78,16 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         if (mode === "tree") {
           const result = await getTree(repoId, path, currentRef);
           if (cancelled) return;
-          if (result === null) {
-            setNotFound(true);
+          if (isNotFound(result)) {
+            setNotFoundReason(result.reason);
           } else {
             setEntries(result);
           }
         } else {
           const result = await getBlob(repoId, path, currentRef);
           if (cancelled) return;
-          if (result === null) {
-            setNotFound(true);
+          if (isNotFound(result)) {
+            setNotFoundReason(result.reason);
           } else {
             setBlob(result);
             if (!result.is_binary && result.content !== undefined) {
@@ -169,11 +178,11 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         </Alert>
       )}
 
-      {notFound && !error && (
+      {notFoundReason && !error && (
         <Alert className="mb-4">
           <AlertCircle />
           <AlertTitle>Not found</AlertTitle>
-          <AlertDescription>This path doesn't exist in the repository.</AlertDescription>
+          <AlertDescription>{notFoundReason}</AlertDescription>
         </Alert>
       )}
 

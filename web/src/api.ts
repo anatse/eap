@@ -118,29 +118,40 @@ export async function listRepos(): Promise<RepoSummary[]> {
   return (await res.json()) as RepoSummary[];
 }
 
+/// A 404 from `getTree`/`getBlob` -- carries the backend's own real
+/// reason text (`browse.rs` returns different bodies for "this repo has
+/// no commits yet" vs. "this specific path doesn't exist," and a UI
+/// showing the same generic message for both is exactly what left a
+/// genuinely-empty repo looking like a broken one instead of an empty
+/// one -- a real bug found via a real user report, not a hypothetical).
+export interface NotFound {
+  reason: string;
+}
+
 /// `path` is a tree-relative path with no leading slash (`""` for the
 /// repo root) -- matches `browse.rs::RefPathQuery`'s own convention.
 /// `ref` empty/omitted means the repository's own default branch, same
-/// contract as the backend route itself. Returns `null` on a 404 (path
-/// doesn't exist, or isn't a directory) -- same "absence is a normal
+/// contract as the backend route itself. Returns a `NotFound` (with the
+/// backend's own real reason text) on a 404 -- same "absence is a normal
 /// case" contract the backend route itself documents, not an error a
 /// caller should have to catch.
-export async function getTree(repoId: string, path: string, ref?: string): Promise<TreeEntry[] | null> {
+export async function getTree(repoId: string, path: string, ref?: string): Promise<TreeEntry[] | NotFound> {
   const qs = new URLSearchParams();
   if (path) qs.set("path", path);
   if (ref) qs.set("ref", ref);
   const res = await apiFetch(`/repos/${repoId}/tree?${qs.toString()}`);
-  if (res.status === 404) return null;
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "path not found" };
   await expectOk(res, "GET tree");
   return (await res.json()) as TreeEntry[];
 }
 
-/// `null` on a 404, same reasoning as `getTree`.
-export async function getBlob(repoId: string, path: string, ref?: string): Promise<BlobContent | null> {
+/// A `NotFound` (with the backend's own real reason text) on a 404, same
+/// reasoning as `getTree`.
+export async function getBlob(repoId: string, path: string, ref?: string): Promise<BlobContent | NotFound> {
   const qs = new URLSearchParams({ path });
   if (ref) qs.set("ref", ref);
   const res = await apiFetch(`/repos/${repoId}/blob?${qs.toString()}`);
-  if (res.status === 404) return null;
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "path not found" };
   await expectOk(res, "GET blob");
   return (await res.json()) as BlobContent;
 }
