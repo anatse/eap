@@ -159,3 +159,27 @@ export async function seedHistoryFixture(): Promise<HistoryFixture> {
 
   return { repoId: repo.id, repoPath, blameFile, branchName, tagName, blameAuthors, totalCommits: blameAuthors.length + 32 };
 }
+
+/// UI-3c: creates a real repo inside `orgId`, authenticated as
+/// `accessToken`'s own subject rather than the service-account token
+/// every other fixture in this file uses -- `POST /repos` with an
+/// `org_id` requires `admin` on that org, which only the org's own real
+/// creator holds fresh out of `POST /orgs` (see `orgs.rs`'s own
+/// auto-Owner-grant doc). The spec that calls this creates the org
+/// through the real UI first (so the browser's own signed-in user is a
+/// real Owner of it), then hands that user's own token from
+/// `sessionStorage` in here -- never a service-account shortcut into an
+/// org a real UI session wouldn't itself have standing on.
+export async function seedRepoInOrg(accessToken: string, orgId: string): Promise<{ repoId: string; repoPath: string }> {
+  const repoPath = `e2e-org-repo-${Date.now()}`;
+  const res = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
+  });
+  if (!res.ok) {
+    throw new Error(`failed to create the e2e org-repo fixture: HTTP ${res.status}`);
+  }
+  const repo = (await res.json()) as { id: string };
+  return { repoId: repo.id, repoPath };
+}

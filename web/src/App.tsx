@@ -7,6 +7,7 @@ import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { OrgsPage } from "@/pages/OrgsPage";
+import { OrgDetailPage } from "@/pages/OrgDetailPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -82,6 +83,7 @@ function App() {
         <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
         <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
         <Route path="/orgs" element={<OrgsPage />} />
+        <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
       </Routes>
     </main>
   );

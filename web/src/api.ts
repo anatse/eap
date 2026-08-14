@@ -68,6 +68,24 @@ export interface OrgSummary {
   path: string;
 }
 
+export interface RoleBindingInfo {
+  id: string;
+  org_id: string;
+  org_path: string;
+  subject: string;
+  role: string;
+  effect: string;
+}
+
+export interface BranchProtectionRule {
+  id: string;
+  repo_id: string;
+  pattern: string;
+  block_direct_push: boolean;
+  block_force_push: boolean;
+  required_approvals: number;
+}
+
 async function apiFetch(path: string): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
@@ -198,4 +216,65 @@ export async function moveOrg(orgId: string, newParentId: string): Promise<OrgSu
   const res = await apiMutate(`/orgs/${orgId}/move`, "POST", { parent_id: newParentId });
   await expectOk(res, "POST org move");
   return (await res.json()) as OrgSummary;
+}
+
+/// `GET /orgs/{id}` -- a single org's own detail, for `OrgDetailPage`'s
+/// header (name/slug/path) -- the tree view only ever has a summary in
+/// hand, never the org this specific page was navigated to standalone
+/// (e.g. a bookmark/direct link).
+export async function getOrg(orgId: string): Promise<OrgSummary> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}`), "GET org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `GET /orgs/{id}/role-bindings` -- requires `admin` on the org,
+/// enforced server-side; a 403 here is real, not a bug.
+export async function listRoleBindings(orgId: string): Promise<RoleBindingInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/role-bindings`), "GET role bindings");
+  return (await res.json()) as RoleBindingInfo[];
+}
+
+/// `POST /orgs/{id}/role-bindings` -- requires `grant` (only `Owner`
+/// carries it), enforced server-side. `subject` is a Keycloak `sub` (or
+/// PAT-resolved identity), not a display name -- see `role_bindings.rs`'s
+/// own doc for why.
+export async function createRoleBinding(orgId: string, subject: string, role: string, effect: "allow" | "deny" = "allow"): Promise<RoleBindingInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/role-bindings`, "POST", { subject, role, effect });
+  await expectOk(res, "POST role binding");
+  return (await res.json()) as RoleBindingInfo;
+}
+
+/// `DELETE /orgs/{id}/role-bindings/{bindingId}` -- requires `grant`, same
+/// as create.
+export async function deleteRoleBinding(orgId: string, bindingId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/role-bindings/${bindingId}`, "DELETE");
+  await expectOk(res, "DELETE role binding");
+}
+
+/// `GET /repos/{id}/branch-protection` -- requires `admin` on the repo.
+export async function listBranchProtectionRules(repoId: string): Promise<BranchProtectionRule[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/branch-protection`), "GET branch protection");
+  return (await res.json()) as BranchProtectionRule[];
+}
+
+/// `POST /repos/{id}/branch-protection` -- requires `admin` on the repo.
+export async function createBranchProtectionRule(
+  repoId: string,
+  opts: { pattern: string; blockDirectPush?: boolean; blockForcePush?: boolean; requiredApprovals?: number },
+): Promise<BranchProtectionRule> {
+  const res = await apiMutate(`/repos/${repoId}/branch-protection`, "POST", {
+    pattern: opts.pattern,
+    block_direct_push: opts.blockDirectPush ?? false,
+    block_force_push: opts.blockForcePush ?? true,
+    required_approvals: opts.requiredApprovals ?? 0,
+  });
+  await expectOk(res, "POST branch protection");
+  return (await res.json()) as BranchProtectionRule;
+}
+
+/// `DELETE /repos/{id}/branch-protection/{ruleId}` -- requires `admin` on
+/// the repo.
+export async function deleteBranchProtectionRule(repoId: string, ruleId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/branch-protection/${ruleId}`, "DELETE");
+  await expectOk(res, "DELETE branch protection");
 }

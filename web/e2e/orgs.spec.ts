@@ -1,0 +1,74 @@
+import { test, expect } from "@playwright/test";
+import { seedRepoInOrg } from "./fixtures";
+
+// UI-3c DoD: a formal, committed Playwright spec covering the org tree,
+// role bindings, and branch protection rules, all driven from the real
+// UI against the real backend. The org itself is created *through the
+// UI* (not a fixture helper) so the signed-in `demo` user is its real
+// Owner -- role bindings and branch protection both require real admin/
+// grant standing the auto-Owner grant is what actually provides.
+
+test("org tree, role bindings, and branch protection rules all reflect real repository state", async ({ page }) => {
+  const suffix = Date.now();
+  const orgName = `Acme ${suffix}`;
+  const orgSlug = `acme_${suffix}`;
+
+  await page.goto("/");
+  await Promise.all([
+    page.waitForURL(/127\.0\.0\.1:8081/),
+    page.getByRole("button", { name: "Sign in" }).click(),
+  ]);
+  await page.fill("#username", "demo");
+  await page.fill("#password", "Demo-Password-1!");
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
+
+  // --- Org tree: create a real root org through the real UI ---
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  // Seed a real repo inside the org, authenticated as this same signed-in
+  // user (their own token, not a service-account shortcut) -- no
+  // repo-creation UI exists yet, a named scope limit, not a workaround.
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch("http://127.0.0.1:8080/orgs", { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+  const { repoPath } = await seedRepoInOrg(accessToken!, org.id);
+
+  await page.goto(`/orgs/${org.id}`);
+  await expect(page.getByRole("heading", { name: orgName })).toBeVisible();
+
+  // --- Role bindings: the real auto-Owner grant, plus a real add/delete ---
+  const ownerRow = page.locator("li", { hasText: "owner" });
+  await expect(ownerRow).toBeVisible();
+  await expect(ownerRow.getByText("allow", { exact: true })).toBeVisible();
+
+  const fakeSubject = `e2e-subject-${suffix}`;
+  await page.getByPlaceholder("Subject (Keycloak sub)").fill(fakeSubject);
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(page.getByText(fakeSubject)).toBeVisible();
+
+  const bindingRow = page.locator("li", { hasText: fakeSubject });
+  await bindingRow.getByTitle("Remove binding").click();
+  await expect(page.getByText(fakeSubject)).not.toBeVisible();
+
+  // --- Branch protection: reached from the org's own repo list ---
+  await expect(page.getByText(repoPath)).toBeVisible();
+  await page.getByText(repoPath).click();
+  await expect(page.getByText("No protection rules on this repo.")).toBeVisible();
+
+  await page.getByPlaceholder("Pattern (e.g. main, release/*)").fill("main");
+  await page.getByRole("button", { name: "Add rule" }).click();
+  await expect(page.getByText("main", { exact: true })).toBeVisible();
+  await expect(page.getByText("no force push")).toBeVisible();
+
+  await page.getByTitle("Remove rule").click();
+  await expect(page.getByText("No protection rules on this repo.")).toBeVisible();
+});

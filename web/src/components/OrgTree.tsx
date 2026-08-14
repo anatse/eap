@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Building2, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import { Link } from "react-router";
 import { getOrgDescendants, type OrgSummary } from "@/api";
 import { OrgActions } from "@/components/OrgActions";
 
@@ -139,7 +140,9 @@ export function OrgTree({
             )}
           </button>
           <Building2 className="size-4 shrink-0 text-muted-foreground" />
-          <span className="truncate text-sm font-medium">{org.name}</span>
+          <Link to={`/orgs/${org.id}`} className="truncate text-sm font-medium hover:underline">
+            {org.name}
+          </Link>
           <span className="truncate font-mono text-xs text-muted-foreground">{org.slug}</span>
           <div className="ml-auto flex shrink-0 gap-1">
             <OrgActions org={org} onChanged={refreshSubtree} />
