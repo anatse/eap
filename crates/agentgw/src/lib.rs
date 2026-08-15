@@ -33,25 +33,34 @@
 //! `apps/server` (already an `axum` dependent) mounts directly via
 //! `Router::route_service` — this crate only needs `http`'s request-parts
 //! type to read the `Authorization` header, not the web framework itself.
-//! No dependency on `git`/`storage` either, for this first slice: the one
-//! tool built so far only reads repository metadata, not tree/blob
-//! content, so it doesn't need `GitBackend` yet. `git`/`storage` remain
-//! forbidden-edge-free with respect to this crate in either direction —
-//! `agentgw` is a pure downstream consumer of `metadata`, the same shape
-//! `ARCHITECTURE.md`'s own forbidden-edges note already commits Phase 7's
-//! two new crates to.
 //!
-//! **Scope of this first slice, named honestly.** One read-only tool
-//! (`list_repositories`). No audit-event emission yet (there is no
-//! "an MCP tool was called" domain event today — inventing one is real,
+//! **`git` is a real dependency as of the second slice (2026-08-15)** —
+//! `get_repo_tree`/`get_file_content` wire `GitBackend::list_tree`/
+//! `read_blob_at_path` (the same two methods `apps/server::browse`'s own
+//! REST routes use) onto MCP tools, closing the "list repos but can't
+//! read any of them" gap the first slice knowingly left open. Not a
+//! forbidden edge (`ARCHITECTURE.md` §4.1 only forbids `git -> auth`/
+//! `git -> metadata`, never the reverse) and exactly the "repo tree,
+//! precise diff, blame" vision §4.13 names for this crate. `storage`
+//! remains untouched — `GitBackend` is the one seam this crate needs,
+//! same as `browse.rs` itself.
+//!
+//! **Scope, named honestly.** Three read-only tools so far
+//! (`list_repositories`, `get_repo_tree`, `get_file_content`) — enough to
+//! actually browse a repository's real content through MCP, not just
+//! enumerate repo names. No audit-event emission yet (there is no "an
+//! MCP tool was called" domain event today — inventing one is real,
 //! separate scope, not silently assumed here); no rate-limit or
-//! kill-switch yet (nothing to rate-limit or kill until there's a second
-//! tool and a real caller); "propose-not-merge" has no write-capable
-//! tool yet to enforce it against. All named as follow-up in
-//! `tasks/phase-7-context.md`, not claimed done here.
+//! kill-switch yet (nothing to rate-limit or kill with no real multi-
+//! caller traffic yet); "propose-not-merge" has no write-capable tool
+//! yet to enforce it against; no search, diff, blame, or MR/review tools
+//! yet either. All named as follow-up in `tasks/phase-7-context.md`, not
+//! claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
+use common::RepoId;
+use git::GitBackend;
 use metadata::MetadataRepository;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -71,11 +80,50 @@ pub struct AgentGateway {
     db_pool: PgPool,
     authorizer: Arc<dyn Authorizer>,
     metadata: Arc<dyn MetadataRepository>,
+    git_backend: Arc<dyn GitBackend>,
 }
 
 impl AgentGateway {
-    pub fn new(db_pool: PgPool, authorizer: Arc<dyn Authorizer>, metadata: Arc<dyn MetadataRepository>) -> Self {
-        Self { db_pool, authorizer, metadata }
+    pub fn new(db_pool: PgPool, authorizer: Arc<dyn Authorizer>, metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>) -> Self {
+        Self { db_pool, authorizer, metadata, git_backend }
+    }
+
+    /// Checked once per tool call, same as every other tool here — never
+    /// cached across calls, since a revoked grant must stop working on
+    /// the very next call, not eventually.
+    async fn authorize_read(&self, claims: &Claims, repo_id: RepoId) -> Result<(), McpError> {
+        self.authorizer
+            .enforce(claims, Resource::Repository(repo_id), Action::Read)
+            .await
+            .map(|_decision| ())
+            .map_err(|_| McpError::invalid_request("not authorized to read this repository", None))
+    }
+
+    /// A branch/tag short name, a full `refs/heads/...` name, or a raw
+    /// commit sha — resolved the same way `apps/server::browse::resolve_ref`
+    /// already does (that function is `pub(crate)` to `apps/server`, so
+    /// this is a small, deliberate duplication rather than a new public
+    /// export from a crate that otherwise has no reason to expose it).
+    /// An empty `rref` resolves to the repository's own real default
+    /// branch via `resolve_head`.
+    async fn resolve_ref(&self, repo_id: RepoId, rref: &str) -> Result<common::Oid, McpError> {
+        let rref = if rref.is_empty() {
+            match self.git_backend.resolve_head(repo_id).await {
+                Ok(Some(branch)) => branch,
+                Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
+                Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
+            }
+        } else {
+            rref.to_string()
+        };
+
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        for candidate in [format!("refs/heads/{rref}"), format!("refs/tags/{rref}"), rref.clone()] {
+            if let Some(r) = refs.iter().find(|r| r.name == candidate) {
+                return Ok(r.target.clone());
+            }
+        }
+        common::Oid::new(rref.clone()).map_err(|_| McpError::invalid_request(format!("{rref:?} is not a known ref or a valid oid"), None))
     }
 
     /// Resolves the caller's identity from the HTTP request's own
@@ -119,6 +167,55 @@ pub struct ListRepositoriesOutput {
     pub repositories: Vec<RepositorySummary>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetRepoTreeParams {
+    pub repo_id: Uuid,
+    /// A tree-relative path with no leading slash (`""` for the repo
+    /// root) — matches `apps/server::browse`'s own convention.
+    #[serde(default)]
+    pub path: String,
+    /// A branch/tag short name or a raw commit sha. Empty means this
+    /// repository's own default branch.
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TreeEntrySummary {
+    pub name: String,
+    pub oid: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetRepoTreeOutput {
+    pub entries: Vec<TreeEntrySummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetFileContentParams {
+    pub repo_id: Uuid,
+    pub path: String,
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetFileContentOutput {
+    pub path: String,
+    pub size: usize,
+    pub is_binary: bool,
+    /// Present only for valid-UTF-8, non-binary content — same
+    /// "nothing useful to render otherwise" reasoning `apps/server::browse::BlobResponse`
+    /// already uses; an agent gets the same real signal a human browsing
+    /// the same file over REST would.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+// `#[tool_router(server_handler)]` only accepts one annotated `impl`
+// block per type (it generates the merged `ServerHandler` impl from it),
+// so every tool method lives in this one block, not one per tool.
 #[tool_router(server_handler)]
 impl AgentGateway {
     /// Lists every repository the calling identity may read — the exact
@@ -155,6 +252,58 @@ impl AgentGateway {
         }
 
         Ok(Json(ListRepositoriesOutput { repositories }))
+    }
+
+    /// Lists the entries at `path` in a repository at a given ref — the
+    /// same `GitBackend::list_tree` call `apps/server::browse::get_tree`
+    /// makes over REST, now over MCP.
+    #[tool(name = "get_repo_tree", description = "List the files and directories at a path in a repository, at a given ref (default branch if omitted)")]
+    async fn get_repo_tree(
+        &self,
+        Parameters(params): Parameters<GetRepoTreeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetRepoTreeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        match self.git_backend.list_tree(repo_id, oid, &params.path).await {
+            Ok(Some(entries)) => Ok(Json(GetRepoTreeOutput {
+                entries: entries.into_iter().map(|e| TreeEntrySummary { name: e.name, oid: e.oid.to_string(), is_dir: e.is_dir }).collect(),
+            })),
+            Ok(None) => Err(McpError::invalid_request("path not found, or not a directory", None)),
+            Err(e) => Err(McpError::internal_error(format!("failed to list tree: {e}"), None)),
+        }
+    }
+
+    /// Reads one file's content at a given ref — the same
+    /// `GitBackend::read_blob_at_path` call `apps/server::browse::get_blob`
+    /// makes over REST, now over MCP.
+    #[tool(name = "get_file_content", description = "Read one file's content from a repository, at a given ref (default branch if omitted)")]
+    async fn get_file_content(
+        &self,
+        Parameters(params): Parameters<GetFileContentParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetFileContentOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
+            Ok(Some(bytes)) => {
+                // Same NUL-byte heuristic `browse.rs`'s own `get_blob`
+                // uses, kept in step deliberately -- a file's "binary"
+                // classification must never disagree between the two.
+                let looks_binary = bytes.contains(&0);
+                let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
+                let is_binary = looks_binary || content.is_none();
+                Ok(Json(GetFileContentOutput { path: params.path, size: bytes.len(), is_binary, content }))
+            }
+            Ok(None) => Err(McpError::invalid_request("path not found", None)),
+            Err(e) => Err(McpError::internal_error(format!("failed to read blob: {e}"), None)),
+        }
     }
 }
 

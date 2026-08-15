@@ -60,6 +60,7 @@ version = "0.0.0"
 dependencies = [
  "auth",
  "common",
+ "git",
  "http",
  "metadata",
  "rmcp",

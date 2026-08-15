@@ -536,7 +536,12 @@ fn build_app(state: AppState) -> Router {
         // per-request the way every other route above does.
         .route_service(
             "/mcp",
-            agentgw::service(agentgw::AgentGateway::new(state.db_pool.clone(), state.authorizer.clone(), state.metadata.clone())),
+            agentgw::service(agentgw::AgentGateway::new(
+                state.db_pool.clone(),
+                state.authorizer.clone(),
+                state.metadata.clone(),
+                state.git_backend.clone(),
+            )),
         )
         .route(
             "/{*path}",
@@ -8094,6 +8099,95 @@ mod tests {
             structured["repositories"].as_array().unwrap_or_else(|| panic!("expected a repositories array, got {authenticated}")).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
         assert!(repo_ids.contains(&readable_repo_id.as_uuid().to_string()), "the agent must see the repo it can read, got {authenticated}");
         assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "the agent must not see a repo it cannot read, got {authenticated}");
+    }
+
+    /// The second MCP slice (2026-08-15): `list_repositories` alone can't
+    /// "work with the code," only enumerate repo names -- `get_repo_tree`/
+    /// `get_file_content` are the tools that actually close that gap.
+    /// Same ACL shape as the tool above (an agent PAT with `Read` on one
+    /// repo, none on another), but this time proving it against real,
+    /// pushed git content rather than just metadata rows.
+    #[tokio::test]
+    async fn mcp_repo_browse_tools_read_real_content_and_stay_acl_filtered() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org, None, "MCP Browse Org", common::OrgSlug::new(format!("mcp_browse_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org, "mcp-browse-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("mcp-browse-readable-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(readable_repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Browse Other Org", common::OrgSlug::new(format!("mcp_browse_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-browse-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(unreadable_repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-browse-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // Real content, real tree: `seed_bare_repo` pushes one file,
+        // `seed.txt`, containing `"seed\n"`.
+        let session_id = mcp_initialize(&app).await;
+        let tree = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "get_repo_tree",
+            serde_json::json!({ "repo_id": readable_repo_id.as_uuid(), "path": "" }),
+        )
+        .await;
+        let entries = tree["result"]["structuredContent"]["entries"].as_array().unwrap_or_else(|| panic!("expected an entries array, got {tree}"));
+        assert!(entries.iter().any(|e| e["name"] == serde_json::json!("seed.txt")), "expected seed.txt in the tree, got {tree}");
+
+        let session_id = mcp_initialize(&app).await;
+        let blob = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "get_file_content",
+            serde_json::json!({ "repo_id": readable_repo_id.as_uuid(), "path": "seed.txt" }),
+        )
+        .await;
+        assert_eq!(blob["result"]["structuredContent"]["content"], serde_json::json!("seed\n"), "expected the real pushed content, got {blob}");
+
+        // The exact same tool, same agent, against the repo it has no
+        // grant on: rejected, not a silently empty/degraded result.
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "get_repo_tree",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "path": "" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "browsing a repo the agent cannot read must be rejected, got {denied}");
     }
 
     #[tokio::test]

@@ -8,6 +8,13 @@ rust-version.workspace = true
 [dependencies]
 auth = { workspace = true }
 common = { workspace = true }
+# Second slice (2026-08-15): repo tree/blob read tools — the two
+# `GitBackend` methods `apps/server::browse` already exposes over REST,
+# now also over MCP. `agentgw -> git` is not a forbidden edge
+# (`ARCHITECTURE.md` §4.1 only forbids `git -> auth`/`git -> metadata`,
+# never the reverse) and is exactly the "repo tree, precise diff, blame"
+# vision §4.13 names for this crate.
+git = { workspace = true }
 http = "1.5.0"
 metadata = { workspace = true }
 # 7A (`ARCHITECTURE.md` §4.13/§6: "agentgw/ # MCP server, agent
