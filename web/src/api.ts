@@ -259,6 +259,19 @@ export async function listRepos(): Promise<RepoSummary[]> {
   return (await res.json()) as RepoSummary[];
 }
 
+/// `POST /repos/{id}/fork` (P1-8, `ARCHITECTURE.md` §4.6). `orgId`
+/// omitted means "fork into the org-less, unscoped space" -- the backend
+/// itself rejects that (400) for an org-scoped source repo (forking it
+/// unscoped would make its full history readable/writable by any
+/// authenticated caller, wider than the source's own audience), and
+/// `expectOk` surfaces that as a real thrown error rather than a
+/// silently-swallowed one.
+export async function forkRepo(sourceRepoId: string, path: string, orgId?: string): Promise<RepoSummary> {
+  const res = await apiMutate(`/repos/${sourceRepoId}/fork`, "POST", { path, org_id: orgId || undefined });
+  await expectOk(res, "POST fork");
+  return (await res.json()) as RepoSummary;
+}
+
 /// A 404 from `getTree`/`getBlob` -- carries the backend's own real
 /// reason text (`browse.rs` returns different bodies for "this repo has
 /// no commits yet" vs. "this specific path doesn't exist," and a UI

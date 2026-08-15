@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Code, File, Folder, GitFork, GitPullRequest, History, UserRound } from "lucide-react";
-import { Link, useLocation, useParams, useSearchParams } from "react-router";
+import { AlertCircle, Code, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
 import { CloneUrls } from "@/components/CloneUrls";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
+import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -36,6 +37,7 @@ function crumbHref(repoId: string, segments: string[], uptoIndex: number, refQue
 export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
   const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const locationState = location.state as { repoPath?: string; orgId?: string } | null;
   const repoName = locationState?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -64,6 +66,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const [loading, setLoading] = useState(true);
   const [showBlame, setShowBlame] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
+  const [forkOpen, setForkOpen] = useState(false);
 
   // A different file (or a different ref) is a different blame -- drop
   // back to the regular highlighted view rather than showing stale
@@ -192,11 +195,23 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             state={{ repoPath: repoName }}
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
-            <GitFork className="size-3.5 text-muted-foreground" />
+            <RefreshCw className="size-3.5 text-muted-foreground" />
             Mirrors
           </Link>
+          <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
+            <GitFork className="size-3.5 text-muted-foreground" />
+            Fork
+          </Button>
         </div>
       </div>
+
+      <ForkRepoDialog
+        repoId={repoId}
+        repoName={repoName}
+        open={forkOpen}
+        onOpenChange={setForkOpen}
+        onForked={(fork) => navigate(`/repos/${fork.id}/tree`, { state: { repoPath: fork.path } })}
+      />
 
       {error && (
         <Alert variant="destructive" className="mb-4">
