@@ -21,35 +21,46 @@ make that work.
 
 ## Current status
 
-**Phase 0 (the walking spine) is done.** A real Rust server serves
-`git clone`/`git push` over Smart HTTP, gated by real Keycloak JWT auth,
-with a repo-creation API backed by Postgres, push events published to
-Redpanda, and a `gix` feasibility spike on file. See
-[`tasks/phase-0-spike.md`](tasks/phase-0-spike.md) and
-[`tasks/phase-0-context.md`](tasks/phase-0-context.md) for the full
-task-by-task record, including the real bugs found and fixed along the way.
+**Phases 0 through 4 are done**, and Phase 7 is under way. In order:
 
-Phase 1 hasn't been decomposed yet — phases are detailed one at a time,
-just before entering them (not planned far in advance, since later phases
-will be shaped by what earlier ones actually teach).
+- **Phase 0** — the walking spine: `git clone`/`git push` over Smart HTTP, Keycloak JWT auth, a Postgres-backed repo-creation API, push events on Redpanda.
+- **Phase 1** — enterprise core: hierarchical orgs + casbin RBAC/ABAC, PAT/SSH auth, branch protection, forks, pluggable `BlobStore`/`SecretStore`, webhooks with HMAC signing and a bounded-retry DLQ, full audit trail.
+- **Phase 2** — review & external CI/CD: merge requests, diff/CODEOWNERS review, commit comments + task-tracker linking, check runs, a real Merge Gate, Jenkins/ArgoCD reference integrations.
+- **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
+- **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
+- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing typed tools — `list_repositories`, `get_repo_tree`, `get_file_content` — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+
+The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
+
+Every phase's real task-by-task record — including the bugs found and fixed along the way — lives in [`tasks/`](tasks/): one `phase-<n>-*.md` (task table) plus `phase-<n>-context.md` (append-only decision log) per phase.
 
 ## Running the dev stack
 
 Real infrastructure from day 0 — Postgres, Redpanda (Kafka protocol),
-Keycloak, MinIO, Vault (dev-mode KMS) — via Docker or Podman compose:
+Keycloak, MinIO, Vault (dev-mode KMS), OpenObserve (OTLP traces/logs) —
+via Docker or Podman compose:
 
 ```bash
 docker compose up -d                    # or: podman compose up -d
-docker compose ps                       # wait for all five to report healthy
-./scripts/migrate.sh                    # applies db/changelogs/ via Liquibase
+docker compose ps                       # wait for every service to report healthy
+./scripts/migrate.sh                    # applies db/changelogs/ via Liquibase -- re-run after pulling new migrations, safe/idempotent
 ./scripts/init-minio-bucket.sh          # P1-9: bucket the BlobStore contract tests need
 ./scripts/setup-shared-fs-mount.sh      # P1-10: real network-transported FS the RepositoryStorage/multi-node tests need
 ./scripts/init-vault-transit.sh         # P1-11: Transit engine + KEK the SecretStore contract tests need
 cargo test --workspace                  # drives the real git/curl/Kafka clients
-cargo run --bin server                  # starts the server (default: 0.0.0.0:8080)
+cargo run --bin server                  # starts the server (default: 0.0.0.0:8080, plain HTTP)
 ```
 
-The last three setup scripts are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
+The three setup scripts (after `migrate.sh`) are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
+
+Alternatively, `./demo/run-demo.sh up` brings up an equivalent stand (reusing an already-running root stack on the same ports if there is one) and starts a real `--release` server against it — `./demo/run-demo.sh down` tears it down. Its own data lives under `demo/data/`, isolated from the root stack.
+
+**Optional env vars** (`APP_`-prefixed, layered over the defaults in `apps/server/src/config.rs`):
+
+| Var | Effect |
+|---|---|
+| `APP_TLS_ENABLED=true` | Serves HTTPS natively (self-signed cert, generated once and reused across restarts) instead of plain HTTP — needed for the web UI's OAuth PKCE flow in most browsers. |
+| `APP_OTLP_ENDPOINT=http://127.0.0.1:5081` | Exports real traces + logs to OpenObserve over OTLP/gRPC. **Off by default** — without it, telemetry stays stdout-JSON-only and nothing reaches OpenObserve's UI (`http://127.0.0.1:5080`, `admin@platform.dev` / `Platform-Dev-Obs1!`), even though the container is running. If you don't see recent data there, this is almost always why. |
 
 ## Trying out webhook delivery (P1-14)
 
@@ -72,3 +83,41 @@ git push   # the receiver prints "verified delivery: {...}"
 `GET /repos/<repo-id>/webhooks/<webhook-id>/deliveries` is the admin-visible
 delivery log — `status` moves `pending` → `delivered`, or `pending` →
 `dead_lettered` once the bounded retry (P1-12's `dlq::run_with_dlq`) gives up.
+
+## Trying out the Agent Gateway (MCP)
+
+`crates/agentgw` mounts a real [Model Context Protocol](https://modelcontextprotocol.io/)
+server at `POST /mcp` (Streamable HTTP transport) — any MCP-speaking agent
+consumes the platform through typed tools instead of scraping HTML or a
+reverse-engineered REST client. Every tool call re-checks the caller's real
+casbin grant per resource, the same ACL the REST API enforces — an agent
+never sees more than the identity behind its token could see anywhere else.
+
+Authenticate with a PAT as a plain `Authorization: Bearer <token>` header
+(not the `Basic git:<token>` shape the git-over-HTTPS routes use). An
+`agent`-kind token works the same as a `human`-kind one for reading —
+`kind` exists so a future admin surface can tell them apart, not as a
+second permission tier yet:
+
+```bash
+curl -X POST http://127.0.0.1:8080/pats \
+  -H "Authorization: Bearer <your JWT>" -H "content-type: application/json" \
+  -d '{"name": "my-agent"}'
+# -> {"id": "...", "token": "pat_..."}
+
+# One real MCP session: initialize, then call a tool with the session id
+# the response's Mcp-Session-Id header carries.
+curl -i -X POST http://127.0.0.1:8080/mcp \
+  -H "content-type: application/json" -H "accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}'
+
+curl -X POST http://127.0.0.1:8080/mcp \
+  -H "content-type: application/json" -H "accept: application/json, text/event-stream" \
+  -H "mcp-session-id: <id from the header above>" -H "authorization: Bearer pat_..." \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
+```
+
+Three tools today: `list_repositories`, `get_repo_tree` (files/directories
+at a path and ref), `get_file_content` (one file's real content). Enough
+to browse a repository's real code through MCP — search, diff, blame, and
+MR/review tools are real, named follow-up, not built yet.
