@@ -111,12 +111,10 @@ impl WasmModule {
     /// generic one.
     ///
     /// Calls a real exported `(i32, i32) -> i32` function — the minimal
-    /// calling convention this task's own fixtures/tests use to prove a
-    /// real plugin runs and produces a real result. A byte-buffer ABI
-    /// for a real plugin *kind* (P4-2's own webhook transformer) is a
-    /// deliberately separate, later decision — this host doesn't
-    /// prescribe one calling convention today, since it doesn't have a
-    /// second real caller yet to generalize from.
+    /// calling convention P4-1's own fixtures/tests use to prove a real
+    /// plugin runs and produces a real result. `call_bytes_to_bytes`
+    /// below is the byte-buffer convention P4-2's own real caller
+    /// (`webhooks.rs`'s optional payload transform) actually uses.
     pub fn call_i32_i32_to_i32(&mut self, export: &str, a: i32, b: i32) -> common::Result<i32> {
         let func = self
             .instance
@@ -134,6 +132,67 @@ impl WasmModule {
             .get_typed_func::<i32, i32>(&mut self.store, export)
             .map_err(|e| common::Error::Other(format!("plugin has no export `{export}` with the expected (i32)->i32 signature: {e}")))?;
         func.call(&mut self.store, a).map_err(|e| common::Error::Other(format!("plugin call to `{export}` trapped: {e:?}")))
+    }
+
+    /// The real calling convention P4-2's own caller (`webhooks.rs`'s
+    /// optional WASM payload transform) uses — pass a byte buffer in,
+    /// get a byte buffer back, no host-provided imports (`WASI` or
+    /// otherwise) needed for either direction. Deliberately not `wasm32-wasip1`'s
+    /// own `wasi:cli/run` + stdin/stdout convention (this host's own
+    /// module doc explains why) — instead the plugin owns a tiny
+    /// allocator of its own and hands control back over three real
+    /// exports every plugin of this *kind* must provide:
+    /// - `memory` (linear memory, so the host can read/write it directly);
+    /// - `alloc(size: i32) -> i32` (the plugin reserves `size` bytes of
+    ///   its own memory and returns a pointer — called by the host
+    ///   *before* the transform, to get somewhere to write the input);
+    /// - `transform(in_ptr: i32, in_len: i32) -> i64` (the real logic;
+    ///   returns a packed `(out_ptr << 32) | out_len`, avoiding a second
+    ///   host->guest round trip just to read back two `i32`s separately).
+    ///
+    /// This is a real, minimal, WASI-free plugin ABI, not this platform
+    /// reinventing byte-passing for its own sake — the same shape a
+    /// number of pre-component-model WASM plugin hosts already used, for
+    /// the identical reason: no ambient capability is simpler to reason
+    /// about, and fine when a plugin's whole job is "bytes in, bytes
+    /// out" (`ARCHITECTURE.md` §4.5's own named examples — a webhook
+    /// transformer, a repo-naming policy — never need a filesystem).
+    pub fn call_bytes_to_bytes(&mut self, input: &[u8]) -> common::Result<Vec<u8>> {
+        let memory = self
+            .instance
+            .get_memory(&mut self.store, "memory")
+            .ok_or_else(|| common::Error::Other("plugin has no exported `memory`".to_string()))?;
+        let alloc = self
+            .instance
+            .get_typed_func::<i32, i32>(&mut self.store, "alloc")
+            .map_err(|e| common::Error::Other(format!("plugin has no export `alloc` with the expected (i32)->i32 signature: {e}")))?;
+        let transform = self
+            .instance
+            .get_typed_func::<(i32, i32), i64>(&mut self.store, "transform")
+            .map_err(|e| common::Error::Other(format!("plugin has no export `transform` with the expected (i32,i32)->i64 signature: {e}")))?;
+
+        let in_len: i32 = input
+            .len()
+            .try_into()
+            .map_err(|_| common::Error::Other("input too large for this plugin ABI's 32-bit pointers".to_string()))?;
+        let in_ptr = alloc
+            .call(&mut self.store, in_len)
+            .map_err(|e| common::Error::Other(format!("plugin call to `alloc` trapped: {e:?}")))?;
+        memory
+            .write(&mut self.store, in_ptr as usize, input)
+            .map_err(|e| common::Error::Other(format!("failed to write input into plugin memory: {e}")))?;
+
+        let packed = transform
+            .call(&mut self.store, (in_ptr, in_len))
+            .map_err(|e| common::Error::Other(format!("plugin call to `transform` trapped: {e:?}")))?;
+        let out_ptr = (packed >> 32) as u32 as usize;
+        let out_len = (packed & 0xFFFF_FFFF) as u32 as usize;
+
+        let mut output = vec![0u8; out_len];
+        memory
+            .read(&self.store, out_ptr, &mut output)
+            .map_err(|e| common::Error::Other(format!("failed to read transformed output from plugin memory: {e}")))?;
+        Ok(output)
     }
 
     /// Calls a real exported `() -> ()` function — used by the
@@ -236,6 +295,69 @@ mod tests {
         "#;
         let mut module = host.load(wat.as_bytes(), generous_limits()).unwrap();
         assert_eq!(module.call_i32_i32_to_i32("add", 2, 3).unwrap(), 5);
+    }
+
+    /// The real ABI P4-2's own webhook-transform caller uses -- a
+    /// module with its own bump allocator, prepending a fixed marker to
+    /// whatever bytes the host hands it (standing in for a real
+    /// transform's own logic, e.g. redacting a field) and handing back a
+    /// *new* buffer, never mutating the host's own input in place. Uses
+    /// a passive `data` segment + `memory.init`/`memory.copy` (bulk
+    /// memory ops) instead of a per-byte loop -- simpler to author
+    /// correctly by hand and just as real a proof that bytes actually
+    /// moved across the host/guest boundary both ways.
+    #[test]
+    fn a_real_wasm_plugin_transforms_a_real_byte_buffer() {
+        let host = WasmHost::new().unwrap();
+        let wat = r#"
+            (module
+                (memory (export "memory") 4)
+                (data $prefix "WASM-TRANSFORMED:")
+                (global $next_free (mut i32) (i32.const 65536))
+
+                (func $alloc (export "alloc") (param $size i32) (result i32)
+                    (local $ptr i32)
+                    global.get $next_free
+                    local.set $ptr
+                    global.get $next_free
+                    local.get $size
+                    i32.add
+                    global.set $next_free
+                    local.get $ptr)
+
+                (func (export "transform") (param $in_ptr i32) (param $in_len i32) (result i64)
+                    (local $out_ptr i32)
+                    local.get $in_len
+                    i32.const 17
+                    i32.add
+                    call $alloc
+                    local.set $out_ptr
+
+                    local.get $out_ptr
+                    i32.const 0
+                    i32.const 17
+                    memory.init $prefix
+
+                    local.get $out_ptr
+                    i32.const 17
+                    i32.add
+                    local.get $in_ptr
+                    local.get $in_len
+                    memory.copy
+
+                    local.get $out_ptr
+                    i64.extend_i32_u
+                    i64.const 32
+                    i64.shl
+                    local.get $in_len
+                    i32.const 17
+                    i32.add
+                    i64.extend_i32_u
+                    i64.or))
+        "#;
+        let mut module = host.load(wat.as_bytes(), generous_limits()).unwrap();
+        let output = module.call_bytes_to_bytes(b"{\"event\":\"push\"}").unwrap();
+        assert_eq!(output, b"WASM-TRANSFORMED:{\"event\":\"push\"}".to_vec());
     }
 
     /// Resource-limit enforcement: a runaway plugin (an unconditional

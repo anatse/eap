@@ -150,4 +150,11 @@ pub struct AppState {
     /// `build_state`'s own comment for why that path, not a new
     /// `AppConfig` field.
     pub search_index: Arc<search::CommitSearchIndex>,
+    /// P4-2 (`ARCHITECTURE.md` §4.5) — the `wasmtime`-backed WASM plugin
+    /// host (`crates/plugin`). One `Engine`/`Linker` per process, shared
+    /// across every request the same way `search_index` is: constructing
+    /// an `Engine` isn't free, and nothing about it is per-request state.
+    /// First real caller is `webhooks.rs`'s optional per-`webhook_config`
+    /// payload transform.
+    pub wasm_host: Arc<plugin::WasmHost>,
 }

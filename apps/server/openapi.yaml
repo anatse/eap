@@ -2751,9 +2751,15 @@ components:
         secret:
           type: string
           description: The raw HMAC signing key, accepted exactly once — never stored or returned in plaintext.
+        transform_wasm_base64:
+          type: string
+          description: >-
+            Optional, base64-encoded WASM module run over the outbound
+            payload before it's signed and delivered. Omit for the default
+            behavior (deliver the raw event JSON, unchanged).
     WebhookConfigResponse:
       type: object
-      required: [id, repo_id, url, created_at]
+      required: [id, repo_id, url, created_at, has_transform]
       properties:
         id:
           type: string
@@ -2766,6 +2772,9 @@ components:
         created_at:
           type: string
           format: date-time
+        has_transform:
+          type: boolean
+          description: Whether a transform plugin is configured — the module bytes themselves are never read back out.
     WebhookDeliveryResponse:
       type: object
       required: [id, repo, ref_name, old_oid, new_oid, status, attempt_count, created_at]

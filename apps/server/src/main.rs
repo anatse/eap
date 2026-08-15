@@ -153,6 +153,9 @@ async fn build_state(
     // (e.g. seeding from `commit_index`, P2-6's own read-model) is what a
     // future pass would add for cold-start completeness.
     let search_index = Arc::new(search::CommitSearchIndex::create_in_ram());
+    // P4-2: one `WasmHost` (Engine + empty Linker) per process, matching
+    // `search_index`'s own "construction cost isn't per-request" reasoning.
+    let wasm_host = Arc::new(plugin::WasmHost::new().expect("failed to construct the WASM plugin host"));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -191,6 +194,7 @@ async fn build_state(
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
         secret_store,
         search_index,
+        wasm_host,
     }
 }
 
@@ -327,6 +331,7 @@ async fn main() {
         &cfg.kafka_brokers,
         state.db_pool.clone(),
         state.secret_store.clone(),
+        state.wasm_host.clone(),
         reqwest::Client::new(),
         "webhook-notifier",
     );
@@ -3934,17 +3939,25 @@ mod tests {
         /// One entry per request received, in order: whether that
         /// request's signature verified against the known secret.
         signature_checks: Arc<tokio::sync::Mutex<Vec<bool>>>,
+        /// One entry per request received, in order: the exact bytes the
+        /// receiver actually got — P4-2's own test needs to see whether
+        /// those bytes carry a configured transform's effect, not just
+        /// that *some* signature matched *some* body.
+        received_bodies: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
     }
 
     fn spawn_webhook_receiver(secret: &'static str, fail_first_n: usize) -> WebhookReceiver {
         use axum::{body::Bytes, http::HeaderMap, routing::post};
 
         let signature_checks: Arc<tokio::sync::Mutex<Vec<bool>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received_bodies: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let checks_for_handler = signature_checks.clone();
+        let bodies_for_handler = received_bodies.clone();
 
         let handler = move |headers: HeaderMap, body: Bytes| {
             let checks = checks_for_handler.clone();
+            let bodies = bodies_for_handler.clone();
             let call_count = call_count.clone();
             async move {
                 let sig_header = headers.get("X-Hub-Signature-256").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -3953,6 +3966,7 @@ mod tests {
                 let expected =
                     format!("sha256={}", hmac::Mac::finalize(mac).into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
                 checks.lock().await.push(sig_header == expected);
+                bodies.lock().await.push(body.to_vec());
 
                 let n = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n < fail_first_n {
@@ -3971,7 +3985,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(tokio_listener, app).await.unwrap();
         });
-        WebhookReceiver { addr, signature_checks }
+        WebhookReceiver { addr, signature_checks, received_bodies }
     }
 
     /// Sets up a repo, a real internal hook listener, and a registered
@@ -3979,7 +3993,7 @@ mod tests {
     /// to drive a real push through it. Shared by both chaos-test
     /// variants below so the only difference between them is the
     /// receiver's own failure pattern.
-    async fn webhook_test_fixture(receiver: &WebhookReceiver, secret: &str) -> (AppState, RepoId, String) {
+    async fn webhook_test_fixture(receiver: &WebhookReceiver, secret: &str, transform_wasm_base64: Option<&str>) -> (AppState, RepoId, String) {
         let repo_root = tempfile::tempdir().unwrap();
         let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let pool = test_support::ephemeral_db_pool().await;
@@ -4006,13 +4020,11 @@ mod tests {
         let alice = authenticated_as(&state.db_pool, "alice").await;
         let app = build_app(state.clone());
         let webhook_url = format!("http://{}/webhook", receiver.addr);
-        let (status, _body) = post_json_as(
-            &app,
-            Some(&alice),
-            &format!("/repos/{repo_id}/webhooks"),
-            serde_json::json!({ "url": webhook_url, "secret": secret }),
-        )
-        .await;
+        let mut body = serde_json::json!({ "url": webhook_url, "secret": secret });
+        if let Some(wasm_b64) = transform_wasm_base64 {
+            body["transform_wasm_base64"] = serde_json::Value::String(wasm_b64.to_string());
+        }
+        let (status, _body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks"), body).await;
         assert_eq!(status, StatusCode::CREATED, "webhook registration should succeed");
 
         (state, repo_id, alice)
@@ -4059,7 +4071,7 @@ mod tests {
     async fn webhook_delivery_recovers_after_receiver_failures_with_correct_retry_count() {
         let secret = "chaos-recovery-secret";
         let receiver = spawn_webhook_receiver(secret, 2);
-        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret, None).await;
 
         // A fresh group id per test, not the real production literal --
         // see webhooks::spawn_consumer's own doc.
@@ -4067,6 +4079,7 @@ mod tests {
             &cfg_kafka_brokers(),
             state.db_pool.clone(),
             state.secret_store.clone(),
+            state.wasm_host.clone(),
             reqwest::Client::new(),
             &format!("webhook-notifier-test-{}", Uuid::new_v4()),
         );
@@ -4115,7 +4128,7 @@ mod tests {
     async fn webhook_delivery_dead_letters_after_exhausting_retries_when_receiver_always_fails() {
         let secret = "chaos-dead-letter-secret";
         let receiver = spawn_webhook_receiver(secret, usize::MAX); // never succeeds
-        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret).await;
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret, None).await;
 
         // A fresh group id per test, not the real production literal --
         // see webhooks::spawn_consumer's own doc.
@@ -4123,6 +4136,7 @@ mod tests {
             &cfg_kafka_brokers(),
             state.db_pool.clone(),
             state.secret_store.clone(),
+            state.wasm_host.clone(),
             reqwest::Client::new(),
             &format!("webhook-notifier-test-{}", Uuid::new_v4()),
         );
@@ -4167,6 +4181,137 @@ mod tests {
             .expect("timed out waiting for the dead-lettered Kafka message")
             .expect("consumer error");
         assert!(msg.payload().is_some());
+    }
+
+    /// P4-2's own real, end-to-end vertical slice: a webhook registered
+    /// with a real WASM transform plugin actually has that plugin run on
+    /// the payload before it's signed and delivered — not just that
+    /// `crates/plugin`'s own host can run a module in isolation
+    /// (`P4-1`'s job), and not just that a plugin *could* be wired in
+    /// (this is the first and only real caller). Same WAT fixture as
+    /// `plugin::tests::a_real_wasm_plugin_transforms_a_real_byte_buffer`
+    /// (the byte-buffer ABI: `memory`/`alloc`/`transform` exports, a
+    /// bump allocator, a passive data segment prepended via
+    /// `memory.init`/`memory.copy`) — this test's own job is proving the
+    /// real delivery pipeline actually invokes it, not re-proving the
+    /// ABI itself.
+    #[tokio::test]
+    async fn webhook_delivery_applies_a_configured_wasm_transform_to_the_payload_before_signing_and_sending() {
+        let wat = r#"
+            (module
+                (memory (export "memory") 4)
+                (data $prefix "WASM-TRANSFORMED:")
+                (global $next_free (mut i32) (i32.const 65536))
+
+                (func $alloc (export "alloc") (param $size i32) (result i32)
+                    (local $ptr i32)
+                    global.get $next_free
+                    local.set $ptr
+                    global.get $next_free
+                    local.get $size
+                    i32.add
+                    global.set $next_free
+                    local.get $ptr)
+
+                (func (export "transform") (param $in_ptr i32) (param $in_len i32) (result i64)
+                    (local $out_ptr i32)
+                    local.get $in_len
+                    i32.const 17
+                    i32.add
+                    call $alloc
+                    local.set $out_ptr
+
+                    local.get $out_ptr
+                    i32.const 0
+                    i32.const 17
+                    memory.init $prefix
+
+                    local.get $out_ptr
+                    i32.const 17
+                    i32.add
+                    local.get $in_ptr
+                    local.get $in_len
+                    memory.copy
+
+                    local.get $out_ptr
+                    i64.extend_i32_u
+                    i64.const 32
+                    i64.shl
+                    local.get $in_len
+                    i32.const 17
+                    i32.add
+                    i64.extend_i32_u
+                    i64.or))
+        "#;
+        let wasm_b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(wat.as_bytes())
+        };
+
+        let secret = "transform-secret";
+        let receiver = spawn_webhook_receiver(secret, 0);
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret, Some(&wasm_b64)).await;
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let app = build_app(state.clone());
+        let (status, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(webhooks_body[0]["has_transform"], serde_json::json!(true), "the registered webhook should report has_transform");
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "delivered" {
+                    break;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // The real proof: the receiver's own signature check (computed
+        // independently, from the secret and the bytes it actually got)
+        // already passed above, or this test would have hung waiting for
+        // 'delivered' -- receiver-side verification failure returns 200
+        // only when the signature matches. What that alone *doesn't*
+        // prove is that the bytes were actually transformed rather than
+        // sent raw, which is what the captured body checks below are for.
+        // `>= 1`, not `== 1`: the already-delivered guard in
+        // `webhooks.rs` is a real, documented TOCTOU race (see that
+        // module's own doc) that the other two webhook tests in this
+        // file already accommodate the same way -- under real contention
+        // (this test running concurrently with the rest of the suite)
+        // the receiver can legitimately see more than one delivery of
+        // the same push. Every one of them must still carry the
+        // transform, which is the property this test actually owns.
+        let bodies = receiver.received_bodies.lock().await;
+        assert!(!bodies.is_empty(), "the receiver should have seen at least one request");
+        for raw in bodies.iter() {
+            let received = String::from_utf8(raw.clone()).expect("received body should be valid UTF-8");
+            assert!(received.starts_with("WASM-TRANSFORMED:"), "the delivered payload should carry the transform's prefix, got: {received}");
+            assert!(
+                received.contains(&repo_id.to_string()),
+                "the transformed payload should still contain the original RepositoryUpdated event's own repo id, got: {received}"
+            );
+        }
+
+        let checks = receiver.signature_checks.lock().await;
+        assert!(checks.iter().all(|valid| *valid), "the receiver's own signature check must pass against the transformed bytes, not the original: {checks:?}");
     }
 
     fn cfg_kafka_brokers() -> String {

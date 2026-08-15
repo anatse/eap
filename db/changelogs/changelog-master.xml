@@ -34,4 +34,5 @@
     <include file="0020-ssh-public-key.sql" relativeToChangelogFile="true"/>
     <include file="0021-mirror-config.sql" relativeToChangelogFile="true"/>
     <include file="0022-cluster-node.sql" relativeToChangelogFile="true"/>
+    <include file="0023-webhook-transform-plugin.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

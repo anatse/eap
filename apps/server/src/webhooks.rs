@@ -77,6 +77,11 @@ const WEBHOOK_DLQ_TOPIC: &str = "webhook-deliveries.dlq";
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
+/// P4-2: resource limits for a webhook transform plugin. Generous, not
+/// unbounded — a transform runs synchronously in the delivery path and
+/// must not be able to hang or exhaust the process, matching
+/// `crates/plugin`'s own "prove the limit blocks a runaway module" DoD.
+const TRANSFORM_WASM_LIMITS: plugin::WasmLimits = plugin::WasmLimits { fuel: 10_000_000, max_memory_bytes: 16 * 1024 * 1024 };
 
 // ---------------------------------------------------------------------
 // Admin CRUD API
@@ -90,6 +95,13 @@ pub struct CreateWebhookRequest {
     /// on (`put_secret`), the same "shown/accepted exactly once" shape
     /// `pats::create_pat` already established for a different credential.
     pub secret: String,
+    /// P4-2 (`ARCHITECTURE.md` §4.5's own named example, "a custom
+    /// webhook transformer"): an optional WASM module, base64-encoded,
+    /// run over the outbound payload before it's HMAC-signed and sent.
+    /// `None` (the default, and every webhook registered before P4-2)
+    /// means "deliver the raw `RepositoryUpdated` JSON," unchanged.
+    #[serde(default)]
+    pub transform_wasm_base64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,6 +110,11 @@ pub struct WebhookConfigResponse {
     pub repo_id: Uuid,
     pub url: String,
     pub created_at: DateTime<Utc>,
+    /// Whether a transform plugin is configured — the module bytes
+    /// themselves are never read back out, the same "write-only secret"
+    /// shape `secret`/`transform_wasm_base64` above already has no read
+    /// path for either.
+    pub has_transform: bool,
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -136,24 +153,46 @@ pub async fn create_webhook(
         return error_response(Error::InvalidInput("url and secret must both be non-empty".to_string()));
     }
 
+    // Fail fast, at registration time, if the module doesn't even compile
+    // -- catching a bad plugin here, in a synchronous request the caller
+    // gets an immediate error from, beats discovering it only once a real
+    // push tries to run it and every delivery attempt starts failing.
+    let transform_wasm = match req.transform_wasm_base64.as_deref() {
+        Some(b64) => {
+            use base64::Engine;
+            let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
+                Ok(bytes) => bytes,
+                Err(e) => return error_response(Error::InvalidInput(format!("transform_wasm_base64 is not valid base64: {e}"))),
+            };
+            if let Err(e) = state.wasm_host.load(&bytes, TRANSFORM_WASM_LIMITS) {
+                return error_response(Error::InvalidInput(format!("transform_wasm_base64 does not load as a valid plugin module: {e}")));
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+
     let secret_id = match state.secret_store.put_secret(req.secret.as_bytes()).await {
         Ok(id) => id,
         Err(e) => return error_response(e),
     };
 
     let row: Result<(Uuid, DateTime<Utc>), sqlx::Error> = sqlx::query_as(
-        "INSERT INTO webhook_config (repo_id, url, secret_id) VALUES ($1, $2, $3) RETURNING id, created_at",
+        "INSERT INTO webhook_config (repo_id, url, secret_id, transform_wasm) VALUES ($1, $2, $3, $4) RETURNING id, created_at",
     )
     .bind(id)
     .bind(&req.url)
     .bind(secret_id.as_uuid())
+    .bind(&transform_wasm)
     .fetch_one(&state.db_pool)
     .await;
 
     match row {
-        Ok((webhook_id, created_at)) => {
-            (StatusCode::CREATED, Json(WebhookConfigResponse { id: webhook_id, repo_id: id, url: req.url, created_at })).into_response()
-        }
+        Ok((webhook_id, created_at)) => (
+            StatusCode::CREATED,
+            Json(WebhookConfigResponse { id: webhook_id, repo_id: id, url: req.url, created_at, has_transform: transform_wasm.is_some() }),
+        )
+            .into_response(),
         Err(e) => error_response(Error::Other(format!("failed to store webhook config: {e}"))),
     }
 }
@@ -163,12 +202,22 @@ pub async fn list_webhooks(State(state): State<AppState>, headers: HeaderMap, Pa
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    let rows: Result<Vec<(Uuid, Uuid, String, DateTime<Utc>)>, sqlx::Error> =
-        sqlx::query_as("SELECT id, repo_id, url, created_at FROM webhook_config WHERE repo_id = $1 ORDER BY created_at").bind(id).fetch_all(&state.db_pool).await;
+    let rows: Result<Vec<(Uuid, Uuid, String, DateTime<Utc>, Option<Vec<u8>>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, repo_id, url, created_at, transform_wasm FROM webhook_config WHERE repo_id = $1 ORDER BY created_at",
+    )
+    .bind(id)
+    .fetch_all(&state.db_pool)
+    .await;
     match rows {
         Ok(rows) => Json(
             rows.into_iter()
-                .map(|(id, repo_id, url, created_at)| WebhookConfigResponse { id, repo_id, url, created_at })
+                .map(|(id, repo_id, url, created_at, transform_wasm)| WebhookConfigResponse {
+                    id,
+                    repo_id,
+                    url,
+                    created_at,
+                    has_transform: transform_wasm.is_some(),
+                })
                 .collect::<Vec<_>>(),
         )
         .into_response(),
@@ -276,7 +325,14 @@ pub async fn list_deliveries(
 /// the identical class of Kafka-rebalance flakiness found and fixed
 /// there applies here too (two of this module's own tests shared one
 /// hardcoded literal the same way).
-pub fn spawn_consumer(brokers: &str, db_pool: PgPool, secret_store: Arc<dyn SecretStore>, http: reqwest::Client, group_id: &str) -> tokio::task::JoinHandle<()> {
+pub fn spawn_consumer(
+    brokers: &str,
+    db_pool: PgPool,
+    secret_store: Arc<dyn SecretStore>,
+    wasm_host: Arc<plugin::WasmHost>,
+    http: reqwest::Client,
+    group_id: &str,
+) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", group_id)
@@ -291,8 +347,9 @@ pub fn spawn_consumer(brokers: &str, db_pool: PgPool, secret_store: Arc<dyn Secr
         run_with_dlq(consumer, &brokers, WEBHOOK_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, attempt| {
             let db_pool = db_pool.clone();
             let secret_store = secret_store.clone();
+            let wasm_host = wasm_host.clone();
             let http = http.clone();
-            async move { deliver(&db_pool, &secret_store, &http, &payload, attempt).await }
+            async move { deliver(&db_pool, &secret_store, &wasm_host, &http, &payload, attempt).await }
         })
         .await;
     })
@@ -307,7 +364,14 @@ pub fn spawn_consumer(brokers: &str, db_pool: PgPool, secret_store: Arc<dyn Secr
 /// why this function also uses `attempt` to know when *it* should mark a
 /// still-failing row `dead_lettered` rather than leaving it `pending`
 /// forever once the wrapper stops calling back in.
-async fn deliver(db_pool: &PgPool, secret_store: &Arc<dyn SecretStore>, http: &reqwest::Client, payload: &[u8], attempt: u32) -> HandlerOutcome {
+async fn deliver(
+    db_pool: &PgPool,
+    secret_store: &Arc<dyn SecretStore>,
+    wasm_host: &Arc<plugin::WasmHost>,
+    http: &reqwest::Client,
+    payload: &[u8],
+    attempt: u32,
+) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -316,17 +380,22 @@ async fn deliver(db_pool: &PgPool, secret_store: &Arc<dyn SecretStore>, http: &r
         return HandlerOutcome::Poison(format!("RepositoryUpdated.repo is not a UUID: {}", event.repo));
     };
 
-    let configs: Vec<(Uuid, String, Uuid)> =
-        match sqlx::query_as("SELECT id, url, secret_id FROM webhook_config WHERE repo_id = $1").bind(repo_uuid).fetch_all(db_pool).await {
-            Ok(rows) => rows,
-            Err(e) => return HandlerOutcome::Retry(format!("failed to list webhook configs for repo {repo_uuid}: {e}")),
-        };
+    let configs: Vec<(Uuid, String, Uuid, Option<Vec<u8>>)> = match sqlx::query_as(
+        "SELECT id, url, secret_id, transform_wasm FROM webhook_config WHERE repo_id = $1",
+    )
+    .bind(repo_uuid)
+    .fetch_all(db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return HandlerOutcome::Retry(format!("failed to list webhook configs for repo {repo_uuid}: {e}")),
+    };
     if configs.is_empty() {
         return HandlerOutcome::Handled;
     }
 
     let mut any_pending = false;
-    for (config_id, url, secret_id) in configs {
+    for (config_id, url, secret_id, transform_wasm) in configs {
         // Idempotent row creation: a retried attempt for the same
         // (config, push) upserts the same row rather than creating a new
         // delivery-log entry.
@@ -363,7 +432,7 @@ async fn deliver(db_pool: &PgPool, secret_store: &Arc<dyn SecretStore>, http: &r
             continue; // an earlier attempt already got this one -- don't redeliver.
         }
 
-        let outcome = attempt_delivery(secret_store, http, &url, secret_id, payload).await;
+        let outcome = attempt_delivery(secret_store, http, wasm_host, &url, secret_id, payload, transform_wasm.as_deref()).await;
         let is_final_attempt = attempt >= MAX_RETRIES;
         match outcome {
             Ok(()) => {
@@ -413,10 +482,33 @@ type HmacSha256 = Hmac<Sha256>;
 /// header GitHub/GitLab use, so an existing receiver implementation (or
 /// `scripts/webhook-receiver-example.py`) needs no platform-specific
 /// verification logic.
-async fn attempt_delivery(secret_store: &Arc<dyn SecretStore>, http: &reqwest::Client, url: &str, secret_id: Uuid, payload: &[u8]) -> Result<(), String> {
+async fn attempt_delivery(
+    secret_store: &Arc<dyn SecretStore>,
+    http: &reqwest::Client,
+    wasm_host: &Arc<plugin::WasmHost>,
+    url: &str,
+    secret_id: Uuid,
+    payload: &[u8],
+    transform_wasm: Option<&[u8]>,
+) -> Result<(), String> {
+    // P4-2: run the configured transform, if any, before signing -- the
+    // receiver's own signature check must cover exactly the bytes it
+    // actually gets, so this has to happen ahead of `mac.update` below,
+    // not as a separate post-signing step.
+    let payload: std::borrow::Cow<'_, [u8]> = match transform_wasm {
+        Some(wasm) => {
+            let transformed = wasm_host
+                .load(wasm, TRANSFORM_WASM_LIMITS)
+                .and_then(|mut module| module.call_bytes_to_bytes(payload))
+                .map_err(|e| format!("webhook payload transform failed: {e}"))?;
+            std::borrow::Cow::Owned(transformed)
+        }
+        None => std::borrow::Cow::Borrowed(payload),
+    };
+
     let key = secret_store.resolve(common::SecretId::new(secret_id)).await.map_err(|e| format!("failed to resolve webhook secret: {e}"))?;
     let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|e| format!("invalid HMAC key: {e}"))?;
-    mac.update(payload);
+    mac.update(&payload);
     let signature = hex_encode(&mac.finalize().into_bytes());
 
     let response = http
@@ -424,7 +516,7 @@ async fn attempt_delivery(secret_store: &Arc<dyn SecretStore>, http: &reqwest::C
         .header("content-type", "application/json")
         .header("X-Hub-Signature-256", format!("sha256={signature}"))
         .timeout(DELIVERY_TIMEOUT)
-        .body(payload.to_vec())
+        .body(payload.into_owned())
         .send()
         .await
         .map_err(|e| format!("request failed: {e}"))?;

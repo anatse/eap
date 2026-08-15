@@ -29,6 +29,11 @@ git = { workspace = true }
 # crates, same shape as a GitHub/GitLab webhook").
 hmac = "0.13.0"
 metadata = { workspace = true }
+# P4-2: the WASM plugin host (`crates/plugin`) -- the composition root wires
+# one shared `WasmHost` into `AppState`, the same "handlers depend on a
+# trait/host object, never construct their own" shape every other
+# `AppState` field already follows.
+plugin = { workspace = true }
 # P3-4: real distributed tracing + structured logs, exported over
 # OTLP/gRPC to OpenObserve (`docker-compose.yml`'s `openobserve` service)
 # -- metrics deliberately deferred, user's call 2026-08-13. Versions
