@@ -1,0 +1,25 @@
+# P4-4 (`ARCHITECTURE.md` §2.4, §8; `DELIVERY_PLAN.md` Phase 4): the
+# `RuntimeClass` object a namespace-scoped CI Job (`ci-job-template.yaml`,
+# same directory) opts into via `spec.runtimeClassName` for a pipeline
+# triggered from an untrusted source (a public fork's merge request, most
+# concretely). `handler` names the containerd shim the node's own Kata
+# install registers (`io.containerd.kata.v2`, the standard handler name
+# for a `containerd`+Kata install using the QEMU hypervisor) -- this
+# object itself does not install Kata; it only *advertises* that a node
+# with the shim already present may schedule Pods requesting it. See
+# `k8s/README.md` for what's real here versus what's asked of a real
+# cluster's own node provisioning.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-qemu
+handler: kata
+# Real production would pin this to nodes actually carrying the Kata
+# containerd shim (a node label + this selector), not every node in the
+# cluster -- Kata needs `/dev/kvm` (hardware virtualization) on the host,
+# which not every node pool necessarily has. Left unset here: which pool
+# is Kata-capable is a fact about a real cluster this repo doesn't have,
+# not something to guess at.
+# scheduling:
+#   nodeSelector:
+#     kata-containers.io/kata-runtime: "true"
