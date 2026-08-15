@@ -542,6 +542,7 @@ fn build_app(state: AppState) -> Router {
                 state.metadata.clone(),
                 state.git_backend.clone(),
                 state.search_index.clone(),
+                state.merge_requests.clone(),
             )),
         )
         .route(
@@ -8376,6 +8377,96 @@ mod tests {
         .await;
         let overwrite_is_error = overwrite_attempt["error"].is_object() || overwrite_attempt["result"]["isError"] == serde_json::json!(true);
         assert!(overwrite_is_error, "proposing onto an already-existing branch name must be rejected, got {overwrite_attempt}");
+    }
+
+    /// The fifth MCP slice, same day: `open_merge_request` completes
+    /// "propose a change" into "propose a change *and open the MR*,"
+    /// `propose_file_change`'s own real branch as the source. Proves the
+    /// real structural safety property `is_draft`'s default gives:
+    /// a real MR row is created, `is_draft` is `true` by default even
+    /// though nobody asked for that explicitly, and the real
+    /// `MergeRequestRepository::merge` (the same one the REST merge route
+    /// and the Merge Gate itself use) refuses to merge it until a real
+    /// `mark_ready` call flips that flag -- not a convention this test
+    /// merely trusts, a real rejection it drives.
+    #[tokio::test]
+    async fn mcp_open_merge_request_tool_defaults_to_an_unmergeable_draft() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP MR Org", common::OrgSlug::new(format!("mcp_mr_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-mr-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-mr-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-mr-agent", "mr agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let merge_requests = state.merge_requests.clone();
+        let app = build_app(state);
+
+        // Step 1: propose_file_change, exactly the two-call flow this
+        // tool's own doc describes.
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-mr-proposal",
+                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "author_name": "MR Agent", "author_email": "mr-agent@example.com",
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], serde_json::json!("agent-mr-proposal"), "got {proposed}");
+
+        // Step 2: open_merge_request, no `is_draft` supplied -- must
+        // default to `true`, not the REST route's own `false` default.
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "source_branch": "agent-mr-proposal", "target_branch": "main",
+                "title": "An agent-proposed change",
+            }),
+        )
+        .await;
+        let structured = &opened["result"]["structuredContent"];
+        assert_eq!(structured["is_draft"], serde_json::json!(true), "an agent-opened MR must default to draft, got {opened}");
+        let mr_id = uuid::Uuid::parse_str(structured["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}"))).unwrap();
+
+        // The real, structural proof: `merge` (the same call the REST
+        // route and the Merge Gate itself use) must refuse a draft --
+        // a bogus merge_commit_oid is fine here, since the DoD is that
+        // this call is rejected *before* it would ever need a real one
+        // (the query itself is `WHERE status = 'open' AND is_draft = false`).
+        let merge_err = merge_requests.merge_into(mr_id, common::Oid::new("f".repeat(40)).unwrap()).await.unwrap_err();
+        assert!(matches!(merge_err, common::Error::Conflict(_)), "a draft MR must be structurally unmergeable, got {merge_err:?}");
+
+        // `mark_ready` genuinely flips the flag the `merge` query itself
+        // checks -- proving the refusal above was really about the draft
+        // flag, not some other broken thing.
+        merge_requests.mark_ready(mr_id).await.unwrap();
+        let after_ready = merge_requests.get(mr_id).await.unwrap();
+        assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
     }
 
     #[tokio::test]

@@ -63,6 +63,18 @@ New end-to-end test, `mcp_propose_file_change_tool_creates_a_real_branch_and_nev
 
 `cargo test --workspace`, `lint-deps`, and `clippy` all re-verified clean after landing (184 tests in `apps/server`, 53 in `git`, 41 pre-existing clippy warnings unchanged — a first pass introduced 4 new `clone_on_copy` warnings on the new `git` tests' own `RepoId` clones, since `RepoId` is `Copy`; fixed before committing, not left for later).
 
+## 7A fifth slice: open_merge_request (2026-08-15, same day)
+
+Direct continuation of the fourth slice's own named next step. `open_merge_request` wires `MergeRequestRepository::create` (already a dependency via `metadata` — no new crate edge) onto a tool that takes an already-pushed branch (typically `propose_file_change`'s own output) and opens a real MR from it, mirroring the REST route's exact authorization (`Action::Read` only — opening an MR is a metadata write, not a repository push) and its own real branch-existence check (`resolve_branch_tip`'s equivalent).
+
+**The one deliberate divergence from the REST route, and the real reason for it**: `is_draft` defaults to `true` here, not the REST default of `false`. This isn't a stricter-for-its-own-sake choice — `MergeRequestRepository::merge_into`'s own SQL is literally `WHERE status = 'open' AND is_draft = false`, so a draft MR is unmergeable at the database level regardless of what any other code path does or forgets to check. Defaulting an agent-opened MR to draft means `ARCHITECTURE.md` §4.13's "propose-not-merge" holds even if some future caller (human or another tool) never explicitly checks who opened it — the safety property lives in the data, not in a call site's own discipline.
+
+Together, `propose_file_change` + `open_merge_request` are the two-call version of "an agent can open an MR" (§4.13's own words) — deliberately two calls, not one, so a caller can add more commits to the same proposal branch before opening the MR, the same reason the REST API keeps these separate too.
+
+New end-to-end test, `mcp_open_merge_request_tool_defaults_to_an_unmergeable_draft`, chains both tools for real (propose, then open) and then does the thing that actually proves the safety property rather than just trusting it: calls the real `merge_into` against the resulting MR and asserts `Error::Conflict`, then calls `mark_ready` and confirms `is_draft` really did clear. Not a convention read off a doc comment — a real rejection driven end-to-end, the same "verify by running, not by reading about it" bar this whole project holds itself to.
+
+`cargo test --workspace`, `lint-deps`, and `clippy` all re-verified clean (185 tests in `apps/server`, 41 pre-existing clippy warnings unchanged). One unrelated flake surfaced during the full-suite run (`storage::blob::tests::contract_suite_passes_against_real_minio`, a pre-existing MinIO-contention flake untouched by anything this slice changed) — confirmed by re-running it alone (passes) and the full suite again (green) rather than assumed away.
+
 ## 7F needs no new spike at all
 
 It's named in both `ARCHITECTURE.md` and `DELIVERY_PLAN.md` as reusing Phase 4/6's own k8s Job + Kata isolation, which is the exact same environment (no k8s tooling, no passwordless sudo) P4-4 already surveyed and already got a direct user decision on (design-only). Recorded here as a pointer rather than a second survey: when 7F is reached, it inherits `k8s/kata-runtimeclass.yaml`/`k8s/ci-job-template.yaml` unless the user's own sudo/cluster access has changed in the meantime.

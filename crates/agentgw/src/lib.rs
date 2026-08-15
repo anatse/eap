@@ -54,23 +54,38 @@
 //! for full-text search today, so this tool re-checks every hit exactly
 //! as strictly as the REST route does.
 //!
-//! **Scope, named honestly.** Four read-only tools so far
+//! **Two write-capable tools as of the fourth/fifth slices (2026-08-15,
+//! same day)** — `propose_file_change` (`GitBackend::write_tree_with_file`,
+//! a new primitive this slice added, + `create_commit` + `update_ref`'s
+//! new "create, refuse if it exists" all-zeros convention) and
+//! `open_merge_request` (`MergeRequestRepository::create`, `metadata`
+//! already a dependency, no new crate edge needed). Together these are
+//! `ARCHITECTURE.md` §4.13's "an agent can open an MR" made real, in two
+//! composable calls rather than one — see each tool's own doc for why
+//! "propose-not-merge" holds *structurally* here, not just by convention:
+//! `propose_file_change` cannot touch an existing ref at all, and
+//! `open_merge_request` defaults `is_draft` to `true`, which
+//! `MergeRequestRepository::merge` refuses at the database level until a
+//! human calls `mark_ready`.
+//!
+//! **Scope, named honestly.** Six tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
-//! `search_commits`) — enough to actually browse and search a
-//! repository's real content through MCP, not just enumerate repo names.
-//! No audit-event emission yet (there is no "an MCP tool was called"
-//! domain event today — inventing one is real, separate scope, not
-//! silently assumed here); no rate-limit or kill-switch yet (nothing to
-//! rate-limit or kill with no real multi-caller traffic yet);
-//! "propose-not-merge" has no write-capable tool yet to enforce it
-//! against; no diff, blame, or MR/review tools yet either. All named as
-//! follow-up in `tasks/phase-7-context.md`, not claimed done here.
+//! `search_commits`, `propose_file_change`, `open_merge_request`) —
+//! enough to browse, search, and propose a real change through MCP, not
+//! just enumerate repo names. No audit-event emission yet (there is no
+//! "an MCP tool was called" domain event today — inventing one is real,
+//! separate scope, not silently assumed here); no rate-limit or
+//! kill-switch yet (nothing to rate-limit or kill with no real
+//! multi-caller traffic yet); no diff, blame, comment, or review-read
+//! tools yet; no way to self-merge (a real, deliberate gap — nothing here
+//! calls `MergeRequestRepository`'s own `merge`/`mark_ready`). All named
+//! as follow-up in `tasks/phase-7-context.md`, not claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
 use common::RepoId;
 use git::GitBackend;
-use metadata::MetadataRepository;
+use metadata::{MergeRequestRepository, MetadataRepository};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -91,6 +106,7 @@ pub struct AgentGateway {
     metadata: Arc<dyn MetadataRepository>,
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
+    merge_requests: Arc<dyn MergeRequestRepository>,
 }
 
 impl AgentGateway {
@@ -100,8 +116,9 @@ impl AgentGateway {
         metadata: Arc<dyn MetadataRepository>,
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
+        merge_requests: Arc<dyn MergeRequestRepository>,
     ) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend, search_index }
+        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -300,6 +317,39 @@ pub struct ProposeFileChangeParams {
 pub struct ProposeFileChangeOutput {
     pub commit: String,
     pub branch: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenMergeRequestParams {
+    pub repo_id: Uuid,
+    /// Typically the branch `propose_file_change` just created.
+    pub source_branch: String,
+    /// Empty means the repository's own default branch.
+    #[serde(default)]
+    pub target_branch: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// **Defaults to `true`** — deliberately stricter than
+    /// `POST /repos/{id}/merge-requests`'s own REST default (`false`).
+    /// An MR's `is_draft` isn't cosmetic: `MergeRequestRepository::merge`
+    /// requires `is_draft = false` at the database level, so an
+    /// agent-opened MR left as a draft is *structurally* unmergeable
+    /// until a human calls `mark_ready` — the concrete mechanism behind
+    /// `ARCHITECTURE.md` §4.13's "propose-not-merge" default for this,
+    /// this tool's own first step toward "an agent can open an MR."
+    #[serde(default = "default_true")]
+    pub is_draft: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct OpenMergeRequestOutput {
+    pub id: Uuid,
+    pub is_draft: bool,
 }
 
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
@@ -504,6 +554,73 @@ impl AgentGateway {
         })?;
 
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
+    }
+
+    /// Opens a real Merge Request from an already-pushed branch —
+    /// typically the one `propose_file_change` just created, completing
+    /// `ARCHITECTURE.md` §4.13's "an agent can open an MR" in two tool
+    /// calls rather than one, so a caller can add more commits to the
+    /// same proposal branch before opening the MR if it wants to, the
+    /// same reason the REST API keeps these as two separate steps too.
+    ///
+    /// Requires only `Action::Read`, mirroring
+    /// `POST /repos/{id}/merge-requests`'s own real authorization exactly
+    /// (opening an MR is a metadata row, not a push — the branch it
+    /// references already had to exist, created under whatever
+    /// authorization *that* required).
+    #[tool(name = "open_merge_request", description = "Open a Merge Request from an existing branch, defaulting to a draft (structurally unmergeable until a human marks it ready)")]
+    async fn open_merge_request(
+        &self,
+        Parameters(params): Parameters<OpenMergeRequestParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<OpenMergeRequestOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        if params.title.is_empty() {
+            return Err(McpError::invalid_request("title must not be empty", None));
+        }
+        let target_branch = if params.target_branch.is_empty() {
+            match self.git_backend.resolve_head(repo_id).await {
+                Ok(Some(branch)) => branch,
+                Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
+                Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
+            }
+        } else {
+            params.target_branch
+        };
+        if params.source_branch == target_branch {
+            return Err(McpError::invalid_request("source and target cannot be the same branch", None));
+        }
+        // Same real existence check the REST route makes (`resolve_branch_tip`)
+        // -- an MR referencing a branch that doesn't actually exist is a
+        // caller mistake worth rejecting now, not a broken MR discovered later.
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        for (label, branch) in [("source_branch", &params.source_branch), ("target_branch", &target_branch)] {
+            let ref_name = format!("refs/heads/{branch}");
+            if !refs.iter().any(|r| r.name == ref_name) {
+                return Err(McpError::invalid_request(format!("{label} {branch:?} does not exist in this repository"), None));
+            }
+        }
+
+        let mr = self
+            .merge_requests
+            .create(
+                Uuid::new_v4(),
+                repo_id,
+                &target_branch,
+                repo_id,
+                &params.source_branch,
+                &params.title,
+                &params.description,
+                &claims.subject,
+                params.is_draft,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
+
+        Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
 }
 
