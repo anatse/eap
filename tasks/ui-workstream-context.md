@@ -275,3 +275,9 @@ User asked to leave HTTPS on for good and fix the e2e suite to match, rather tha
 SSH (`ssh_keys.spec.ts`'s own real `git clone ssh://...`) needed no changes at all — an entirely separate transport/port, untouched by the HTTP→HTTPS switch.
 
 **Verified**: two consecutive full `npx playwright test` runs, all 6 specs × 2 browsers, 12/12 green both times, against the actual persistent HTTPS dev stack (not a throwaway one spun up just for the check).
+
+## Fork UI added — the one real backend route with no frontend caller (2026-08-15, user request)
+
+User asked directly for repo-fork UI. `POST /repos/{id}/fork` has existed since P1-8 (Phase 1) with zero frontend consumer the whole time — `RepoBrowsePage`'s own `GitFork` icon was actually decorating the *Mirrors* link, not a fork action; there was no fork button anywhere. Added `forkRepo()` (`api.ts`), `ForkRepoDialog` (destination path + an optional org ID as a raw UUID paste field, matching `OrgActions::MoveOrgDialog`'s own established convention for the identical class of input rather than building a new org-tree picker for one action), and a real "Fork" button on `RepoBrowsePage` next to Clone/History/Merge requests/Mirrors — freed the `GitFork` icon off Mirrors (now `RefreshCw`) so it means what it looks like.
+
+New `web/e2e/fork.spec.ts` reuses `browse.spec.ts`'s own `seedBrowseFixture` (an org-less repo, so the backend's "org-scoped source needs a destination org_id" 400 path isn't in scope for this test — that's already covered by `apps/server`'s own Rust suite): real login, click Fork, submit, land on the fork's own tree with the exact same files visible, no extra push needed (P1-8's own "real ref/object share, not an empty shell"). All 7 e2e specs green on Chromium (`browse`, `fork`, `history`, `orgs`, `merge_requests`, `admin_dashboards`, `ssh_keys`).
