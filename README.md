@@ -117,7 +117,9 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Three tools today: `list_repositories`, `get_repo_tree` (files/directories
-at a path and ref), `get_file_content` (one file's real content). Enough
-to browse a repository's real code through MCP — search, diff, blame, and
-MR/review tools are real, named follow-up, not built yet.
+Four tools today: `list_repositories`, `get_repo_tree` (files/directories
+at a path and ref), `get_file_content` (one file's real content),
+`search_commits` (full-text search over commit messages/authors, ACL-filtered
+per hit). Enough to browse and search a repository's real code through
+MCP — diff, blame, MR/review tools, and any write-capable tool are real,
+named follow-up, not built yet.

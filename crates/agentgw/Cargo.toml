@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 auth = { workspace = true }
+chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 # Second slice (2026-08-15): repo tree/blob read tools — the two
 # `GitBackend` methods `apps/server::browse` already exposes over REST,
@@ -35,6 +36,10 @@ rmcp = { version = "3.1.2", default-features = false, features = [
     "transport-streamable-http-server-session",
 ] }
 schemars = { version = "1.2.2", features = ["uuid1"] }
+# Third slice (2026-08-15): `search_commits` -- the same tantivy-backed
+# `CommitSearchIndex::search` `apps/server::search_api` already queries,
+# now over MCP too, with the identical per-hit ACL re-check.
+search = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }

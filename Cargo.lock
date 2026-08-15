@@ -59,12 +59,14 @@ name = "agentgw"
 version = "0.0.0"
 dependencies = [
  "auth",
+ "chrono",
  "common",
  "git",
  "http",
  "metadata",
  "rmcp",
  "schemars 1.2.2",
+ "search",
  "serde",
  "serde_json",
  "sqlx",

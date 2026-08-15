@@ -541,6 +541,7 @@ fn build_app(state: AppState) -> Router {
                 state.authorizer.clone(),
                 state.metadata.clone(),
                 state.git_backend.clone(),
+                state.search_index.clone(),
             )),
         )
         .route(
@@ -8188,6 +8189,86 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "browsing a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// The third MCP slice (2026-08-15): `search_commits`, the same
+    /// overfetch-then-ACL-filter shape `search_api::search_commits`'s own
+    /// `search_commits_route_requires_auth_and_hides_repos_the_caller_cannot_read`
+    /// already proves over REST, now proven over MCP -- a hit from a repo
+    /// the caller cannot read must never come back, even though tantivy
+    /// itself has no concept of the org tree.
+    #[tokio::test]
+    async fn mcp_search_commits_tool_is_acl_filtered() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org, None, "MCP Search Org", common::OrgSlug::new(format!("mcp_search_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org, "mcp-search-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("mcp-search-readable-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Search Other Org", common::OrgSlug::new(format!("mcp_search_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-search-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        // Short on purpose -- tantivy's default tokenizer drops tokens of
+        // 40+ characters (same note the REST test's own fixture carries).
+        let unique_term = format!("xyzzymcp{}", &Uuid::new_v4().simple().to_string()[..10]);
+        state
+            .search_index
+            .index_commits(&[
+                search::IndexedCommit {
+                    repo_id: readable_repo_id,
+                    sha: "a".repeat(40),
+                    message: format!("{unique_term} in a repo the agent can read"),
+                    author_name: "Test".to_string(),
+                    author_email: "test@example.com".to_string(),
+                    author_time: chrono::Utc::now(),
+                },
+                search::IndexedCommit {
+                    repo_id: unreadable_repo_id,
+                    sha: "b".repeat(40),
+                    message: format!("{unique_term} in a repo the agent cannot read"),
+                    author_name: "Test".to_string(),
+                    author_email: "test@example.com".to_string(),
+                    author_time: chrono::Utc::now(),
+                },
+            ])
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-search-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(&app, &session_id, Some(&bearer), "search_commits", serde_json::json!({ "q": unique_term })).await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        let repo_ids: Vec<String> = hits.iter().map(|h| h["repo_id"].as_str().unwrap().to_string()).collect();
+        assert!(repo_ids.contains(&readable_repo_id.as_uuid().to_string()), "expected the readable repo's hit, got {searched}");
+        assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "a hit from a repo the agent cannot read must never come back, got {searched}");
     }
 
     #[tokio::test]

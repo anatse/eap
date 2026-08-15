@@ -45,17 +45,26 @@
 //! remains untouched — `GitBackend` is the one seam this crate needs,
 //! same as `browse.rs` itself.
 //!
-//! **Scope, named honestly.** Three read-only tools so far
-//! (`list_repositories`, `get_repo_tree`, `get_file_content`) — enough to
-//! actually browse a repository's real content through MCP, not just
-//! enumerate repo names. No audit-event emission yet (there is no "an
-//! MCP tool was called" domain event today — inventing one is real,
-//! separate scope, not silently assumed here); no rate-limit or
-//! kill-switch yet (nothing to rate-limit or kill with no real multi-
-//! caller traffic yet); "propose-not-merge" has no write-capable tool
-//! yet to enforce it against; no search, diff, blame, or MR/review tools
-//! yet either. All named as follow-up in `tasks/phase-7-context.md`, not
-//! claimed done here.
+//! **`search` is a real dependency as of the third slice (2026-08-15)** —
+//! `search_commits` wires `CommitSearchIndex::search` (the same tantivy
+//! query `apps/server::search_api::search_commits` runs) onto a fourth
+//! tool, with the identical overfetch-then-ACL-filter shape: `ARCHITECTURE.md`
+//! §9's "permission-leaking retrieval" warning is written about the
+//! future semantic/graph index, but the same failure mode already exists
+//! for full-text search today, so this tool re-checks every hit exactly
+//! as strictly as the REST route does.
+//!
+//! **Scope, named honestly.** Four read-only tools so far
+//! (`list_repositories`, `get_repo_tree`, `get_file_content`,
+//! `search_commits`) — enough to actually browse and search a
+//! repository's real content through MCP, not just enumerate repo names.
+//! No audit-event emission yet (there is no "an MCP tool was called"
+//! domain event today — inventing one is real, separate scope, not
+//! silently assumed here); no rate-limit or kill-switch yet (nothing to
+//! rate-limit or kill with no real multi-caller traffic yet);
+//! "propose-not-merge" has no write-capable tool yet to enforce it
+//! against; no diff, blame, or MR/review tools yet either. All named as
+//! follow-up in `tasks/phase-7-context.md`, not claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
@@ -81,11 +90,18 @@ pub struct AgentGateway {
     authorizer: Arc<dyn Authorizer>,
     metadata: Arc<dyn MetadataRepository>,
     git_backend: Arc<dyn GitBackend>,
+    search_index: Arc<search::CommitSearchIndex>,
 }
 
 impl AgentGateway {
-    pub fn new(db_pool: PgPool, authorizer: Arc<dyn Authorizer>, metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend }
+    pub fn new(
+        db_pool: PgPool,
+        authorizer: Arc<dyn Authorizer>,
+        metadata: Arc<dyn MetadataRepository>,
+        git_backend: Arc<dyn GitBackend>,
+        search_index: Arc<search::CommitSearchIndex>,
+    ) -> Self {
+        Self { db_pool, authorizer, metadata, git_backend, search_index }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -213,6 +229,41 @@ pub struct GetFileContentOutput {
     pub content: Option<String>,
 }
 
+/// tantivy relevance-ranked search over commit messages/authors — the
+/// same overfetch constants `apps/server::search_api::search_commits`
+/// uses, kept identical so this tool's own "fill a full page even after
+/// ACL-filtering" behavior doesn't quietly drift from the REST route's.
+const SEARCH_DEFAULT_LIMIT: usize = 20;
+const SEARCH_MAX_LIMIT: usize = 100;
+const SEARCH_OVERFETCH_FACTOR: usize = 4;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchCommitsParams {
+    pub q: String,
+    /// Narrows to one repository. Omitted searches across every
+    /// repository the caller can read.
+    #[serde(default)]
+    pub repo_id: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CommitHitSummary {
+    pub repo_id: Uuid,
+    pub sha: String,
+    pub message: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub author_time: chrono::DateTime<chrono::Utc>,
+    pub score: f32,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SearchCommitsOutput {
+    pub hits: Vec<CommitHitSummary>,
+}
+
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
 // block per type (it generates the merged `ServerHandler` impl from it),
 // so every tool method lives in this one block, not one per tool.
@@ -304,6 +355,56 @@ impl AgentGateway {
             Ok(None) => Err(McpError::invalid_request("path not found", None)),
             Err(e) => Err(McpError::internal_error(format!("failed to read blob: {e}"), None)),
         }
+    }
+
+    /// Full-text commit search — the same `CommitSearchIndex::search` call
+    /// `apps/server::search_api::search_commits` makes, with the identical
+    /// per-hit ACL re-check (`ARCHITECTURE.md` §9's own warning about
+    /// permission-leaking retrieval applies here exactly as much as it
+    /// does to the REST route: tantivy has no concept of the org tree, so
+    /// a hit from a repo the caller cannot read must never be returned).
+    #[tool(name = "search_commits", description = "Full-text search over commit messages and authors, ACL-filtered to what the caller can read")]
+    async fn search_commits(
+        &self,
+        Parameters(params): Parameters<SearchCommitsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SearchCommitsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        if params.q.trim().is_empty() {
+            return Err(McpError::invalid_request("q must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, SEARCH_MAX_LIMIT);
+        let repo_id = params.repo_id.map(RepoId::new);
+
+        let candidates = self
+            .search_index
+            .search(&params.q, repo_id, limit * SEARCH_OVERFETCH_FACTOR)
+            .map_err(|e| McpError::invalid_request(format!("search failed: {e}"), None))?;
+
+        let mut hits = Vec::with_capacity(limit);
+        for hit in candidates {
+            if hits.len() >= limit {
+                break;
+            }
+            if self.authorizer.enforce(&claims, Resource::Repository(hit.repo_id), Action::Read).await.is_err() {
+                // Not an error worth surfacing -- a caller without read
+                // access to a matched repo is the expected, common case
+                // for any broad query, exactly matching search_api's own
+                // reasoning for the identical skip.
+                continue;
+            }
+            hits.push(CommitHitSummary {
+                repo_id: hit.repo_id.as_uuid(),
+                sha: hit.sha,
+                message: hit.message,
+                author_name: hit.author_name,
+                author_email: hit.author_email,
+                author_time: hit.author_time,
+                score: hit.score,
+            });
+        }
+
+        Ok(Json(SearchCommitsOutput { hits }))
     }
 }
 
