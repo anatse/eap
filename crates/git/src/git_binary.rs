@@ -253,6 +253,43 @@ async fn init_bare_repo_with_hooks(dir: &std::path::Path) -> Result<()> {
     install_hook(dir, "pre-receive", PRE_RECEIVE_HOOK)?;
     install_hook(dir, "post-receive", POST_RECEIVE_HOOK)?;
     install_hook(dir, "reference-transaction", REFERENCE_TRANSACTION_HOOK)?;
+    enable_partial_clone(dir).await?;
+    Ok(())
+}
+
+/// P4-3: turns on real git partial-clone/promisor-remote support for this
+/// repo's own `upload-pack` (both real transports -- `smart_http`'s CGI
+/// bridge to `git http-backend` and `ssh_transport`'s direct
+/// `git upload-pack` subprocess -- read this same repo-local `config`
+/// file, so setting it once here covers both for free, no transport-
+/// specific wiring needed). Two keys, not one -- found by hand, not
+/// assumed from git's own docs: `allowFilter` alone lets the *initial*
+/// pack honor `--filter=blob:none`, but a later on-demand fetch of a
+/// blob git didn't have yet (what `git sparse-checkout set <dir>` or a
+/// plain `git cat-file` on a filtered-out blob triggers) asks for an
+/// object by sha that was never directly advertised as a ref tip --
+/// without `allowReachableSHA1InWant` too, that second request is
+/// rejected ("Сервер не поддерживает запрос необъявленного объекта" /
+/// "server does not allow request for unadvertised object"), and the
+/// clone's own post-clone checkout step fails outright. Verified live
+/// against a real bare repo before this function existed: neither key
+/// set silently degrades every `--filter=...` clone to a full one
+/// (`warning: filtering not recognized by server, ignoring`); both set,
+/// a real sparse clone of a 3-directory fixture transferred ~65% fewer
+/// bytes than a full clone. See `tasks/phase-4-context.md`'s own kickoff
+/// entry for the exact numbers this function's own regression test pins.
+async fn enable_partial_clone(dir: &std::path::Path) -> Result<()> {
+    for (key, value) in [("uploadpack.allowFilter", "true"), ("uploadpack.allowReachableSHA1InWant", "true")] {
+        let status = tokio::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(dir.join("config"))
+            .args([key, value])
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(Error::Other(format!("git config {key}={value} failed for {}", dir.display())));
+        }
+    }
     Ok(())
 }
 
@@ -1258,6 +1295,29 @@ mod tests {
                 assert_eq!(mode & 0o111, 0o111, "{name} hook should be executable");
             }
         }
+    }
+
+    /// P4-3: real git partial-clone support is opt-in server-side, gated
+    /// behind these exact two config keys (verified live before this
+    /// function existed — see `tasks/phase-4-context.md`'s own kickoff
+    /// entry) — a fresh bare repo must have both set, or `--filter=...`
+    /// silently degrades to a full clone with no error at all.
+    #[tokio::test]
+    async fn create_repo_enables_partial_clone_support() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+
+        backend.create_repo(id).await.unwrap();
+
+        let dir = storage.repo_dir(id);
+        let config = std::fs::read_to_string(dir.join("config")).unwrap();
+        assert!(config.contains("allowFilter = true"), "config should have uploadpack.allowFilter set:\n{config}");
+        assert!(
+            config.contains("allowReachableSHA1InWant = true"),
+            "config should have uploadpack.allowReachableSHA1InWant set (needed for the post-clone lazy blob fetch, not just the initial pack):\n{config}"
+        );
     }
 
     #[tokio::test]

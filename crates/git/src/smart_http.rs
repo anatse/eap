@@ -163,16 +163,40 @@ pub async fn serve_smart_http(
         }
     };
 
-    // Write the request body, then let `stdin` drop out of scope to close
-    // the pipe — http-backend reads until EOF (or CONTENT_LENGTH bytes).
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(req.body).await {
-            tracing::error!(error = %e, "failed to write request body to git http-backend");
-            return CgiResponse::error(500, "failed to write request body");
+    // Write the request body *concurrently* with draining stdout/stderr
+    // (`wait_with_output` below), not sequentially before it — P4-3 found
+    // this the hard way: every push this codebase's own test suite had
+    // ever exercised before was small enough (well under a pipe's ~64KB
+    // OS buffer on Linux) that writing the whole body first, then
+    // reading output, never mattered. A real multi-megabyte push (P4-3's
+    // own partial-clone fixture, three real ~3MB blobs) deadlocked
+    // outright: `git receive-pack` (which `http-backend` execs for a
+    // push) reads its input and writes progress/status output to stdout
+    // *as it goes*, not "read everything, then respond" — once this
+    // process's own stdin-write filled the pipe buffer and blocked
+    // (nothing draining stdout yet, since that only happened *after*
+    // this `await` returned), and the child's own stdout pipe filled and
+    // blocked it right back (nothing reading it either), neither side
+    // could make progress. `tokio::join!` runs both halves on the same
+    // task, so the child's stdout/stderr keep draining while its stdin
+    // is still being fed, exactly as CGI's own duplex-pipe contract
+    // assumes. `stdin` drops (closing the pipe, signaling EOF) as soon
+    // as the write future itself completes, same as before.
+    let stdin = child.stdin.take();
+    let body = req.body;
+    let write_body = async move {
+        if let Some(mut stdin) = stdin {
+            stdin.write_all(body).await
+        } else {
+            Ok(())
         }
+    };
+    let (write_result, output_result) = tokio::join!(write_body, child.wait_with_output());
+    if let Err(e) = write_result {
+        tracing::error!(error = %e, "failed to write request body to git http-backend");
+        return CgiResponse::error(500, "failed to write request body");
     }
-
-    let output = match child.wait_with_output().await {
+    let output = match output_result {
         Ok(o) => o,
         Err(e) => {
             tracing::error!(error = %e, "git http-backend process failed");

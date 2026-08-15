@@ -523,7 +523,27 @@ fn build_app(state: AppState) -> Router {
         .route("/search/commits", get(search_api::search_commits))
         .route(
             "/{*path}",
-            get(git_http::handler).post(git_http::handler),
+            get(git_http::handler)
+                .post(git_http::handler)
+                // P4-3: found by hand while pushing a real, multi-megabyte
+                // fixture -- `git_http::handler`'s own `body: Bytes`
+                // extractor is subject to axum's *implicit* default body
+                // limit (2 MiB, applied automatically, no opt-in needed)
+                // unless overridden. Every push this whole codebase's own
+                // test suite had exercised before was tiny enough that a
+                // real-world-sized push had literally never been tried
+                // against this route — a genuine git host rejecting any
+                // push whose pack exceeds 2 MiB (a single modest binary
+                // asset, easily) is a serious, previously-undiscovered
+                // gap, not a hardening feature. 512 MiB, not unbounded:
+                // `Bytes` buffers the *entire* body in memory before the
+                // handler ever runs, so some real ceiling is still
+                // deliberate DoS protection, not an oversight — 512 MiB
+                // comfortably covers a real single push (matches PFIX-5's
+                // own ~1 GiB+ bench-corpus scale for *history* depth, not
+                // one push) while keeping a single request's worst-case
+                // memory cost bounded and known.
+                .route_layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
         .with_state(state)
         // Discovered for real (P0-6): an unhandled panic inside a handler
@@ -3759,6 +3779,98 @@ mod tests {
         // than assuming it's the very next message.
         let event = recv_event_for_repo(&consumer, repo_id.as_uuid()).await;
         assert_eq!(event.r#ref, "refs/heads/main");
+    }
+
+    /// P4-3: real partial clone, over the real HTTP transport, driven by
+    /// the real `git` CLI -- the same "drive the real client, not a
+    /// mock" discipline every other git-facing test in this file already
+    /// follows. Reproduces this task's own kickoff spike (`tasks/phase-4-context.md`)
+    /// as a real, committed regression: a monorepo-shaped fixture (three
+    /// sibling directories, each with its own real, sizeable blob) is
+    /// pushed once; a full clone and a sparse partial clone (`--filter=blob:none
+    /// --sparse` + `sparse-checkout set` on just one directory) are each
+    /// measured by real on-disk `.git` size (`du -sb`, raw bytes) and the
+    /// partial clone must be markedly smaller -- proving both that the
+    /// server actually advertises/honors the filter (a server that
+    /// silently ignores it, this test's own real starting state before
+    /// `create_repo` set `uploadpack.allowFilter`, would show *no*
+    /// difference between the two clones) and that the on-demand fetch
+    /// path for the one directory's own blobs still works (a checkout
+    /// that fails to lazily resolve them would fail the clone outright,
+    /// not just be the same size).
+    #[tokio::test]
+    async fn partial_clone_of_a_monorepo_fixture_transfers_measurably_fewer_bytes() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let issued = auth::pat::create(&state.db_pool, "alice", "partial clone test", None).await.expect("failed to mint a test PAT");
+        let repo_path = format!("partialclone-{}", Uuid::new_v4().simple());
+        let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let remote_url = format!("http://git:{}@127.0.0.1:{}/{repo_path}.git", issued.token, bound_addr.port());
+
+        // Seed a real 3-directory "monorepo" -- each directory's own real,
+        // sizeable (not trivially-compressible) blob, matching this
+        // task's own kickoff spike exactly.
+        let seed_root = tempfile::tempdir().unwrap();
+        let seed = seed_root.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&["init", "-q", "--initial-branch=main"], seed.to_str().unwrap()).await;
+        run_git(&["config", "user.email", "test@example.com"], seed.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], seed.to_str().unwrap()).await;
+        for svc in ["service-a", "service-b", "service-c"] {
+            let dir = seed.join(svc);
+            std::fs::create_dir_all(&dir).unwrap();
+            // Real random bytes, not a hand-rolled generator -- found by
+            // hand: a first cut used `(i * odd_constant) as u8`, which is
+            // a bijective map mod 256 and so just cycles a 256-byte
+            // pattern over and over, near-losslessly zlib-compressible
+            // down to almost nothing. git's own object compression can't
+            // do that to real entropy, so the resulting pack (and this
+            // test's own byte-count assertion) reflects real bytes
+            // actually moved, not a compression artifact.
+            let blob: Vec<u8> = (0..3_000_000).map(|_| rand::random::<u8>()).collect();
+            std::fs::write(dir.join("data.bin"), &blob).unwrap();
+            std::fs::write(dir.join("main.rs"), format!("// {svc}\n")).unwrap();
+        }
+        run_git(&["add", "-A"], seed.to_str().unwrap()).await;
+        run_git(&["commit", "-q", "-m", "monorepo with 3 services"], seed.to_str().unwrap()).await;
+        run_git(&["push", "-q", &remote_url, "main"], seed.to_str().unwrap()).await;
+
+        async fn git_dir_bytes(dir: &std::path::Path) -> u64 {
+            let output = tokio::process::Command::new("du").args(["-sb"]).arg(dir).output().await.expect("failed to spawn du");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout.split_whitespace().next().expect("du produced no output").parse().expect("du's own byte count wasn't a number")
+        }
+
+        let full_root = tempfile::tempdir().unwrap();
+        run_git(&["clone", "-q", &remote_url, full_root.path().join("full").to_str().unwrap()], ".").await;
+        let full_bytes = git_dir_bytes(&full_root.path().join("full").join(".git")).await;
+
+        let sparse_root = tempfile::tempdir().unwrap();
+        let sparse_work = sparse_root.path().join("sparse");
+        run_git(
+            &["clone", "-q", "--filter=blob:none", "--sparse", &remote_url, sparse_work.to_str().unwrap()],
+            ".",
+        )
+        .await;
+        run_git(&["sparse-checkout", "set", "service-a"], sparse_work.to_str().unwrap()).await;
+        let sparse_bytes = git_dir_bytes(&sparse_work.join(".git")).await;
+
+        // The one directory actually requested is really there.
+        assert!(sparse_work.join("service-a").join("data.bin").exists());
+        assert!(!sparse_work.join("service-b").exists(), "an unrequested directory should not be checked out");
+
+        assert!(
+            sparse_bytes < full_bytes * 6 / 10,
+            "expected the sparse partial clone ({sparse_bytes} bytes) to be well under 60% of the full clone ({full_bytes} bytes) -- \
+             if they're close, the server likely isn't honoring the filter at all (silently falling back to a full clone)"
+        );
     }
 
     /// P1-11's audit DoD, proven end-to-end through the real composition
