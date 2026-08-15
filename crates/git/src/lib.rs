@@ -231,6 +231,14 @@ pub trait GitBackend: Send + Sync {
     /// than a CAS-conflict error — absorbs duplicate delivery from
     /// stateless, non-sticky routing (§4.3) without requiring any
     /// per-repo lock.
+    ///
+    /// **`old` all-zeros (`"0".repeat(40)`) means "create `name`, and
+    /// reject if it already exists"** — the same sentinel real git's own
+    /// `git-receive-pack` wire protocol already uses for "this is a new
+    /// ref," reused here rather than inventing a second convention
+    /// (Phase 7's `propose_file_change` is this branch's first real
+    /// caller; every prior caller only ever CAS-updates a ref it already
+    /// knows the current tip of).
     async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
 
     /// Not yet implemented — real protocol-v2 negotiation, tracked under
@@ -339,6 +347,18 @@ pub trait GitBackend: Send + Sync {
         theirs: Oid,
         strategy: MergeStrategy,
     ) -> Result<MergeResult>;
+    /// Implemented for Phase 7, 7A (the `propose_file_change` MCP tool,
+    /// `crates/agentgw`) — builds a new tree from `base` (any tree-ish:
+    /// a tree oid or a commit oid, both accepted the same way `git
+    /// read-tree`/`list_tree`/`read_blob_at_path` already accept either)
+    /// with `content` written at `path`, creating or replacing whatever
+    /// was there. No working tree or checkout involved, matching
+    /// `create_commit`/`merge_trees`'s own no-working-copy shape — this
+    /// is the one missing primitive between "read a file" (already real,
+    /// `read_blob_at_path`) and "commit a change" (already real,
+    /// `create_commit`): building the intermediate tree a single file
+    /// edit produces.
+    async fn write_tree_with_file(&self, id: RepoId, base: Oid, path: &str, content: &[u8]) -> Result<Oid>;
     /// Implemented for P2-0 — `git commit-tree`, given an already-resolved
     /// tree (e.g. from `merge_trees`) and parent list; does not touch any
     /// ref itself, callers use `update_ref` separately.

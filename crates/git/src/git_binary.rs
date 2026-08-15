@@ -627,10 +627,24 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             }
         }
 
-        let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
-            .map_err(|e| Error::InvalidInput(format!("invalid old oid {old}: {e}")))?;
         let new_oid = gix::ObjectId::from_hex(new.as_str().as_bytes())
             .map_err(|e| Error::InvalidInput(format!("invalid new oid {new}: {e}")))?;
+
+        // The real git wire-protocol convention (`git-receive-pack`'s own
+        // "old-oid all zeros means creating a new ref"), reused here
+        // rather than invented: Phase 7's `propose_file_change` (agentgw)
+        // is this branch's first real caller that needs to *create* a
+        // ref through this trait method rather than update one that
+        // already exists — every prior caller (the `REF` read-model
+        // reconciler, PFIX-3/PFIX-7) only ever CAS-updates a ref it
+        // already knows the current tip of.
+        let expected = if old.as_str().chars().all(|c| c == '0') {
+            gix::refs::transaction::PreviousValue::MustNotExist
+        } else {
+            let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
+                .map_err(|e| Error::InvalidInput(format!("invalid old oid {old}: {e}")))?;
+            gix::refs::transaction::PreviousValue::ExistingMustMatch(gix::refs::Target::Object(old_oid))
+        };
 
         repo.edit_reference(gix::refs::transaction::RefEdit {
             change: gix::refs::transaction::Change::Update {
@@ -639,9 +653,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
                     force_create_reflog: false,
                     message: "platform: update_ref".into(),
                 },
-                expected: gix::refs::transaction::PreviousValue::ExistingMustMatch(
-                    gix::refs::Target::Object(old_oid),
-                ),
+                expected,
                 new: gix::refs::Target::Object(new_oid),
             },
             name: full_name,
@@ -1060,6 +1072,81 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(MergeResult { tree, conflicts })
     }
 
+    /// Implemented for Phase 7, 7A. The classic git plumbing recipe for
+    /// "change one file, no working tree": a fresh temp index (`git
+    /// read-tree` from `base`, which accepts a commit or a tree oid --
+    /// git peels either the same way `list_tree` already relies on),
+    /// `git hash-object -w --stdin` to write the new blob content, `git
+    /// update-index --add --cacheinfo` to stage it at `path` (git builds
+    /// whatever intermediate tree levels a nested path needs at
+    /// `write-tree` time -- no manual tree recursion required), then
+    /// `git write-tree` for the real resulting tree oid. A fresh temp
+    /// index per call, never reused across calls: git's index format has
+    /// no notion of two unrelated tree-building operations sharing one,
+    /// so a shared index would be a real race between concurrent callers.
+    async fn write_tree_with_file(&self, id: RepoId, base: Oid, path: &str, content: &[u8]) -> Result<Oid> {
+        if path.is_empty() || path.starts_with('/') {
+            return Err(Error::InvalidInput(format!("invalid tree path: {path:?}")));
+        }
+        let dir = self.storage.repo_dir(id);
+
+        let index_file = tempfile::NamedTempFile::new().map_err(Error::Io)?;
+        let index_path = index_file.path().to_path_buf();
+
+        let read_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "read-tree", base.as_str()])
+            .current_dir(&dir)
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .await?;
+        if !read_tree.status.success() {
+            return Err(Error::Other(format!("git read-tree {base} failed: {}", String::from_utf8_lossy(&read_tree.stderr))));
+        }
+
+        let mut hash_object = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "hash-object", "-w", "--stdin"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = hash_object.stdin.take().expect("stdin was requested as piped");
+            stdin.write_all(content).await?;
+            // Dropped here (end of block) -- closes the pipe so
+            // `hash-object` sees EOF and returns; `wait_with_output`
+            // below would otherwise block forever waiting for a stdout
+            // it can't produce until stdin closes.
+        }
+        let hash_object_output = hash_object.wait_with_output().await?;
+        if !hash_object_output.status.success() {
+            return Err(Error::Other(format!("git hash-object failed: {}", String::from_utf8_lossy(&hash_object_output.stderr))));
+        }
+        let blob_oid = String::from_utf8_lossy(&hash_object_output.stdout).trim().to_string();
+
+        let update_index = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "update-index", "--add", "--cacheinfo", &format!("100644,{blob_oid},{path}")])
+            .current_dir(&dir)
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .await?;
+        if !update_index.status.success() {
+            return Err(Error::Other(format!("git update-index for {path:?} failed: {}", String::from_utf8_lossy(&update_index.stderr))));
+        }
+
+        let write_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "write-tree"])
+            .current_dir(&dir)
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .await?;
+        if !write_tree.status.success() {
+            return Err(Error::Other(format!("git write-tree failed: {}", String::from_utf8_lossy(&write_tree.stderr))));
+        }
+
+        Oid::new(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
+    }
+
     /// Implemented for P2-0. `git commit-tree` creates a real commit
     /// object from an already-existing tree and parent list without
     /// touching any ref, index, or working tree -- the caller (the merge
@@ -1372,7 +1459,13 @@ mod tests {
 
         let refs = backend.list_refs(id.clone()).await.unwrap();
         let real_current = refs[0].target.clone();
-        let wrong_old = Oid::new("0".repeat(40)).unwrap();
+        // A real, plausible-but-wrong sha -- deliberately *not* the
+        // all-zeros sentinel (that now means "must not exist yet," a
+        // different rejection reason entirely, see `update_ref`'s own
+        // doc), so this test keeps exercising a genuine CAS mismatch
+        // against an existing ref, not the newer "ref already exists"
+        // path a zero `old` would hit instead.
+        let wrong_old = Oid::new("f".repeat(40)).unwrap();
         let new = Oid::new("1".repeat(40)).unwrap();
 
         let err = backend
@@ -1415,6 +1508,59 @@ mod tests {
             .update_ref(id, "refs/heads/main", bogus_old, current)
             .await
             .expect("a duplicate delivery that already landed should be Ok(()), not a CAS conflict");
+    }
+
+    /// The real git wire-protocol "all-zeros old-oid means create a new
+    /// ref" convention, now supported by this trait method too (Phase 7,
+    /// 7A's own real need: `propose_file_change` must create a fresh
+    /// branch, never overwrite an existing one). Proven both directions:
+    /// creating a genuinely new ref succeeds, and the identical call
+    /// against a name that already exists is rejected rather than
+    /// silently overwriting it.
+    #[tokio::test]
+    async fn update_ref_with_all_zero_old_creates_a_new_ref_but_refuses_to_overwrite_an_existing_one() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id).await.unwrap();
+        let commit = refs[0].target.clone();
+        let zero = Oid::new("0".repeat(40)).unwrap();
+
+        // A genuinely new ref: must succeed.
+        backend.update_ref(id, "refs/heads/proposed", zero.clone(), commit.clone()).await.expect("creating a brand-new ref should succeed");
+        let refs_after = backend.list_refs(id).await.unwrap();
+        assert!(refs_after.iter().any(|r| r.name == "refs/heads/proposed" && r.target == commit), "the new ref should now exist and point at the requested commit");
+
+        // A second, real commit -- the "already exists" rejection below
+        // must fail for a *different* reason than the idempotency
+        // short-circuit (`update_ref_is_idempotent_when_already_at_new`'s
+        // own case), so `new` here deliberately differs from what's
+        // already at `refs/heads/proposed`.
+        std::fs::write(work.path().join("g.txt"), b"second\n").unwrap();
+        run_git(&["add", "g.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c2"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let second_commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/main").unwrap().target.clone();
+
+        // The same "create" call again, same ref name, a different
+        // target: must be rejected, not silently overwrite whatever's
+        // there -- this is the structural property `propose_file_change`
+        // leans on to never clobber an existing branch, protected or not.
+        let err = backend.update_ref(id, "refs/heads/proposed", zero, second_commit).await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "creating a ref that already exists should be rejected, got {err:?}");
     }
 
     /// P1-7's actual use of `merge_base`: three real relationships, all
@@ -1903,6 +2049,79 @@ mod tests {
             "commit's committer line should carry the requested identity, not GECOS/config defaults: {body}"
         );
         assert!(body.contains("a real merge-shaped commit"), "commit message should be exactly what was requested: {body}");
+    }
+
+    /// Phase 7, 7A's own missing primitive: a tree built from an existing
+    /// one plus a single file edit, with no working tree or checkout
+    /// involved. Proves both directions in one test: a brand-new nested
+    /// path (`src/new.txt`, exercising git's own "build the intermediate
+    /// tree levels automatically" behavior at `write-tree` time) and an
+    /// existing file's content actually changing (`f.txt`, replaced, not
+    /// duplicated) -- then commits the result and runs a real `git fsck
+    /// --full --strict` against it, the same "not just no error, a
+    /// genuinely valid object graph" bar `merge_trees`'s own tests hold
+    /// themselves to.
+    #[tokio::test]
+    async fn write_tree_with_file_builds_a_real_tree_with_a_new_and_a_changed_file() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"original\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        // First edit: change an existing top-level file.
+        let after_edit = backend
+            .write_tree_with_file(id, Oid::new(base_commit.clone()).unwrap(), "f.txt", b"changed\n")
+            .await
+            .unwrap();
+        // Second edit, stacked on the first tree: add a brand-new file
+        // at a nested path that doesn't exist yet in any tree involved.
+        let final_tree = backend.write_tree_with_file(id, after_edit, "src/new.txt", b"new file\n").await.unwrap();
+
+        let signature = Signature { name: "Agent".to_string(), email: "agent@example.com".to_string() };
+        let commit = backend
+            .create_commit(id, final_tree.clone(), &[Oid::new(base_commit).unwrap()], signature, "propose a file change")
+            .await
+            .unwrap();
+        run_git(&["update-ref", "refs/heads/proposed", commit.as_str()], &bare_path).await;
+
+        let ls_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "ls-tree", "-r", "--name-only", final_tree.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let names = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(names.contains("f.txt") && names.contains("src/new.txt"), "expected both the changed and the new file in the tree, got: {names}");
+
+        let f_content = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{final_tree}:f.txt")])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&f_content.stdout), "changed\n", "the existing file's content should be replaced, not left alone or duplicated");
+
+        let new_content = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{final_tree}:src/new.txt")])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&new_content.stdout), "new file\n");
+
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
     }
 
     async fn tree_of(cwd: &std::path::Path, rev: &str) -> String {

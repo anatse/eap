@@ -115,6 +115,19 @@ impl AgentGateway {
             .map_err(|_| McpError::invalid_request("not authorized to read this repository", None))
     }
 
+    /// `Action::Write` — the same standing `git push` itself requires
+    /// (`Role::Developer` and above). `propose_file_change` is the one
+    /// tool that needs this rather than `authorize_read`: it creates a
+    /// real commit, even though — see that tool's own doc — it can never
+    /// touch an existing ref, protected or not.
+    async fn authorize_write(&self, claims: &Claims, repo_id: RepoId) -> Result<(), McpError> {
+        self.authorizer
+            .enforce(claims, Resource::Repository(repo_id), Action::Write)
+            .await
+            .map(|_decision| ())
+            .map_err(|_| McpError::invalid_request("not authorized to write to this repository", None))
+    }
+
     /// A branch/tag short name, a full `refs/heads/...` name, or a raw
     /// commit sha — resolved the same way `apps/server::browse::resolve_ref`
     /// already does (that function is `pub(crate)` to `apps/server`, so
@@ -264,6 +277,31 @@ pub struct SearchCommitsOutput {
     pub hits: Vec<CommitHitSummary>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposeFileChangeParams {
+    pub repo_id: Uuid,
+    /// Branch/tag short name or commit sha to base the change on. Empty
+    /// means the repository's own default branch.
+    #[serde(default)]
+    pub base_ref: String,
+    /// The branch this change is committed to. Must not already exist —
+    /// `propose_file_change` always creates a fresh branch, and refuses
+    /// (rather than silently overwriting) if one by this name is already
+    /// there, including the repository's own default branch.
+    pub new_branch: String,
+    pub path: String,
+    pub content: String,
+    pub message: String,
+    pub author_name: String,
+    pub author_email: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposeFileChangeOutput {
+    pub commit: String,
+    pub branch: String,
+}
+
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
 // block per type (it generates the merged `ServerHandler` impl from it),
 // so every tool method lives in this one block, not one per tool.
@@ -405,6 +443,67 @@ impl AgentGateway {
         }
 
         Ok(Json(SearchCommitsOutput { hits }))
+    }
+
+    /// The Agent Gateway's first write-capable tool — "propose a change"
+    /// (`ARCHITECTURE.md` §4.13's own "an agent can open an MR... but
+    /// cannot push to a protected branch or self-merge" default).
+    /// Structurally, not just by convention: this tool can **only ever
+    /// create a brand-new ref** — `write_tree_with_file` builds a tree
+    /// with no working copy, `create_commit` makes a real commit object
+    /// from it with no ref touched yet, and the final `update_ref` call
+    /// uses the all-zeros "must not exist" sentinel (`crates/git`'s own
+    /// real git-wire-protocol convention, Phase 7's first caller of it).
+    /// There is no code path here that can move an *existing* ref, so a
+    /// protected branch is never reachable through this tool at all —
+    /// not "checked and refused," structurally absent as an option.
+    ///
+    /// Requires `Action::Write` (the same standing `git push` needs) —
+    /// `Action::Read` is not enough to propose a change, matching real
+    /// git: a `Role::Reader` cannot push either.
+    ///
+    /// **Does not open a Merge Request itself yet.** The new branch is
+    /// real and pushable-from immediately (any normal `git fetch`/`git
+    /// checkout` sees it), and the existing `POST /repos/{id}/merge-requests`
+    /// route (or the web UI) opens the MR from it in a second step — real,
+    /// named follow-up scope, not silently assumed done here.
+    #[tool(
+        name = "propose_file_change",
+        description = "Commit a single file change onto a brand-new branch (never an existing one) — the first step of proposing a change without direct push access to any existing branch"
+    )]
+    async fn propose_file_change(
+        &self,
+        Parameters(params): Parameters<ProposeFileChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_write(&claims, repo_id).await?;
+
+        if params.new_branch.is_empty() {
+            return Err(McpError::invalid_request("new_branch must not be empty", None));
+        }
+
+        let base_oid = self.resolve_ref(repo_id, &params.base_ref).await?;
+        let new_tree = self
+            .git_backend
+            .write_tree_with_file(repo_id, base_oid.clone(), &params.path, params.content.as_bytes())
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
+        let signature = git::Signature { name: params.author_name, email: params.author_email };
+        let commit = self
+            .git_backend
+            .create_commit(repo_id, new_tree, &[base_oid], signature, &params.message)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create the proposed commit: {e}"), None))?;
+
+        let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
+        let ref_name = format!("refs/heads/{}", params.new_branch);
+        self.git_backend.update_ref(repo_id, &ref_name, zero, commit.clone()).await.map_err(|e| {
+            McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
+        })?;
+
+        Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
 }
 

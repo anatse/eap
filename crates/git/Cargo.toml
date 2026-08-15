@@ -16,6 +16,10 @@ gix = { version = "0.86.0", features = ["blob-diff"] }
 # & Collaboration Service component list ("gix::diff + similar crate").
 similar = "2.7.0"
 storage = { workspace = true }
+# Phase 7, 7A: `write_tree_with_file`'s own temp git index -- a real
+# dependency now, not just a test-only one (see [dev-dependencies] below,
+# which this duplicates the version of deliberately, not by accident).
+tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["process", "fs", "io-util"] }
 tracing = "0.1.44"
 

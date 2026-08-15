@@ -117,9 +117,15 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Four tools today: `list_repositories`, `get_repo_tree` (files/directories
+Five tools today: `list_repositories`, `get_repo_tree` (files/directories
 at a path and ref), `get_file_content` (one file's real content),
 `search_commits` (full-text search over commit messages/authors, ACL-filtered
-per hit). Enough to browse and search a repository's real code through
-MCP — diff, blame, MR/review tools, and any write-capable tool are real,
-named follow-up, not built yet.
+per hit), and `propose_file_change` — the first write-capable tool. It
+commits one file change onto a **brand-new branch only**: it requires
+`Action::Write` (the same as `git push`) and structurally can never touch
+an existing ref, protected or not, so `ARCHITECTURE.md`'s "propose-not-merge"
+default holds by construction, not by a check that could be bypassed.
+It doesn't open a Merge Request itself yet — do that from the returned
+branch via the existing `POST /repos/{id}/merge-requests` route or the
+web UI. Diff, blame, and MR/review tools are real, named follow-up, not
+built yet.

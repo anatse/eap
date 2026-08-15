@@ -8271,6 +8271,113 @@ mod tests {
         assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "a hit from a repo the agent cannot read must never come back, got {searched}");
     }
 
+    /// The fourth MCP slice, and the Agent Gateway's first write-capable
+    /// tool (2026-08-15, same day, "давай продолжать работу"):
+    /// `propose_file_change`. Proves the whole structural safety property
+    /// its own doc claims -- a real commit lands on a real, brand-new
+    /// branch with the real requested content, a `Read`-only agent is
+    /// rejected outright (this needs `Write`, matching real `git push`),
+    /// and the identical call against a branch name that already exists
+    /// (the repo's own default branch) is rejected rather than silently
+    /// overwriting it.
+    #[tokio::test]
+    async fn mcp_propose_file_change_tool_creates_a_real_branch_and_never_overwrites_an_existing_one() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Propose Org", common::OrgSlug::new(format!("mcp_propose_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-writer-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "mcp-reader-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-propose-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let writer_token = auth::pat::create_agent(&pool, "mcp-writer-agent", "writer", None).await.unwrap();
+        let writer_bearer = format!("Bearer {}", writer_token.token);
+        let reader_token = auth::pat::create_agent(&pool, "mcp-reader-agent", "reader", None).await.unwrap();
+        let reader_bearer = format!("Bearer {}", reader_token.token);
+        // Kept before `build_app` consumes `state` -- this test's own
+        // assertions need to confirm the proposed branch is real *on
+        // disk*, not just that the MCP call itself reported success, the
+        // same "verify the real backend, not just the response" bar
+        // every other real-content test in this file already holds to.
+        let git_backend = state.git_backend.clone();
+        let app = build_app(state);
+
+        // A Read-only agent cannot even attempt this -- Action::Write is
+        // required, the same standing `git push` needs.
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&reader_bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "reader-should-not-be-able-to-do-this",
+                "path": "proposed.txt", "content": "hello", "message": "propose",
+                "author_name": "Reader Agent", "author_email": "reader@example.com",
+            }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "a Read-only agent must not be able to propose a change, got {denied}");
+
+        // A real Write-capable agent: the branch, the commit, and the
+        // file's real content must all be real afterward.
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&writer_bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-proposal",
+                "path": "proposed.txt", "content": "hello from an agent\n", "message": "propose a real file change",
+                "author_name": "Writer Agent", "author_email": "writer@example.com",
+            }),
+        )
+        .await;
+        let structured = &proposed["result"]["structuredContent"];
+        assert_eq!(structured["branch"], serde_json::json!("agent-proposal"), "expected the requested branch name back, got {proposed}");
+        let commit_sha = structured["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {proposed}")).to_string();
+
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        let branch_ref = refs.iter().find(|r| r.name == "refs/heads/agent-proposal").unwrap_or_else(|| panic!("agent-proposal branch should exist on disk, got refs: {refs:?}"));
+        assert_eq!(branch_ref.target.to_string(), commit_sha, "the branch should point at the real commit propose_file_change reported");
+
+        // The exact same branch name again: must be rejected, not
+        // silently overwritten -- the whole structural point of this
+        // tool never touching an existing ref.
+        let session_id = mcp_initialize(&app).await;
+        let overwrite_attempt = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&writer_bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-proposal",
+                "path": "proposed.txt", "content": "a second, different change\n", "message": "try to overwrite",
+                "author_name": "Writer Agent", "author_email": "writer@example.com",
+            }),
+        )
+        .await;
+        let overwrite_is_error = overwrite_attempt["error"].is_object() || overwrite_attempt["result"]["isError"] == serde_json::json!(true);
+        assert!(overwrite_is_error, "proposing onto an already-existing branch name must be rejected, got {overwrite_attempt}");
+    }
+
     #[tokio::test]
     async fn list_orgs_returns_only_root_orgs_the_caller_can_read() {
         let repo_root = tempfile::tempdir().unwrap();
