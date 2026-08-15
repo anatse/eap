@@ -526,6 +526,18 @@ fn build_app(state: AppState) -> Router {
         .route("/cluster/nodes", get(cluster_membership::list_nodes))
         // P3-5: commit search (`search_api.rs`).
         .route("/search/commits", get(search_api::search_commits))
+        // 7A: the Agent Gateway MCP server (`crates/agentgw`) — a real
+        // `tower::Service`, not an axum `Handler`, so it's mounted with
+        // `route_service` rather than `get`/`post`. Its own auth (a PAT
+        // Bearer token, read from the raw HTTP request inside the tool
+        // handler) is independent of this router's `State<AppState>`
+        // extractor, which is why the gateway is built directly from
+        // `state`'s own fields here rather than needing state injected
+        // per-request the way every other route above does.
+        .route_service(
+            "/mcp",
+            agentgw::service(agentgw::AgentGateway::new(state.db_pool.clone(), state.authorizer.clone(), state.metadata.clone())),
+        )
         .route(
             "/{*path}",
             get(git_http::handler)
@@ -6399,11 +6411,13 @@ mod tests {
         #[test]
         fn spec_parses_as_valid_openapi_and_declares_every_real_route() {
             let spec = spec();
-            // `/healthz` and the wildcard git route aren't in `GATED_ROUTES`
-            // (see its doc — they're excluded from the auth sweep for
-            // different reasons) but are still part of the public contract,
-            // so they're checked here explicitly rather than via that list.
-            let mut paths: Vec<&str> = vec!["/healthz", "/{path}"];
+            // `/healthz`, the wildcard git route, and `/mcp` aren't in
+            // `GATED_ROUTES` (see its doc — `/mcp` is excluded because its
+            // auth failure is a JSON-RPC-level error, not a raw HTTP 401,
+            // so the sweep's own "expect a 401" assumption doesn't apply)
+            // but are still part of the public contract, so they're
+            // checked here explicitly rather than via that list.
+            let mut paths: Vec<&str> = vec!["/healthz", "/{path}", "/mcp"];
             paths.extend(GATED_ROUTES.iter().map(|r| r.path));
             paths.sort_unstable();
             paths.dedup();
@@ -7948,6 +7962,139 @@ mod tests {
 
         let (unauth_status, _) = get_json_as(&app, None, "/repos").await;
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ------------------------------------------------------------------
+    // 7A — Agent Gateway (MCP server, `crates/agentgw`).
+    // ------------------------------------------------------------------
+
+    /// Sends one real MCP `initialize` POST to `/mcp` and returns the
+    /// `Mcp-Session-Id` the server assigns — every subsequent call in a
+    /// session must carry it back, the same handshake a real MCP client
+    /// (not just this test) has to do first.
+    async fn mcp_initialize(app: &Router) -> String {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        if status != StatusCode::OK {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            panic!("MCP initialize should succeed, got {status}: {}", String::from_utf8_lossy(&bytes));
+        }
+        response.headers().get("mcp-session-id").expect("initialize should assign a session id").to_str().unwrap().to_string()
+    }
+
+    /// Calls one MCP tool over real HTTP and returns its parsed
+    /// `structuredContent` (or the whole JSON-RPC response, if the call
+    /// itself failed at the JSON-RPC level rather than inside the tool).
+    /// The Streamable HTTP transport's response body is real
+    /// `text/event-stream` framing (confirmed by hand against a live
+    /// server before writing this test, not assumed) — this pulls the
+    /// last `data: {...}` line out and parses *that* as the actual
+    /// JSON-RPC message, the same thing a real SSE-aware MCP client does.
+    async fn mcp_call_tool(app: &Router, session_id: &str, auth: Option<&str>, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session_id);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "a tool call itself is transport-level 200 even when the tool errors -- MCP errors are JSON-RPC-level");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let json_line = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| !data.is_empty())
+            .next_back()
+            .expect("SSE response should carry at least one non-empty data: line");
+        serde_json::from_str(json_line).expect("the data: line should be valid JSON-RPC")
+    }
+
+    /// The real point of 7A: an MCP tool call is authenticated (a PAT
+    /// Bearer token, resolved through the exact same `auth::pat` every
+    /// other HTTPS caller uses) and ACL-filtered per repository through
+    /// the real `Authorizer` — not a second, weaker check. Mirrors
+    /// `list_repos_returns_only_repositories_the_caller_can_read`'s own
+    /// fixture shape, driven through the MCP protocol instead of the
+    /// plain REST route, proving the two enforce the identical policy.
+    #[tokio::test]
+    async fn mcp_list_repositories_tool_is_authenticated_and_acl_filtered() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org, None, "Readable Org", common::OrgSlug::new(format!("mcp_readable_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org, "mcp-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("mcp-readable-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Other Org", common::OrgSlug::new(format!("mcp_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+
+        let app = build_app(state);
+
+        // No Authorization header at all -- the tool call must fail at
+        // the JSON-RPC level (isError, or a top-level error), never
+        // silently return an unfiltered (or empty-but-200) result.
+        let session_id = mcp_initialize(&app).await;
+        let unauthenticated = mcp_call_tool(&app, &session_id, None, "list_repositories", serde_json::json!({})).await;
+        let unauthenticated_is_error =
+            unauthenticated["error"].is_object() || unauthenticated["result"]["isError"] == serde_json::json!(true);
+        assert!(unauthenticated_is_error, "an unauthenticated MCP tool call must be rejected, got {unauthenticated}");
+
+        // With a real agent PAT: only the repo `mcp-agent` can actually
+        // read comes back, exactly matching the REST route's own ACL
+        // filtering -- the two are meant to enforce the identical policy.
+        let session_id = mcp_initialize(&app).await;
+        let authenticated = mcp_call_tool(&app, &session_id, Some(&bearer), "list_repositories", serde_json::json!({})).await;
+        let structured = &authenticated["result"]["structuredContent"];
+        let repo_ids: Vec<String> =
+            structured["repositories"].as_array().unwrap_or_else(|| panic!("expected a repositories array, got {authenticated}")).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert!(repo_ids.contains(&readable_repo_id.as_uuid().to_string()), "the agent must see the repo it can read, got {authenticated}");
+        assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "the agent must not see a repo it cannot read, got {authenticated}");
     }
 
     #[tokio::test]

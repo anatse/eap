@@ -31,6 +31,27 @@ use uuid::Uuid;
 
 const TOKEN_PREFIX: &str = "pat";
 
+/// Distinguishes an agent-issued token from a human one (Phase 7, 7A;
+/// `ARCHITECTURE.md` §4.13: "a distinct principal *kind*") — stored
+/// alongside the token. Every pre-existing auth path (JWT, SSH, and
+/// `create`/`verify` themselves) is completely unchanged by this: the
+/// column defaults to `human`, and only the two new functions below
+/// ([`create_agent`], [`verify_with_kind`]) ever read or write `agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Human,
+    Agent,
+}
+
+impl TokenKind {
+    fn from_db_str(s: &str) -> Self {
+        match s {
+            "agent" => TokenKind::Agent,
+            _ => TokenKind::Human,
+        }
+    }
+}
+
 /// A freshly minted token: `id` for bookkeeping (revocation, listing),
 /// `token` is the full secret string — shown to the caller **exactly
 /// once**. Nothing that could reconstruct `token` is ever persisted;
@@ -45,6 +66,19 @@ pub struct IssuedToken {
 /// caller authenticated this already; this function trusts its input) and
 /// stores only an argon2 hash of the secret half.
 pub async fn create(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>) -> Result<IssuedToken> {
+    insert(pool, subject, name, expires_at, "human").await
+}
+
+/// Mints an agent-kind PAT (Phase 7, 7A) — identical mechanism to
+/// [`create`] (same secret generation, same argon2 hash-at-rest), the
+/// only difference is the stored `kind`. This is deliberately the *only*
+/// new minting surface 7A's agent identity needs — see [`TokenKind`]'s
+/// own doc for why nothing else about PAT auth changes.
+pub async fn create_agent(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>) -> Result<IssuedToken> {
+    insert(pool, subject, name, expires_at, "agent").await
+}
+
+async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>, kind: &str) -> Result<IssuedToken> {
     let id = Uuid::new_v4();
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
@@ -54,12 +88,13 @@ pub async fn create(pool: &PgPool, subject: &str, name: &str, expires_at: Option
         .map_err(|e| Error::Other(format!("failed to hash PAT secret: {e}")))?
         .to_string();
 
-    sqlx::query("INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at) VALUES ($1, $2, $3, $4, $5)")
+    sqlx::query("INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(id)
         .bind(subject)
         .bind(name)
         .bind(&hash)
         .bind(expires_at)
+        .bind(kind)
         .execute(pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store PAT: {e}")))?;
@@ -110,17 +145,29 @@ fn lookup_error(e: sqlx::Error) -> Error {
 /// Returns the owning `subject` on success — the caller maps that onto
 /// `Claims`, matching every other identity path's shape.
 pub async fn verify(pool: &PgPool, presented: &str) -> Result<String> {
+    verify_row(pool, presented).await.map(|(subject, _kind)| subject)
+}
+
+/// Same as [`verify`], but also returns the token's [`TokenKind`] — the
+/// Agent Gateway's own auth path (`crates/agentgw`) needs to know
+/// whether a caller is agent-kind; every pre-existing caller keeps using
+/// [`verify`] and is unaffected by this addition.
+pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String, TokenKind)> {
+    verify_row(pool, presented).await
+}
+
+async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind)> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
-    let row: Option<(String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT subject, token_hash, expires_at, revoked_at FROM personal_access_token WHERE id = $1",
+    let row: Option<(String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+        "SELECT subject, token_hash, expires_at, revoked_at, kind FROM personal_access_token WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await
     .map_err(lookup_error)?;
 
-    let (subject, token_hash, expires_at, revoked_at) =
+    let (subject, token_hash, expires_at, revoked_at, kind) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;
 
     if revoked_at.is_some() {
@@ -137,7 +184,7 @@ pub async fn verify(pool: &PgPool, presented: &str) -> Result<String> {
         .verify_password(secret.as_bytes(), &hash)
         .map_err(|_| Error::InvalidInput("PAT rejected".to_string()))?;
 
-    Ok(subject)
+    Ok((subject, TokenKind::from_db_str(&kind)))
 }
 
 /// Revokes a PAT immediately — `verify` above rejects it on the very next
@@ -180,6 +227,27 @@ mod tests {
 
         let verified_subject = verify(&pool, &issued.token).await.unwrap();
         assert_eq!(verified_subject, subject);
+    }
+
+    /// Phase 7 (7A): a plain `create`d token is `Human`-kind by default
+    /// (the migration's own `DEFAULT 'human'`, exercised here rather than
+    /// just read off the schema), and `create_agent` is the one new
+    /// surface that actually produces `Agent`-kind — both verified
+    /// through [`verify_with_kind`], the same function
+    /// `crates/agentgw`'s own auth path will call.
+    #[tokio::test]
+    async fn create_agent_is_distinguishable_from_a_human_pat_via_verify_with_kind() {
+        let pool = test_support::ephemeral_db_pool().await;
+
+        let human = create(&pool, &unique_subject(), "human token", None).await.unwrap();
+        let (_, human_kind) = verify_with_kind(&pool, &human.token).await.unwrap();
+        assert_eq!(human_kind, TokenKind::Human);
+
+        let agent_subject = unique_subject();
+        let agent = create_agent(&pool, &agent_subject, "agent token", None).await.unwrap();
+        let (verified_subject, agent_kind) = verify_with_kind(&pool, &agent.token).await.unwrap();
+        assert_eq!(verified_subject, agent_subject);
+        assert_eq!(agent_kind, TokenKind::Agent);
     }
 
     #[tokio::test]

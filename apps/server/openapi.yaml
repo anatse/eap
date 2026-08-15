@@ -1924,6 +1924,43 @@ paths:
           description: q is empty, or an invalid tantivy query.
         "401":
           description: Missing or invalid credentials.
+  /mcp:
+    post:
+      operationId: agentGatewayMcp
+      summary: Agent Gateway — MCP server (Phase 7, 7A).
+      description: >
+        Model Context Protocol, Streamable HTTP transport
+        (`crates/agentgw`, `rmcp`). Not a typed JSON REST endpoint — the
+        request/response bodies are JSON-RPC 2.0 messages (optionally
+        SSE-framed), per the MCP spec, so this entry documents the
+        transport's own shape rather than a per-field schema the way
+        every other route here does. Authenticates each tool call via an
+        `Authorization: Bearer <PAT>` header read from the raw HTTP
+        request inside the tool handler itself — a missing or invalid
+        token is rejected as a JSON-RPC-level error, not a raw HTTP 401,
+        which is why this route is intentionally absent from
+        `GATED_ROUTES`'s own "expect a 401" sweep (see that constant's
+        doc in `main.rs`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 request (e.g. `initialize`, `tools/call`).
+      responses:
+        "200":
+          description: >
+            A JSON-RPC 2.0 response, `text/event-stream`-framed. Tool-level
+            errors (including authentication failures) are carried inside
+            this body (`result.isError` or a JSON-RPC `error` object), not
+            as a different HTTP status.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Malformed JSON-RPC request, or a missing required MCP transport header (e.g. Host).
   /{path}:
     get:
       operationId: gitSmartHttpDownload

@@ -1,0 +1,40 @@
+[package]
+name = "agentgw"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+auth = { workspace = true }
+common = { workspace = true }
+http = "1.5.0"
+metadata = { workspace = true }
+# 7A (`ARCHITECTURE.md` §4.13/§6: "agentgw/ # MCP server, agent
+# principals & capability tokens"): the official `modelcontextprotocol/
+# rust-sdk` crate, confirmed real, current, and API-spiked (not assumed)
+# before committing to it — see `tasks/phase-7-context.md`'s own P4-3-style
+# spike writeup. `server-side-http`/`transport-streamable-http-server`
+# expose `StreamableHttpService`, a real `tower::Service` this crate hands
+# `apps/server` to mount into its existing `axum::Router` — `agentgw`
+# itself deliberately does not depend on `axum`, only on `http`/
+# `tower-service`, which is all the tower-compat surface needs.
+rmcp = { version = "3.1.2", default-features = false, features = [
+    "server",
+    "macros",
+    "schemars",
+    "server-side-http",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+] }
+schemars = { version = "1.2.2", features = ["uuid1"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+tokio = { version = "1.53.1", features = ["rt", "sync"] }
+tracing = "0.1.44"
+uuid = { version = "1.24.0", features = ["serde", "v4"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1.53.1", features = ["rt", "macros", "time"] }
