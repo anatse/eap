@@ -188,6 +188,28 @@ impl WasmModule {
         let out_ptr = (packed >> 32) as u32 as usize;
         let out_len = (packed & 0xFFFF_FFFF) as u32 as usize;
 
+        // The guest is untrusted: `out_len` is whatever it chose to
+        // return, not something this host has validated yet. Bounding it
+        // against the guest's own real linear memory size *before*
+        // allocating anything closes a real host-side memory-exhaustion
+        // path that `memory.read`'s own bounds check (below) does not,
+        // because that check only runs *after* the `vec![0u8; out_len]`
+        // allocation already happened: a malicious or simply broken
+        // module could otherwise return an `out_len` up to `u32::MAX`
+        // (~4.3 GiB) and force the *host* to attempt that allocation,
+        // regardless of `WasmLimits::max_memory_bytes` -- that limit caps
+        // the guest's own memory growth via `ResourceLimiter`, not a
+        // host-side `Vec` sized directly from attacker-controlled input.
+        // Found in review, not by running anything -- worth a real,
+        // targeted regression test (see this module's own tests) rather
+        // than trusting the fix by inspection alone.
+        let memory_size = memory.data_size(&self.store);
+        if out_ptr.checked_add(out_len).is_none_or(|end| end > memory_size) {
+            return Err(common::Error::Other(format!(
+                "plugin's `transform` returned an out-of-bounds output (ptr={out_ptr}, len={out_len}, memory size={memory_size})"
+            )));
+        }
+
         let mut output = vec![0u8; out_len];
         memory
             .read(&self.store, out_ptr, &mut output)
@@ -358,6 +380,43 @@ mod tests {
         let mut module = host.load(wat.as_bytes(), generous_limits()).unwrap();
         let output = module.call_bytes_to_bytes(b"{\"event\":\"push\"}").unwrap();
         assert_eq!(output, b"WASM-TRANSFORMED:{\"event\":\"push\"}".to_vec());
+    }
+
+    /// Real, found-in-review vulnerability, closed here: `transform`'s
+    /// packed `i64` return value is entirely guest-controlled, and
+    /// `call_bytes_to_bytes` used to build `vec![0u8; out_len]` straight
+    /// from it *before* `memory.read`'s own bounds check ever ran --
+    /// `WasmLimits::max_memory_bytes` (the `ResourceLimiter`/`StoreLimits`
+    /// cap) only governs the *guest's* linear memory growth, so it never
+    /// touched this host-side allocation at all. A plugin with a
+    /// single-page (65536-byte) memory returning `out_len = u32::MAX`
+    /// (~4.3 GiB) would, unpatched, have made the *host* attempt a
+    /// multi-gigabyte allocation on every call -- a real host-side
+    /// memory-exhaustion path from an otherwise-sandboxed guest, exactly
+    /// the class of "resource limit" this crate's own module doc claims
+    /// to enforce. Proven here by a plugin whose memory is provably too
+    /// small for the length it claims, asserting the call is rejected
+    /// (cleanly, cheaply, before any allocation) rather than allowed
+    /// through.
+    #[test]
+    fn a_plugin_claiming_an_output_far_larger_than_its_own_memory_is_rejected_before_any_host_allocation() {
+        let host = WasmHost::new().unwrap();
+        let wat = r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param $size i32) (result i32)
+                    (i32.const 0))
+                (func (export "transform") (param $in_ptr i32) (param $in_len i32) (result i64)
+                    ;; Packs out_ptr = 0, out_len = 0xFFFFFFFF (u32::MAX) --
+                    ;; this module's own memory is one page (65536 bytes).
+                    (i64.const 0xFFFFFFFF)))
+        "#;
+        let mut module = host.load(wat.as_bytes(), generous_limits()).unwrap();
+        let err = match module.call_bytes_to_bytes(b"irrelevant") {
+            Ok(_) => panic!("a plugin claiming a ~4.3 GiB output from a 64 KiB memory must be rejected, not accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("out-of-bounds"), "expected an out-of-bounds rejection, got: {err}");
     }
 
     /// Resource-limit enforcement: a runaway plugin (an unconditional

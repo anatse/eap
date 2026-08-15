@@ -8021,8 +8021,7 @@ mod tests {
         let json_line = text
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
-            .filter(|data| !data.is_empty())
-            .next_back()
+            .rfind(|data| !data.is_empty())
             .expect("SSE response should carry at least one non-empty data: line");
         serde_json::from_str(json_line).expect("the data: line should be valid JSON-RPC")
     }
