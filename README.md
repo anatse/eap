@@ -28,7 +28,7 @@ make that work.
 - **Phase 2** — review & external CI/CD: merge requests, diff/CODEOWNERS review, commit comments + task-tracker linking, check runs, a real Merge Gate, Jenkins/ArgoCD reference integrations.
 - **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
 - **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
-- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing eleven typed tools — repo browse/search, propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, and a rationale graph answering "why does this commit look like this" (all in [`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing twelve typed tools — repo browse/search (keyword and semantic), propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, a rationale graph answering "why does this commit look like this", and a real local-ONNX semantic index over commit messages (all in [`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
 
 The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
 
@@ -54,6 +54,8 @@ cargo run --bin server                  # starts the server (default: 0.0.0.0:80
 The three setup scripts (after `migrate.sh`) are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
 
 Alternatively, `./demo/run-demo.sh up` brings up an equivalent stand (reusing an already-running root stack on the same ports if there is one) and starts a real `--release` server against it — `./demo/run-demo.sh down` tears it down. Its own data lives under `demo/data/`, isolated from the root stack.
+
+A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs the identical seven services as real Kubernetes pods on a real cluster instead of `podman-compose` — useful if you're also validating the Kata Containers `RuntimeClass` (`k8s/kata-runtimeclass.yaml`, see that directory's own README for what's proven versus still open) and want everything on one real control plane. `hostNetwork: true` throughout, so it's a drop-in replacement on the same ports — no code or script changes needed either way.
 
 **Optional env vars** (`APP_`-prefixed, layered over the defaults in `apps/server/src/config.rs`):
 
@@ -117,7 +119,7 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Eleven tools today, in five groups:
+Twelve tools today, in six groups:
 
 - **Browse & search** (`Action::Read`) — `list_repositories`, `get_repo_tree`,
   `get_file_content`, `search_commits` (full-text over commit
@@ -153,6 +155,15 @@ Eleven tools today, in five groups:
   in one call. `record_decision` (`Action::Read`, the same standing
   `submit_review`/`open_merge_request` already have) attaches a "why" —
   a title/body — to a commit sha, an MR, or both.
+- **Semantic search** (7C) — `semantic_search_commits` embeds a
+  natural-language query with a real local ONNX model (`fastembed`,
+  `BAAI/bge-small-en-v1.5`, no external API key, no network call once
+  cached) and finds real nearest neighbors over indexed commit messages
+  via pgvector — matches by meaning ("a user cannot sign into their
+  account" finds a commit about expired session tokens), not keywords,
+  the semantic counterpart to `search_commits`'s full-text search over
+  the identical corpus. Single-repo only, unlike `search_commits`'s
+  optional cross-repo scope — a real, deliberate limit, not an oversight.
 
 Diff, blame, review-read tools, and any way to self-merge are real,
 named follow-up, not built yet.

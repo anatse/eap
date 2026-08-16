@@ -169,4 +169,18 @@ pub struct AppState {
     /// First real caller is `crates/agentgw`'s `explain_commit`/
     /// `record_decision` tools.
     pub rationale_graph: Arc<intelligence::RationaleGraph>,
+    /// Phase 7, 7C (`ARCHITECTURE.md` §4.13's Semantic Index). A real
+    /// local ONNX model (`BAAI/bge-small-en-v1.5` via `fastembed`) --
+    /// decided directly with the user over an external-API-key
+    /// alternative. One process-wide instance, same "construction cost
+    /// isn't per-request" reasoning `search_index`/`wasm_host` already
+    /// established -- loading the ONNX session isn't free, and nothing
+    /// about it is per-request state.
+    pub embedder: Arc<dyn intelligence::Embedder>,
+    /// The real pgvector-backed store `embedder`'s own output is written
+    /// to and queried from. Cheap to hold, same reasoning as
+    /// `code_intel`/`rationale_graph` -- a `PgPool` clone. First real
+    /// writer is `semantic_indexer`'s own `RepositoryUpdated` consumer;
+    /// first real reader is `crates/agentgw`'s `semantic_search_commits`.
+    pub vector_index: Arc<intelligence::PgVectorIndex>,
 }

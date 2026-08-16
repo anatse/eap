@@ -103,14 +103,27 @@
 //! `open_merge_request` already have — recording a decision is a
 //! metadata annotation, not a git-level write.
 //!
-//! **Scope, named honestly.** Eleven tools total
+//! **Semantic search (7C) as of the ninth slice (2026-08-16)** —
+//! `semantic_search_commits`. Embeds the query with the same local ONNX
+//! model (`fastembed`, `BAAI/bge-small-en-v1.5`) every indexed commit
+//! message went through (`apps/server::semantic_indexer`'s own
+//! `RepositoryUpdated` consumer), then finds real nearest neighbors via
+//! pgvector — real vector similarity, not the keyword matching
+//! `search_commits` (above) already provides over the identical corpus.
+//! `Action::Read`. Single-repo only, matching
+//! `intelligence::VectorIndex::search_commits`'s own signature — a real,
+//! deliberate scope limit, not silently narrower than `search_commits`'s
+//! own optional cross-repo scope by accident.
+//!
+//! **Scope, named honestly.** Twelve tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
 //! `list_agent_activity`, `index_repository`, `find_code_references`,
-//! `explain_commit`, `record_decision`) — enough to browse, search,
-//! propose a real change, see what agents have done, query real code
-//! intelligence, and see (or add to) a commit's own rationale through
-//! MCP. No audit-event emission yet (there is no "an MCP tool was
+//! `explain_commit`, `record_decision`, `semantic_search_commits`) —
+//! enough to browse, search (both keyword and semantic), propose a real
+//! change, see what agents have done, query real code intelligence, and
+//! see (or add to) a commit's own rationale through MCP. No audit-event
+//! emission yet (there is no "an MCP tool was
 //! called" domain event today — inventing one is real, separate scope,
 //! not silently assumed here); no rate-limit or kill-switch yet (nothing
 //! to rate-limit or kill with no real multi-caller traffic yet); no
@@ -125,6 +138,7 @@ use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
 use common::RepoId;
 use git::GitBackend;
+use intelligence::VectorIndex as _;
 use metadata::{MergeRequestRepository, MetadataRepository};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -149,6 +163,8 @@ pub struct AgentGateway {
     merge_requests: Arc<dyn MergeRequestRepository>,
     code_intel: Arc<intelligence::CodeIntelIndex>,
     rationale_graph: Arc<intelligence::RationaleGraph>,
+    embedder: Arc<dyn intelligence::Embedder>,
+    vector_index: Arc<intelligence::PgVectorIndex>,
 }
 
 impl AgentGateway {
@@ -162,8 +178,10 @@ impl AgentGateway {
         merge_requests: Arc<dyn MergeRequestRepository>,
         code_intel: Arc<intelligence::CodeIntelIndex>,
         rationale_graph: Arc<intelligence::RationaleGraph>,
+        embedder: Arc<dyn intelligence::Embedder>,
+        vector_index: Arc<intelligence::PgVectorIndex>,
     ) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel, rationale_graph }
+        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel, rationale_graph, embedder, vector_index }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -373,6 +391,38 @@ pub struct CommitHitSummary {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchCommitsOutput {
     pub hits: Vec<CommitHitSummary>,
+}
+
+const SEMANTIC_SEARCH_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchCommitsParams {
+    pub repo_id: Uuid,
+    /// A natural-language description of what a commit did -- embedded
+    /// with the same model every indexed commit message was, then
+    /// matched by real cosine-distance nearest-neighbor search, not
+    /// keyword matching (e.g. "fix a login bug" can match a commit that
+    /// never says "login" or "bug" verbatim -- see `search_commits`,
+    /// above, for the keyword-matching counterpart over the same corpus).
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticCommitHit {
+    pub sha: String,
+    /// pgvector's own real cosine distance -- 0.0 is identical, larger
+    /// is less similar. Not inverted into a "score" here, the same "the
+    /// real number the store returns, not a derived one" choice
+    /// `intelligence::SemanticHit` itself already makes.
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchCommitsOutput {
+    pub hits: Vec<SemanticCommitHit>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -761,6 +811,48 @@ impl AgentGateway {
         }
 
         Ok(Json(SearchCommitsOutput { hits }))
+    }
+
+    /// Phase 7, 7C: real vector similarity, not keyword matching --
+    /// embeds `query` with the same local ONNX model every indexed
+    /// commit message went through (`semantic_indexer`'s own
+    /// `RepositoryUpdated` consumer, `apps/server`), then finds the real
+    /// nearest neighbors via pgvector. Single-repo only (unlike
+    /// `search_commits`'s optional cross-repo scope) -- a real,
+    /// deliberate scope limit matching `intelligence::VectorIndex`'s own
+    /// signature, not silently narrower than intended.
+    #[tool(
+        name = "semantic_search_commits",
+        description = "Find commits by meaning, not keywords -- a natural-language query matched by real vector similarity against indexed commit messages"
+    )]
+    async fn semantic_search_commits(
+        &self,
+        Parameters(params): Parameters<SemanticSearchCommitsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchCommitsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_MAX_LIMIT);
+
+        let mut query_embedding = self
+            .embedder
+            .embed(std::slice::from_ref(&params.query))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?;
+        let query_vector = query_embedding.pop().ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+
+        let hits = self
+            .vector_index
+            .search_commits(repo_id, &query_vector, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
+
+        Ok(Json(SemanticSearchCommitsOutput { hits: hits.into_iter().map(|h| SemanticCommitHit { sha: h.sha, distance: h.distance }).collect() }))
     }
 
     /// The Agent Gateway's first write-capable tool — "propose a change"

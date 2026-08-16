@@ -30,6 +30,20 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 async-trait = "0.1"
+# Phase 7, 7C (`ARCHITECTURE.md` §4.13's Semantic Index: "Embedder +
+# VectorIndex traits"). Provider decided directly with the user
+# (2026-08-16): a local ONNX model, not an external API key -- confirmed
+# real/published via `cargo search`, then spiked live (a throwaway
+# `cargo run` against `EmbeddingModel::BGESmallENV15`) before writing any
+# of this crate's own code -- a real 384-dim embedding came back, the
+# same "spike before committing" discipline 7B's own SCIP work used.
+fastembed = "5"
+# The real, official pgvector Rust crate -- `sqlx` feature gives
+# `pgvector::Vector` a real `sqlx::Type`/`Encode`/`Decode` impl for
+# Postgres's own `vector` column type, so embeddings bind/read like any
+# other typed column rather than needing a hand-rolled text codec.
+pgvector = { version = "0.4", features = ["sqlx"] }
+tokio = { version = "1.53.1", features = ["sync"] }
 
 [dev-dependencies]
 test-support = { workspace = true }

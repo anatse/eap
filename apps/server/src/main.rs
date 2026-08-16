@@ -43,6 +43,7 @@ mod repos;
 mod role_bindings;
 mod search_api;
 mod search_indexer;
+mod semantic_indexer;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
@@ -70,9 +71,40 @@ use metadata::{
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
 use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
+
+/// Phase 7, 7C: the real ONNX embedding model, loaded exactly once per
+/// process regardless of how many times [`build_state`] runs — see that
+/// function's own comment for why a naive "construct fresh every call"
+/// first cut caused real, intermittent test failures under `cargo
+/// test`'s real parallelism.
+///
+/// **`cache_dir` is a fixed path, deliberately not derived from any
+/// caller's own `repo_root`.** A first cut derived it from `repo_root`'s
+/// parent — harmless for the common case (every plain-tempdir test
+/// resolves to the same `/tmp`), but a real, second bug: the multi-node
+/// chaos tests use `shared_fs_repo_root()` (the real sshfs-mounted
+/// filesystem, P1-10), and since `OnceLock::get_or_init` only ever runs
+/// its closure once, whichever test happened to call this function
+/// *first* decided the cache location for the entire process — if that
+/// was a shared-fs test, every other test's model load silently paid a
+/// real network/sshfs round trip for a "cache" that gained nothing from
+/// being on that filesystem at all. Anchored to this crate's own source
+/// location instead (`CARGO_MANIFEST_DIR`, resolved at compile time),
+/// the same real workspace-relative pattern
+/// `intelligence`'s own test module already uses for the identical
+/// reason.
+fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
+    static EMBEDDER: OnceLock<Arc<dyn intelligence::Embedder>> = OnceLock::new();
+    EMBEDDER
+        .get_or_init(|| {
+            let cache_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-cache");
+            Arc::new(intelligence::FastEmbedEmbedder::new(cache_dir).expect("failed to load the embedding model"))
+        })
+        .clone()
+}
 
 /// Wires the five target trait crates' concrete implementations into an
 /// [`AppState`] — the one place `apps/server` actually depends on
@@ -165,6 +197,21 @@ async fn build_state(
     // own `decision_record` reads/writes.
     let rationale_graph =
         Arc::new(intelligence::RationaleGraph::new(db_pool.clone(), commit_index.clone(), merge_requests.clone(), mr_reviews.clone(), task_references.clone()));
+    // Phase 7, 7C: one real ONNX session per *process*, not per
+    // `build_state` call -- found the hard way. `apps/server`'s own test
+    // suite calls `build_state` once per test (~190 of them), and an
+    // early cut that constructed a fresh `FastEmbedEmbedder` every time
+    // meant ~190 concurrent processes all hitting the same on-disk
+    // `hf-hub` cache (lock files included) at once under `cargo test`'s
+    // real parallelism -- confirmed by hand: intermittent "Failed to
+    // retrieve onnx/model.onnx" failures that a single retry didn't
+    // reproduce identically, the signature of real contention, not a
+    // logic bug. `shared_embedder` loads once, on first call, and every
+    // later call (test or real boot) gets a clone of the same `Arc` --
+    // also just the correct shape for a real server regardless: the
+    // model itself never changes per request.
+    let embedder = shared_embedder();
+    let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -206,6 +253,8 @@ async fn build_state(
         wasm_host,
         code_intel,
         rationale_graph,
+        embedder,
+        vector_index,
     }
 }
 
@@ -399,6 +448,10 @@ async fn main() {
     // for why this is per-node, not shared/deduped like `indexer`'s own
     // consumer.
     search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.search_index.clone());
+    // Phase 7, 7C: shared group.id (not per-node) -- see this module's
+    // own doc for why, unlike `search_indexer`'s in-memory index,
+    // `commit_embedding` is real, shared Postgres.
+    semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -556,6 +609,8 @@ fn build_app(state: AppState) -> Router {
                 state.merge_requests.clone(),
                 state.code_intel.clone(),
                 state.rationale_graph.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
             )),
         )
         .route(
@@ -735,6 +790,7 @@ fn init_tracing(cfg: &AppConfig) -> TracingGuards {
 mod tests {
     use super::*;
     use crate::events::RepositoryUpdated;
+    use intelligence::VectorIndex as _;
     use storage::RepositoryStorage;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -8283,6 +8339,100 @@ mod tests {
         let repo_ids: Vec<String> = hits.iter().map(|h| h["repo_id"].as_str().unwrap().to_string()).collect();
         assert!(repo_ids.contains(&readable_repo_id.as_uuid().to_string()), "expected the readable repo's hit, got {searched}");
         assert!(!repo_ids.contains(&unreadable_repo_id.as_uuid().to_string()), "a hit from a repo the agent cannot read must never come back, got {searched}");
+    }
+
+    /// Phase 7, 7C (2026-08-16): the real point of a semantic index --
+    /// two commit messages seeded with a real local embedding model
+    /// (`state.embedder`, bypassing `semantic_indexer`'s own Kafka
+    /// consumer the same way `mcp_search_commits_tool_is_acl_filtered`
+    /// seeds `state.search_index` directly, testing the query side on
+    /// its own), and a query about "login" that never says "login" or
+    /// "authentication" verbatim in the matching commit's own message
+    /// ranks the auth-related commit strictly above the unrelated one --
+    /// real vector similarity, not keyword overlap. Also proves
+    /// `Action::Read` gating: the identical tool against a repo the
+    /// agent cannot read is rejected outright, not silently empty.
+    #[tokio::test]
+    async fn mcp_semantic_search_commits_tool_ranks_by_real_meaning_and_is_acl_gated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Semantic Org", common::OrgSlug::new(format!("mcp_semantic_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-semantic-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-semantic-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Semantic Other Org", common::OrgSlug::new(format!("mcp_semantic_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-semantic-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        // Real embeddings, real model -- no mocking. Deliberately no
+        // shared words with the real query below ("a user cannot sign
+        // into their account"), so a hit here can only come from real
+        // semantic similarity, never keyword overlap.
+        let messages = vec![
+            "fix null pointer crash when validating expired session tokens".to_string(),
+            "add CSV export option to the monthly billing report".to_string(),
+        ];
+        let embeddings = state.embedder.embed(&messages).await.unwrap();
+        state.vector_index.upsert_commit_embedding(repo_id, "auth-sha", &embeddings[0]).await.unwrap();
+        state.vector_index.upsert_commit_embedding(repo_id, "billing-sha", &embeddings[1]).await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_commits",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "a user cannot sign into their account" }),
+        )
+        .await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        assert_eq!(hits.len(), 2, "got {searched}");
+        assert_eq!(hits[0]["sha"], serde_json::json!("auth-sha"), "the session/auth commit must rank first for a login-related query by real meaning, not keyword overlap, got {searched}");
+        let first_distance = hits[0]["distance"].as_f64().unwrap();
+        let second_distance = hits[1]["distance"].as_f64().unwrap();
+        assert!(first_distance < second_distance, "distances must be ascending (closer first), got {searched}");
+
+        // ACL-gated: rejected outright, not a silently empty result.
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_commits",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "query": "anything" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "semantic search against a repo the agent cannot read must be rejected, got {denied}");
     }
 
     /// The fourth MCP slice, and the Agent Gateway's first write-capable
