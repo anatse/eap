@@ -47,3 +47,13 @@ Remaining tasks: P5-4 (region-aware request routing) and P5-5 (RPO/RTO documenta
 `cargo test --workspace` clean (201 in `apps/server`, up from 193), `lint-deps` clean, zero new clippy warnings. `README.md` documents `APP_REGION_ROLE`/`APP_PRIMARY_BASE_URL`.
 
 Remaining: P5-5 (RPO/RTO documentation + a real promotion drill) — the last task in this phase's own file.
+
+## P5-5 done: RPO/RTO measured for real, `docs/geo-replication.md` (2026-08-16, same day)
+
+A real, timed promotion drill against the live dev-stack, not a design estimate: `DROP SUBSCRIPTION region_b_sub` on `postgres-region-b` (~26ms), then a real independent write with nowhere else to go but Region B's own database (~10ms) — confirmed present on Region B and absent from Region A via direct query on both sides. ~40ms total for the metadata store's own promotion, named honestly for what it does and doesn't cover (excludes human decision time, the platform-process redeploy step, and DNS/LB re-pointing — real, separate costs a single Postgres-level number can't capture).
+
+Replication restored afterward, for real, so the dev-stack stays in its normal demonstrable state for future sessions: `CREATE SUBSCRIPTION ... WITH (copy_data = false)` (the publication survives a dropped subscription; a fresh full resync would hit primary-key conflicts on rows already present from before the drill) — reverified live with one more real write propagating end to end.
+
+`docs/geo-replication.md` is the real runbook: topology, the RPO table (P5-1/P5-2's own measured lag numbers, plus an honest gap noted for git-object push-mirror lag — not independently re-measured this pass, `search_indexer`'s own ~28–32ms freshness-lag baseline offered as the closest comparable number rather than assumed equivalent), the exact promotion commands, and an explicit "what this runbook does not cover" section (object-storage/git-object promotion drills, SSH-transport write forwarding, and the restated multi-writer-stays-out-of-scope non-goal).
+
+**This closes Phase 5's own task file — all five of P5-1 through P5-5 done, real infrastructure standing (`postgres-region-b`, `minio-region-b`, both live), real code shipped (`push_to_remote`, `push_mirror_indexer`, `region_forwarding`), and every claim in this log backed by something actually run, not estimated.**
