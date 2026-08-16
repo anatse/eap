@@ -16,11 +16,12 @@ use common::{Error, RepoId, Result, SecretId};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// This phase implements `Pull` only — `Push` is real future scope (a
-/// push-mirror reacts to `RepositoryUpdated` directly, ARCHITECTURE.md
-/// §4.7 — a different trigger shape, not just this same scheduler
-/// pointed the other way), but the column/variant already exist so a
-/// `Push` row is representable without a later migration.
+/// `Pull` is driven by `apps/server::mirror_scheduler`'s periodic sweep;
+/// `Push` is driven by `apps/server::push_mirror_indexer`'s own
+/// `RepositoryUpdated`-triggered consumer (Phase 5, P5-3 — closing the
+/// gap this doc used to name as real future scope, `ARCHITECTURE.md`
+/// §4.7's own "a different trigger shape, not just this same scheduler
+/// pointed the other way").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorDirection {
     Push,
@@ -28,7 +29,7 @@ pub enum MirrorDirection {
 }
 
 impl MirrorDirection {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             MirrorDirection::Push => "push",
             MirrorDirection::Pull => "pull",

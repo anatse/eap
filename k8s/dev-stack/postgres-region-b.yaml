@@ -1,0 +1,79 @@
+# Phase 5 (P5-1, geo-replication): a real, separate second Postgres
+# instance standing in for "Region B" -- not a logical namespace inside
+# the primary, a genuinely independent process with its own PVC/data
+# directory, subscribed to the primary via real logical replication
+# (`CREATE SUBSCRIPTION`, set up out-of-band once this pod is up --
+# see tasks/phase-5-context.md for the exact commands run). Bound to a
+# different host port (5433, not 5432) since both pods run with
+# hostNetwork: true on this same single-node cluster -- two real
+# regions simulated on one machine, named honestly in this phase's own
+# entry check, not glossed over as a real second failure domain.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-region-b-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-region-b
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres-region-b
+  template:
+    metadata:
+      labels:
+        app: postgres-region-b
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: postgres
+          image: docker.io/pgvector/pgvector:pg17
+          args:
+            - -c
+            - port=5433
+            - -c
+            - wal_level=logical
+          env:
+            - name: POSTGRES_USER
+              value: platform
+            - name: POSTGRES_PASSWORD
+              value: platform
+            - name: POSTGRES_DB
+              value: platform
+            - name: PGPORT
+              value: "5433"
+          ports:
+            - containerPort: 5433
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "platform", "-d", "platform", "-p", "5433"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "platform", "-d", "platform", "-p", "5433"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-region-b-data

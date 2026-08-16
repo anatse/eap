@@ -2378,9 +2378,14 @@ components:
           format: uuid
           nullable: true
           description: An already-resolved SecretStore handle; null means an anonymous remote.
+        direction:
+          type: string
+          enum: [pull, push]
+          default: pull
+          description: 'Phase 5 (P5-3): "pull" (default) syncs from remote_url on a schedule; "push" pushes to remote_url on every RepositoryUpdated event.'
     MirrorResponse:
       type: object
-      required: [id, repo_id, remote_url]
+      required: [id, repo_id, direction, remote_url]
       properties:
         id:
           type: string
@@ -2388,6 +2393,9 @@ components:
         repo_id:
           type: string
           format: uuid
+        direction:
+          type: string
+          enum: [pull, push]
         remote_url:
           type: string
         credentials_secret_id:

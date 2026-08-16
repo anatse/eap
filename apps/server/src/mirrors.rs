@@ -46,12 +46,39 @@ pub struct CreateMirrorRequest {
     /// consumer in this codebase follows.
     #[serde(default)]
     pub credentials_secret_id: Option<Uuid>,
+    /// `"pull"` (default, unchanged from before this field existed — every
+    /// pre-existing caller that never sent this field keeps creating pull
+    /// mirrors) or `"push"`. Phase 5 (P5-3): push mirrors used to have no
+    /// real path to creation at all (`create_mirror` hardcoded `Pull`) —
+    /// `mirror_scheduler.rs`'s own doc named this as real future scope,
+    /// closed here now that `push_mirror_indexer.rs` exists to actually
+    /// drive one.
+    #[serde(default)]
+    pub direction: MirrorDirectionRequest,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorDirectionRequest {
+    #[default]
+    Pull,
+    Push,
+}
+
+impl From<MirrorDirectionRequest> for MirrorDirection {
+    fn from(d: MirrorDirectionRequest) -> Self {
+        match d {
+            MirrorDirectionRequest::Pull => MirrorDirection::Pull,
+            MirrorDirectionRequest::Push => MirrorDirection::Push,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct MirrorResponse {
     pub id: Uuid,
     pub repo_id: Uuid,
+    pub direction: String,
     pub remote_url: String,
     pub credentials_secret_id: Option<Uuid>,
     /// `None` on a mirror the scheduler hasn't attempted yet -- distinct
@@ -67,6 +94,7 @@ impl From<metadata::MirrorConfig> for MirrorResponse {
         Self {
             id: m.id,
             repo_id: m.repo_id.as_uuid(),
+            direction: m.direction.as_str().to_string(),
             remote_url: m.remote_url,
             credentials_secret_id: m.credentials_secret_id.map(|s| s.as_uuid()),
             last_sync_status: m.last_sync_status,
@@ -118,7 +146,7 @@ pub async fn create_mirror(
     match state.metadata.get_repository(repo_id).await {
         Ok(repository) if repository.org_id.is_none() => {
             return error_response(Error::InvalidInput(
-                "a pull-mirror cannot be configured on a repository with no organization -- \
+                "a mirror cannot be configured on a repository with no organization -- \
                  org-less repositories have no admin distinct from any other authenticated caller"
                     .to_string(),
             ));
@@ -129,7 +157,7 @@ pub async fn create_mirror(
 
     match state
         .mirrors
-        .create_mirror(Uuid::new_v4(), repo_id, MirrorDirection::Pull, &req.remote_url, req.credentials_secret_id.map(SecretId::new))
+        .create_mirror(Uuid::new_v4(), repo_id, req.direction.into(), &req.remote_url, req.credentials_secret_id.map(SecretId::new))
         .await
     {
         Ok(mirror) => (StatusCode::CREATED, Json(MirrorResponse::from(mirror))).into_response(),

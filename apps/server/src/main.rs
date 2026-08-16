@@ -33,6 +33,7 @@ mod lease;
 mod merge_gate;
 mod merge_requests;
 mod mirror_scheduler;
+mod push_mirror_indexer;
 mod mirrors;
 mod orgs;
 mod outbox;
@@ -469,6 +470,11 @@ async fn main() {
         state.node_id.clone(),
         std::time::Duration::from_secs(300),
     );
+    // Phase 5, P5-3: push-mirror sync, real `RepositoryUpdated`-driven
+    // (not a periodic sweep) `git push` to every configured push-mirror
+    // remote -- `mirror_scheduler.rs`'s own module doc named this as
+    // real future scope since P3-T7; closed here.
+    push_mirror_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.mirrors.clone(), state.secret_store.clone());
     // P3-4: cluster membership -- this node self-registers into
     // `cluster_node` and renews its heartbeat for as long as this process
     // runs. See `cluster_membership`'s own module doc for what "membership"
@@ -2480,6 +2486,134 @@ mod tests {
         let mirrors = mirrors.as_array().unwrap();
         assert_eq!(mirrors.len(), 1);
         assert_eq!(mirrors[0]["remote_url"], "https://example.invalid/upstream.git");
+    }
+
+    /// Phase 5, P5-3: the real end-to-end proof that a `direction: "push"`
+    /// mirror config actually gets driven -- a real push into the source
+    /// repo, through the real outbox/Kafka pipeline, reaching
+    /// `push_mirror_indexer`'s own consumer, which runs a real
+    /// `GitBackend::push_to_remote` against a real, independent bare repo
+    /// standing in for a region-B platform's own git endpoint (the same
+    /// "local bare repo as a real remote" shape `fetch_from_remote`'s own
+    /// tests already use, one level up at the HTTP-pipeline layer instead
+    /// of the `crates/git` unit layer). Proves the whole chain this
+    /// phase's own P5-3 task claims: `mirror_scheduler.rs`'s long-named
+    /// "push is real future scope" gap is genuinely closed, not just
+    /// that `push_to_remote` itself works in isolation (`crates/git`'s
+    /// own tests already cover that).
+    #[tokio::test]
+    async fn push_mirror_config_drives_a_real_push_to_the_remote_on_a_real_repository_update() {
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        std::mem::forget(repo_root);
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state.clone());
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let serve_app = app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, serve_app).await.unwrap();
+        });
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("pushmirror-{suffix}"), "org_id": org_id })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id_str = repo["id"].as_str().unwrap().to_string();
+        let repo_id = Uuid::parse_str(&repo_id_str).unwrap();
+
+        // A real, independent bare repo standing in for a region-B
+        // platform's own git endpoint -- `push_to_remote` shells out to
+        // real `git push`, and a local filesystem path is a real,
+        // genuine remote as far as git itself is concerned.
+        let remote_root = tempfile::tempdir().unwrap();
+        let remote_dir = remote_root.path().join("region-b-remote.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "region-b-remote.git"], remote_root.path().to_str().unwrap()).await;
+
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id_str}/mirrors"),
+            serde_json::json!({ "remote_url": remote_dir.to_str().unwrap(), "direction": "push" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["direction"], "push");
+
+        push_mirror_indexer::spawn_consumer(&cfg_kafka_brokers(), state.git_backend.clone(), state.mirrors.clone(), state.secret_store.clone());
+        // Same "let the consumer group actually join before racing it
+        // with a push" wait `search_index_freshness_lag_is_measured_for_real`
+        // already established for an identical `auto.offset.reset =
+        // "latest"` consumer.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let org_path_row: (String,) =
+            sqlx::query_as("SELECT path::text FROM organization WHERE id = $1").bind(Uuid::parse_str(&org_id).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        let address = format!("{}/pushmirror-{suffix}", org_path_row.0.replace('.', "/"));
+
+        let issued = auth::pat::create(&state.db_pool, "alice", "push mirror test", None).await.expect("failed to mint a test PAT");
+        let remote_url = format!("http://git:{}@{bound_addr}/{address}.git", issued.token);
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"push-mirror fixture\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", "push mirror fixture commit"], work_dir).await;
+        assert!(try_git_push(work_dir, &remote_url, "main", false).await, "the fixture push must succeed");
+        let pushed_head = rev_parse(work_dir, "main").await;
+
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let output = tokio::process::Command::new("git")
+                .args(["--git-dir", ".", "rev-parse", "refs/heads/main"])
+                .current_dir(&remote_dir)
+                .output()
+                .await
+                .unwrap();
+            if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == pushed_head {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the push mirror never propagated the real push to the remote within the deadline");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The strongest proof: the remote's own real content, not just a
+        // matching ref oid (which a corrupted/partial push could still
+        // produce if git's own transfer integrity checks were somehow
+        // bypassed -- they aren't, but this is the same "verify the real
+        // content resolves" discipline `fetch_from_remote`'s own test uses).
+        let cat_file = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{pushed_head}:f.txt")])
+            .current_dir(&remote_dir)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&cat_file.stdout), "push-mirror fixture\n");
     }
 
     /// Same `AllowedUnscoped` gap `branch_protection_cannot_be_configured_on_an_org_less_repository`

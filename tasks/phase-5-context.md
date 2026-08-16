@@ -1,0 +1,37 @@
+# Phase 5 — Context & Decisions Log
+
+Append-only. See `tasks/phase-5-geo-replication.md` for the task table and this phase's own entry-check survey (the Mirror-Service-reuse decision for Region B's `RepositoryStorage`, the `wal_level`/MinIO-replication environment findings, and the "two regions simulated on one machine, named honestly" framing) — not duplicated here.
+
+## Phase kickoff (2026-08-16)
+
+User picked Phase 5 directly (offered Phase 5 — Geo-Replication / Workstream B — Migration & Import, after Phase 7 was fully closed out, verified green across the whole `cargo test --workspace` suite, and live-verified tool-by-tool against the real running demo server — including a real live bug found and fixed along the way, `search_indexer`'s cold-start backfill gap).
+
+**The one real design gap in `ARCHITECTURE.md` §4.7's own "forward-looking sketch, not a committed design" is resolved here rather than carried forward as an open question**: the sketch's own diagram never says where Region B's git *objects* (`RepositoryStorage`, distinct from `BlobStore`/LFS) come from — only Postgres and object storage cross into Region B. Reusing the Mirror Service's existing push-mirror mechanism (already built, §4.7 point 2, Phase 3) is the resolution: it needs zero new git-transport code, and it is a genuinely correct fit — a push-mirror's whole job is "keep a second location's refs/objects current with a source," which is exactly Region B's own requirement, just aimed at a Region-B-local platform instance instead of an external remote. Recorded as a real architectural decision, not deferred.
+
+**Two real environment prerequisites found by checking directly, not assumed:**
+1. The dev Postgres (`pgvector/pgvector:pg17`) currently runs with `wal_level = replica` (confirmed via `SHOW wal_level` against the live instance) — logical replication needs `wal_level = logical`, a one-line config change plus a restart, not a schema change.
+2. No MinIO client is installed in this environment — `mc` resolves to `midnight commander` here, a real naming collision (not a `PATH` bug) found by running `which mc` and getting `alias mc='. /usr/libexec/mc/mc-wrapper.sh'` back. The real MinIO client is a single static binary, confirmed downloadable from `dl.min.io` (network reachable, same as every other outbound-fetch spike this project has already done).
+
+**Both regions are simulated on this one host, named the same way `ARCHITECTURE.md` §7's P1-10 entry already named its own sshfs-for-NFS substitution**: real, separate Postgres/MinIO/platform-process instances with real network replication between them, but not real cross-continent latency or a real second failure domain. This is stated up front so no later task's own DoD accidentally implies more than what's actually been proven.
+
+No tasks started yet — this entry records the kickoff survey only.
+
+## P5-1 + P5-2 done: real Postgres logical replication + real MinIO cross-region bucket replication (2026-08-16, same day)
+
+Both built and proven live in one pass, following straight from the entry-check survey above.
+
+**P5-1**: `k8s/dev-stack/postgres.yaml` gained `wal_level=logical` (plus real sender/slot headroom) via `args`, not `command` — kept the official image's own entrypoint/first-run `initdb` behavior untouched. A genuinely separate second Postgres, `postgres-region-b` (own PVC/PV, `hostNetwork` port 5433), schema-matched via a real `pg_dump --schema-only | psql` round trip. `CREATE PUBLICATION region_b_pub FOR ALL TABLES` / `CREATE SUBSCRIPTION region_b_sub` — real logical replication, initial sync copied all 3 pre-existing repositories automatically. Lag measured for real: ~8.8ms for a single-row insert, ~8.7ms after a 50-row concurrent burst (fired via 50 parallel `psql` connections) landed, ~45ms total wall time start-to-fully-replicated.
+
+**P5-2**: a real second MinIO, `minio-region-b` (ports 9100/9101). The real `mc` client (not installed beforehand — `mc` resolves to `midnight commander` in this environment, a genuine naming collision, not a `PATH` bug; downloaded the real static binary from `dl.min.io`) configured real server-side bucket replication: versioning enabled both sides, a replication rule (`delete,delete-marker,existing-objects` included) from region-a to region-b. A real uploaded file appeared on the target with byte-identical content in ~53ms (poll-bounded).
+
+Both `postgres-region-b`/`minio-region-b` survived the primary Postgres's own `wal_level` restart with zero data loss (`SELECT count(*) FROM repository` unchanged, demo server `/healthz` still `ok` throughout).
+
+## P5-3 done: git-object regional sync — a real gap found and closed, not just wired up (2026-08-16, same day)
+
+Started from this file's own entry-check decision (reuse the Mirror Service's push-mirror mechanism for Region B's `RepositoryStorage`) — and immediately found that decision's own premise ("zero new git-transport code") was wrong. `GitBackend::push_to_remote` was a real unimplemented placeholder since P3-T7, `mirror_scheduler.rs`'s own doc had already named push-mirroring as unbuilt future scope, and the REST API had no way to ever create a push-direction mirror at all. Recorded honestly rather than silently patched over — the *decision* (reuse mirroring) was right; the *premise* (that mirroring already supported push) was not, and that distinction is worth keeping for future scoping surveys on this project: read the actual code path a "reuse existing X" decision leans on before trusting it's complete, not just that X exists.
+
+**What got built, real not stubbed**: `push_to_remote` now runs a real `git push`, diffing the remote's own ref state before/after via a new `git ls-remote`-backed helper (there's no local view of a remote's refs the way `fetch_from_remote` has for its own repo, so the diff has to go over the wire) — mirrors `fetch_from_remote`'s own before/after shape one level removed. `apps/server::push_mirror_indexer` is a new `RepositoryUpdated`-triggered Kafka consumer (shared `group.id`, one real push per event, not N racing nodes), the concrete mechanism `ARCHITECTURE.md` §4.7's own sequence-diagram note already named ("push-mirrors ... react to `RepositoryUpdated` directly ... no polling needed") but never had code behind. `CreateMirrorRequest.direction` (`"pull"`/`"push"`, default `"pull"`, zero behavior change for any existing caller) is the one new REST surface.
+
+**Real end-to-end proof, not a unit-level shortcut**: a real push mirror created via the real REST route, a real `git push` into the source repo through the real outbox → Kafka → `push_mirror_indexer` pipeline, landing on a real independent bare repo (standing in for a region-B platform's own git endpoint) — content read back and asserted byte-for-byte, not just a matching ref oid. `cargo test --workspace` clean (193 in `apps/server`, up from 192; 56 in `git`, up from 54), `lint-deps` clean, zero new clippy warnings.
+
+Remaining tasks: P5-4 (region-aware request routing) and P5-5 (RPO/RTO documentation + a real promotion drill).

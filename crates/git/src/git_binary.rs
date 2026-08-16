@@ -1359,15 +1359,71 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(FetchReport { updated_refs })
     }
 
-    async fn push_to_remote(
-        &self,
-        _id: RepoId,
-        _remote_url: &str,
-        _creds: RemoteCredentials,
-        _refspecs: &[RefSpec],
-    ) -> Result<PushReport> {
-        Err(Error::NotImplemented("GitBackend::push_to_remote — P3-T7 mirror-service"))
+    /// Phase 5 (P5-3, geo-replication): the real implementation this
+    /// method never had — `MirrorDirection::Push` existed in the schema
+    /// since P3-T7 with nothing behind it (`mirror_scheduler.rs`'s own
+    /// loop explicitly skips any non-`Pull` row, and `apps/server::mirrors`'
+    /// `create_mirror` route only ever constructs `Pull`). Found live
+    /// while scoping this phase's own P5-3 task, corrected here rather
+    /// than left as an unimplemented placeholder a real caller could
+    /// still hit.
+    ///
+    /// Mirrors `fetch_from_remote`'s own before/after diffing shape,
+    /// just aimed at the *remote's* ref list instead of this repo's
+    /// local one (`git ls-remote`, since there is no local view of the
+    /// far side's refs) — same reasoning, same `RefUpdate` output shape,
+    /// so callers (the mirror scheduler, and now a region's own
+    /// replication driver) don't need two different result shapes for
+    /// what is conceptually the same "these refs moved" report.
+    async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport> {
+        let dir = self.storage.repo_dir(id);
+        let url = embed_credentials(remote_url, &creds);
+
+        let before = ls_remote(&url, &dir).await?;
+
+        let mut args = vec!["--git-dir".to_string(), ".".to_string(), "push".to_string(), url.clone()];
+        args.extend(refspecs.iter().map(|r| r.0.clone()));
+
+        let output = tokio::process::Command::new("git").args(&args).current_dir(&dir).output().await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!("git push to {remote_url} from {dir:?} failed: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+
+        let after = ls_remote(&url, &dir).await?;
+        let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|(name, oid)| (name.as_str(), oid)).collect();
+        let zero = Oid::new("0".repeat(40)).expect("a zero oid is valid hex, matching this codebase's own ref-creation convention (apps/server::refs::tests::ZERO)");
+
+        let updated_refs = after
+            .iter()
+            .filter_map(|(name, oid)| match before_by_name.get(name.as_str()) {
+                Some(old) if **old == *oid => None,
+                Some(old) => Some(RefUpdate { name: name.clone(), old: (*old).clone(), new: oid.clone() }),
+                None => Some(RefUpdate { name: name.clone(), old: zero.clone(), new: oid.clone() }),
+            })
+            .collect();
+
+        Ok(PushReport { updated_refs })
     }
+}
+
+/// `git ls-remote --heads --tags <url>`, parsed into `(ref name, oid)`
+/// pairs — the only way to see a *remote's* own current ref state (there
+/// is no local copy of it, unlike this repo's own refs). Run from `dir`
+/// so a relative/embedded-credential `url` resolves the same way the
+/// push/fetch commands above do; `<url> <ref>`-per-line is `ls-remote`'s
+/// own real, stable output format, not scraped from human-oriented text.
+async fn ls_remote(url: &str, dir: &std::path::Path) -> Result<Vec<(String, Oid)>> {
+    let output = tokio::process::Command::new("git").args(["ls-remote", "--heads", "--tags", url]).current_dir(dir).output().await?;
+    if !output.status.success() {
+        return Err(Error::Other(format!("git ls-remote {url} failed: {}", String::from_utf8_lossy(&output.stderr))));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (sha, name) = line.split_once('\t')?;
+            Some(Oid::new(sha.to_string()).map(|oid| (name.to_string(), oid)))
+        })
+        .collect::<Result<Vec<_>>>()
 }
 
 #[cfg(test)]
@@ -2770,6 +2826,128 @@ mod tests {
         let third = backend.fetch_from_remote(mirror_id, upstream_dir.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
         assert_eq!(third.updated_refs.len(), 1);
         assert_eq!(third.updated_refs[0].old.as_str(), v1, "the real old value must be the previously-mirrored commit, not the zero oid");
+        assert_eq!(third.updated_refs[0].new.as_str(), v2);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5, P5-3: push_to_remote -- real, found unimplemented
+    // (`Err(Error::NotImplemented(...))`) while scoping this phase's own
+    // git-object regional sync task, despite `MirrorDirection::Push`
+    // existing in the schema since P3-T7. Mirrors `fetch_from_remote`'s
+    // own test shape exactly (source's content genuinely absent from the
+    // target beforehand, genuinely present and walkable afterward), just
+    // with the roles reversed: this repo is the source, the "remote" is
+    // a real independent bare repo standing in for a region-B platform's
+    // own git endpoint.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn push_to_remote_pushes_real_refs_and_objects_and_reports_them() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let source_id = repo_id();
+        backend.create_repo(source_id).await.unwrap();
+
+        // A real, independent "remote" -- another bare repo, exactly how
+        // a real region-B platform's own git endpoint looks from here.
+        let remote_dir = root.path().join("push-remote.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "push-remote.git"], root.path()).await;
+
+        // Seed the *source* repo (not a separate working tree pushing
+        // into it, unlike the fetch tests above) via a real push into it
+        // first, then push_to_remote propagates from there onward.
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let source_dir = storage.repo_dir(source_id);
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"source content\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "source commit"], w).await;
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], w).await;
+        let source_head = rev_parse(w, "main").await;
+
+        let probe_before = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &source_head])
+            .current_dir(&remote_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(!probe_before.success(), "the source commit must not already be resolvable in the remote's own store");
+
+        let report = backend
+            .push_to_remote(
+                source_id,
+                remote_dir.to_str().unwrap(),
+                RemoteCredentials::default(),
+                &[RefSpec("+refs/heads/*:refs/heads/*".to_string()), RefSpec("+refs/tags/*:refs/tags/*".to_string())],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.updated_refs.len(), 1, "exactly one ref (main) should have been created on the remote: {:?}", report.updated_refs);
+        let update = &report.updated_refs[0];
+        assert_eq!(update.name, "refs/heads/main");
+        assert_eq!(update.old.as_str(), "0".repeat(40), "a newly created remote ref must report the zero oid as its old value");
+        assert_eq!(update.new.as_str(), source_head);
+
+        let probe_after = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "cat-file", "-e", &source_head])
+            .current_dir(&remote_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(probe_after.success(), "the pushed commit should now be a real object in the remote's own store");
+
+        let remote_head = rev_parse(&remote_dir, "main").await;
+        assert_eq!(remote_head, source_head, "the remote's own real HEAD must match what was pushed, not just report success");
+    }
+
+    /// A second push, after the source hasn't changed, reports no
+    /// updates; a later real advance reports exactly the changed ref
+    /// with its real old/new oids -- proving the before/after diff comes
+    /// from a genuine `git ls-remote` round trip against the far side,
+    /// not just "every ref this push touched."
+    #[tokio::test]
+    async fn push_to_remote_on_an_unchanged_source_reports_nothing_and_a_later_advance_reports_the_real_diff() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let source_id = repo_id();
+        backend.create_repo(source_id).await.unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let source_dir = storage.repo_dir(source_id);
+
+        let remote_dir = root.path().join("push-remote2.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "push-remote2.git"], root.path()).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"v1\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "v1"], w).await;
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], w).await;
+        let v1 = rev_parse(w, "main").await;
+
+        let refspecs = [RefSpec("+refs/heads/*:refs/heads/*".to_string())];
+        let first = backend.push_to_remote(source_id, remote_dir.to_str().unwrap(), RemoteCredentials::default(), &refspecs).await.unwrap();
+        assert_eq!(first.updated_refs.len(), 1);
+
+        let second = backend.push_to_remote(source_id, remote_dir.to_str().unwrap(), RemoteCredentials::default(), &refspecs).await.unwrap();
+        assert!(second.updated_refs.is_empty(), "an unchanged source must report no updates, got {:?}", second.updated_refs);
+
+        std::fs::write(w.join("f.txt"), b"v2\n").unwrap();
+        run_git(&["commit", "-am", "v2"], w).await;
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], w).await;
+        let v2 = rev_parse(w, "main").await;
+
+        let third = backend.push_to_remote(source_id, remote_dir.to_str().unwrap(), RemoteCredentials::default(), &refspecs).await.unwrap();
+        assert_eq!(third.updated_refs.len(), 1);
+        assert_eq!(third.updated_refs[0].old.as_str(), v1, "the real old value must be the previously-pushed commit, not the zero oid");
         assert_eq!(third.updated_refs[0].new.as_str(), v2);
     }
 
