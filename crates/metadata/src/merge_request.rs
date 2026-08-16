@@ -121,6 +121,15 @@ pub trait MergeRequestRepository: Send + Sync {
     /// this is called (`apps/server::merge_requests` does the real git
     /// work first, then calls this to record it).
     async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest>;
+
+    /// Implemented for Phase 7, 7D (`crates/intelligence`'s rationale
+    /// traversal: "why does this commit look like this" needs to find
+    /// the MR a commit was merged through, given only the commit's own
+    /// sha — the one direction `get`/`list_for_target_repo` don't already
+    /// answer). `Ok(None)` when no `merged` MR in `target_repo_id` has
+    /// this exact `merge_commit_oid` — the common case for the vast
+    /// majority of commits, which were never a merge commit at all.
+    async fn find_by_merge_commit(&self, target_repo_id: RepoId, merge_commit_oid: &Oid) -> Result<Option<MergeRequest>>;
 }
 
 pub struct PostgresMergeRequestRepository {
@@ -312,6 +321,20 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             None => Err(not_found_or_conflict(&self.pool, id, "be merged (must be open and not a draft)").await),
         }
     }
+
+    async fn find_by_merge_commit(&self, target_repo_id: RepoId, merge_commit_oid: &Oid) -> Result<Option<MergeRequest>> {
+        let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at \
+             FROM merge_request WHERE target_repo_id = $1 AND merge_commit_oid = $2";
+        let row: Option<Row> = sqlx::query_as(query)
+            .bind(target_repo_id.as_uuid())
+            .bind(merge_commit_oid.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row.map(row_to_mr).transpose()
+    }
 }
 
 #[cfg(test)]
@@ -446,6 +469,27 @@ mod tests {
 
         let err = repo.close(mr.id).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "a merged MR must be terminal, got {err:?}");
+    }
+
+    /// Phase 7, 7D's own real need: given only a commit sha, find the MR
+    /// it was merged through (if any) -- proven both directions, a real
+    /// hit and a real, honest miss (an ordinary, never-merged commit),
+    /// not just the happy path.
+    #[tokio::test]
+    async fn find_by_merge_commit_finds_the_real_mr_and_returns_none_for_an_ordinary_commit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let oid = Oid::new("c".repeat(40)).unwrap();
+        repo.merge_into(mr.id, oid.clone()).await.unwrap();
+
+        let found = repo.find_by_merge_commit(target, &oid).await.unwrap();
+        assert_eq!(found.map(|m| m.id), Some(mr.id));
+
+        let ordinary_commit = Oid::new("d".repeat(40)).unwrap();
+        let miss = repo.find_by_merge_commit(target, &ordinary_commit).await.unwrap();
+        assert_eq!(miss, None, "a commit that was never any MR's merge_commit_oid should return None, not an error");
     }
 
     #[tokio::test]
