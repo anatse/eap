@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault
+  namespace: platform-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: vault
+          image: docker.io/hashicorp/vault:1.18
+          env:
+            - name: VAULT_DEV_ROOT_TOKEN_ID
+              value: platform-dev-root-token
+            - name: VAULT_DEV_LISTEN_ADDRESS
+              value: 0.0.0.0:8200
+            - name: VAULT_ADDR
+              value: http://127.0.0.1:8200
+          ports:
+            - containerPort: 8200
+          # Dev mode is always unsealed/initialized -- a plain `vault
+          # status` exit 0 is a sufficient liveness/readiness signal, the
+          # same reasoning docker-compose.yml's own healthcheck uses.
+          readinessProbe:
+            exec:
+              command: ["vault", "status"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"] # Vault's own mlock requirement, real prod parity

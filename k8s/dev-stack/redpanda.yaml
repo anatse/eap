@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redpanda-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redpanda
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redpanda
+  template:
+    metadata:
+      labels:
+        app: redpanda
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: redpanda
+          image: docker.io/redpandadata/redpanda:v26.1.2
+          # Same args as docker-compose.yml's own command list, plus one
+          # real addition: docker-compose.yml never mapped a host port
+          # for the Schema Registry (default 8081, unused by this
+          # project), so it was invisible outside its own network
+          # namespace there. hostNetwork here means every port redpanda
+          # binds by default lands directly on the host -- 8081 collided
+          # with Keycloak's real, mapped port, discovered live when
+          # Keycloak crash-looped on "Address already in use". Moved
+          # off 8081 explicitly rather than touching Keycloak.
+          args:
+            - start
+            - --smp=1
+            - --memory=1G
+            - --overprovisioned
+            - --node-id=0
+            - --check=false
+            - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+            - --advertise-kafka-addr=PLAINTEXT://127.0.0.1:9092
+            - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
+            - --advertise-pandaproxy-addr=PLAINTEXT://127.0.0.1:8082
+            - --schema-registry-addr=PLAINTEXT://0.0.0.0:18081
+          ports:
+            - containerPort: 9092
+            - containerPort: 9644
+            - containerPort: 8082
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "rpk cluster health | grep -q 'Healthy:.*true'"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 15
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/redpanda/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redpanda-data

@@ -1,0 +1,64 @@
+# The realm-export ConfigMap is generated from the real file
+# (keycloak/realm-export.json, this repo's own single source of truth),
+# not duplicated inline here where it could drift silently -- see this
+# directory's own README for the `kubectl create configmap` step that
+# produces it before this Deployment is applied.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: platform-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.0
+          args: ["start-dev", "--import-realm"]
+          env:
+            - name: KEYCLOAK_ADMIN
+              value: admin
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              value: admin
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            # docker-compose.yml remaps 8080->8081/9000->9010 on the host
+            # side only, since another local process already owns those.
+            # hostNetwork here means the container's own ports ARE the
+            # host's ports, so Keycloak needs to bind 8081/9010 directly
+            # instead of relying on a host-side remap that no longer
+            # exists.
+            - name: KC_HTTP_PORT
+              value: "8081"
+            - name: KC_HTTP_MANAGEMENT_PORT
+              value: "9010"
+          ports:
+            - containerPort: 8081
+            - containerPort: 9010
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - "exec 3<>/dev/tcp/127.0.0.1/9010 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200' <&3"
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          volumeMounts:
+            - name: realm-export
+              mountPath: /opt/keycloak/data/import/realm-export.json
+              subPath: realm-export.json
+      volumes:
+        - name: realm-export
+          configMap:
+            name: keycloak-realm

@@ -1,0 +1,58 @@
+# No depends_on equivalent for a raw Deployment -- pgbouncer will
+# crash-loop harmlessly until postgres is reachable on 127.0.0.1:5432
+# (real via hostNetwork), then recover on its own restart, the same
+# tolerance any real k8s workload already needs. Apply after postgres.yaml
+# (this directory's own README documents the order).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer
+  namespace: platform-dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pgbouncer
+  template:
+    metadata:
+      labels:
+        app: pgbouncer
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: pgbouncer
+          image: docker.io/edoburu/pgbouncer:latest
+          env:
+            # 127.0.0.1, not the "postgres" compose hostname -- hostNetwork
+            # means every dev-stack pod shares the host's own loopback.
+            - name: DATABASE_URL
+              value: postgres://platform:platform@127.0.0.1:5432/
+            - name: POOL_MODE
+              value: transaction
+            - name: AUTH_TYPE
+              value: plain
+            - name: LISTEN_PORT
+              value: "6432"
+            - name: ADMIN_USERS
+              value: platform
+            - name: MAX_CLIENT_CONN
+              value: "1000"
+            - name: DEFAULT_POOL_SIZE
+              value: "10"
+            - name: MAX_PREPARED_STATEMENTS
+              value: "100"
+          ports:
+            - containerPort: 6432
+          readinessProbe:
+            # /dev/tcp is a bash-ism -- this image's /bin/sh isn't bash
+            # (confirmed live: "nonexistent directory"), so the
+            # docker-compose.yml healthcheck this was ported from never
+            # actually worked either, just never surfaced since nothing
+            # there depended on the container reporting healthy. `nc`
+            # is real and present in this image.
+            exec:
+              command: ["nc", "-z", "127.0.0.1", "6432"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10

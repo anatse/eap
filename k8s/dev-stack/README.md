@@ -1,0 +1,22 @@
+# Dev stack on a real Kubernetes cluster (2026-08-16)
+
+Real, applied manifests — not a design artifact like `k8s/kata-runtimeclass.yaml`/`k8s/ci-job-template.yaml` one level up. This directory reproduces `docker-compose.yml`'s own seven services as a real k8s workload, on a real cluster (`minikube --driver=none --container-runtime=containerd` on this dev machine — bare-metal, no nested VM, so the already-installed Kata Containers runtime gets real `/dev/kvm` access), so `k8s/kata-runtimeclass.yaml` could be validated against a real Kata-isolated pod instead of staying design-only.
+
+**`hostNetwork: true` on every Pod here, deliberately** — `--driver=none` makes the k8s node *the same host* the dev stack already ran on via `podman-compose`, so binding each container directly into the host's own network namespace on the exact same ports (`5432`, `9092`, `8081`, `9000`, `8200`, `6432`, `5080`/`5081`) means every existing script, env var (`APP_OTLP_ENDPOINT=http://127.0.0.1:5081`), and test fixture in this repo keeps working unmodified — a real, honest dev-only convenience, never something a real multi-tenant cluster would do (a real deployment uses `Service`/`Ingress` objects instead, which this single-node dev stack has no need for).
+
+**`postgres` is `pgvector/pgvector:pg17`, not plain `postgres:17`** — the same image swap Phase 7's own 7C entry-check survey already named as needed (`pg_available_extensions` confirmed `vector` wasn't installed on the plain image); doing it here, once, as part of this migration rather than as a separate later step.
+
+**`persistent-volumes.yaml` is real, load-bearing, and must apply first — not a nice-to-have.** minikube's own default `standard` StorageClass backs PVs with hostPath directories under `/tmp/hostpath-provisioner/...`, and `/tmp` on this host is `tmpfs` — wiped on every reboot. Found live: a reboot mid-session silently reset `postgres`'s own data directory and outright crashed `redpanda` (its crash-report dir came back root-owned, permission denied). `persistent-volumes.yaml` defines four static PVs backed by `/var/lib/platform-dev-stack/` instead, each pinned to its own PVC via `claimRef` — **also load-bearing**: without it, the default binder matches purely on storageClassName/capacity/accessModes and will happily bind `postgres-data`'s own PVC to `minio-data-pv` (confirmed live, the first time this was applied without `claimRef`).
+
+Apply order matters for `persistent-volumes.yaml` and `postgres` before `pgbouncer` (no `depends_on` equivalent in raw manifests — `pgbouncer` will crash-loop harmlessly until `postgres` is reachable, then recover, the same tolerance any real k8s workload needs to have anyway):
+
+```bash
+kubectl apply -f namespace.yaml
+kubectl -n platform-dev create configmap keycloak-realm --from-file=realm-export.json=../../keycloak/realm-export.json
+kubectl apply -f persistent-volumes.yaml
+kubectl apply -f postgres.yaml -f redpanda.yaml -f keycloak.yaml -f minio.yaml -f vault.yaml -f openobserve.yaml
+kubectl apply -f pgbouncer.yaml
+kubectl -n platform-dev get pods -w   # wait for all Running
+```
+
+Then the same three steps `docker-compose.yml`'s own header already documents — `./scripts/migrate.sh`, `./scripts/init-minio-bucket.sh`, `./scripts/init-vault-transit.sh` — except the latter two exec into the running *podman* container by name, which doesn't exist here; run their real, equivalent commands via `kubectl exec` instead (`mc alias set`/`mc mb` against the `minio` pod, `vault secrets enable transit`/`vault write -f transit/keys/...` against the `vault` pod). `kubectl exec`/`logs` need one more real, one-time fix this specific kubeadm-via-minikube cluster doesn't set up on its own — see `tasks/phase-4-context.md`'s "P4-4 revisited" entry for the missing `kubeadm-kubelet-api-admin` `ClusterRoleBinding` and why. Then `cargo test --workspace`.
