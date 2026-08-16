@@ -484,10 +484,11 @@ paths:
       operationId: createMirror
       summary: Configure a pull-mirror for a repository (P3-7).
       description: >
-        The scheduler (mirror_scheduler.rs) periodically fetches from
-        remote_url into this repository, deduped across nodes via the
-        job_lease table. Only pull-direction mirrors are created through
-        this route today.
+        direction "pull" (default): the scheduler (mirror_scheduler.rs)
+        periodically fetches from remote_url into this repository,
+        deduped across nodes via the job_lease table. direction "push"
+        (Phase 5, P5-3): push_mirror_indexer.rs pushes to remote_url on
+        every RepositoryUpdated event instead.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -517,6 +518,43 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/agent-activity:
+    get:
+      operationId: listAgentActivity
+      summary: List recorded Agent Gateway actions against this repository (7E).
+      description: >
+        The same agent_provenance rows the MCP tool list_agent_activity
+        reads, over REST — every propose_file_change/open_merge_request/
+        record_decision (and future write-shaped MCP tools) an agent
+        performed against this repository, newest first.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Recorded agent actions, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AgentActivityEntry"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
   /pats:
     post:
       operationId: createPat
@@ -2410,6 +2448,28 @@ components:
           type: string
           format: date-time
           nullable: true
+    AgentActivityEntry:
+      type: object
+      required: [subject, token_kind, action, resource_ref, created_at]
+      properties:
+        subject:
+          type: string
+        token_kind:
+          type: string
+          enum: [human, agent]
+        action:
+          type: string
+          description: 'The MCP tool name, e.g. "propose_file_change", "open_merge_request", "record_decision".'
+        resource_ref:
+          type: string
+          description: A branch name, MR id, or decision-record id, depending on action.
+        created_at:
+          type: string
+          format: date-time
+        outcome:
+          type: string
+          nullable: true
+          description: Unset by every writer today (real, named deferred scope) — reserved for a future merged/reverted/incident update.
     CreateMergeRequestRequest:
       type: object
       required: [source_repo_id, source_branch, target_branch, title]

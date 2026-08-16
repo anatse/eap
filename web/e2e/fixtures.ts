@@ -424,3 +424,120 @@ export function generateSshKeypair(): { dir: string; privateKeyPath: string; pub
   const publicKeyOpenssh = readFileSync(`${privateKeyPath}.pub`, "utf8").trim();
   return { dir, privateKeyPath, publicKeyOpenssh };
 }
+
+export interface AgentActivityFixture {
+  repoId: string;
+  repoPath: string;
+  /// The real branch `propose_file_change` created.
+  branch: string;
+}
+
+/// Phase 7, 7E e2e fixture: a real org-less repo, then one real MCP
+/// `propose_file_change` call over the real Streamable HTTP transport
+/// (`initialize` + `tools/call`, the same JSON-RPC/SSE shape
+/// `demo/scenario_agent_gateway.sh` drives over curl) -- so
+/// `AgentActivityPage`'s own spec exercises a real `agent_provenance`
+/// row written through the real MCP path, not a row inserted directly
+/// via SQL that could drift from what a real agent action actually
+/// produces.
+export async function seedAgentActivityFixture(): Promise<AgentActivityFixture> {
+  const token = await mintServiceAccountToken();
+  const repoPath = `e2e-agent-activity-${Date.now()}`;
+
+  const createRes = await fetch(`${API_BASE}/repos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`failed to create the e2e agent-activity fixture repo: HTTP ${createRes.status}`);
+  }
+  const repo = (await createRes.json()) as { id: string };
+
+  const patRes = await fetch(`${API_BASE}/pats`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "e2e-agent-activity" }),
+  });
+  if (!patRes.ok) {
+    throw new Error(`failed to mint the e2e agent PAT: HTTP ${patRes.status}`);
+  }
+  const pat = ((await patRes.json()) as { token: string }).token;
+
+  // A seed commit on main -- propose_file_change's own base_ref needs a
+  // real tip to branch from. A PAT, not the raw Keycloak JWT, for the
+  // git-over-HTTP Basic-auth credential -- `git`'s own smart-HTTP client
+  // needs a real username:password pair (`git:<token>`), the same
+  // convention every other fixture's own git push in this file uses.
+  const work = mkdtempSync(join(tmpdir(), "ui7e-e2e-"));
+  try {
+    git(["init", "-q", "--initial-branch=main"], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+    writeFileSync(join(work, "README.md"), "seed\n");
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", "seed"], work);
+    git(["-c", "http.sslVerify=false", "push", "-q", `${API_BASE.replace("://", `://git:${pat}@`)}/${repoPath}.git`, "main"], work);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  const initRes = await fetch(`${API_BASE}/mcp`, {
+    method: "POST",
+    headers: { Host: "127.0.0.1", "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "0" } },
+    }),
+  });
+  const sessionId = initRes.headers.get("mcp-session-id");
+  if (!sessionId) {
+    throw new Error("e2e agent-activity fixture: no mcp-session-id in the initialize response");
+  }
+
+  const branch = `agent/e2e-${Date.now()}`;
+  const callRes = await fetch(`${API_BASE}/mcp`, {
+    method: "POST",
+    headers: {
+      Host: "127.0.0.1",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "mcp-session-id": sessionId,
+      Authorization: `Bearer ${pat}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "propose_file_change",
+        arguments: {
+          repo_id: repo.id,
+          new_branch: branch,
+          base_ref: "main",
+          path: "NOTES.md",
+          content: "proposed by the e2e agent-activity fixture\n",
+          message: "agent: e2e fixture proposal",
+          author_name: "E2E Agent",
+          author_email: "e2e-agent@example.com",
+        },
+      },
+    }),
+  });
+  const callText = await callRes.text();
+  const dataLine = callText
+    .split("\n")
+    .filter((l) => l.startsWith("data: "))
+    .pop();
+  if (!dataLine) {
+    throw new Error(`e2e agent-activity fixture: no data: line in the tools/call response: ${callText}`);
+  }
+  const parsed = JSON.parse(dataLine.slice("data: ".length)) as { result?: { structuredContent?: { branch?: string }; isError?: boolean }; error?: unknown };
+  if (parsed.error || parsed.result?.isError) {
+    throw new Error(`e2e agent-activity fixture: propose_file_change failed: ${dataLine}`);
+  }
+
+  return { repoId: repo.id, repoPath, branch };
+}

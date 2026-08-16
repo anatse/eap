@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Code, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
+import { AlertCircle, Bot, Code, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -197,6 +197,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <RefreshCw className="size-3.5 text-muted-foreground" />
             Mirrors
+          </Link>
+          <Link
+            to={`/repos/${repoId}/agent-activity`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <Bot className="size-3.5 text-muted-foreground" />
+            Agent activity
           </Link>
           <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
             <GitFork className="size-3.5 text-muted-foreground" />

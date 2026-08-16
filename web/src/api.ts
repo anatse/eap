@@ -206,10 +206,25 @@ export interface ClusterNode {
 export interface MirrorInfo {
   id: string;
   repo_id: string;
+  direction: string;
   remote_url: string;
   credentials_secret_id?: string;
   last_sync_status?: string;
   last_synced_at?: string;
+}
+
+/// Phase 7, 7E -- one real recorded Agent Gateway action
+/// (`GET /repos/{id}/agent-activity`, `agent_activity.rs`). `action` is
+/// the MCP tool name ("propose_file_change", "open_merge_request",
+/// "record_decision", ...); `resource_ref` is whatever that tool itself
+/// produced (a branch name, an MR id, a decision-record id).
+export interface AgentActivityEntry {
+  subject: string;
+  token_kind: "human" | "agent";
+  action: string;
+  resource_ref: string;
+  created_at: string;
+  outcome?: string;
 }
 
 /// A registered SSH public key (P3-6, `ssh_keys.rs`) -- `fingerprint` is
@@ -596,6 +611,19 @@ export async function createMirror(repoId: string, remoteUrl: string): Promise<M
   const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl });
   await expectOk(res, "POST mirror");
   return (await res.json()) as MirrorInfo;
+}
+
+/// `GET /repos/{id}/agent-activity` (Phase 7, 7E) -- every recorded
+/// Agent Gateway action against this repository, newest first. The same
+/// `agent_provenance` rows the MCP tool `list_agent_activity` reads,
+/// over REST -- this is the only web-UI-visible surface for anything
+/// the whole Agent Gateway (7A-7F) does, so this call is what makes an
+/// agent's real actions observable to a human without needing an MCP
+/// client at all.
+export async function listAgentActivity(repoId: string, limit?: number): Promise<AgentActivityEntry[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-activity${query}`), "GET agent activity");
+  return (await res.json()) as AgentActivityEntry[];
 }
 
 /// `GET /ssh-keys` (P3-6) -- the caller's own keys, including revoked

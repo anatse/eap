@@ -14,6 +14,7 @@ import { SearchPage } from "@/pages/SearchPage";
 import { ClusterPage } from "@/pages/ClusterPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
+import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -91,6 +92,7 @@ function App() {
         <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
         <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
         <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
+        <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
         <Route path="/orgs" element={<OrgsPage />} />
         <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
         <Route path="/search" element={<SearchPage />} />

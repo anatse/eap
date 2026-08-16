@@ -25,6 +25,7 @@ mod codeowners;
 mod failure_summary;
 mod gc;
 mod git_http;
+mod agent_activity;
 mod history;
 mod hooks;
 mod indexer;
@@ -588,6 +589,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
+        // Phase 7, 7E: the Agent Gateway's own provenance ledger, over
+        // REST (`agent_activity.rs`) — the same `agent_provenance` rows
+        // `list_agent_activity` (MCP) reads, now visible from the web UI.
+        .route("/repos/{id}/agent-activity", get(agent_activity::list_agent_activity))
         .route("/pats", post(pats::create_pat))
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
@@ -979,6 +984,7 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
@@ -9304,6 +9310,24 @@ mod tests {
         let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_activity", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "listing activity for a repo the agent cannot read must be rejected, got {denied}");
+
+        // The REST half (`agent_activity.rs`) -- the exact same rows,
+        // over `GET /repos/{id}/agent-activity`, the route the web UI's
+        // own Agent Activity panel actually calls. The same PAT still
+        // works, but REST auth (`authn::authenticate`) expects it as
+        // HTTP Basic (`git:<token>`), unlike MCP's own plain Bearer --
+        // two real, independent auth paths landing on the identical
+        // `auth::pat::verify` underneath, not the same wire format.
+        let rest_bearer = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let (status, rest_entries) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-activity")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rest_entries = rest_entries.as_array().unwrap();
+        assert_eq!(rest_entries.len(), 2, "the REST route must reflect the same two real recorded actions, got {rest_entries:?}");
+        assert_eq!(rest_entries[0]["action"], serde_json::json!("open_merge_request"), "newest first, same as the MCP tool");
+        assert_eq!(rest_entries[1]["action"], serde_json::json!("propose_file_change"));
+
+        let (status, _) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{unreadable_repo_id}/agent-activity")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the REST route must be ACL-gated the same way the MCP tool is");
     }
 
     /// Pushes a real, tiny, dependency-free Rust crate -- standalone
