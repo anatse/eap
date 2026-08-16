@@ -162,4 +162,11 @@ pub struct AppState {
     /// clone, same as `db_pool` itself); first real caller is
     /// `crates/agentgw`'s `index_repository`/`find_code_references`.
     pub code_intel: Arc<intelligence::CodeIntelIndex>,
+    /// Phase 7, 7D (`ARCHITECTURE.md` §4.13's rationale graph). Cheap to
+    /// hold, same reasoning as `code_intel` -- a `PgPool` clone plus four
+    /// `Arc<dyn ...>` clones of trait objects `AppState` already holds
+    /// (`commit_index`, `merge_requests`, `mr_reviews`, `task_references`).
+    /// First real caller is `crates/agentgw`'s `explain_commit`/
+    /// `record_decision` tools.
+    pub rationale_graph: Arc<intelligence::RationaleGraph>,
 }

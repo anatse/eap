@@ -88,21 +88,38 @@
 //! `intelligence::CodeIntelIndex::index_scip_bytes` — no intermediate
 //! file this crate itself needs to understand the format of.
 //!
-//! **Scope, named honestly.** Nine tools total
+//! **`intelligence::RationaleGraph` (7D) as of the eighth slice
+//! (2026-08-16)** — `explain_commit`/`record_decision`. Walks the real
+//! `commit -> MR -> review -> task reference` edges `RationaleGraph`
+//! already resolves, plus `DecisionRecord`, the phase's one genuinely
+//! new "why" node. **Named honestly, not glossed over:**
+//! `explain_commit`'s MR-shaped fields (`merge_request`/`mr_reviews`/
+//! `mr_decision_records`) only ever populate when the given commit is
+//! itself a real merge commit — `merge_request.merge_commit_oid` is the
+//! only persisted link from a commit to the MR it came through, there is
+//! no stored "these N commits belong to this MR" list (see
+//! `crates/intelligence`'s own module doc). `record_decision` requires
+//! only `Action::Read`, the same standing `submit_review`/
+//! `open_merge_request` already have — recording a decision is a
+//! metadata annotation, not a git-level write.
+//!
+//! **Scope, named honestly.** Eleven tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
-//! `list_agent_activity`, `index_repository`, `find_code_references`) —
-//! enough to browse, search, propose a real change, see what agents have
-//! done, and query real code intelligence through MCP. No audit-event
-//! emission yet (there is no "an MCP tool was called" domain event
-//! today — inventing one is real, separate scope, not silently assumed
-//! here); no rate-limit or kill-switch yet (nothing to rate-limit or
-//! kill with no real multi-caller traffic yet); no diff, blame, comment,
-//! or review-read tools yet; no way to self-merge (a real, deliberate
-//! gap — nothing here calls `MergeRequestRepository`'s own
-//! `merge`/`mark_ready`); no per-push automatic indexing (7B's
-//! `index_repository` is on-demand only). All named as follow-up in
-//! `tasks/phase-7-context.md`, not claimed done here.
+//! `list_agent_activity`, `index_repository`, `find_code_references`,
+//! `explain_commit`, `record_decision`) — enough to browse, search,
+//! propose a real change, see what agents have done, query real code
+//! intelligence, and see (or add to) a commit's own rationale through
+//! MCP. No audit-event emission yet (there is no "an MCP tool was
+//! called" domain event today — inventing one is real, separate scope,
+//! not silently assumed here); no rate-limit or kill-switch yet (nothing
+//! to rate-limit or kill with no real multi-caller traffic yet); no
+//! diff, blame, comment, or review-read tools yet; no way to self-merge
+//! (a real, deliberate gap — nothing here calls
+//! `MergeRequestRepository`'s own `merge`/`mark_ready`); no per-push
+//! automatic indexing (7B's `index_repository` is on-demand only). All
+//! named as follow-up in `tasks/phase-7-context.md`, not claimed done
+//! here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
@@ -131,6 +148,7 @@ pub struct AgentGateway {
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
     code_intel: Arc<intelligence::CodeIntelIndex>,
+    rationale_graph: Arc<intelligence::RationaleGraph>,
 }
 
 impl AgentGateway {
@@ -143,8 +161,9 @@ impl AgentGateway {
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
         code_intel: Arc<intelligence::CodeIntelIndex>,
+        rationale_graph: Arc<intelligence::RationaleGraph>,
     ) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel }
+        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel, rationale_graph }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -485,6 +504,120 @@ pub struct CodeOccurrenceSummary {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindCodeReferencesOutput {
     pub occurrences: Vec<CodeOccurrenceSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExplainCommitParams {
+    pub repo_id: Uuid,
+    /// A branch/tag short name, a full ref, or a raw commit sha —
+    /// resolved the same way every other ref-accepting tool here does.
+    /// Empty means this repository's own default branch's current tip.
+    #[serde(default)]
+    pub commit: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DecisionRecordSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub author_subject: String,
+    pub commit_sha: Option<String>,
+    pub mr_id: Option<Uuid>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<intelligence::DecisionRecord> for DecisionRecordSummary {
+    fn from(d: intelligence::DecisionRecord) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            body: d.body,
+            author_subject: d.author_subject,
+            commit_sha: d.commit_sha.map(|s| s.to_string()),
+            mr_id: d.mr_id,
+            created_at: d.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeRequestSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
+impl From<metadata::MergeRequest> for MergeRequestSummary {
+    fn from(mr: metadata::MergeRequest) -> Self {
+        Self { id: mr.id, title: mr.title, description: mr.description, author_subject: mr.author_subject, source_branch: mr.source_branch, target_branch: mr.target_branch }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MrReviewSummary {
+    pub reviewer_subject: String,
+    pub state: String,
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<metadata::MrReview> for MrReviewSummary {
+    fn from(r: metadata::MrReview) -> Self {
+        Self { reviewer_subject: r.reviewer_subject, state: r.state.as_str().to_string(), submitted_at: r.submitted_at }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TaskReferenceSummary {
+    pub reference_text: String,
+    pub tracker_name: String,
+    pub resolved_title: Option<String>,
+}
+
+impl From<metadata::TaskReference> for TaskReferenceSummary {
+    fn from(t: metadata::TaskReference) -> Self {
+        Self { reference_text: t.reference_text, tracker_name: t.tracker_name, resolved_title: t.resolved_title }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ExplainCommitOutput {
+    pub commit_sha: String,
+    /// `None` when the commit exists in git but hasn't been indexed into
+    /// `commit_index` (P2-6's own read-model) yet -- the rest of the
+    /// bundle (decision records, task references) still resolves either
+    /// way, since none of it actually depends on `commit_index`.
+    pub commit_message: Option<String>,
+    pub commit_author: Option<String>,
+    pub decision_records: Vec<DecisionRecordSummary>,
+    /// Only ever `Some` when `commit` is itself a real merge commit — see
+    /// this crate's own module doc for why.
+    pub merge_request: Option<MergeRequestSummary>,
+    pub mr_reviews: Vec<MrReviewSummary>,
+    pub mr_decision_records: Vec<DecisionRecordSummary>,
+    pub task_references: Vec<TaskReferenceSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordDecisionParams {
+    pub repo_id: Uuid,
+    pub title: String,
+    pub body: String,
+    /// A branch/tag short name, a full ref, or a raw commit sha this
+    /// decision explains. At least one of `commit`/`mr_id` must be given
+    /// — mirrors `decision_record`'s own `CHECK` constraint.
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RecordDecisionOutput {
+    pub id: Uuid,
 }
 
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
@@ -884,6 +1017,77 @@ impl AgentGateway {
             .collect();
 
         Ok(Json(FindCodeReferencesOutput { occurrences }))
+    }
+
+    /// Resolves the full rationale bundle for one commit
+    /// (`intelligence::RationaleGraph::rationale_for_commit`): its own
+    /// indexed message/author (if `commit_index` has it), any decision
+    /// records attached directly to it, and -- only if it's itself a
+    /// real merge commit -- the MR it came through, that MR's reviews,
+    /// the MR's own decision records, and the commit's task references.
+    /// `Action::Read` only: this is a read over already-existing data,
+    /// the same standing `find_code_references` has.
+    #[tool(name = "explain_commit", description = "Explain why a commit looks the way it does: its decision records, the MR it was merged through (if any), that MR's reviews, and linked task references")]
+    async fn explain_commit(
+        &self,
+        Parameters(params): Parameters<ExplainCommitParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ExplainCommitOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let sha = self.resolve_ref(repo_id, &params.commit).await?;
+        let bundle = self.rationale_graph.rationale_for_commit(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to resolve rationale: {e}"), None))?;
+
+        Ok(Json(ExplainCommitOutput {
+            commit_sha: sha.to_string(),
+            commit_message: bundle.commit.as_ref().map(|c| c.message.clone()),
+            commit_author: bundle.commit.as_ref().map(|c| c.author_name.clone()),
+            decision_records: bundle.decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
+            merge_request: bundle.merge_request.map(MergeRequestSummary::from),
+            mr_reviews: bundle.mr_reviews.into_iter().map(MrReviewSummary::from).collect(),
+            mr_decision_records: bundle.mr_decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
+            task_references: bundle.task_references.into_iter().map(TaskReferenceSummary::from).collect(),
+        }))
+    }
+
+    /// Records one `decision_record` row (`intelligence::RationaleGraph::create_decision_record`)
+    /// -- the "why" a future `explain_commit` call surfaces. `Action::Read`
+    /// only, the same standing `submit_review`/`open_merge_request`
+    /// already have: this is a metadata annotation, not a git-level
+    /// write. Records provenance on success, the same as every other
+    /// write-shaped tool here.
+    #[tool(name = "record_decision", description = "Record why a change was made the way it was, attached to a commit sha, an MR, or both")]
+    async fn record_decision(
+        &self,
+        Parameters(params): Parameters<RecordDecisionParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<RecordDecisionOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        if params.title.is_empty() {
+            return Err(McpError::invalid_request("title must not be empty", None));
+        }
+        if params.commit.is_none() && params.mr_id.is_none() {
+            return Err(McpError::invalid_request("at least one of commit/mr_id must be given", None));
+        }
+        let sha = match &params.commit {
+            Some(rref) if !rref.is_empty() => Some(self.resolve_ref(repo_id, rref).await?),
+            _ => None,
+        };
+
+        let record = self
+            .rationale_graph
+            .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
+
+        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string()).await;
+
+        Ok(Json(RecordDecisionOutput { id: record.id }))
     }
 }
 

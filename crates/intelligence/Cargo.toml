@@ -7,6 +7,13 @@ rust-version.workspace = true
 
 [dependencies]
 common = { workspace = true }
+# Phase 7, 7D (`ARCHITECTURE.md` §4.13's rationale graph). The one real
+# new dependency the phase's own forbidden-edges note allows: walking
+# commit -> MR -> review -> task reference needs the four repository
+# traits `apps/server::AppState` already holds -- this crate takes them
+# as `Arc<dyn ...>`, the same "depend on the trait, not a concrete impl"
+# shape the rest of this workspace already uses.
+metadata = { workspace = true }
 # Phase 7, 7B (`ARCHITECTURE.md` §4.13/§6: "intelligence/ # Phase 7 —
 # code-intel graph..."). The real Sourcegraph-maintained SCIP protobuf
 # bindings, confirmed real/published via `cargo search` before
@@ -19,7 +26,10 @@ scip = "0.9.0"
 # generated message, so parsing its wire bytes needs this crate's own
 # `Message::parse_from_bytes`, not `prost::Message::decode`.
 protobuf = "=3.7.2"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
+uuid = { version = "1.24.0", features = ["serde", "v4"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+async-trait = "0.1"
 
 [dev-dependencies]
 test-support = { workspace = true }

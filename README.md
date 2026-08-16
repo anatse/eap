@@ -28,7 +28,7 @@ make that work.
 - **Phase 2** — review & external CI/CD: merge requests, diff/CODEOWNERS review, commit comments + task-tracker linking, check runs, a real Merge Gate, Jenkins/ArgoCD reference integrations.
 - **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
 - **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
-- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing nine typed tools — repo browse/search, propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, and a real `rust-analyzer`/SCIP code-intelligence graph ([`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing eleven typed tools — repo browse/search, propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, and a rationale graph answering "why does this commit look like this" (all in [`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
 
 The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
 
@@ -117,7 +117,7 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Nine tools today, in four groups:
+Eleven tools today, in five groups:
 
 - **Browse & search** (`Action::Read`) — `list_repositories`, `get_repo_tree`,
   `get_file_content`, `search_commits` (full-text over commit
@@ -144,6 +144,15 @@ Nine tools today, in four groups:
   it by an exact SCIP symbol string or a plain name (e.g. `"GitBackend"`,
   matched against a defining occurrence's display name), returning real
   definitions and references with file/line ranges.
+- **Rationale graph** (7D) — `explain_commit` answers "why does this
+  commit look like this": its own decision records, the MR it was
+  merged through (only ever resolved when the commit *is* itself a real
+  merge commit — `merge_request.merge_commit_oid` is the only persisted
+  commit→MR link this schema has, a real, named scope limit), that MR's
+  reviews and its own decision records, and linked task references, all
+  in one call. `record_decision` (`Action::Read`, the same standing
+  `submit_review`/`open_merge_request` already have) attaches a "why" —
+  a title/body — to a commit sha, an MR, or both.
 
 Diff, blame, review-read tools, and any way to self-merge are real,
 named follow-up, not built yet.

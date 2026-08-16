@@ -159,6 +159,12 @@ async fn build_state(
     // Phase 7, 7B: cheap to construct (just holds a `PgPool` clone, same
     // as `search_index`/`wasm_host`'s own "not per-request state" shape).
     let code_intel = Arc::new(intelligence::CodeIntelIndex::new(db_pool.clone()));
+    // Phase 7, 7D: same "cheap to construct, not per-request state"
+    // reasoning as `code_intel` above -- clones of the same four trait
+    // objects `AppState` holds directly, plus a `PgPool` clone for its
+    // own `decision_record` reads/writes.
+    let rationale_graph =
+        Arc::new(intelligence::RationaleGraph::new(db_pool.clone(), commit_index.clone(), merge_requests.clone(), mr_reviews.clone(), task_references.clone()));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -199,6 +205,7 @@ async fn build_state(
         search_index,
         wasm_host,
         code_intel,
+        rationale_graph,
     }
 }
 
@@ -548,6 +555,7 @@ fn build_app(state: AppState) -> Router {
                 state.search_index.clone(),
                 state.merge_requests.clone(),
                 state.code_intel.clone(),
+                state.rationale_graph.clone(),
             )),
         )
         .route(
@@ -8692,6 +8700,191 @@ mod tests {
         let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "index_repository", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "indexing a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// 7D, first slice (2026-08-16): the rationale graph proven end to
+    /// end -- `record_decision` attaches one decision record directly to
+    /// a commit sha and another to the MR itself, a real review is
+    /// submitted, and `explain_commit` resolves the *entire* chain in
+    /// one call: the MR that commit was merged through, that MR's own
+    /// review, both decision records (kept correctly apart by which one
+    /// they're attached to), and the commit's task reference. The merge
+    /// commit oid is bogus (same "the DoD doesn't need a real git object
+    /// here" reasoning `mcp_open_merge_request_tool_defaults_to_an_unmergeable_draft`
+    /// already established) — `find_by_merge_commit` only ever matches
+    /// against `merge_request.merge_commit_oid`, never touches git.
+    #[tokio::test]
+    async fn mcp_explain_commit_and_record_decision_tools_resolve_the_real_rationale_chain() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Rationale Org", common::OrgSlug::new(format!("mcp_rationale_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-rationale-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-rationale-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Rationale Other Org", common::OrgSlug::new(format!("mcp_rationale_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-rationale-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-rationale-agent", "rationale agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let merge_requests = state.merge_requests.clone();
+        let mr_reviews = state.mr_reviews.clone();
+        let task_references = state.task_references.clone();
+        let app = build_app(state);
+
+        // A real branch + a real, non-draft MR to merge.
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-rationale-proposal",
+                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "author_name": "Rationale Agent", "author_email": "rationale-agent@example.com",
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], serde_json::json!("agent-rationale-proposal"), "got {proposed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "source_branch": "agent-rationale-proposal", "target_branch": "main",
+                "title": "An agent-proposed change", "is_draft": false,
+            }),
+        )
+        .await;
+        let mr_id = uuid::Uuid::parse_str(opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}"))).unwrap();
+
+        // Land the "merge" directly at the metadata layer -- same
+        // established shortcut the open_merge_request test already uses,
+        // since `find_by_merge_commit` only ever reads this column, never
+        // touches git.
+        let merge_commit_oid = common::Oid::new("a".repeat(40)).unwrap();
+        merge_requests.merge_into(mr_id, merge_commit_oid.clone()).await.unwrap();
+        mr_reviews.submit_review(uuid::Uuid::new_v4(), mr_id, "bob", metadata::ReviewState::Approved).await.unwrap();
+        task_references.upsert_reference(uuid::Uuid::new_v4(), repo_id, &merge_commit_oid, "ACME-7", "acme").await.unwrap();
+
+        // Two decision records: one attached directly to the commit sha,
+        // one attached to the MR itself -- `explain_commit` must keep
+        // them apart.
+        let session_id = mcp_initialize(&app).await;
+        let commit_decision = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "record_decision",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "Commit rationale", "body": "why this diff", "commit": merge_commit_oid.as_str() }),
+        )
+        .await;
+        assert!(commit_decision["result"]["structuredContent"]["id"].is_string(), "got {commit_decision}");
+
+        let session_id = mcp_initialize(&app).await;
+        let mr_decision = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "record_decision",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "MR rationale", "body": "why this approach", "mr_id": mr_id }),
+        )
+        .await;
+        assert!(mr_decision["result"]["structuredContent"]["id"].is_string(), "got {mr_decision}");
+
+        // `record_decision` must reject neither commit nor mr_id given --
+        // mirrors `decision_record`'s own CHECK constraint.
+        let session_id = mcp_initialize(&app).await;
+        let orphan = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "record_decision",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "orphan", "body": "body" }),
+        )
+        .await;
+        let orphan_is_error = orphan["error"].is_object() || orphan["result"]["isError"] == serde_json::json!(true);
+        assert!(orphan_is_error, "a decision record attached to neither a commit nor an MR must be rejected, got {orphan}");
+
+        // The real point: one `explain_commit` call resolves the entire
+        // chain -- the MR, its review, both decision records (correctly
+        // separated), and the task reference.
+        let session_id = mcp_initialize(&app).await;
+        let explained =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "explain_commit", serde_json::json!({ "repo_id": repo_id.as_uuid(), "commit": merge_commit_oid.as_str() })).await;
+        let structured = &explained["result"]["structuredContent"];
+        assert_eq!(structured["commit_sha"], serde_json::json!(merge_commit_oid.as_str()), "got {explained}");
+        assert_eq!(structured["merge_request"]["id"], serde_json::json!(mr_id), "a real merge commit must resolve the MR it came through, got {explained}");
+        let mr_reviews_out = structured["mr_reviews"].as_array().unwrap_or_else(|| panic!("expected mr_reviews, got {explained}"));
+        assert_eq!(mr_reviews_out.len(), 1);
+        assert_eq!(mr_reviews_out[0]["reviewer_subject"], serde_json::json!("bob"));
+        let decision_records = structured["decision_records"].as_array().unwrap_or_else(|| panic!("expected decision_records, got {explained}"));
+        assert_eq!(decision_records.len(), 1, "only the sha-attached record, got {explained}");
+        assert_eq!(decision_records[0]["title"], serde_json::json!("Commit rationale"));
+        let mr_decision_records = structured["mr_decision_records"].as_array().unwrap_or_else(|| panic!("expected mr_decision_records, got {explained}"));
+        assert_eq!(mr_decision_records.len(), 1, "only the MR-attached record, got {explained}");
+        assert_eq!(mr_decision_records[0]["title"], serde_json::json!("MR rationale"));
+        let task_refs = structured["task_references"].as_array().unwrap_or_else(|| panic!("expected task_references, got {explained}"));
+        assert_eq!(task_refs.len(), 1);
+        assert_eq!(task_refs[0]["reference_text"], serde_json::json!("ACME-7"));
+
+        // An ordinary commit (never merged) resolves no MR at all -- the
+        // real, honest scope limit named in this crate's own docs.
+        let ordinary_sha = common::Oid::new("b".repeat(40)).unwrap();
+        let session_id = mcp_initialize(&app).await;
+        let ordinary =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "explain_commit", serde_json::json!({ "repo_id": repo_id.as_uuid(), "commit": ordinary_sha.as_str() })).await;
+        assert!(ordinary["result"]["structuredContent"]["merge_request"].is_null(), "got {ordinary}");
+
+        // ACL-filtered: both tools against a repo the agent cannot read
+        // must be rejected.
+        let session_id = mcp_initialize(&app).await;
+        let denied_explain =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "explain_commit", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "commit": ordinary_sha.as_str() })).await;
+        let denied_explain_is_error = denied_explain["error"].is_object() || denied_explain["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_explain_is_error, "explaining a commit in a repo the agent cannot read must be rejected, got {denied_explain}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied_record = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "record_decision",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "title": "x", "body": "y", "commit": ordinary_sha.as_str() }),
+        )
+        .await;
+        let denied_record_is_error = denied_record["error"].is_object() || denied_record["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_record_is_error, "recording a decision in a repo the agent cannot read must be rejected, got {denied_record}");
     }
 
     #[tokio::test]
