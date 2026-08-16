@@ -126,6 +126,28 @@ pub struct AppConfig {
     /// every one of them; an operator who *has* done the Kata install
     /// opts in explicitly by setting this.
     pub kata_runtime_class: Option<String>,
+    /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
+    /// sketch): `"primary"` (the default — every existing deployment
+    /// keeps behaving exactly as before) or `"read_replica"`. A
+    /// `"read_replica"` node is meant to run against a region-B Postgres
+    /// subscriber (P5-1) and a region-B-local `RepositoryStorage` kept
+    /// current via push-mirroring (P5-3) — this field itself carries no
+    /// storage wiring (that's just which `DATABASE_URL`/`repo_root` the
+    /// process was started with), only the *behavioral* switch: reads
+    /// are served locally, writes are forwarded to `primary_base_url`
+    /// instead of being accepted and silently diverging from the real
+    /// write region. Free text, not a strict enum, matching this
+    /// struct's own existing convention (`tls_enabled` aside, every
+    /// other mode-ish field here is a plain string) — parsed once into
+    /// `state::RegionRole` at startup, where an unrecognized value is a
+    /// real, loud startup failure, not a silent fallback to "primary."
+    pub region_role: String,
+    /// Required (and only meaningful) when `region_role = "read_replica"`
+    /// — the real write region's own externally-reachable base URL,
+    /// matching `ARCHITECTURE.md` §4.7's own diagram arrow ("writes
+    /// forwarded to Region A"). `None` on a primary node.
+    #[serde(default)]
+    pub primary_base_url: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -154,6 +176,8 @@ impl Default for AppConfig {
             tls_key_path: "./data/server_tls_key.pem".to_string(),
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
+            region_role: "primary".to_string(),
+            primary_base_url: None,
         }
     }
 }
@@ -202,6 +226,8 @@ mod tests {
         assert_eq!(cfg.tls_key_path, "./data/server_tls_key.pem");
         assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.kata_runtime_class, None);
+        assert_eq!(cfg.region_role, "primary");
+        assert_eq!(cfg.primary_base_url, None);
     }
 
     #[test]

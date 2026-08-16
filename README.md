@@ -67,6 +67,8 @@ A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs
 | `APP_OTLP_ENDPOINT=http://127.0.0.1:5081` | Exports real traces + logs to OpenObserve over OTLP/gRPC. **Off by default** — without it, telemetry stays stdout-JSON-only and nothing reaches OpenObserve's UI (`http://127.0.0.1:5080`, `admin@platform.dev` / `Platform-Dev-Obs1!`), even though the container is running. If you don't see recent data there, this is almost always why. |
 | `APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080` | The address `validate_proposed_change`'s own ephemeral k8s Job clones from (7F). Only ever needs changing in a real multi-node deployment where the Job's own pod can't reach this default. |
 | `APP_KATA_RUNTIME_CLASS=kata-qemu` | Requests real Kata isolation for `validate_proposed_change`'s own Job (7F, `k8s/kata-runtimeclass.yaml`). **Unset by default** — most deployments won't have done the real, sudo-gated P4-4 Kata install; the Job falls back to the cluster's plain `runc` handler until this is set. |
+| `APP_REGION_ROLE=read_replica` | Phase 5 (P5-4, geo-replication). `primary` by default (every existing deployment is unaffected). A `read_replica` node serves reads from its own local state and transparently reverse-proxies every write to `APP_PRIMARY_BASE_URL` — see `tasks/phase-5-geo-replication.md`. |
+| `APP_PRIMARY_BASE_URL=http://region-a.internal:8080` | Required when `APP_REGION_ROLE=read_replica` — the real write region's own reachable base URL. Refused at startup (a loud panic, not a silent fallback) if set without `read_replica`'s counterpart missing. |
 
 ## Trying out webhook delivery (P1-14)
 

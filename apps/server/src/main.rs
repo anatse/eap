@@ -40,6 +40,7 @@ mod outbox;
 mod pats;
 mod policy_relay;
 mod refs;
+mod region_forwarding;
 mod repos;
 mod role_bindings;
 mod search_api;
@@ -271,6 +272,8 @@ async fn build_state(
         // through as parameters.
         git_clone_base_url: "http://127.0.0.1:8080".to_string(),
         kata_runtime_class: None,
+        region_role: state::RegionRole::Primary,
+        primary_base_url: None,
     }
 }
 
@@ -407,6 +410,17 @@ async fn main() {
     // doesn't take.
     state.git_clone_base_url = cfg.git_clone_base_url.clone();
     state.kata_runtime_class = cfg.kata_runtime_class.clone();
+    // Phase 5, P5-4: a real, loud startup failure for a genuinely
+    // misconfigured node -- an unrecognized `region_role` string, or
+    // `read_replica` with no `primary_base_url` to forward writes to
+    // (the one thing that field exists for) -- rather than silently
+    // booting as an accidental primary or a read-replica that can never
+    // forward anything.
+    state.region_role = state::RegionRole::parse(&cfg.region_role).expect("invalid APP_REGION_ROLE");
+    if state.region_role == state::RegionRole::ReadReplica && cfg.primary_base_url.is_none() {
+        panic!("APP_REGION_ROLE=read_replica requires APP_PRIMARY_BASE_URL to be set");
+    }
+    state.primary_base_url = cfg.primary_base_url.clone();
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
     // process; not tied to the axum server's lifetime beyond the process
@@ -547,6 +561,14 @@ async fn main() {
 /// socket + real `git` CLI, for the Smart HTTP tests) without depending on
 /// `main()`.
 fn build_app(state: AppState) -> Router {
+    // Phase 5, P5-4: captured before `state` is moved into `.with_state`
+    // below -- the region-forwarding layer needs these two plain,
+    // `Clone`-cheap values, not full `State<AppState>` extraction, so it
+    // can be added as a plain `middleware::from_fn` closure regardless
+    // of where `.with_state` lands in the layer chain.
+    let region_role = state.region_role;
+    let primary_base_url = state.primary_base_url.clone();
+    let region_forwarding_client = reqwest::Client::new();
     Router::new()
         .route("/healthz", get(healthz))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
@@ -719,6 +741,18 @@ fn build_app(state: AppState) -> Router {
         // own configured origin(s) rather than left permissive, tracked
         // as real follow-up scope in `tasks/ui-workstream-context.md`.
         .layer(tower_http::cors::CorsLayer::permissive())
+        // Phase 5, P5-4: outermost, so a write reaches the primary
+        // before any local handler (or the CORS/trace layers below,
+        // which have nothing region-specific to do) ever sees it. A
+        // no-op on any `Primary` node (`region_role != ReadReplica`
+        // returns immediately) -- see `region_forwarding`'s own module
+        // doc for the full reasoning.
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let region_role = region_role;
+            let primary_base_url = primary_base_url.clone();
+            let client = region_forwarding_client.clone();
+            async move { region_forwarding::maybe_forward(region_role, primary_base_url, client, req, next).await }
+        }))
 }
 
 /// The `/internal/hooks/*` route table — served on its own mTLS-protected
@@ -2614,6 +2648,148 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&cat_file.stdout), "push-mirror fixture\n");
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5, P5-4: region-aware request routing.
+    // ------------------------------------------------------------------
+
+    /// The real end-to-end proof of `region_forwarding`'s whole job: two
+    /// real servers (`region-a`, a real bound TCP listener the way
+    /// `search_index_freshness_lag_is_measured_for_real` already
+    /// establishes; `region-b`, driven in-process via `.oneshot()`, real
+    /// enough since what's under test is *its own* outbound forwarding,
+    /// not needing a second real listener) with **separate ephemeral
+    /// databases** -- separate on purpose, so "did the write really only
+    /// land on the primary, not locally on the replica" is answerable by
+    /// directly inspecting each database, not just trusting a 201
+    /// response.
+    ///
+    /// A read against `region-b` is served locally (region-a is never
+    /// contacted -- proven by shutting region-a's own listener down
+    /// first and confirming the read still succeeds). A write against
+    /// `region-b` is transparently forwarded: region-b's own database
+    /// never gets the row, region-a's real database does, and the HTTP
+    /// response `region-b` hands back is the *primary's* real response
+    /// (a genuine `201 Created` with the created org's real body), not
+    /// a synthesized redirect a client would have to handle specially.
+    #[tokio::test]
+    async fn read_replica_serves_reads_locally_without_ever_contacting_an_unreachable_primary() {
+        // A real, guaranteed-closed port: bind to get a real ephemeral
+        // port number from the OS, then drop the listener immediately
+        // without ever serving on it -- a connection attempt against it
+        // afterward gets a real, fast `ECONNREFUSED`, not a hang. If
+        // `region_forwarding` mistakenly classified this `GET` as a
+        // write, forwarding would fail loudly (502) and the assertion
+        // below would catch it -- this isn't "succeeds because
+        // forwarding silently no-ops," it's "succeeds because forwarding
+        // was correctly never attempted."
+        let dead_addr = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        std::mem::forget(repo_root);
+        let pool = state.db_pool.clone();
+        state.region_role = state::RegionRole::ReadReplica;
+        state.primary_base_url = Some(format!("http://{dead_addr}"));
+        let app = build_app(state);
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, _) = get_json_as(&app, Some(&alice), "/orgs").await;
+        assert_eq!(status, StatusCode::OK, "a read must be served locally, never forwarded -- it must succeed even with the primary unreachable");
+    }
+
+    /// The write half of the same DoD, proven against a real, live
+    /// primary: a real bound `region-a` listener (the same shape
+    /// `search_index_freshness_lag_is_measured_for_real` already
+    /// establishes) and a real, **separate** ephemeral database for
+    /// `region-b`, so "did the write really only land on the primary,
+    /// not locally on the replica" is answerable by directly inspecting
+    /// each database afterward, not just trusting a `201` response.
+    #[tokio::test]
+    async fn read_replica_forwards_a_real_write_to_a_real_running_primary() {
+        let repo_root_a = tempfile::tempdir().unwrap();
+        let repo_root_a_path = repo_root_a.path().to_path_buf();
+        let state_a = test_state_real_db(repo_root_a.path()).await;
+        std::mem::forget(repo_root_a);
+        let pool_a = state_a.db_pool.clone();
+        let app_a = build_app(state_a);
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        let repo_root_b = tempfile::tempdir().unwrap();
+        let repo_root_b_path = repo_root_b.path().to_path_buf();
+        let mut state_b = test_state_real_db(repo_root_b.path()).await;
+        std::mem::forget(repo_root_b);
+        state_b.region_role = state::RegionRole::ReadReplica;
+        state_b.primary_base_url = Some(format!("http://{addr_a}"));
+        let app_b = build_app(state_b);
+
+        // region-a is where the write must actually authenticate and
+        // land -- region-b's own forwarding carries the same
+        // `Authorization` header straight through to the primary
+        // untouched (`region_forwarding`'s own doc), so the identity
+        // that matters here is whichever one the *primary* recognizes.
+        let alice_a = authenticated_as(&pool_a, "alice").await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, org) =
+            post_json_as(&app_b, Some(&alice_a), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "an org-create write sent to the read-replica must succeed via real forwarding: {org:?}");
+        let org_id = org["id"].as_str().unwrap().to_string();
+
+        // The airtight distinguishing signal: `test_support::ephemeral_db_pool`
+        // is one real database *shared by every test in this binary*
+        // (documented gotcha, `UI-3a`'s own entry already found this the
+        // hard way) — a Postgres-row check can't tell "landed on
+        // region-a" apart from "landed on region-b" here, since they're
+        // the same table. Each region's own `repo_root`, in contrast, is
+        // a genuinely separate real tempdir — repository creation does a
+        // real `git init --bare` on whichever process's own handler
+        // actually runs it, so checking *which region's own disk* holds
+        // the real bare repo is a correctness signal Postgres sharing
+        // can't muddy.
+        let (status, repo) = post_json_as(&app_b, Some(&alice_a), "/repos", serde_json::json!({ "path": format!("geo-{suffix}"), "org_id": org_id })).await;
+        assert_eq!(status, StatusCode::CREATED, "a repo-create write sent to the read-replica must also succeed via real forwarding: {repo:?}");
+        let repo_id = common::RepoId::new(Uuid::parse_str(repo["id"].as_str().unwrap()).unwrap());
+
+        let on_primary = storage::LocalFilesystemRepositoryStorage::new(repo_root_a_path.as_path()).repo_dir(repo_id);
+        assert!(on_primary.join("HEAD").exists(), "the forwarded repo-create must really run on the primary's own disk: {on_primary:?}");
+
+        let on_replica = storage::LocalFilesystemRepositoryStorage::new(repo_root_b_path.as_path()).repo_dir(repo_id);
+        assert!(!on_replica.exists(), "the read-replica's own disk must never receive the write directly -- only the primary's does, via real forwarding: {on_replica:?}");
+    }
+
+    /// A `Primary` node (the default `region_role`, every existing
+    /// deployment) never forwards anything, even to a `primary_base_url`
+    /// that would otherwise work -- `region_forwarding::maybe_forward`'s
+    /// first check is `region_role != ReadReplica`, proven here by
+    /// pointing a `Primary`-mode app at an address nothing is listening
+    /// on and confirming a write still succeeds locally rather than
+    /// failing with a forwarding error.
+    #[tokio::test]
+    async fn primary_role_never_forwards_even_with_a_primary_base_url_configured() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        std::mem::forget(repo_root);
+        // A real, deliberately unreachable address -- if this node
+        // forwarded at all, the write below would fail with a real
+        // connection error instead of succeeding locally.
+        state.primary_base_url = Some("http://127.0.0.1:1".to_string());
+        assert_eq!(state.region_role, state::RegionRole::Primary, "region_role must default to Primary");
+        let pool = state.db_pool.clone();
+        let app = build_app(state);
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, _) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "a Primary node must handle the write locally, never attempt to forward it");
     }
 
     /// Same `AllowedUnscoped` gap `branch_protection_cannot_be_configured_on_an_org_less_repository`

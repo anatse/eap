@@ -191,4 +191,40 @@ pub struct AppState {
     pub git_clone_base_url: String,
     /// See `config::AppConfig::kata_runtime_class`'s own doc.
     pub kata_runtime_class: Option<String>,
+    /// Phase 5, P5-4: parsed once from `config::AppConfig::region_role`
+    /// at startup (see that field's own doc) — a real, loud panic on an
+    /// unrecognized value rather than a silent fallback to `Primary`.
+    /// `build_state` defaults this the same way `git_clone_base_url`/
+    /// `kata_runtime_class` are defaulted; only `main()`'s real
+    /// production boot path overrides it from the real config.
+    pub region_role: RegionRole,
+    /// See `config::AppConfig::primary_base_url`'s own doc. `None` on a
+    /// `Primary` node; must be `Some` for `region_forwarding`'s own
+    /// middleware to do anything on a `ReadReplica` node (checked at
+    /// startup in `main()`, not silently ignored).
+    pub primary_base_url: Option<String>,
+}
+
+/// Phase 5, P5-4 (`ARCHITECTURE.md` §4.7's own geo-replication sketch —
+/// "Region B — read-only git ops ... writes forwarded to Region A").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegionRole {
+    #[default]
+    Primary,
+    ReadReplica,
+}
+
+impl RegionRole {
+    /// The only two real values `config::AppConfig::region_role` accepts
+    /// — anything else is a startup-time configuration error, surfaced
+    /// loudly (`main()` panics with a clear message) rather than
+    /// silently defaulting to `Primary` and accepting writes a
+    /// misconfigured read-replica node was never meant to accept.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "primary" => Ok(RegionRole::Primary),
+            "read_replica" => Ok(RegionRole::ReadReplica),
+            other => Err(format!("unrecognized region_role {other:?} (expected \"primary\" or \"read_replica\")")),
+        }
+    }
 }
