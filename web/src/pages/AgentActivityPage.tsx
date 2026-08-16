@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, GitBranch, GitPullRequest, Lightbulb, User } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
 import { Link, useLocation, useParams } from "react-router";
 import { listAgentActivity, type AgentActivityEntry } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -82,13 +82,13 @@ export function AgentActivityPage() {
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="font-mono text-sm">{entry.action}</span>
                     <TokenKindBadge kind={entry.token_kind} />
+                    <OutcomeBadge outcome={entry.outcome} />
                   </div>
                   <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground" title={entry.resource_ref}>
                     {entry.resource_ref}
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {entry.subject} · {new Date(entry.created_at).toLocaleString()}
-                    {entry.outcome ? ` · ${entry.outcome}` : ""}
                   </p>
                 </div>
               </li>
@@ -111,6 +111,7 @@ function ActionIcon({ action }: { action: string }) {
   if (action === "propose_file_change") return <GitBranch className={className} />;
   if (action === "open_merge_request") return <GitPullRequest className={className} />;
   if (action === "record_decision") return <Lightbulb className={className} />;
+  if (action === "validate_proposed_change") return <ShieldCheck className={className} />;
   return <Bot className={className} />;
 }
 
@@ -121,4 +122,41 @@ function TokenKindBadge({ kind }: { kind: string }) {
       {kind}
     </Badge>
   );
+}
+
+/// Only `validate_proposed_change` sets a real outcome today (it knows
+/// its own result synchronously, unlike propose_file_change/
+/// open_merge_request/record_decision, whose eventual merged/closed/
+/// reverted outcome is real, deferred scope) -- "completed" reads as a
+/// pass, "timed out"/"job failed"/an "error: ..." string as a real
+/// failure. Free text on the backend (`agent_provenance.outcome`, no
+/// closed enum on this page's own end either), so an unrecognized
+/// future value still renders, just without a color opinion.
+function OutcomeBadge({ outcome }: { outcome?: string }) {
+  if (!outcome) return null;
+  if (outcome === "completed") {
+    return (
+      <Badge variant="outline" className="gap-1 text-green-700">
+        <CheckCircle2 className="size-3" />
+        {outcome}
+      </Badge>
+    );
+  }
+  if (outcome === "timed out") {
+    return (
+      <Badge variant="outline" className="gap-1 text-amber-700">
+        <Clock className="size-3" />
+        {outcome}
+      </Badge>
+    );
+  }
+  if (outcome === "job failed" || outcome.startsWith("error:")) {
+    return (
+      <Badge variant="outline" title={outcome} className="max-w-60 gap-1 text-ellipsis text-red-700">
+        <XCircle className="size-3 shrink-0" />
+        <span className="truncate">{outcome}</span>
+      </Badge>
+    );
+  }
+  return <Badge variant="outline">{outcome}</Badge>;
 }

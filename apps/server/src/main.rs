@@ -2625,7 +2625,14 @@ mod tests {
 
         drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id).await;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        // 120s, not 60s: found flaky under a full `cargo test --workspace`
+        // run (200+ tests, real system contention on top of the real
+        // outbox-relay/Kafka/push_to_remote latency itself) despite being
+        // rock solid in isolation -- the same class of widening
+        // `search_index_freshness_lag_is_measured_for_real`'s own 60s
+        // (from an original 20s) already documents for an identical
+        // "latest"-offset consumer under the same kind of load.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
             let output = tokio::process::Command::new("git")
                 .args(["--git-dir", ".", "rev-parse", "refs/heads/main"])
@@ -8954,6 +8961,7 @@ mod tests {
         let mcp_port = mcp_listener.local_addr().unwrap().port();
         let mut state = state;
         state.git_clone_base_url = format!("http://{node_ip}:{mcp_port}");
+        let git_backend = state.git_backend.clone();
         let app = build_app(state);
         tokio::spawn(async move {
             axum::serve(mcp_listener, app).await.unwrap();
@@ -9009,6 +9017,36 @@ mod tests {
         assert_eq!(structured["outcome"], serde_json::json!("completed"), "got {result}");
         let logs = structured["logs"].as_str().unwrap_or_else(|| panic!("expected real logs, got {result}"));
         assert!(logs.contains("seed"), "expected the real checked-out seed.txt's own content in the logs, got: {logs}");
+
+        // Found live, 2026-08-16 (the user asked to actually *see* a 7F
+        // run and it was invisible everywhere): unlike propose_file_change/
+        // open_merge_request/record_decision, this tool already knows its
+        // own real outcome synchronously -- it must record it, not leave
+        // `outcome` null the way those three genuinely have to.
+        let activity_body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "list_agent_activity", "arguments": { "repo_id": repo_id.as_uuid() } }
+        });
+        let activity_resp = client
+            .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session_id)
+            .header("authorization", &bearer)
+            .json(&activity_body)
+            .send()
+            .await
+            .unwrap();
+        let activity_text = activity_resp.text().await.unwrap();
+        let activity_line = activity_text.lines().filter_map(|l| l.strip_prefix("data: ")).rfind(|d| !d.is_empty()).expect("expected a real SSE data line");
+        let activity: serde_json::Value = serde_json::from_str(activity_line).unwrap();
+        let entries = activity["result"]["structuredContent"]["entries"].as_array().unwrap_or_else(|| panic!("expected an entries array, got {activity}"));
+        assert_eq!(entries.len(), 1, "expected exactly the one real validate_proposed_change action, got {activity}");
+        assert_eq!(entries[0]["action"], serde_json::json!("validate_proposed_change"));
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        let expected_sha = refs.iter().find(|r| r.name == "refs/heads/main").expect("expected a real refs/heads/main").target.to_string();
+        assert_eq!(entries[0]["resource_ref"], serde_json::json!(expected_sha), "resource_ref must be the real validated sha, got {activity}");
+        assert_eq!(entries[0]["outcome"], serde_json::json!("completed"), "the real outcome must be recorded immediately, not left null, got {activity}");
     }
 
     /// The fourth MCP slice, and the Agent Gateway's first write-capable

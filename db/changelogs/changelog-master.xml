@@ -40,4 +40,5 @@
     <include file="0026-code-symbol-occurrence.sql" relativeToChangelogFile="true"/>
     <include file="0027-decision-record.sql" relativeToChangelogFile="true"/>
     <include file="0028-commit-embedding.sql" relativeToChangelogFile="true"/>
+    <include file="0029-agent-provenance-outcome-values.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -320,24 +320,38 @@ impl AgentGateway {
     /// §4.13's Provenance & Outcome Ledger) — best-effort: the real git/MR
     /// action this call follows has already succeeded by the time this
     /// runs, so a provenance-write failure is logged, not propagated as
-    /// the overall tool call's own failure. `outcome`/`outcome_at` are
-    /// deliberately left unset by every caller today — wiring a real
-    /// outcome update into `apps/server::merge_requests`'s merge/close
-    /// handlers is real, separate, deferred scope (this phase's own entry
-    /// survey already named it), not attempted here.
-    async fn record_provenance(&self, repo_id: RepoId, subject: &str, kind: auth::pat::TokenKind, action: &str, resource_ref: &str) {
+    /// the overall tool call's own failure.
+    ///
+    /// `outcome` is `None` for `propose_file_change`/`open_merge_request`/
+    /// `record_decision` — their real outcome (merged? reverted? an
+    /// incident?) is a genuine future event this call can't know yet;
+    /// wiring a real update into `apps/server::merge_requests`'s
+    /// merge/close handlers is real, separate, deferred scope (this
+    /// phase's own entry survey already named it), not attempted here.
+    /// `validate_proposed_change` is different — found live, 2026-08-16,
+    /// while the user asked to actually *see* a 7F run: unlike the other
+    /// three tools it already knows its own real `succeeded`/`outcome`
+    /// synchronously, in the same call, so leaving `outcome` unset for it
+    /// too was a real, avoidable gap, not the same "genuinely unknown yet"
+    /// case — this is what closes it, not a schema change.
+    async fn record_provenance(&self, repo_id: RepoId, subject: &str, kind: auth::pat::TokenKind, action: &str, resource_ref: &str, outcome: Option<&str>) {
         let kind_str = match kind {
             auth::pat::TokenKind::Human => "human",
             auth::pat::TokenKind::Agent => "agent",
         };
-        if let Err(e) = sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref) VALUES ($1, $2, $3, $4, $5)")
-            .bind(repo_id.as_uuid())
-            .bind(subject)
-            .bind(kind_str)
-            .bind(action)
-            .bind(resource_ref)
-            .execute(&self.db_pool)
-            .await
+        let outcome_at = outcome.map(|_| chrono::Utc::now());
+        if let Err(e) = sqlx::query(
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(subject)
+        .bind(kind_str)
+        .bind(action)
+        .bind(resource_ref)
+        .bind(outcome)
+        .bind(outcome_at)
+        .execute(&self.db_pool)
+        .await
         {
             tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to record agent provenance");
         }
@@ -1171,7 +1185,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ValidateProposedChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
-        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_read(&claims, repo_id).await?;
 
@@ -1201,6 +1215,17 @@ impl AgentGateway {
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
         }
+
+        // Unlike the other three write-shaped tools, this one already
+        // knows its own real outcome by the time it returns — recorded
+        // directly, not left for a deferred update like theirs (see
+        // `record_provenance`'s own doc for why that split is correct,
+        // not an inconsistency).
+        let outcome = match &result {
+            Ok(output) => output.outcome.clone(),
+            Err(e) => format!("error: {e}"),
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, "validate_proposed_change", sha.as_str(), Some(&outcome)).await;
 
         result.map(Json)
     }
@@ -1263,7 +1288,7 @@ impl AgentGateway {
             McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
         })?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch).await;
+        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None).await;
 
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
@@ -1332,7 +1357,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string()).await;
+        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None).await;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
@@ -1527,7 +1552,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string()).await;
+        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))
     }

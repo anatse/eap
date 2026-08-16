@@ -2469,7 +2469,13 @@ components:
         outcome:
           type: string
           nullable: true
-          description: Unset by every writer today (real, named deferred scope) — reserved for a future merged/reverted/incident update.
+          description: >
+            Set immediately for validate_proposed_change ("completed",
+            "timed out", "job failed", or "error: ..."), since it knows
+            its own real outcome synchronously. Null for
+            propose_file_change/open_merge_request/record_decision --
+            their eventual merged/closed/reverted outcome is real,
+            deferred scope (wiring an update into merge/close handlers).
     CreateMergeRequestRequest:
       type: object
       required: [source_repo_id, source_branch, target_branch, title]
