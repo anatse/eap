@@ -275,6 +275,17 @@ const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 
 #[tokio::main]
 async fn main() {
+    // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
+    // `validate_proposed_change`) panics ("Could not automatically
+    // determine the process-level CryptoProvider") unless a process-wide
+    // default is installed first -- found live, the hard way, against
+    // this project's own real demo server: every other `rustls` use in
+    // this binary (`internal_tls.rs`/`server_tls.rs`) only ever
+    // constructs its own *local* provider instance for one specific TLS
+    // config, never the global default `kube`'s own transport needs.
+    // `ring`, matching that same existing choice, installed once, here,
+    // before anything in this binary could possibly need it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = AppConfig::load().expect("failed to load config");
     // Kept alive for the process's whole lifetime by staying bound in
     // `main()`'s own top-level scope — main() itself never returns until
