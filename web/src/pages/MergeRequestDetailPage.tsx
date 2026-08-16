@@ -84,6 +84,14 @@ export function MergeRequestDetailPage() {
     setActionError(null);
     try {
       setMr(await action());
+      // A merge/close changes what `getMrDiff` resolves (the target
+      // branch tip moves, or a fork/no-op range starts applying) --
+      // without this, the Changes panel below kept showing the diff as
+      // it was *before* the action, even though the status badge and
+      // action buttons above had already updated correctly.
+      const diffData = await getMrDiff(repoId, mrId);
+      setDiff(diffData);
+      setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
     } catch (e) {
       setActionError(String(e));
     } finally {
