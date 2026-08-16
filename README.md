@@ -117,32 +117,33 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Nine tools today: `list_repositories`, `get_repo_tree` (files/directories
-at a path and ref), `get_file_content` (one file's real content),
-`search_commits` (full-text search over commit messages/authors, ACL-filtered
-per hit), `propose_file_change`, `open_merge_request`,
-`list_agent_activity` — the Provenance & Outcome Ledger's read side
-(`ARCHITECTURE.md`'s own §4.13 sub-capability 7E) — and
-`index_repository`/`find_code_references`, the Code Intelligence Graph
-(7B): a real `rust-analyzer scip` run over a real checkout, parsed and
-stored, then queryable by symbol (exact SCIP symbol string, or a plain
-name like `"GitBackend"` matched against a defining occurrence's display
-name). Indexing is on-demand, not automatic per push.
+Nine tools today, in four groups:
 
-Every successful `propose_file_change`/`open_merge_request` call records
-who (real PAT subject + `human`/`agent` kind), what, and which resource
-in `agent_provenance`; `list_agent_activity` reads it back, ACL-filtered.
-Outcome tracking (merged/reverted/closed) exists in the schema but isn't
-wired to anything yet — real, named follow-up.
+- **Browse & search** (`Action::Read`) — `list_repositories`, `get_repo_tree`,
+  `get_file_content`, `search_commits` (full-text over commit
+  messages/authors, ACL-filtered per hit, same as the REST route).
+- **Propose a change** — `propose_file_change` (`Action::Write`, the same
+  as `git push`) commits one file change onto a **brand-new branch
+  only**: it structurally can never touch an existing ref, protected or
+  not, so `ARCHITECTURE.md`'s "propose-not-merge" default holds by
+  construction, not by a check that could be bypassed. `open_merge_request`
+  (`Action::Read`) takes that branch and opens a real MR from it,
+  defaulting `is_draft` to `true` (the REST API itself defaults to
+  `false`) — not cosmetic: a draft MR is unmergeable at the database
+  level until a human calls `mark_ready`, so an agent-opened MR can't be
+  merged by accident regardless of who else touches it later.
+- **Provenance** (7E) — every successful `propose_file_change`/
+  `open_merge_request` call records who (real PAT subject +
+  `human`/`agent` kind), what, and which resource in `agent_provenance`;
+  `list_agent_activity` reads it back, ACL-filtered. Outcome tracking
+  (merged/reverted/closed) exists in the schema but isn't wired to
+  anything yet.
+- **Code intelligence** (7B) — `index_repository` runs a real
+  `rust-analyzer scip` index over a real checkout of a repo (on-demand,
+  not automatic per push) and stores it; `find_code_references` queries
+  it by an exact SCIP symbol string or a plain name (e.g. `"GitBackend"`,
+  matched against a defining occurrence's display name), returning real
+  definitions and references with file/line ranges.
 
-`propose_file_change` commits one file change onto a **brand-new branch
-only**: it requires `Action::Write` (the same as `git push`) and
-structurally can never touch an existing ref, protected or not,
-so `ARCHITECTURE.md`'s "propose-not-merge" default holds by construction,
-not by a check that could be bypassed. `open_merge_request` takes that
-branch and opens a real MR from it — defaulting `is_draft` to `true`
-(the REST API defaults to `false`), which isn't cosmetic: a draft MR is
-unmergeable at the database level until a human calls `mark_ready`, so
-an agent-opened MR can't be merged by accident regardless of who else
-touches it later. Diff, blame, review-read tools, and any way to
-self-merge are real, named follow-up, not built yet.
+Diff, blame, review-read tools, and any way to self-merge are real,
+named follow-up, not built yet.
