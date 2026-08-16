@@ -28,7 +28,7 @@ make that work.
 - **Phase 2** — review & external CI/CD: merge requests, diff/CODEOWNERS review, commit comments + task-tracker linking, check runs, a real Merge Gate, Jenkins/ArgoCD reference integrations.
 - **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
 - **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
-- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing twelve typed tools — repo browse/search (keyword and semantic), propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, a rationale graph answering "why does this commit look like this", and a real local-ONNX semantic index over commit messages (all in [`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+- **Phase 7** (done) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing thirteen typed tools — repo browse/search (keyword and semantic), propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, a rationale graph answering "why does this commit look like this", a real local-ONNX semantic index over commit messages (all in [`crates/intelligence`](crates/intelligence)), and a real ephemeral Kubernetes sandbox that checks out and validates a proposed change before an MR opens — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
 
 The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
 
@@ -53,6 +53,8 @@ cargo run --bin server                  # starts the server (default: 0.0.0.0:80
 
 The three setup scripts (after `migrate.sh`) are required, not optional — the P1-9/P1-10/P1-11 tests they provision for deliberately `assert!` rather than silently skip when the resource is missing (a silently-skipped test would be a green suite that proved nothing), so `cargo test --workspace` hard-fails without them. `./scripts/setup-shared-fs-mount.sh --stop` tears the mount down.
 
+**Also required for a fully green suite, since 7F**: a reachable Kubernetes cluster (`KUBECONFIG`/`~/.kube/config`) — `crates/agentgw`'s `validate_proposed_change` test drives a real `Job` against it, the same "assert, don't silently skip" stance as the three scripts above. `k8s/dev-stack/` stands up a real one on this project's own dev machine (see that directory's own README); a real Keycloak testcontainer (`DOCKER_HOST=unix:///run/user/<uid>/podman/podman.sock` on this project's own Podman dev box) is the other real, hard test dependency, for `crates/auth`'s own key-rotation test.
+
 Alternatively, `./demo/run-demo.sh up` brings up an equivalent stand (reusing an already-running root stack on the same ports if there is one) and starts a real `--release` server against it — `./demo/run-demo.sh down` tears it down. Its own data lives under `demo/data/`, isolated from the root stack.
 
 A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs the identical seven services as real Kubernetes pods on a real cluster instead of `podman-compose` — useful if you're also validating the Kata Containers `RuntimeClass` (`k8s/kata-runtimeclass.yaml`, see that directory's own README for what's proven versus still open) and want everything on one real control plane. `hostNetwork: true` throughout, so it's a drop-in replacement on the same ports — no code or script changes needed either way.
@@ -63,6 +65,8 @@ A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs
 |---|---|
 | `APP_TLS_ENABLED=true` | Serves HTTPS natively (self-signed cert, generated once and reused across restarts) instead of plain HTTP — needed for the web UI's OAuth PKCE flow in most browsers. |
 | `APP_OTLP_ENDPOINT=http://127.0.0.1:5081` | Exports real traces + logs to OpenObserve over OTLP/gRPC. **Off by default** — without it, telemetry stays stdout-JSON-only and nothing reaches OpenObserve's UI (`http://127.0.0.1:5080`, `admin@platform.dev` / `Platform-Dev-Obs1!`), even though the container is running. If you don't see recent data there, this is almost always why. |
+| `APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080` | The address `validate_proposed_change`'s own ephemeral k8s Job clones from (7F). Only ever needs changing in a real multi-node deployment where the Job's own pod can't reach this default. |
+| `APP_KATA_RUNTIME_CLASS=kata-qemu` | Requests real Kata isolation for `validate_proposed_change`'s own Job (7F, `k8s/kata-runtimeclass.yaml`). **Unset by default** — most deployments won't have done the real, sudo-gated P4-4 Kata install; the Job falls back to the cluster's plain `runc` handler until this is set. |
 
 ## Trying out webhook delivery (P1-14)
 
@@ -119,7 +123,7 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Twelve tools today, in six groups:
+Thirteen tools today, in seven groups:
 
 - **Browse & search** (`Action::Read`) — `list_repositories`, `get_repo_tree`,
   `get_file_content`, `search_commits` (full-text over commit
@@ -164,6 +168,16 @@ Twelve tools today, in six groups:
   the semantic counterpart to `search_commits`'s full-text search over
   the identical corpus. Single-repo only, unlike `search_commits`'s
   optional cross-repo scope — a real, deliberate limit, not an oversight.
+- **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
+  checks out a real ref inside a real, short-lived Kubernetes `Job`
+  (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`
+  configured — most won't, since it needs the real, sudo-gated P4-4
+  install) and runs a real caller-supplied command, e.g. `cargo build`,
+  returning pass/fail plus logs — an agent gets to see a proposed change
+  actually compile/pass before opening the MR, `ARCHITECTURE.md`'s own
+  "it touches nothing shared" framing. The Job's own container clones
+  over a fresh, minutes-lived credential minted (and revoked) for that
+  one call, never the caller's own longer-lived PAT.
 
 Diff, blame, review-read tools, and any way to self-merge are real,
 named follow-up, not built yet.

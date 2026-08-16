@@ -100,6 +100,32 @@ pub struct AppConfig {
     /// restart, not just once). Only read when `tls_enabled` is true.
     pub tls_cert_path: String,
     pub tls_key_path: String,
+    /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace):
+    /// the URL `crates/agentgw`'s `validate_proposed_change` tool gives
+    /// an ephemeral k8s Job so its own in-container `git clone` can reach
+    /// this server. Deliberately separate from `callback_base_url`
+    /// (`main.rs`) — that one is the *internal*, mTLS-only hooks
+    /// listener a `git` subprocess calls back on; this is the *public*
+    /// git-over-HTTP address an arbitrary validation container clones
+    /// from, a different concern with a different trust boundary. A
+    /// real multi-node deployment needs this set to a real,
+    /// externally-reachable address — the `127.0.0.1` default only ever
+    /// works when the Job's own pod shares the server's host network
+    /// (this project's own dev-stack convention, `k8s/dev-stack/*.yaml`'s
+    /// `hostNetwork: true`), named here rather than assumed to work
+    /// everywhere.
+    pub git_clone_base_url: String,
+    /// The `RuntimeClass` name (`k8s/kata-runtimeclass.yaml`'s own
+    /// `kata-qemu`) `validate_proposed_change`'s own Job requests for
+    /// real Kata isolation — `ARCHITECTURE.md` §4.13's own "an agent gets
+    /// a sandbox... it touches nothing shared" default. `None` (the
+    /// default) omits `runtimeClassName` entirely, falling back to the
+    /// cluster's plain `runc` handler — most deployments of this
+    /// platform won't have Kata installed at all (P4-4's own real,
+    /// sudo-gated survey), so requiring it unconditionally would break
+    /// every one of them; an operator who *has* done the Kata install
+    /// opts in explicitly by setting this.
+    pub kata_runtime_class: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -126,6 +152,8 @@ impl Default for AppConfig {
             tls_enabled: false,
             tls_cert_path: "./data/server_tls_cert.pem".to_string(),
             tls_key_path: "./data/server_tls_key.pem".to_string(),
+            git_clone_base_url: "http://127.0.0.1:8080".to_string(),
+            kata_runtime_class: None,
         }
     }
 }
@@ -172,6 +200,8 @@ mod tests {
         assert!(!cfg.tls_enabled);
         assert_eq!(cfg.tls_cert_path, "./data/server_tls_cert.pem");
         assert_eq!(cfg.tls_key_path, "./data/server_tls_key.pem");
+        assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
+        assert_eq!(cfg.kata_runtime_class, None);
     }
 
     #[test]

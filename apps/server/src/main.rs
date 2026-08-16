@@ -255,6 +255,11 @@ async fn build_state(
         rationale_graph,
         embedder,
         vector_index,
+        // Real defaults, matching `config::AppConfig::default()` -- see
+        // this function's own doc for why it's these two, not threaded
+        // through as parameters.
+        git_clone_base_url: "http://127.0.0.1:8080".to_string(),
+        kata_runtime_class: None,
     }
 }
 
@@ -356,7 +361,7 @@ async fn main() {
     let internal_addr = internal_std_listener.local_addr().unwrap();
     tracing::info!(addr = %internal_addr, "internal hooks listener (mTLS) up");
 
-    let state = build_state(
+    let mut state = build_state(
         &repo_root,
         db_pool,
         event_producer,
@@ -370,6 +375,16 @@ async fn main() {
         },
         cfg.task_tracker_url.clone(),
     ).await;
+    // Phase 7, 7F: `build_state` itself takes no `AppConfig` (every one
+    // of its ~26 test call sites would need updating for two fields only
+    // the real production boot path actually needs to override) --
+    // `build_state` sets sensible defaults, and only the real entry
+    // point overrides them from the real config, the same "narrow,
+    // explicit override after construction" shape as any other
+    // config-driven field this deliberately unparameterized function
+    // doesn't take.
+    state.git_clone_base_url = cfg.git_clone_base_url.clone();
+    state.kata_runtime_class = cfg.kata_runtime_class.clone();
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
     // process; not tied to the axum server's lifetime beyond the process
@@ -611,6 +626,9 @@ fn build_app(state: AppState) -> Router {
                 state.rationale_graph.clone(),
                 state.embedder.clone(),
                 state.vector_index.clone(),
+                state.organizations.clone(),
+                state.git_clone_base_url.clone(),
+                state.kata_runtime_class.clone(),
             )),
         )
         .route(
@@ -8433,6 +8451,141 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "semantic search against a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// Phase 7, 7F (2026-08-16): `validate_proposed_change`, proven
+    /// against a real Kubernetes cluster -- not a mock, the same
+    /// "real infra, hard-required, `assert!` not silently skipped"
+    /// discipline `crates/auth`'s own `key_rotation.rs` already applies
+    /// to its Keycloak testcontainer. Needs a reachable cluster
+    /// (`KUBECONFIG`/`~/.kube/config`, `kube::Client::try_default`) --
+    /// panics with a clear message rather than silently skipping if
+    /// none is reachable, so a green `cargo test --workspace` never
+    /// means this path went untested.
+    ///
+    /// **A real networking wrinkle, solved for real rather than faked**:
+    /// the ephemeral validation Job's own container clones over the
+    /// network, from inside the cluster's own pod network -- `127.0.0.1`
+    /// there is the *pod's* loopback, not this test binary's. Resolves
+    /// the real node's own `InternalIP` via the Kubernetes API (the
+    /// address every pod can actually reach the host at) and binds this
+    /// test's own server to `0.0.0.0`, not `127.0.0.1`, so the real Job
+    /// can really clone from it.
+    #[tokio::test]
+    async fn mcp_validate_proposed_change_tool_runs_a_real_isolated_k8s_job_that_checks_out_and_reports_pass() {
+        // `kube`'s own rustls-tls path needs a process-wide default
+        // `CryptoProvider` installed -- found the hard way (a real
+        // panic, not assumed): nothing else in this test binary happens
+        // to install one first. `ring`, matching `internal_tls.rs`/
+        // `server_tls.rs`'s own already-established choice elsewhere in
+        // this crate. `.ok()`: a second call (e.g. from another test in
+        // the same binary) returning "already installed" is not an
+        // error worth failing on.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let kube_client = kube::Client::try_default().await.unwrap_or_else(|e| {
+            panic!(
+                "this test needs a reachable Kubernetes cluster (KUBECONFIG / ~/.kube/config): {e}\n\
+                 See k8s/dev-stack/README.md for how this project's own dev cluster is stood up."
+            )
+        });
+        let nodes: kube::Api<k8s_openapi::api::core::v1::Node> = kube::Api::all(kube_client);
+        let node_list = nodes.list(&kube::api::ListParams::default()).await.expect("failed to list cluster nodes");
+        let node_ip = node_list
+            .items
+            .first()
+            .and_then(|n| n.status.as_ref())
+            .and_then(|s| s.addresses.as_ref())
+            .and_then(|addrs| addrs.iter().find(|a| a.type_ == "InternalIP"))
+            .map(|a| a.address.clone())
+            .expect("expected at least one node with a real InternalIP");
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", hook_addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Validate Org", common::OrgSlug::new(format!("mcp_validate_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-validate-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-validate-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-validate-agent", "validate agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+
+        // Bind on 0.0.0.0, not 127.0.0.1 -- the real Job's own pod
+        // reaches this test binary over the real cluster network, at
+        // the node's own real IP resolved above.
+        let mcp_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let mcp_port = mcp_listener.local_addr().unwrap().port();
+        let mut state = state;
+        state.git_clone_base_url = format!("http://{node_ip}:{mcp_port}");
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(mcp_listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+        });
+        let init_resp = client
+            .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .unwrap();
+        let session_id = init_resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+
+        let call_body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "validate_proposed_change",
+                "arguments": {
+                    "repo_id": repo_id.as_uuid(),
+                    "ref": "main",
+                    // Real, small image bundling both a shell and git --
+                    // the same "clone, then run the caller's own
+                    // command" flow any real toolchain image would need.
+                    "image": "docker.io/alpine/git:latest",
+                    "command": ["cat", "seed.txt"],
+                    "timeout_seconds": 120,
+                }
+            }
+        });
+        let call_resp = client
+            .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session_id)
+            .header("authorization", &bearer)
+            .json(&call_body)
+            .send()
+            .await
+            .unwrap();
+        let body = call_resp.text().await.unwrap();
+        let json_line = body.lines().filter_map(|l| l.strip_prefix("data: ")).rfind(|d| !d.is_empty()).expect("expected a real SSE data line");
+        let result: serde_json::Value = serde_json::from_str(json_line).unwrap();
+
+        let structured = &result["result"]["structuredContent"];
+        assert_eq!(structured["succeeded"], serde_json::json!(true), "expected the real Job to succeed, got {result}");
+        assert_eq!(structured["outcome"], serde_json::json!("completed"), "got {result}");
+        let logs = structured["logs"].as_str().unwrap_or_else(|| panic!("expected real logs, got {result}"));
+        assert!(logs.contains("seed"), "expected the real checked-out seed.txt's own content in the logs, got: {logs}");
     }
 
     /// The fourth MCP slice, and the Agent Gateway's first write-capable

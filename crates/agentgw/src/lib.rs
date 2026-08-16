@@ -115,14 +115,35 @@
 //! deliberate scope limit, not silently narrower than `search_commits`'s
 //! own optional cross-repo scope by accident.
 //!
-//! **Scope, named honestly.** Twelve tools total
+//! **Ephemeral validation sandbox (7F) as of the tenth slice
+//! (2026-08-16)** — `validate_proposed_change`. A real, short-lived
+//! Kubernetes `Job` (`kube`/`k8s-openapi`, spiked live against this
+//! project's own real cluster before writing any of this tool's code) —
+//! the exact object `k8s/ci-job-template.yaml` was designed around,
+//! requesting `k8s/kata-runtimeclass.yaml`'s own `RuntimeClass` when the
+//! deployment has one configured (`kata_runtime_class`, `None` by
+//! default — most deployments of this platform won't have done the
+//! P4-4 Kata install at all). The Job's own container clones `ref` over
+//! this platform's real git-over-HTTP using a fresh, minutes-lived PAT
+//! minted (and revoked afterward) for that one call — never the
+//! caller's own longer-lived token, which would otherwise sit readable
+//! in the Job's spec for as long as the cluster keeps the finished
+//! object around — checks out the exact resolved commit (never a
+//! mutable branch tip), and runs the caller's own command.
+//! `Action::Read`: nothing about the target repository changes, the
+//! same standing `index_repository` already has for deriving a report
+//! from existing content.
+//!
+//! **Scope, named honestly.** Thirteen tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
 //! `list_agent_activity`, `index_repository`, `find_code_references`,
-//! `explain_commit`, `record_decision`, `semantic_search_commits`) —
-//! enough to browse, search (both keyword and semantic), propose a real
-//! change, see what agents have done, query real code intelligence, and
-//! see (or add to) a commit's own rationale through MCP. No audit-event
+//! `explain_commit`, `record_decision`, `semantic_search_commits`,
+//! `validate_proposed_change`) — enough to browse, search (both keyword
+//! and semantic), propose a real change, see what agents have done,
+//! query real code intelligence, see (or add to) a commit's own
+//! rationale, and validate a proposed change in a real isolated sandbox
+//! before opening an MR, through MCP. No audit-event
 //! emission yet (there is no "an MCP tool was
 //! called" domain event today — inventing one is real, separate scope,
 //! not silently assumed here); no rate-limit or kill-switch yet (nothing
@@ -130,16 +151,21 @@
 //! diff, blame, comment, or review-read tools yet; no way to self-merge
 //! (a real, deliberate gap — nothing here calls
 //! `MergeRequestRepository`'s own `merge`/`mark_ready`); no per-push
-//! automatic indexing (7B's `index_repository` is on-demand only). All
-//! named as follow-up in `tasks/phase-7-context.md`, not claimed done
-//! here.
+//! automatic indexing (7B's `index_repository` is on-demand only);
+//! `validate_proposed_change` isn't wired into `propose_file_change`/
+//! `open_merge_request` automatically — a caller invokes it as its own
+//! explicit step. All named as follow-up in `tasks/phase-7-context.md`,
+//! not claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
 use common::RepoId;
 use git::GitBackend;
 use intelligence::VectorIndex as _;
-use metadata::{MergeRequestRepository, MetadataRepository};
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, DeleteParams, LogParams, PostParams};
+use metadata::{MergeRequestRepository, MetadataRepository, OrganizationRepository};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -165,6 +191,9 @@ pub struct AgentGateway {
     rationale_graph: Arc<intelligence::RationaleGraph>,
     embedder: Arc<dyn intelligence::Embedder>,
     vector_index: Arc<intelligence::PgVectorIndex>,
+    organizations: Arc<dyn OrganizationRepository>,
+    git_clone_base_url: String,
+    kata_runtime_class: Option<String>,
 }
 
 impl AgentGateway {
@@ -180,8 +209,25 @@ impl AgentGateway {
         rationale_graph: Arc<intelligence::RationaleGraph>,
         embedder: Arc<dyn intelligence::Embedder>,
         vector_index: Arc<intelligence::PgVectorIndex>,
+        organizations: Arc<dyn OrganizationRepository>,
+        git_clone_base_url: String,
+        kata_runtime_class: Option<String>,
     ) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel, rationale_graph, embedder, vector_index }
+        Self {
+            db_pool,
+            authorizer,
+            metadata,
+            git_backend,
+            search_index,
+            merge_requests,
+            code_intel,
+            rationale_graph,
+            embedder,
+            vector_index,
+            organizations,
+            git_clone_base_url,
+            kata_runtime_class,
+        }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -295,6 +341,211 @@ impl AgentGateway {
         {
             tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to record agent provenance");
         }
+    }
+
+    /// Phase 7, 7F: resolves `repo_id`'s own real, addressable clone
+    /// URL -- the org-qualified path (`ARCHITECTURE.md`'s own
+    /// "acme/platform/backend" shape, org path dot-joined ancestor
+    /// slugs with `.` replaced by `/`) when the repo belongs to an org,
+    /// its plain path otherwise. `apps/server::git_http::resolve_repository`
+    /// only ever resolves address -> id, never the reverse -- this is
+    /// the reverse direction `validate_proposed_change`'s own real need
+    /// requires, so it's answered here rather than exposed as new
+    /// public surface on `MetadataRepository` for one caller.
+    async fn git_clone_url(&self, repo_id: RepoId) -> Result<String, McpError> {
+        let repo = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to resolve the repository: {e}"), None))?;
+        let address = match repo.org_id {
+            Some(org_id) => {
+                let org = self
+                    .organizations
+                    .get_organization(common::OrgId::new(org_id))
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the owning organization: {e}"), None))?;
+                format!("{}/{}", org.path.replace('.', "/"), repo.path)
+            }
+            None => repo.path.to_string(),
+        };
+        Ok(format!("{}/{}.git", self.git_clone_base_url.trim_end_matches('/'), address))
+    }
+
+    /// The real namespace `k8s/ci-job-template.yaml` was already
+    /// designed against (P4-4) — reused here rather than inventing a
+    /// second one, since "which namespace holds ephemeral validation
+    /// work" is a fact about the cluster, not about which component
+    /// happens to submit into it.
+    const VALIDATION_NAMESPACE: &'static str = "ci-jobs";
+    /// A real, bounded cap on how much of a validation container's own
+    /// combined stdout/stderr this tool ever returns — an agent gets
+    /// enough to see *why* a build/test failed, not an unbounded log
+    /// dump back through MCP.
+    const LOG_BYTE_LIMIT: usize = 64 * 1024;
+
+    /// Runs `command` against `sha`, checked out fresh inside a real,
+    /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`] —
+    /// creating that namespace first if this is the first call to ever
+    /// need it, the same "an MCP tool shouldn't need out-of-band cluster
+    /// setup" convenience this crate's other tools already give a
+    /// caller. Always attempts cleanup (the Job and its Pods) before
+    /// returning, success or failure alike.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_validation_job(
+        &self,
+        clone_url: &str,
+        pat_token: &str,
+        sha: &str,
+        image: &str,
+        command: &[String],
+        timeout_secs: u64,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        let client = kube::Client::try_default()
+            .await
+            .map_err(|e| McpError::internal_error(format!("no reachable Kubernetes cluster: {e}"), None))?;
+
+        let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(client.clone());
+        if namespaces.get_opt(Self::VALIDATION_NAMESPACE).await.map_err(|e| McpError::internal_error(format!("failed to check the validation namespace: {e}"), None))?.is_none() {
+            let ns = serde_json::json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": Self::VALIDATION_NAMESPACE } });
+            namespaces
+                .create(&PostParams::default(), &serde_json::from_value(ns).expect("hand-built Namespace JSON must be valid"))
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to create the validation namespace: {e}"), None))?;
+        }
+
+        let job_name = format!("agent-validate-{}", Uuid::new_v4().simple());
+        let authenticated_clone_url = inject_credential(clone_url, pat_token);
+        // A single shell script: clone, check out the exact commit
+        // (never a mutable branch tip -- what actually gets validated
+        // must be the same sha the caller resolved, even if the branch
+        // moves before the Job schedules), then the caller's own
+        // command. `/tmp/workspace`, not `/workspace` -- found live: an
+        // arbitrary caller-supplied `image` almost never has `/` itself
+        // writable by a non-root UID (mode 0755, root-owned, on
+        // virtually every base image), but `/tmp` is conventionally
+        // world-writable (mode 1777) everywhere.
+        let script = format!(
+            "set -eu; git -c http.sslVerify=false clone --quiet {authenticated_clone_url} /tmp/workspace >/dev/null 2>&1; cd /tmp/workspace; git -c http.sslVerify=false checkout --quiet {sha}; {}",
+            shell_join(command)
+        );
+
+        let mut container_spec = serde_json::json!({
+            "name": "validate",
+            "image": image,
+            "command": ["sh", "-c", script],
+            "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "readOnlyRootFilesystem": false,
+                "capabilities": { "drop": ["ALL"] },
+            },
+            "resources": {
+                "requests": { "cpu": VALIDATE_CPU_REQUEST, "memory": VALIDATE_MEMORY_REQUEST },
+                "limits": { "cpu": VALIDATE_CPU_LIMIT, "memory": VALIDATE_MEMORY_LIMIT },
+            },
+        });
+        let mut pod_spec = serde_json::json!({
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": false,
+            // `runAsUser` is load-bearing, not decorative -- found live:
+            // `runAsNonRoot: true` alone only *rejects* a container
+            // whose image happens to declare a root USER, it doesn't
+            // pick a non-root one, so any image without its own
+            // non-root USER (most arbitrary toolchain images, including
+            // the real `alpine/git` this tool's own test uses) fails to
+            // start at all with "container has runAsNonRoot and image
+            // will run as root". 1000 is the conventional non-root
+            // default UID (matches e.g. Node's own `node` user) --
+            // doesn't need to exist in `/etc/passwd` for `sh`/`git`/an
+            // arbitrary build command to run under it.
+            "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
+            "containers": [container_spec.take()],
+        });
+        if let Some(runtime_class) = &self.kata_runtime_class {
+            pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class.clone());
+        }
+        let job_spec = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": job_name, "namespace": Self::VALIDATION_NAMESPACE },
+            "spec": {
+                "backoffLimit": 0,
+                "activeDeadlineSeconds": timeout_secs,
+                "ttlSecondsAfterFinished": 600,
+                "template": { "spec": pod_spec },
+            },
+        });
+        let job: Job = serde_json::from_value(job_spec).map_err(|e| McpError::internal_error(format!("failed to build the validation Job spec: {e}"), None))?;
+
+        let jobs: Api<Job> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
+        if let Err(e) = jobs.create(&PostParams::default(), &job).await {
+            return Err(McpError::internal_error(format!("failed to create the validation Job: {e}"), None));
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let outcome = loop {
+            if tokio::time::Instant::now() >= deadline {
+                break "timed out";
+            }
+            let current = match jobs.get(&job_name).await {
+                Ok(j) => j,
+                Err(e) => {
+                    let _ = jobs.delete(&job_name, &DeleteParams::background()).await;
+                    return Err(McpError::internal_error(format!("failed to poll the validation Job: {e}"), None));
+                }
+            };
+            let status = current.status.unwrap_or_default();
+            if status.succeeded.unwrap_or(0) > 0 {
+                break "completed";
+            }
+            if status.failed.unwrap_or(0) > 0 {
+                break "job failed";
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        };
+
+        let pods: Api<Pod> = Api::namespaced(client, Self::VALIDATION_NAMESPACE);
+        let logs = match pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
+            Ok(list) => match list.items.first().and_then(|p| p.metadata.name.clone()) {
+                Some(pod_name) => pods
+                    .logs(&pod_name, &LogParams { previous: false, ..Default::default() })
+                    .await
+                    .unwrap_or_else(|e| format!("(failed to fetch logs: {e})")),
+                None => "(no pod found for this job)".to_string(),
+            },
+            Err(e) => format!("(failed to list pods for this job: {e})"),
+        };
+        let truncated_logs = if logs.len() > Self::LOG_BYTE_LIMIT {
+            format!("{}\n... (truncated, {} bytes total)", &logs[..Self::LOG_BYTE_LIMIT], logs.len())
+        } else {
+            logs
+        };
+
+        if let Err(e) = jobs.delete(&job_name, &DeleteParams::background()).await {
+            tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
+        }
+
+        Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs })
+    }
+}
+
+/// Real, minimal shell-quoting for the caller's own `command` -- each
+/// argument is single-quoted with embedded single quotes escaped the
+/// standard POSIX way (`'\''`), so a command containing spaces or shell
+/// metacharacters is passed through as literal arguments rather than
+/// re-interpreted by the wrapping `sh -c`.
+fn shell_join(command: &[String]) -> String {
+    command.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
+}
+
+/// Injects a `git:<token>` Basic-auth credential into a `http(s)://`
+/// clone URL -- the same `Basic git:<token>` shape every other
+/// git-over-HTTPS caller in this platform already uses (this crate's own
+/// module doc: "not the `Basic git:<token>` shape the git-over-HTTPS
+/// routes use" is exactly this).
+fn inject_credential(url: &str, token: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("https://git:{token}@{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("http://git:{token}@{rest}")
+    } else {
+        url.to_string()
     }
 }
 
@@ -423,6 +674,48 @@ pub struct SemanticCommitHit {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SemanticSearchCommitsOutput {
     pub hits: Vec<SemanticCommitHit>,
+}
+
+const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
+const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
+// Matches `k8s/ci-job-template.yaml`'s own already-designed real
+// resource values -- reused here rather than re-guessed.
+const VALIDATE_CPU_REQUEST: &str = "1";
+const VALIDATE_CPU_LIMIT: &str = "2";
+const VALIDATE_MEMORY_REQUEST: &str = "2Gi";
+const VALIDATE_MEMORY_LIMIT: &str = "4Gi";
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ValidateProposedChangeParams {
+    pub repo_id: Uuid,
+    /// Branch/tag short name or a raw commit sha to validate --
+    /// typically the branch `propose_file_change` just created. Empty
+    /// means the repository's own default branch.
+    #[serde(default)]
+    pub r#ref: String,
+    /// The container image the validation runs inside. This platform
+    /// hosts repositories in any language, so there is no one real
+    /// default -- the caller names the toolchain it needs (e.g.
+    /// `"docker.io/library/rust:1.83"`).
+    pub image: String,
+    /// The real command to run after checkout, e.g.
+    /// `["cargo", "build"]`.
+    pub command: Vec<String>,
+    /// Bounded to [`VALIDATE_MAX_TIMEOUT_SECS`]; defaults to
+    /// [`VALIDATE_DEFAULT_TIMEOUT_SECS`].
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ValidateProposedChangeOutput {
+    pub succeeded: bool,
+    /// A real, human-facing summary of how the job ended -- `"completed"`,
+    /// `"timed out"`, `"job failed"` -- not just a bare bool.
+    pub outcome: String,
+    /// Combined stdout/stderr from the validation container, truncated
+    /// to a real, bounded size -- not the raw, unbounded k8s log stream.
+    pub logs: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -853,6 +1146,63 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
 
         Ok(Json(SemanticSearchCommitsOutput { hits: hits.into_iter().map(|h| SemanticCommitHit { sha: h.sha, distance: h.distance }).collect() }))
+    }
+
+    /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace:
+    /// "An agent gets a sandbox to validate a proposed change... before
+    /// opening an MR, and it touches nothing shared"). A real,
+    /// short-lived Kubernetes `Job` — the exact object
+    /// `k8s/ci-job-template.yaml` was designed around, requesting
+    /// `k8s/kata-runtimeclass.yaml`'s own `RuntimeClass` when the
+    /// deployment has one configured — clones `ref` over this
+    /// platform's own real git-over-HTTP using a fresh, minutes-lived
+    /// PAT minted (and revoked afterward) for this one call, runs the
+    /// caller's own command, and reports back pass/fail + logs. Nothing
+    /// about the target repository itself changes — `Action::Read`, the
+    /// same standing `index_repository` already has for an analogous
+    /// reason (deriving a read-model/report from existing content, not
+    /// writing to it).
+    #[tool(
+        name = "validate_proposed_change",
+        description = "Check out a ref in a real, isolated Kubernetes Job (Kata-isolated when the cluster has it) and run a real command against it -- see it build/test before opening an MR"
+    )]
+    async fn validate_proposed_change(
+        &self,
+        Parameters(params): Parameters<ValidateProposedChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
+        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        if params.command.is_empty() {
+            return Err(McpError::invalid_request("command must not be empty", None));
+        }
+        let timeout_secs = params.timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
+
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let clone_url = self.git_clone_url(repo_id).await?;
+
+        // A fresh, minutes-lived credential for this one job -- never
+        // the caller's own longer-lived PAT, which would otherwise sit
+        // readable in the Job's own spec/env for as long as the cluster
+        // keeps the finished object around.
+        let job_pat = auth::pat::create_agent(
+            &self.db_pool,
+            &claims.subject,
+            "validate_proposed_change (ephemeral)",
+            Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
+        )
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
+
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), &params.image, &params.command, timeout_secs).await;
+
+        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id).await {
+            tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
+        }
+
+        result.map(Json)
     }
 
     /// The Agent Gateway's first write-capable tool — "propose a change"

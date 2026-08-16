@@ -103,6 +103,12 @@ uuid = { version = "1.24.0", features = ["serde", "v4"] }
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["test"] }
 gix = "0.86.0"
+# Phase 7, 7F: the real end-to-end test for `validate_proposed_change`
+# queries the real cluster's own Node objects directly (to resolve a
+# pod-reachable address for this test's own server) -- same real crates
+# `crates/agentgw` uses for the tool itself, not a second client.
+k8s-openapi = { version = "0.28", features = ["latest"] }
+kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
 openapiv3 = "2.2.0"
 serde_json = "1.0.151"
 serde_yaml = "0.9.34"

@@ -183,4 +183,12 @@ pub struct AppState {
     /// writer is `semantic_indexer`'s own `RepositoryUpdated` consumer;
     /// first real reader is `crates/agentgw`'s `semantic_search_commits`.
     pub vector_index: Arc<intelligence::PgVectorIndex>,
+    /// Phase 7, 7F: see `config::AppConfig::git_clone_base_url`'s own
+    /// doc. `build_state` sets the same default `AppConfig` does; only
+    /// `main()`'s real production boot path overrides it from the real
+    /// config (this function deliberately takes no `AppConfig` of its
+    /// own — see that override's own comment).
+    pub git_clone_base_url: String,
+    /// See `config::AppConfig::kata_runtime_class`'s own doc.
+    pub kata_runtime_class: Option<String>,
 }
