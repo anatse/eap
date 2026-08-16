@@ -75,6 +75,20 @@ New end-to-end test, `mcp_open_merge_request_tool_defaults_to_an_unmergeable_dra
 
 `cargo test --workspace`, `lint-deps`, and `clippy` all re-verified clean (185 tests in `apps/server`, 41 pre-existing clippy warnings unchanged). One unrelated flake surfaced during the full-suite run (`storage::blob::tests::contract_suite_passes_against_real_minio`, a pre-existing MinIO-contention flake untouched by anything this slice changed) — confirmed by re-running it alone (passes) and the full suite again (green) rather than assumed away.
 
+## 7A sixth slice / 7E first slice: agent_provenance + list_agent_activity (2026-08-16)
+
+Picked 7E next off the phase's own ordering note ("7A and 7E first... no environment spikes needed") rather than deepening 7A further for its own sake — but landed it *as* a 7A slice, not a standalone task, because the real motivating case for a provenance ledger only existed once 7A actually had write actions worth recording: `propose_file_change`/`open_merge_request` (the fourth/fifth slices) are the platform's first real agent-authored actions, and a ledger with nothing to say yet would have been speculative.
+
+New `agent_provenance` table (`0025-agent-provenance.sql`), owned directly by `agentgw` the same way `webhook_config`/`personal_access_token` are owned by their own modules rather than routed through `metadata` — a domain-specific concern, not a generic one. Columns: `subject`, `token_kind` (`human`/`agent`, the real `auth::pat::TokenKind` at call time, denormalized rather than joined later since a token can be revoked/reissued afterward but what it *was* at the moment of the action is the immutable fact worth keeping), `action` (the MCP tool name verbatim, not an enum — a new tool needs no migration to start appearing here), `resource_ref` (branch name or MR id as text, deliberately untyped further, the same "verbatim, not over-modeled" reasoning `audit_event.payload` already uses for an analogous reason), `outcome`/`outcome_at` (nullable, unwritten by anything today).
+
+**A small, real API-surface decision worth naming**: `authenticate` (the existing helper every read-only tool already uses) discards the token's `TokenKind` — six call sites depend on that exact signature. Rather than changing it (and rippling through all six), added a sibling `authenticate_with_kind`, the same "plain function + a `_with_kind` sibling backed by shared logic" shape `auth::pat::verify`/`verify_with_kind` already established — only the two write tools that actually need the kind call it.
+
+**Provenance writes are best-effort, deliberately**: `record_provenance` logs and swallows its own failure rather than propagating it as the calling tool's own error — by the time it runs, the real git commit or the real MR row already exists, so a provenance-write failure is a real observability gap worth logging, not a reason to report the actual, successful action as having failed.
+
+New end-to-end test, `mcp_list_agent_activity_tool_reflects_real_recorded_actions_and_stays_acl_filtered`, chains all three tools for real (`propose_file_change` → `open_merge_request` → `list_agent_activity`) and checks the read side reflects exactly what the two write actions actually did — right subject, right `token_kind`, right action name, right resource ref, newest-first ordering, `outcome` still null — plus the now-standard ACL-filtered-rejection check against a repo the caller can't read.
+
+`cargo test --workspace` clean (186 tests in `apps/server`, 53 in `git`), `lint-deps` clean, `clippy` clean (41 pre-existing warnings, 0 new) — no MinIO flake recurrence on this run either.
+
 ## 7F needs no new spike at all
 
 It's named in both `ARCHITECTURE.md` and `DELIVERY_PLAN.md` as reusing Phase 4/6's own k8s Job + Kata isolation, which is the exact same environment (no k8s tooling, no passwordless sudo) P4-4 already surveyed and already got a direct user decision on (design-only). Recorded here as a pointer rather than a second survey: when 7F is reached, it inherits `k8s/kata-runtimeclass.yaml`/`k8s/ci-job-template.yaml` unless the user's own sudo/cluster access has changed in the meantime.

@@ -8469,6 +8469,110 @@ mod tests {
         assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
     }
 
+    /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's
+    /// write side (`propose_file_change`/`open_merge_request` each record
+    /// one real `agent_provenance` row) and its read side
+    /// (`list_agent_activity`), proven together end to end -- two real
+    /// agent actions, then a real MCP call confirming both show up with
+    /// the right subject/kind/action/resource, newest first, and that the
+    /// same tool against a repo the caller cannot read is rejected.
+    #[tokio::test]
+    async fn mcp_list_agent_activity_tool_reflects_real_recorded_actions_and_stays_acl_filtered() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Provenance Org", common::OrgSlug::new(format!("mcp_prov_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-prov-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-prov-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Provenance Other Org", common::OrgSlug::new(format!("mcp_prov_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-prov-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-prov-agent", "prov agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // Two real agent actions.
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-prov-proposal",
+                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "author_name": "Prov Agent", "author_email": "prov-agent@example.com",
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], serde_json::json!("agent-prov-proposal"), "got {proposed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "source_branch": "agent-prov-proposal", "target_branch": "main",
+                "title": "An agent-proposed change",
+            }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}")).to_string();
+
+        // The read side: both real actions must show up, newest first,
+        // with the real subject/kind/resource each one actually recorded.
+        let session_id = mcp_initialize(&app).await;
+        let activity = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_activity", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let entries = activity["result"]["structuredContent"]["entries"].as_array().unwrap_or_else(|| panic!("expected an entries array, got {activity}"));
+        assert_eq!(entries.len(), 2, "expected exactly the two real recorded actions, got {activity}");
+        assert_eq!(entries[0]["action"], serde_json::json!("open_merge_request"), "newest first -- open_merge_request happened second");
+        assert_eq!(entries[0]["resource_ref"], serde_json::json!(mr_id));
+        assert_eq!(entries[1]["action"], serde_json::json!("propose_file_change"));
+        assert_eq!(entries[1]["resource_ref"], serde_json::json!("agent-prov-proposal"));
+        for entry in entries {
+            assert_eq!(entry["subject"], serde_json::json!("mcp-prov-agent"), "got {activity}");
+            assert_eq!(entry["token_kind"], serde_json::json!("agent"), "got {activity}");
+            assert!(entry["outcome"].is_null(), "outcome tracking is real, deferred scope -- must stay unset today, got {activity}");
+        }
+
+        // ACL-filtered: the identical tool against a repo the agent
+        // cannot read must be rejected, not return an empty-but-200 list
+        // that could be mistaken for "no activity."
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_activity", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "listing activity for a repo the agent cannot read must be rejected, got {denied}");
+    }
+
     #[tokio::test]
     async fn list_orgs_returns_only_root_orgs_the_caller_can_read() {
         let repo_root = tempfile::tempdir().unwrap();

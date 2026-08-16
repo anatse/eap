@@ -184,6 +184,15 @@ impl AgentGateway {
     /// not distinguished here either, mirroring `auth::pat::verify`'s own
     /// "don't hand an attacker a free oracle" reasoning).
     async fn authenticate(&self, parts: &http::request::Parts) -> Result<Claims, McpError> {
+        self.authenticate_with_kind(parts).await.map(|(claims, _kind)| claims)
+    }
+
+    /// Same as [`authenticate`](Self::authenticate), but also returns the
+    /// token's real `TokenKind` — the two write-capable tools (7E, this
+    /// slice) need it to record who/what made a change, not just who to
+    /// authorize; every read-only tool keeps using the plain
+    /// `authenticate` and stays unaware this even exists.
+    async fn authenticate_with_kind(&self, parts: &http::request::Parts) -> Result<(Claims, auth::pat::TokenKind), McpError> {
         let header = parts
             .headers
             .get(http::header::AUTHORIZATION)
@@ -192,10 +201,37 @@ impl AgentGateway {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| McpError::invalid_request("Authorization header must be a Bearer token", None))?;
-        let (subject, _kind) = auth::pat::verify_with_kind(&self.db_pool, token)
+        let (subject, kind) = auth::pat::verify_with_kind(&self.db_pool, token)
             .await
             .map_err(|_| McpError::invalid_request("invalid or expired token", None))?;
-        Ok(Claims::from_subject(subject))
+        Ok((Claims::from_subject(subject), kind))
+    }
+
+    /// Records one row in `agent_provenance` (7E, `ARCHITECTURE.md`
+    /// §4.13's Provenance & Outcome Ledger) — best-effort: the real git/MR
+    /// action this call follows has already succeeded by the time this
+    /// runs, so a provenance-write failure is logged, not propagated as
+    /// the overall tool call's own failure. `outcome`/`outcome_at` are
+    /// deliberately left unset by every caller today — wiring a real
+    /// outcome update into `apps/server::merge_requests`'s merge/close
+    /// handlers is real, separate, deferred scope (this phase's own entry
+    /// survey already named it), not attempted here.
+    async fn record_provenance(&self, repo_id: RepoId, subject: &str, kind: auth::pat::TokenKind, action: &str, resource_ref: &str) {
+        let kind_str = match kind {
+            auth::pat::TokenKind::Human => "human",
+            auth::pat::TokenKind::Agent => "agent",
+        };
+        if let Err(e) = sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref) VALUES ($1, $2, $3, $4, $5)")
+            .bind(repo_id.as_uuid())
+            .bind(subject)
+            .bind(kind_str)
+            .bind(action)
+            .bind(resource_ref)
+            .execute(&self.db_pool)
+            .await
+        {
+            tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to record agent provenance");
+        }
     }
 }
 
@@ -350,6 +386,31 @@ fn default_true() -> bool {
 pub struct OpenMergeRequestOutput {
     pub id: Uuid,
     pub is_draft: bool,
+}
+
+const AGENT_ACTIVITY_DEFAULT_LIMIT: i64 = 50;
+const AGENT_ACTIVITY_MAX_LIMIT: i64 = 200;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListAgentActivityParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct AgentActivityEntry {
+    pub subject: String,
+    pub token_kind: String,
+    pub action: String,
+    pub resource_ref: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListAgentActivityOutput {
+    pub entries: Vec<AgentActivityEntry>,
 }
 
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
@@ -526,7 +587,7 @@ impl AgentGateway {
         Parameters(params): Parameters<ProposeFileChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_write(&claims, repo_id).await?;
 
@@ -553,6 +614,8 @@ impl AgentGateway {
             McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
         })?;
 
+        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch).await;
+
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
 
@@ -574,7 +637,7 @@ impl AgentGateway {
         Parameters(params): Parameters<OpenMergeRequestParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<OpenMergeRequestOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_read(&claims, repo_id).await?;
 
@@ -620,7 +683,36 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
 
+        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string()).await;
+
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+    }
+
+    /// 7E's own read side — every `agent_provenance` row recorded for a
+    /// repository, newest first. `Action::Read` only: this is a record of
+    /// *what happened*, not a capability that needs `Write` to observe.
+    #[tool(name = "list_agent_activity", description = "List recorded agent actions (propose_file_change, open_merge_request, ...) against a repository, newest first")]
+    async fn list_agent_activity(
+        &self,
+        Parameters(params): Parameters<ListAgentActivityParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListAgentActivityOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
+        let entries: Vec<AgentActivityEntry> = sqlx::query_as(
+            "SELECT subject, token_kind, action, resource_ref, created_at, outcome FROM agent_provenance \
+             WHERE repo_id = $1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to list agent activity: {e}"), None))?;
+
+        Ok(Json(ListAgentActivityOutput { entries }))
     }
 }
 
