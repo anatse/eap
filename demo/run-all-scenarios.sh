@@ -33,6 +33,7 @@ scenario_orgs_and_webhooks.sh
 scenario_ssh.sh
 scenario_jenkins.sh
 scenario_argocd.sh
+scenario_agent_gateway.sh
 "
 
 for name in $SCENARIOS; do
