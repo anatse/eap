@@ -180,11 +180,21 @@ async fn build_state(
     // on every boot, confirmed to hang a test outright). This index is
     // therefore only current from each node's own boot time forward, not
     // a full historical rebuild -- a real, named scope limit, not a
-    // silently accepted one. `CommitSearchIndex::open_or_create` (this
-    // crate's other real, tested constructor) plus a real backfill path
-    // (e.g. seeding from `commit_index`, P2-6's own read-model) is what a
-    // future pass would add for cold-start completeness.
+    // silently accepted one -- **closed for real below**:
+    // `search_indexer::backfill_from_commit_index` walks `commit_index`
+    // (P2-6's own persistent read-model) in full immediately after
+    // construction, before `spawn_consumer` (in `main()`) ever starts
+    // consuming new events, so this node's index is complete from its
+    // very first query rather than only current from boot time forward.
+    // Found live, the hard way, against the running demo server: a
+    // restart for an unrelated fix left a search for a common
+    // commit-message word turning up only the handful of commits pushed
+    // since that restart.
     let search_index = Arc::new(search::CommitSearchIndex::create_in_ram());
+    let backfilled = search_indexer::backfill_from_commit_index(commit_index.as_ref(), &search_index)
+        .await
+        .expect("failed to backfill the search index from commit_index");
+    tracing::info!(commits = backfilled, "search index backfilled from commit_index");
     // P4-2: one `WasmHost` (Engine + empty Linker) per process, matching
     // `search_index`'s own "construction cost isn't per-request" reasoning.
     let wasm_host = Arc::new(plugin::WasmHost::new().expect("failed to construct the WASM plugin host"));
@@ -7928,6 +7938,92 @@ mod tests {
         let freshness_lag = freshness_lag_start.elapsed();
         tracing::info!(freshness_lag_ms = freshness_lag.as_millis() as u64, "P3-5 search index freshness lag baseline");
         println!("P3-5 search index freshness lag baseline: {freshness_lag:?} (push landed -> commit searchable)");
+    }
+
+    /// **The cold-start backfill gap, closed for real.** Found live
+    /// against the running demo server: a restart for an unrelated fix
+    /// left a search for a common commit-message word turning up only
+    /// the handful of commits pushed since that restart -- exactly the
+    /// gap `search_indexer`'s own doc used to name as accepted, deferred
+    /// scope ("a node's search index has no results for repository
+    /// activity that predates that node's own boot"). This test proves
+    /// `build_state` no longer has that gap: a commit is seeded directly
+    /// into `commit_index` (P2-6's own persistent read-model) via a real
+    /// `upsert_commits` call -- no push, no Kafka event, nothing this
+    /// node's own consumer would ever see -- and then a *second*,
+    /// independent `build_state` call against the *same* Postgres pool
+    /// (a fresh in-memory `search_index`, simulating a fresh node boot)
+    /// must find it immediately, with `search_indexer::spawn_consumer`
+    /// never even invoked for that second state.
+    #[tokio::test]
+    async fn search_index_backfills_from_commit_index_on_cold_start() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url.clone(),
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        std::mem::forget(repo_root);
+        drop(hook_listener);
+
+        let repo_path = format!("backfill-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+
+        let unique_term = format!("xyzzybf{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let sha = common::Oid::new("a".repeat(40)).unwrap();
+        state
+            .commit_index
+            .upsert_commits(
+                repo_id,
+                &[metadata::NewCommit {
+                    sha,
+                    parents: vec![],
+                    author_name: "Test".to_string(),
+                    author_email: "test@example.com".to_string(),
+                    author_time: chrono::Utc::now(),
+                    committer_name: "Test".to_string(),
+                    committer_email: "test@example.com".to_string(),
+                    committer_time: chrono::Utc::now(),
+                    message: format!("{unique_term} never touched search_indexer or Kafka"),
+                }],
+            )
+            .await
+            .expect("failed to seed commit_index directly");
+
+        // A second, independent `build_state` against the *same* pool --
+        // simulating a fresh node boot that finds this commit already
+        // sitting in `commit_index` from before it existed.
+        let repo_root2 = tempfile::tempdir().unwrap();
+        let (hook_listener2, hook_tls2, callback_base_url2) = prepare_hook_listener();
+        let state2 = build_state(
+            repo_root2.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url2,
+            hook_tls2.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        std::mem::forget(repo_root2);
+        drop(hook_listener2);
+
+        // Deliberately never calls `search_indexer::spawn_consumer` for
+        // `state2` -- if this passes, it can only be because `build_state`
+        // itself backfilled it, not because a live Kafka consumer caught
+        // the (nonexistent) event.
+        let hits = state2.search_index.search(&unique_term, None, 10).expect("search must not error");
+        assert_eq!(hits.len(), 1, "the commit seeded directly into commit_index must be found by a freshly booted node's search index");
+        assert_eq!(hits[0].repo_id, repo_id);
     }
 
     /// The REST half: `GET /search/commits` requires authentication, and

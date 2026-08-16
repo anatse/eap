@@ -63,6 +63,22 @@ pub trait CommitIndexRepository: Send + Sync {
 
     async fn get_commit(&self, repo_id: RepoId, sha: &Oid) -> Result<Option<IndexedCommit>>;
 
+    /// Every commit across every repository, keyset-paginated on the
+    /// table's own `(repo_id, sha)` primary key (stable, index-backed —
+    /// no `OFFSET` scan cost that grows with how far in the caller
+    /// already is). `after` is the previous page's own last row; `None`
+    /// starts from the beginning. Exists for exactly one real caller
+    /// today: `apps/server`'s cold-start search-index backfill (see
+    /// `search_indexer`'s own module doc, "a real backfill path ... is
+    /// what a future pass would add for cold-start completeness") — a
+    /// full, ordered walk of this read-model is what lets a freshly
+    /// booted node's in-memory tantivy index start complete rather than
+    /// empty, without needing `search_indexer`'s own Kafka consumer to
+    /// replay a growing, unboundedly expensive broker backlog (the
+    /// exact cost that `auto.offset.reset = "latest"` was chosen to
+    /// avoid in the first place).
+    async fn list_all_commits(&self, after: Option<(RepoId, Oid)>, limit: i64) -> Result<Vec<IndexedCommit>>;
+
     /// Idempotent CAS-free upsert on `(repo_id, ref_name)` — `is_default`
     /// always reflects the caller's latest real `resolve_head` answer;
     /// `description` is left untouched by this method (no API sets it
@@ -154,6 +170,34 @@ impl CommitIndexRepository for PostgresCommitIndexRepository {
         row.map(row_to_commit).transpose()
     }
 
+    async fn list_all_commits(&self, after: Option<(RepoId, Oid)>, limit: i64) -> Result<Vec<IndexedCommit>> {
+        let rows: Vec<CommitRow> = match after {
+            None => {
+                sqlx::query_as(
+                    "SELECT repo_id, sha, parents, author_name, author_email, author_time, committer_name, committer_email, committer_time, message \
+                     FROM commit_index ORDER BY repo_id, sha LIMIT $1",
+                )
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?
+            }
+            Some((repo_id, sha)) => {
+                sqlx::query_as(
+                    "SELECT repo_id, sha, parents, author_name, author_email, author_time, committer_name, committer_email, committer_time, message \
+                     FROM commit_index WHERE (repo_id, sha) > ($1, $2) ORDER BY repo_id, sha LIMIT $3",
+                )
+                .bind(repo_id.as_uuid())
+                .bind(sha.as_str())
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?
+            }
+        };
+        rows.into_iter().map(row_to_commit).collect()
+    }
+
     async fn upsert_branch_metadata(&self, repo_id: RepoId, ref_name: &str, is_default: bool) -> Result<()> {
         sqlx::query(
             "INSERT INTO branch_metadata (repo_id, ref_name, is_default) VALUES ($1, $2, $3) \
@@ -235,6 +279,54 @@ mod tests {
         assert_eq!(fetched.parents, c.parents);
         assert_eq!(fetched.parents.len(), 2, "a merge commit's two parents should round-trip in order");
         assert_eq!(fetched.message, c.message);
+    }
+
+    #[tokio::test]
+    async fn list_all_commits_pages_through_every_commit_via_keyset_cursor() {
+        // The one real caller (`apps/server::search_indexer::backfill_from_commit_index`,
+        // Phase 7 search-index cold-start fix) walks this in fixed-size
+        // pages -- proven here with a page size smaller than the fixture's
+        // own commit count, not just a single unbounded call, so the
+        // `(repo_id, sha) > (cursor)` keyset logic is actually exercised
+        // across a page boundary.
+        //
+        // This scans *every* repo in the shared ephemeral database, not
+        // just this test's own fixture -- under a real `cargo test
+        // --workspace` run, other concurrently-running tests' own commits
+        // are real, expected noise that can land on either side of any
+        // given page boundary (same "assert membership, not an exact page
+        // shape" fix `apps/server::organization`'s own
+        // `list_root_organizations` test already needed for an identical
+        // shared-database reason). So this walks *every* page to
+        // exhaustion, filters down to this test's own `repo_id`, and
+        // asserts only on that filtered, order-preserved subsequence --
+        // proving no row of this test's own three commits was skipped,
+        // duplicated, or reordered by the pagination loop, without
+        // assuming anything about how many other rows share a page with
+        // them.
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repo = PostgresCommitIndexRepository::new(pool);
+
+        repo.upsert_commits(repo_id, &[commit("a", &[]), commit("b", &[]), commit("c", &[])]).await.unwrap();
+
+        let mut cursor = None;
+        let mut seen_shas_for_this_repo = Vec::new();
+        loop {
+            let page = repo.list_all_commits(cursor, 2).await.unwrap();
+            assert!(page.len() <= 2, "a page must never exceed the requested limit");
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(|c| (c.repo_id, c.sha.clone()));
+            seen_shas_for_this_repo.extend(page.into_iter().filter(|c| c.repo_id == repo_id).map(|c| c.sha));
+        }
+
+        assert_eq!(
+            seen_shas_for_this_repo,
+            vec![commit("a", &[]).sha, commit("b", &[]).sha, commit("c", &[]).sha],
+            "all three of this test's own commits must appear exactly once, in sha order, regardless of concurrent noise from other tests"
+        );
     }
 
     #[tokio::test]

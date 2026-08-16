@@ -110,6 +110,45 @@ pub fn spawn_consumer(
     })
 }
 
+/// Cold-start backfill: walks `commit_index` (P2-6's own persistent
+/// read-model) in full and indexes every row into this node's fresh,
+/// in-memory `search_index` before `spawn_consumer` starts consuming new
+/// events — closes exactly the gap this module's own doc names ("a real
+/// backfill path ... is what a future pass would add for cold-start
+/// completeness"): without it, a freshly booted node has no results for
+/// any activity that predates its own boot, a real gap found live
+/// against the running demo server (a search for a common commit-message
+/// word turned up only the handful of commits pushed since the last
+/// restart). Keyset-paginated via `CommitIndexRepository::list_all_commits`'s
+/// own `(repo_id, sha)` cursor, matching `commit_log_page`'s own "cost
+/// the same against a huge history as a small one" shape — never
+/// materializes the whole table in memory at once.
+pub async fn backfill_from_commit_index(commit_index: &dyn metadata::CommitIndexRepository, search_index: &CommitSearchIndex) -> common::Result<usize> {
+    const PAGE_SIZE: i64 = 1000;
+    let mut cursor: Option<(RepoId, common::Oid)> = None;
+    let mut total = 0usize;
+    loop {
+        let page = commit_index.list_all_commits(cursor.clone(), PAGE_SIZE).await?;
+        if page.is_empty() {
+            break;
+        }
+        let reached_last_page = page.len() < PAGE_SIZE as usize;
+        cursor = page.last().map(|c| (c.repo_id, c.sha.clone()));
+
+        let docs: Vec<IndexedCommit> = page
+            .into_iter()
+            .map(|c| IndexedCommit { repo_id: c.repo_id, sha: c.sha.to_string(), message: c.message, author_name: c.author_name, author_email: c.author_email, author_time: c.author_time })
+            .collect();
+        total += docs.len();
+        search_index.index_commits(&docs)?;
+
+        if reached_last_page {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
