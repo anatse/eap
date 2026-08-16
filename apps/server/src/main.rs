@@ -156,6 +156,9 @@ async fn build_state(
     // P4-2: one `WasmHost` (Engine + empty Linker) per process, matching
     // `search_index`'s own "construction cost isn't per-request" reasoning.
     let wasm_host = Arc::new(plugin::WasmHost::new().expect("failed to construct the WASM plugin host"));
+    // Phase 7, 7B: cheap to construct (just holds a `PgPool` clone, same
+    // as `search_index`/`wasm_host`'s own "not per-request state" shape).
+    let code_intel = Arc::new(intelligence::CodeIntelIndex::new(db_pool.clone()));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -195,6 +198,7 @@ async fn build_state(
         secret_store,
         search_index,
         wasm_host,
+        code_intel,
     }
 }
 
@@ -543,6 +547,7 @@ fn build_app(state: AppState) -> Router {
                 state.git_backend.clone(),
                 state.search_index.clone(),
                 state.merge_requests.clone(),
+                state.code_intel.clone(),
             )),
         )
         .route(
@@ -8571,6 +8576,122 @@ mod tests {
         let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_activity", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "listing activity for a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// Pushes a real, tiny, dependency-free Rust crate -- standalone
+    /// (no workspace `Cargo.toml`) so a real `rust-analyzer scip` run
+    /// against the exported checkout doesn't need to resolve this whole
+    /// project's own workspace graph, confirmed fast (~2s) by hand before
+    /// writing this fixture.
+    async fn seed_rust_fixture_repo(bare_repo_path: &std::path::Path) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.path().join("Cargo.toml"), "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::create_dir_all(work_dir.path().join("src")).unwrap();
+        std::fs::write(
+            work_dir.path().join("src").join("lib.rs"),
+            "pub struct Widget {\n    pub id: u64,\n}\n\npub fn make_widget(id: u64) -> Widget {\n    Widget { id }\n}\n\npub fn use_widget() {\n    let w = make_widget(42);\n    println!(\"{}\", w.id);\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "seed rust fixture"], dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
+    }
+
+    /// 7B, first slice (2026-08-16): the Code Intelligence Graph proven
+    /// end to end -- a real `rust-analyzer scip` subprocess run over a
+    /// real checkout (`GitBackend::export_worktree`), the real `.scip`
+    /// bytes parsed and stored, then queried back through MCP. The one
+    /// external-tool integration this whole session hasn't proven yet,
+    /// so this test's real point is that the full chain (checkout →
+    /// rust-analyzer → parse → store → query) actually works together,
+    /// not just that each piece has its own unit tests.
+    #[tokio::test]
+    async fn mcp_index_repository_and_find_code_references_tools_work_end_to_end() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Intel Org", common::OrgSlug::new(format!("mcp_intel_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-intel-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-intel-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_rust_fixture_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Intel Other Org", common::OrgSlug::new(format!("mcp_intel_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-intel-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-intel-agent", "intel agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let indexed = mcp_call_tool(&app, &session_id, Some(&bearer), "index_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let structured = &indexed["result"]["structuredContent"];
+        let occurrences_indexed = structured["occurrences_indexed"].as_u64().unwrap_or_else(|| panic!("expected occurrences_indexed, got {indexed}"));
+        assert!(occurrences_indexed > 0, "a real rust-analyzer run over a real crate should index at least some occurrences, got {indexed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let refs = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "find_code_references",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "make_widget" }),
+        )
+        .await;
+        let occurrences = refs["result"]["structuredContent"]["occurrences"].as_array().unwrap_or_else(|| panic!("expected an occurrences array, got {refs}"));
+        assert!(occurrences.len() >= 2, "expected at least the definition and the one call site of make_widget, got {refs}");
+        assert!(occurrences.iter().any(|o| o["is_definition"] == serde_json::json!(true)), "expected a real definition occurrence, got {refs}");
+        assert!(occurrences.iter().any(|o| o["is_definition"] == serde_json::json!(false)), "expected a real reference (call-site) occurrence, got {refs}");
+        assert!(occurrences.iter().all(|o| o["relative_path"] == serde_json::json!("src/lib.rs")), "got {refs}");
+
+        // definitions_only really narrows the result.
+        let session_id = mcp_initialize(&app).await;
+        let defs_only = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "find_code_references",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "make_widget", "only_definitions": true }),
+        )
+        .await;
+        let defs_occurrences = defs_only["result"]["structuredContent"]["occurrences"].as_array().unwrap();
+        assert!(defs_occurrences.iter().all(|o| o["is_definition"] == serde_json::json!(true)), "got {defs_only}");
+        assert!(defs_occurrences.len() < occurrences.len(), "only_definitions should return strictly fewer rows than the unfiltered query");
+
+        // ACL-filtered: indexing a repo the agent cannot read must be
+        // rejected -- not silently indexed and made queryable.
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "index_repository", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "indexing a repo the agent cannot read must be rejected, got {denied}");
     }
 
     #[tokio::test]

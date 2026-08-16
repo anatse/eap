@@ -157,4 +157,9 @@ pub struct AppState {
     /// First real caller is `webhooks.rs`'s optional per-`webhook_config`
     /// payload transform.
     pub wasm_host: Arc<plugin::WasmHost>,
+    /// Phase 7, 7B (`ARCHITECTURE.md` §4.13) — the real SCIP code-intel
+    /// read-model (`crates/intelligence`). Cheap to hold (a `PgPool`
+    /// clone, same as `db_pool` itself); first real caller is
+    /// `crates/agentgw`'s `index_repository`/`find_code_references`.
+    pub code_intel: Arc<intelligence::CodeIntelIndex>,
 }

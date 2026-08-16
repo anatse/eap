@@ -1147,6 +1147,35 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Oid::new(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
     }
 
+    /// Implemented for Phase 7, 7B. `git archive` to a real temp file,
+    /// then `tar -x` from that file -- deliberately not a piped
+    /// subprocess-to-subprocess stream (see the trait method's own doc
+    /// for why: the exact deadlock class `smart_http.rs`'s CGI bridge
+    /// already hit once, not worth risking again on a non-hot-path call).
+    async fn export_worktree(&self, id: RepoId, commit: Oid, dest: &std::path::Path) -> Result<()> {
+        let dir = self.storage.repo_dir(id);
+        let archive_path = dest.join(".export-worktree-archive.tar");
+
+        let archive = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "archive", "--output"])
+            .arg(&archive_path)
+            .arg(commit.as_str())
+            .current_dir(&dir)
+            .output()
+            .await?;
+        if !archive.status.success() {
+            return Err(Error::Other(format!("git archive {commit} failed: {}", String::from_utf8_lossy(&archive.stderr))));
+        }
+
+        let tar = tokio::process::Command::new("tar").args(["-x", "-f"]).arg(&archive_path).arg("-C").arg(dest).output().await?;
+        if !tar.status.success() {
+            return Err(Error::Other(format!("tar extraction of {commit}'s archive failed: {}", String::from_utf8_lossy(&tar.stderr))));
+        }
+
+        tokio::fs::remove_file(&archive_path).await?;
+        Ok(())
+    }
+
     /// Implemented for P2-0. `git commit-tree` creates a real commit
     /// object from an already-existing tree and parent list without
     /// touching any ref, index, or working tree -- the caller (the merge
@@ -2122,6 +2151,43 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&new_content.stdout), "new file\n");
 
         run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    /// Phase 7, 7B's own missing primitive: a real checkout on real disk,
+    /// no `.git` directory involved. Proven with a real nested directory
+    /// (so `tar -x`'s own directory-creation, not just flat file
+    /// extraction, is exercised) and a real assertion that no `.git`
+    /// leaked into the destination -- `export_worktree`'s own doc
+    /// promises "no `.git` directory created at `dest`," worth actually
+    /// checking, not just assuming `git archive` behaves that way.
+    #[tokio::test]
+    async fn export_worktree_checks_out_real_files_with_no_git_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::create_dir_all(work.path().join("src")).unwrap();
+        std::fs::write(work.path().join("src").join("lib.rs"), b"pub fn hi() {}\n").unwrap();
+        std::fs::write(work.path().join("Cargo.toml"), b"[package]\nname = \"fixture\"\n").unwrap();
+        run_git(&["add", "-A"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let commit = rev_parse(work.path(), "main").await;
+
+        let dest = tempfile::tempdir().unwrap();
+        backend.export_worktree(id, Oid::new(commit).unwrap(), dest.path()).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(dest.path().join("src").join("lib.rs")).unwrap(), "pub fn hi() {}\n");
+        assert_eq!(std::fs::read_to_string(dest.path().join("Cargo.toml")).unwrap(), "[package]\nname = \"fixture\"\n");
+        assert!(!dest.path().join(".git").exists(), "export_worktree must not create a .git directory at dest");
+        assert!(!dest.path().join(".export-worktree-archive.tar").exists(), "the intermediate archive file should be cleaned up");
     }
 
     async fn tree_of(cwd: &std::path::Path, rev: &str) -> String {

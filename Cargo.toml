@@ -7,6 +7,7 @@ members = [
     "crates/auth",
     "crates/common",
     "crates/git",
+    "crates/intelligence",
     "crates/metadata",
     "crates/plugin",
     "crates/search",
@@ -30,6 +31,7 @@ agentgw = { path = "crates/agentgw" }
 auth = { path = "crates/auth" }
 common = { path = "crates/common" }
 git = { path = "crates/git" }
+intelligence = { path = "crates/intelligence" }
 metadata = { path = "crates/metadata" }
 plugin = { path = "crates/plugin" }
 search = { path = "crates/search" }

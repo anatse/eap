@@ -359,6 +359,19 @@ pub trait GitBackend: Send + Sync {
     /// `create_commit`): building the intermediate tree a single file
     /// edit produces.
     async fn write_tree_with_file(&self, id: RepoId, base: Oid, path: &str, content: &[u8]) -> Result<Oid>;
+    /// Implemented for Phase 7, 7B (the `index_repository` MCP tool,
+    /// `crates/agentgw`) — a real working-tree checkout of `commit` at
+    /// `dest` (which must already be an empty, existing directory).
+    /// Unlike every other `GitBackend` method, this one's whole point
+    /// *is* real files on real disk: `rust-analyzer scip` (7B's own
+    /// indexer) needs an actual directory tree to analyze, not git
+    /// objects. `git archive` (to a real temp file, not a piped
+    /// subprocess-to-subprocess stream — the exact class of deadlock
+    /// `smart_http.rs`'s own CGI bridge already hit once this project's
+    /// history, not worth risking again for what's an on-demand,
+    /// non-hot-path operation) + `tar -x` is the whole mechanism; no
+    /// working index, no `.git` directory created at `dest`.
+    async fn export_worktree(&self, id: RepoId, commit: Oid, dest: &std::path::Path) -> Result<()>;
     /// Implemented for P2-0 — `git commit-tree`, given an already-resolved
     /// tree (e.g. from `merge_trees`) and parent list; does not touch any
     /// ref itself, callers use `update_ref` separately.

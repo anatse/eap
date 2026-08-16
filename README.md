@@ -28,7 +28,7 @@ make that work.
 - **Phase 2** — review & external CI/CD: merge requests, diff/CODEOWNERS review, commit comments + task-tracker linking, check runs, a real Merge Gate, Jenkins/ArgoCD reference integrations.
 - **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
 - **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
-- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing typed tools — `list_repositories`, `get_repo_tree`, `get_file_content` — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+- **Phase 7** (in progress) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing nine typed tools — repo browse/search, propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, and a real `rust-analyzer`/SCIP code-intelligence graph ([`crates/intelligence`](crates/intelligence)) — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
 
 The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
 
@@ -117,15 +117,21 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Seven tools today: `list_repositories`, `get_repo_tree` (files/directories
+Nine tools today: `list_repositories`, `get_repo_tree` (files/directories
 at a path and ref), `get_file_content` (one file's real content),
 `search_commits` (full-text search over commit messages/authors, ACL-filtered
-per hit), `propose_file_change`, `open_merge_request`, and
+per hit), `propose_file_change`, `open_merge_request`,
 `list_agent_activity` — the Provenance & Outcome Ledger's read side
-(`ARCHITECTURE.md`'s own §4.13 sub-capability 7E). Every successful
-`propose_file_change`/`open_merge_request` call records who (real PAT
-subject + `human`/`agent` kind), what, and which resource in
-`agent_provenance`; `list_agent_activity` reads it back, ACL-filtered.
+(`ARCHITECTURE.md`'s own §4.13 sub-capability 7E) — and
+`index_repository`/`find_code_references`, the Code Intelligence Graph
+(7B): a real `rust-analyzer scip` run over a real checkout, parsed and
+stored, then queryable by symbol (exact SCIP symbol string, or a plain
+name like `"GitBackend"` matched against a defining occurrence's display
+name). Indexing is on-demand, not automatic per push.
+
+Every successful `propose_file_change`/`open_merge_request` call records
+who (real PAT subject + `human`/`agent` kind), what, and which resource
+in `agent_provenance`; `list_agent_activity` reads it back, ACL-filtered.
 Outcome tracking (merged/reverted/closed) exists in the schema but isn't
 wired to anything yet — real, named follow-up.
 

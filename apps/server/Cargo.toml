@@ -27,6 +27,7 @@ common = { workspace = true }
 gix-glob = "0.27.0"
 figment = { version = "0.10.19", features = ["env"] }
 git = { workspace = true }
+intelligence = { workspace = true }
 # P1-14: HMAC-SHA256 webhook signing (ARCHITECTURE.md §4.2a: "hmac + sha2
 # crates, same shape as a GitHub/GitLab webhook").
 hmac = "0.13.0"

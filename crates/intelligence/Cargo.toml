@@ -1,0 +1,26 @@
+[package]
+name = "intelligence"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true }
+# Phase 7, 7B (`ARCHITECTURE.md` §4.13/§6: "intelligence/ # Phase 7 —
+# code-intel graph..."). The real Sourcegraph-maintained SCIP protobuf
+# bindings, confirmed real/published via `cargo search` before
+# committing, then spiked live against a real `rust-analyzer scip` run
+# over this workspace's own `crates/git` before writing any of this
+# crate's own code (see `tasks/phase-7-context.md`).
+scip = "0.9.0"
+# Pinned to the exact version `scip`'s own Cargo.toml requires
+# (`=3.7.2`) -- `scip::types::Index` is a `protobuf`-crate (not `prost`)
+# generated message, so parsing its wire bytes needs this crate's own
+# `Message::parse_from_bytes`, not `prost::Message::decode`.
+protobuf = "=3.7.2"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1.53.1", features = ["rt", "macros"] }

@@ -17,6 +17,12 @@ common = { workspace = true }
 # vision §4.13 names for this crate.
 git = { workspace = true }
 http = "1.5.0"
+# Seventh slice (2026-08-16, 7B): index_repository/find_code_references.
+# agentgw owns the real orchestration (GitBackend::export_worktree + a
+# real `rust-analyzer scip` subprocess) since `intelligence` itself
+# deliberately stays git-free (see that crate's own module doc); this is
+# the one real MCP consumer of it so far.
+intelligence = { workspace = true }
 metadata = { workspace = true }
 # 7A (`ARCHITECTURE.md` §4.13/§6: "agentgw/ # MCP server, agent
 # principals & capability tokens"): the official `modelcontextprotocol/
@@ -43,7 +49,8 @@ search = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "macros"] }
-tokio = { version = "1.53.1", features = ["rt", "sync"] }
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["rt", "sync", "process", "fs"] }
 tracing = "0.1.44"
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 

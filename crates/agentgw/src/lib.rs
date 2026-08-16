@@ -68,18 +68,41 @@
 //! `MergeRequestRepository::merge` refuses at the database level until a
 //! human calls `mark_ready`.
 //!
-//! **Scope, named honestly.** Six tools total
+//! **`agent_provenance` (7E) as of the sixth slice (2026-08-16)** —
+//! `propose_file_change`/`open_merge_request` each record one row
+//! (subject, real `TokenKind`, action, resource ref) on success via a
+//! new `authenticate_with_kind` sibling to `authenticate`;
+//! `list_agent_activity` reads it back, ACL-filtered. Best-effort: a
+//! provenance-write failure is logged, not propagated, since the real
+//! action it follows already succeeded. `outcome`/`outcome_at` exist in
+//! the schema but nothing writes them yet — wiring merge/close into it
+//! is real, separate, deferred scope.
+//!
+//! **`intelligence` (7B) as of the seventh slice (2026-08-16)** —
+//! `index_repository`/`find_code_references`. `intelligence` itself
+//! deliberately stays `git`-free (see that crate's own module doc), so
+//! `agentgw` owns the real orchestration: `GitBackend::export_worktree`
+//! (Phase 7's other new primitive) checks out a real commit to a real
+//! temp directory, a real `rust-analyzer scip` subprocess indexes it,
+//! and the resulting `.scip` bytes go straight to
+//! `intelligence::CodeIntelIndex::index_scip_bytes` — no intermediate
+//! file this crate itself needs to understand the format of.
+//!
+//! **Scope, named honestly.** Nine tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
-//! `search_commits`, `propose_file_change`, `open_merge_request`) —
-//! enough to browse, search, and propose a real change through MCP, not
-//! just enumerate repo names. No audit-event emission yet (there is no
-//! "an MCP tool was called" domain event today — inventing one is real,
-//! separate scope, not silently assumed here); no rate-limit or
-//! kill-switch yet (nothing to rate-limit or kill with no real
-//! multi-caller traffic yet); no diff, blame, comment, or review-read
-//! tools yet; no way to self-merge (a real, deliberate gap — nothing here
-//! calls `MergeRequestRepository`'s own `merge`/`mark_ready`). All named
-//! as follow-up in `tasks/phase-7-context.md`, not claimed done here.
+//! `search_commits`, `propose_file_change`, `open_merge_request`,
+//! `list_agent_activity`, `index_repository`, `find_code_references`) —
+//! enough to browse, search, propose a real change, see what agents have
+//! done, and query real code intelligence through MCP. No audit-event
+//! emission yet (there is no "an MCP tool was called" domain event
+//! today — inventing one is real, separate scope, not silently assumed
+//! here); no rate-limit or kill-switch yet (nothing to rate-limit or
+//! kill with no real multi-caller traffic yet); no diff, blame, comment,
+//! or review-read tools yet; no way to self-merge (a real, deliberate
+//! gap — nothing here calls `MergeRequestRepository`'s own
+//! `merge`/`mark_ready`); no per-push automatic indexing (7B's
+//! `index_repository` is on-demand only). All named as follow-up in
+//! `tasks/phase-7-context.md`, not claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
@@ -107,9 +130,11 @@ pub struct AgentGateway {
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
+    code_intel: Arc<intelligence::CodeIntelIndex>,
 }
 
 impl AgentGateway {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db_pool: PgPool,
         authorizer: Arc<dyn Authorizer>,
@@ -117,8 +142,9 @@ impl AgentGateway {
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
+        code_intel: Arc<intelligence::CodeIntelIndex>,
     ) -> Self {
-        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests }
+        Self { db_pool, authorizer, metadata, git_backend, search_index, merge_requests, code_intel }
     }
 
     /// Checked once per tool call, same as every other tool here — never
@@ -411,6 +437,54 @@ pub struct AgentActivityEntry {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListAgentActivityOutput {
     pub entries: Vec<AgentActivityEntry>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct IndexRepositoryParams {
+    pub repo_id: Uuid,
+    /// Branch/tag short name or a raw commit sha to index. Empty means
+    /// the repository's own default branch.
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct IndexRepositoryOutput {
+    pub commit: String,
+    pub occurrences_indexed: usize,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindCodeReferencesParams {
+    pub repo_id: Uuid,
+    /// A real SCIP symbol string (exact match) or a plain name (matched
+    /// case-insensitively against a defining occurrence's display name)
+    /// — e.g. `"GitBackend"` or `"create_repo"`.
+    pub query: String,
+    /// `true` narrows to definition sites only; `false` (the default)
+    /// returns every occurrence, which is the practical shape of "find
+    /// references" (or, for a function symbol, "find call sites" — true
+    /// caller-*function* resolution is real, deferred scope, see this
+    /// crate's own module doc).
+    #[serde(default)]
+    pub only_definitions: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CodeOccurrenceSummary {
+    pub symbol: String,
+    pub display_name: Option<String>,
+    pub relative_path: String,
+    pub is_definition: bool,
+    pub start_line: i32,
+    pub start_char: i32,
+    pub end_line: i32,
+    pub end_char: i32,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FindCodeReferencesOutput {
+    pub occurrences: Vec<CodeOccurrenceSummary>,
 }
 
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
@@ -713,6 +787,103 @@ impl AgentGateway {
         .map_err(|e| McpError::internal_error(format!("failed to list agent activity: {e}"), None))?;
 
         Ok(Json(ListAgentActivityOutput { entries }))
+    }
+
+    /// Runs a real `rust-analyzer scip` index over a repository at a
+    /// given ref, on demand: `GitBackend::export_worktree` checks out
+    /// the real commit to a fresh temp directory, `rust-analyzer scip`
+    /// (a real subprocess — the same binary this whole project's own
+    /// dev environment already has installed) indexes it, and the real
+    /// resulting `.scip` bytes go straight to
+    /// `intelligence::CodeIntelIndex::index_scip_bytes`. Replaces
+    /// whatever was previously indexed for this exact commit
+    /// (idempotent — see that method's own doc); does not touch any
+    /// other commit's own index.
+    ///
+    /// `Action::Read` only: indexing derives a read-model from a
+    /// repository's existing content, the same standing a clone/fetch
+    /// already has — it doesn't write anything to the repository itself.
+    #[tool(
+        name = "index_repository",
+        description = "Run a real rust-analyzer/SCIP code-intelligence index over a repository at a given ref (on demand, not automatic)"
+    )]
+    async fn index_repository(
+        &self,
+        Parameters(params): Parameters<IndexRepositoryParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<IndexRepositoryOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let commit = self.resolve_ref(repo_id, &params.r#ref).await?;
+
+        let checkout = tempfile::tempdir().map_err(|e| McpError::internal_error(format!("failed to create a temp checkout dir: {e}"), None))?;
+        self.git_backend.export_worktree(repo_id, commit.clone(), checkout.path()).await.map_err(|e| {
+            McpError::internal_error(format!("failed to check out {commit} for indexing: {e}"), None)
+        })?;
+
+        let scip_output_path = checkout.path().join("index.scip");
+        let ra_output = tokio::process::Command::new("rust-analyzer")
+            .arg("scip")
+            .arg(checkout.path())
+            .arg("--output")
+            .arg(&scip_output_path)
+            .output()
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to spawn rust-analyzer: {e}"), None))?;
+        if !ra_output.status.success() {
+            return Err(McpError::internal_error(format!("rust-analyzer scip failed: {}", String::from_utf8_lossy(&ra_output.stderr)), None));
+        }
+        let scip_bytes = tokio::fs::read(&scip_output_path)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read rust-analyzer's own output: {e}"), None))?;
+
+        let occurrences_indexed = self
+            .code_intel
+            .index_scip_bytes(repo_id, commit.as_str(), &scip_bytes)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to store the index: {e}"), None))?;
+
+        Ok(Json(IndexRepositoryOutput { commit: commit.to_string(), occurrences_indexed }))
+    }
+
+    /// Queries an already-indexed repository (`index_repository` must
+    /// have run first — this tool never indexes on the caller's behalf,
+    /// so a query against a never-indexed repository just returns no
+    /// occurrences, not an error).
+    #[tool(
+        name = "find_code_references",
+        description = "Find real definitions/references of a symbol in an already-indexed repository (see index_repository)"
+    )]
+    async fn find_code_references(
+        &self,
+        Parameters(params): Parameters<FindCodeReferencesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<FindCodeReferencesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let occurrences = self
+            .code_intel
+            .find_occurrences(repo_id, &params.query, params.only_definitions)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?
+            .into_iter()
+            .map(|o| CodeOccurrenceSummary {
+                symbol: o.symbol,
+                display_name: o.display_name,
+                relative_path: o.relative_path,
+                is_definition: o.is_definition,
+                start_line: o.start_line,
+                start_char: o.start_char,
+                end_line: o.end_line,
+                end_char: o.end_char,
+            })
+            .collect();
+
+        Ok(Json(FindCodeReferencesOutput { occurrences }))
     }
 }
 
