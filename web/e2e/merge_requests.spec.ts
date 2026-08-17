@@ -104,10 +104,15 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await checkRow.getByRole("button", { name: "Hide raw details" }).click();
   await expect(checkRow.getByText('"summary"')).not.toBeVisible();
 
+  // --- UI-4i: the unified Activity feed already shows the real pushed
+  // commit and the real failing check-run, interleaved by real time,
+  // before any review has happened ---
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByText("feature work", { exact: false })).toBeVisible();
+  await expect(page.getByText("reported failure", { exact: false })).toBeVisible();
+
   // --- Review: approve, then request changes (upsert, not a duplicate
   // row), on the Overview tab ---
-  await page.getByRole("tab", { name: "Overview" }).click();
-  await expect(page.getByText("No reviews yet.")).toBeVisible();
   await page.getByRole("button", { name: "Approve" }).click();
   await expect(page.getByText("approved", { exact: true })).toBeVisible();
 

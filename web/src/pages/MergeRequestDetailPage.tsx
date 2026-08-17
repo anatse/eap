@@ -1,9 +1,20 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, CircleDot, ExternalLink, GitCommitHorizontal, GitMerge, Loader2, XCircle } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  CircleDot,
+  ExternalLink,
+  GitCommitHorizontal,
+  GitMerge,
+  Loader2,
+  MessageSquare,
+  XCircle,
+} from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
   closeMergeRequest,
   getMergeRequest,
+  getMrComments,
   getMrCommits,
   getMrDiff,
   listCheckRuns,
@@ -12,6 +23,7 @@ import {
   mergeMergeRequest,
   submitReview,
   type CheckRunInfo,
+  type CommitComment,
   type CommitInfo,
   type MergeRequestInfo,
   type MrDiff,
@@ -84,6 +96,7 @@ export function MergeRequestDetailPage() {
   const [diff, setDiff] = useState<MrDiff | null>(null);
   const [reviews, setReviews] = useState<MrReviewInfo[] | null>(null);
   const [commits, setCommits] = useState<CommitInfo[] | null>(null);
+  const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -94,10 +107,16 @@ export function MergeRequestDetailPage() {
   async function load() {
     setError(null);
     try {
-      const [mrData, reviewsData, commitsData] = await Promise.all([getMergeRequest(repoId, mrId), listReviews(repoId, mrId), getMrCommits(repoId, mrId)]);
+      const [mrData, reviewsData, commitsData, commentsData] = await Promise.all([
+        getMergeRequest(repoId, mrId),
+        listReviews(repoId, mrId),
+        getMrCommits(repoId, mrId),
+        getMrComments(repoId, mrId),
+      ]);
       setMr(mrData);
       setReviews(reviewsData);
       setCommits(commitsData);
+      setComments(commentsData);
       const diffData = await getMrDiff(repoId, mrId);
       setDiff(diffData);
       setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
@@ -116,14 +135,16 @@ export function MergeRequestDetailPage() {
     setActionError(null);
     try {
       setMr(await action());
-      // A merge/close changes what `getMrDiff`/`getMrCommits` resolve
-      // (the target branch tip moves, or a fork/no-op range starts
-      // applying) -- without this, the Diff/Commits tabs kept showing
-      // stale content even though the status badge and action buttons
-      // above had already updated correctly.
-      const [diffData, commitsData] = await Promise.all([getMrDiff(repoId, mrId), getMrCommits(repoId, mrId)]);
+      // A merge/close changes what `getMrDiff`/`getMrCommits`/
+      // `getMrComments` resolve (the target branch tip moves, or a
+      // fork/no-op range starts applying) -- without this, the Diff/
+      // Commits/Activity tabs kept showing stale content even though
+      // the status badge and action buttons above had already updated
+      // correctly.
+      const [diffData, commitsData, commentsData] = await Promise.all([getMrDiff(repoId, mrId), getMrCommits(repoId, mrId), getMrComments(repoId, mrId)]);
       setDiff(diffData);
       setCommits(commitsData);
+      setComments(commentsData);
       setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
     } catch (e) {
       setActionError(String(e));
@@ -240,7 +261,15 @@ export function MergeRequestDetailPage() {
             </TabsList>
 
             <TabsContent value="overview">
-              <OverviewTab mr={mr} reviews={reviews} reviewPending={reviewPending} onReview={(state) => void submit(state)} />
+              <OverviewTab
+                mr={mr}
+                reviews={reviews}
+                commits={commits}
+                comments={comments}
+                checkRuns={checkRuns}
+                reviewPending={reviewPending}
+                onReview={(state) => void submit(state)}
+              />
             </TabsContent>
 
             <TabsContent value="diff">
@@ -268,17 +297,57 @@ export function MergeRequestDetailPage() {
   );
 }
 
+/// One event in the unified Activity feed (UI-4i) -- a commit pushed, a
+/// comment left, a check-run reported, or a review submitted. Every
+/// event already has a real timestamp of its own; this just tags each
+/// with a common `at` so the four real data sources (`getMrCommits`,
+/// `getMrComments`, `listCheckRuns`, `listReviews` -- every one an
+/// existing UI-4/UI-5 primitive) can be merged into one chronological
+/// list, oldest first, the same reading order GitHub's own PR
+/// "Conversation" timeline uses -- rather than split across separate
+/// tabs by kind, with no way to see how they actually interleaved.
+type ActivityEvent =
+  | { kind: "commit"; at: string; commit: CommitInfo }
+  | { kind: "comment"; at: string; comment: CommitComment }
+  | { kind: "check"; at: string; check: CheckRunInfo }
+  | { kind: "review"; at: string; review: MrReviewInfo };
+
+function buildActivity(
+  commits: CommitInfo[] | null,
+  comments: CommitComment[] | null,
+  checkRuns: CheckRunInfo[] | null,
+  reviews: MrReviewInfo[] | null,
+): ActivityEvent[] | null {
+  if (commits === null || comments === null || checkRuns === null || reviews === null) return null;
+  const events: ActivityEvent[] = [
+    ...commits.map((commit): ActivityEvent => ({ kind: "commit", at: commit.author_time, commit })),
+    ...comments.map((comment): ActivityEvent => ({ kind: "comment", at: comment.created_at, comment })),
+    ...checkRuns.map((check): ActivityEvent => ({ kind: "check", at: check.created_at, check })),
+    ...reviews.map((review): ActivityEvent => ({ kind: "review", at: review.submitted_at, review })),
+  ];
+  events.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+  return events;
+}
+
 function OverviewTab({
   mr,
   reviews,
+  commits,
+  comments,
+  checkRuns,
   reviewPending,
   onReview,
 }: {
   mr: MergeRequestInfo;
   reviews: MrReviewInfo[] | null;
+  commits: CommitInfo[] | null;
+  comments: CommitComment[] | null;
+  checkRuns: CheckRunInfo[] | null;
   reviewPending: boolean;
   onReview: (state: "approved" | "changes_requested") => void;
 }) {
+  const activity = buildActivity(commits, comments, checkRuns, reviews);
+
   return (
     <div className="flex flex-col gap-4">
       <Card className="p-4">
@@ -287,7 +356,7 @@ function OverviewTab({
       </Card>
 
       <Card className="p-4">
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-medium">Activity</h2>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("approved")}>
@@ -300,21 +369,109 @@ function OverviewTab({
             </Button>
           </div>
         </div>
-        {reviews === null && <Skeleton className="h-6 w-full" />}
-        {reviews && reviews.length === 0 && <p className="text-sm text-muted-foreground">No reviews yet.</p>}
-        {reviews && reviews.length > 0 && (
-          <ul className="flex flex-col gap-1.5">
-            {reviews.map((r) => (
-              <li key={r.id} className="flex items-center gap-2 text-sm">
-                {r.state === "approved" ? <CheckCircle2 className="size-3.5 text-green-600" /> : <XCircle className="size-3.5 text-amber-600" />}
-                <span className="font-mono">{r.reviewer_subject}</span>
-                <span className="text-xs text-muted-foreground">{r.state === "approved" ? "approved" : "requested changes"}</span>
-              </li>
+        {activity === null && <Skeleton className="h-6 w-full" />}
+        {activity && activity.length === 0 && <p className="text-sm text-muted-foreground">No activity yet.</p>}
+        {activity && activity.length > 0 && (
+          <ul className="flex flex-col gap-3">
+            {activity.map((event) => (
+              <ActivityRow key={`${event.kind}-${activityKey(event)}`} event={event} />
             ))}
           </ul>
         )}
       </Card>
     </div>
+  );
+}
+
+function activityKey(event: ActivityEvent): string {
+  switch (event.kind) {
+    case "commit":
+      return event.commit.oid;
+    case "comment":
+      return event.comment.id;
+    case "check":
+      return event.check.id;
+    case "review":
+      return event.review.id;
+  }
+}
+
+function ActivityRow({ event }: { event: ActivityEvent }) {
+  const at = new Date(event.at);
+
+  if (event.kind === "commit") {
+    return (
+      <li className="flex items-start gap-2 text-sm">
+        <GitCommitHorizontal className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1">
+          <span>pushed </span>
+          <span className="font-mono text-xs text-muted-foreground">{event.commit.oid.slice(0, 7)}</span>
+          <span className="text-muted-foreground"> — {firstLine(event.commit.message)}</span>
+        </div>
+        <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
+          {at.toLocaleString()}
+        </span>
+      </li>
+    );
+  }
+
+  if (event.kind === "comment") {
+    return (
+      <li className="flex items-start gap-2 text-sm">
+        <MessageSquare className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1">
+          <p className="mb-0.5">
+            <span className="font-mono text-xs font-medium">{event.comment.author_subject}</span>
+            {event.comment.file_path && (
+              <span className="text-xs text-muted-foreground">
+                {" "}
+                commented on <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>
+              </span>
+            )}
+          </p>
+          <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
+        </div>
+        <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
+          {at.toLocaleString()}
+        </span>
+      </li>
+    );
+  }
+
+  if (event.kind === "check") {
+    return (
+      <li className="flex items-start gap-2 text-sm">
+        {event.check.status !== "completed" ? (
+          <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-muted-foreground" />
+        ) : (
+          (CHECK_ICON[event.check.conclusion ?? ""] ?? <CircleDot className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />)
+        )}
+        <div className="min-w-0 flex-1">
+          <span className="font-mono text-xs">{event.check.context}</span>
+          <span className="text-muted-foreground"> reported {event.check.status === "completed" ? event.check.conclusion : event.check.status}</span>
+        </div>
+        <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
+          {at.toLocaleString()}
+        </span>
+      </li>
+    );
+  }
+
+  return (
+    <li className="flex items-start gap-2 text-sm">
+      {event.review.state === "approved" ? (
+        <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-green-600" />
+      ) : (
+        <XCircle className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
+      )}
+      <div className="min-w-0 flex-1">
+        <span className="font-mono text-xs font-medium">{event.review.reviewer_subject}</span>
+        <span className="text-muted-foreground">{event.review.state === "approved" ? " approved" : " requested changes"}</span>
+      </div>
+      <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
+        {at.toLocaleString()}
+      </span>
+    </li>
   );
 }
 
