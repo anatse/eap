@@ -70,6 +70,15 @@ A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs
 | `APP_REGION_ROLE=read_replica` | Phase 5 (P5-4, geo-replication). `primary` by default (every existing deployment is unaffected). A `read_replica` node serves reads from its own local state and transparently reverse-proxies every write to `APP_PRIMARY_BASE_URL` — see `tasks/phase-5-geo-replication.md`. |
 | `APP_PRIMARY_BASE_URL=http://region-a.internal:8080` | Required when `APP_REGION_ROLE=read_replica` — the real write region's own reachable base URL. Refused at startup (a loud panic, not a silent fallback) if set without `read_replica`'s counterpart missing. |
 
+## Building & checking your changes
+
+`make help` lists every target — `check`/`build`/`lint`/`test`/`web-build`/`web-lint`, plus two composite gates:
+
+- `make pr` — the fast PR gate (check + lint + web-lint + web-build). No external infra needed; this is what CI runs on every push.
+- `make ci` — `pr` plus the real test suite (`cargo test --workspace`), which needs the dev-stack above actually reachable.
+
+`build.sh` is the real CI hook: the Jenkins reference integration (P2-11, `demo/JENKINS_RUNBOOK.md`, `demo/jenkins/Jenkinsfile.example`) already looks for it at the repo root and runs it, real exit code deciding the reported check-run — no Jenkinsfile changes needed to wire a real PR-build job for this repo itself. It bootstraps a Rust toolchain via `rustup` on a from-scratch agent, so `make pr` itself needs nothing pre-installed beyond `make` and Node (for the web/ half).
+
 ## Trying out webhook delivery (P1-14)
 
 `scripts/webhook-receiver-example.py` is a minimal reference receiver — it
