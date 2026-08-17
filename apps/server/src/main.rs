@@ -116,6 +116,12 @@ fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
 /// `async` since P1-5: the casbin enforcer parses its model and loads its
 /// policy from Postgres at construction, so building the authorization
 /// component is genuinely I/O, not a struct literal.
+///
+/// Each parameter is an independent construction input with dozens of
+/// call sites (mostly test fixtures) already threading it through
+/// positionally; wrapping them in a params struct here would just move
+/// the same field count into a second type without reducing it.
+#[allow(clippy::too_many_arguments)]
 async fn build_state(
     repo_root: &Path,
     db_pool: sqlx::PgPool,
@@ -638,6 +644,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
         // UI-4a: real diff content for an MR (`merge_requests::get_mr_diff`).
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
+        // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
+        .route("/repos/{id}/merge-requests/{mr_id}/commits", get(merge_requests::get_mr_commits))
+        // UI-4f: every comment across the MR's own commit range, not just the current tip (`merge_requests::get_mr_comments`).
+        .route("/repos/{id}/merge-requests/{mr_id}/comments", get(merge_requests::get_mr_comments))
         // P2-8: inbound Check Run API (`check_runs.rs`).
         .route(
             "/repos/{id}/commits/{sha}/check-runs",
@@ -1005,6 +1015,8 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
         RouteSpec {
             method: "POST",
@@ -1068,9 +1080,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// Creates a repo the way `POST /repos` does (real `GitBackend::create_repo`
-    /// + a real `MetadataRepository::create_repository` row) without going
-    /// through the HTTP API — for tests whose actual subject is something
+    /// Creates a repo the way `POST /repos` does (a real `GitBackend::create_repo`
+    /// call plus a real `MetadataRepository::create_repository` row) without
+    /// going through the HTTP API — for tests whose actual subject is something
     /// downstream of repo creation. **PFIX-2:** the git-HTTP route now
     /// resolves every request through `MetadataRepository::resolve_path`
     /// (Finding 4 — `RepositoryStorage` is back on the hot path), so *every*
@@ -6330,6 +6342,127 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 
+        /// UI-4d: `/commits` is the real `target..source` range, not
+        /// every commit reachable from the source branch -- the base
+        /// commit both branches share must be excluded, only the two
+        /// real feature commits included, newest first.
+        #[tokio::test]
+        async fn get_mr_commits_returns_only_the_real_range_ahead_of_target() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-commits-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base commit"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+            run_git(&["commit", "-q", "-am", "first feature commit"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+            run_git(&["commit", "-q", "-am", "second feature commit"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, commits) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
+            assert_eq!(status, StatusCode::OK, "{commits}");
+            let commits = commits.as_array().unwrap();
+            let messages: Vec<&str> = commits.iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+            assert_eq!(messages, vec!["second feature commit", "first feature commit"], "newest first, base commit excluded, got {messages:?}");
+            assert!(commits.iter().all(|c| c["oid"].as_str().unwrap().len() == 40));
+
+            // Unauthenticated -> 401.
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// Found live: a real reviewer's inline comment, left while an
+        /// MR's source tip was `sha1`, went silently invisible the
+        /// moment a later, unrelated push moved the tip to `sha2` --
+        /// `/comments` must still surface it, since `sha1` is a real
+        /// ancestor of `sha2` (a linear push history, never a rebase).
+        #[tokio::test]
+        async fn get_mr_comments_finds_a_comment_left_on_an_earlier_push_of_the_same_mr() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-comments-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "first push"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+            let sha1 = rev_parse(dir, "feature").await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            // A real reviewer comment, anchored at today's source tip --
+            // exactly what `DiffView`'s own `sha` prop does.
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{sha1}/comments"),
+                serde_json::json!({ "body": "hardcoded string, why?", "file_path": "f.txt", "line": 2 }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            // A later, unrelated push -- a new file, f.txt untouched --
+            // moves the MR's own source tip forward.
+            std::fs::write(work_dir.path().join("g.txt"), "unrelated\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "second push, unrelated file"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let (status, comments) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+            assert_eq!(status, StatusCode::OK, "{comments}");
+            let comments = comments.as_array().unwrap();
+            assert_eq!(comments.len(), 1, "the comment from the superseded tip must still be found: {comments:?}");
+            assert_eq!(comments[0]["body"], "hardcoded string, why?");
+            assert_eq!(comments[0]["file_path"], "f.txt");
+            assert_eq!(comments[0]["line"], 2);
+            assert_eq!(comments[0]["sha"], sha1, "the comment keeps its own real anchor sha, not today's tip");
+
+            // Unauthenticated -> 401.
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
         #[tokio::test]
         async fn codeowners_works_across_a_real_fork_too() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -6842,7 +6975,7 @@ mod tests {
         fn declares_status(op: &openapiv3::Operation, status: u16) -> bool {
             op.responses.responses.keys().any(|code| match code {
                 openapiv3::StatusCode::Code(c) => *c == status,
-                openapiv3::StatusCode::Range(r) => (*r as u16) * 100 <= status && status < (*r as u16 + 1) * 100,
+                openapiv3::StatusCode::Range(r) => *r * 100 <= status && status < (*r + 1) * 100,
             })
         }
 

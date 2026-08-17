@@ -39,45 +39,35 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/merge-requests/[a-f0-9-]+$`));
 
-  // --- Real diff: a real modified file (real removed/added lines) and
-  // a real added file (UI-4b's own "added files get real hunks" fix) ---
   await expect(page.getByRole("heading", { name: "Improve greeting and add lib" })).toBeVisible();
   await expect(page.getByText(`${fixture.sourceBranch} into`)).toBeVisible();
-  await expect(page.getByText(fixture.modifiedFile, { exact: true })).toBeVisible();
-  await expect(page.getByText(fixture.addedFile, { exact: true })).toBeVisible();
+
+  // --- Real diff (Diff tab): a real modified file (real removed/added
+  // lines) and a real added file (UI-4b's own "added files get real
+  // hunks" fix), a real file tree on the left (rows identified by their
+  // own `title=<path>`, since the selected file's header repeats its
+  // name in plain text -- `getByText` would otherwise match both), the
+  // selected file's own diff on the right (UI-4e's Bitbucket-style tab
+  // layout) ---
+  await page.getByRole("tab", { name: /^Diff/ }).click();
+  await expect(page.getByTitle(fixture.modifiedFile)).toBeVisible();
+  await expect(page.getByTitle(fixture.addedFile)).toBeVisible();
+  await page.getByTitle(fixture.addedFile).click();
   await expect(page.getByText("No content changes.")).not.toBeVisible();
   await expect(page.getByText(fixture.addedFileContent.split("\n")[0])).toBeVisible();
 
-  // --- UI-5: the failed check's own status, its `details_json.summary`
-  // shown inline (real UI fix, found live: this used to be hidden behind
-  // a "Details" toggle for every check, success included, so a passing
-  // check's own real summary was never visible anywhere but the raw
-  // JSON dump), the raw `details_json` behind a separate "Raw details"
-  // toggle, and its annotation rendered inline on the exact diff line
-  // it targets ---
-  const checkRow = page.locator("li", { hasText: "lint" });
-  await expect(checkRow.getByText("lint", { exact: true })).toBeVisible();
-  await expect(checkRow.getByText("failure", { exact: true })).toBeVisible();
+  // --- UI-5: the failed check's own annotation, rendered inline on the
+  // exact diff line it targets (`addedFile`'s own first line) -- while
+  // that file is the one selected in the tree ---
   await expect(page.getByText("unused parameter `a`")).toBeVisible();
-  await expect(checkRow.getByText("1 error, 0 warnings", { exact: true })).toBeVisible();
-  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
-  await checkRow.getByRole("button", { name: "Raw details" }).click();
-  await expect(checkRow.getByText('"summary"')).toBeVisible();
-  await checkRow.getByRole("button", { name: "Hide raw details" }).click();
-  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
-
-  // --- Review: approve, then request changes (upsert, not a duplicate row) ---
-  await expect(page.getByText("No reviews yet.")).toBeVisible();
-  await page.getByRole("button", { name: "Approve" }).click();
-  await expect(page.getByText("approved", { exact: true })).toBeVisible();
-
-  await page.getByRole("button", { name: "Request changes" }).click();
-  await expect(page.getByText("requested changes")).toBeVisible();
-  await expect(page.getByText("approved", { exact: true })).not.toBeVisible();
 
   // --- Inline comment on the added line, anchored correctly (not the
   // removed line, which has no comment affordance -- UI-4c's own
-  // anchor-collision fix) ---
+  // anchor-collision fix). `addedLine`/`removedLine` are both real lines
+  // inside `modifiedFile` (`main.rs`), not `addedFile` -- switch the
+  // selected file in the tree before looking for either row, now that
+  // only one file's hunks render at a time (UI-4e). ---
+  await page.getByTitle(fixture.modifiedFile).click();
   const addedRow = page.locator("tr", { hasText: fixture.addedLine });
   await addedRow.hover();
   await addedRow.getByTitle("Add comment").click();
@@ -87,12 +77,43 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await page.getByRole("button", { name: "Comment", exact: true }).click();
   await expect(page.getByText("Nice change.")).toBeVisible();
 
+  // The modified file has no comment affordance on a removed line.
   const removedRow = page.locator("tr", { hasText: fixture.removedLine }).first();
   await expect(removedRow.getByTitle("Add comment")).toHaveCount(0);
 
   // Reload -- the comment is a real, persisted row, not local state.
   await page.reload();
+  await page.getByRole("tab", { name: /^Diff/ }).click();
+  await page.getByTitle(fixture.modifiedFile).click();
   await expect(page.getByText("Nice change.")).toBeVisible();
+
+  // --- UI-5 (Builds tab): the failed check's own status, its
+  // `details_json.summary` shown inline (real UI fix, found live: this
+  // used to be hidden behind a "Details" toggle for every check, success
+  // included, so a passing check's own real summary was never visible
+  // anywhere but the raw JSON dump), and the raw `details_json` behind a
+  // separate "Raw details" toggle ---
+  await page.getByRole("tab", { name: /^Builds/ }).click();
+  const checkRow = page.locator("li", { hasText: "lint" });
+  await expect(checkRow.getByText("lint", { exact: true })).toBeVisible();
+  await expect(checkRow.getByText("failure", { exact: true })).toBeVisible();
+  await expect(checkRow.getByText("1 error, 0 warnings", { exact: true })).toBeVisible();
+  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
+  await checkRow.getByRole("button", { name: "Raw details" }).click();
+  await expect(checkRow.getByText('"summary"')).toBeVisible();
+  await checkRow.getByRole("button", { name: "Hide raw details" }).click();
+  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
+
+  // --- Review: approve, then request changes (upsert, not a duplicate
+  // row), on the Overview tab ---
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(page.getByText("No reviews yet.")).toBeVisible();
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText("approved", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Request changes" }).click();
+  await expect(page.getByText("requested changes")).toBeVisible();
+  await expect(page.getByText("approved", { exact: true })).not.toBeVisible();
 
   // --- UI-5: the merge gate itself really blocks on the still-failing
   // check (`merge_gate.rs`'s own `CheckState::Failing` reason), not just
@@ -106,7 +127,38 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   // the test.
   await resolveCheckRun(fixture.repoId, fixture.sourceOid);
   await page.reload();
+  await page.getByRole("tab", { name: /^Builds/ }).click();
   await expect(checkRow.getByText("success", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Merge", exact: true }).click();
   await expect(page.getByText("merged", { exact: true })).toBeVisible();
+});
+
+// UI-4e DoD: the real Commits tab -- the actual target..source range
+// this MR would add, not every commit reachable from the source branch.
+test("commits tab shows the real range of commits this MR would add", async ({ page }) => {
+  const fixture = await seedMrFixture();
+
+  await page.goto("/");
+  await Promise.all([
+    page.waitForURL(/127\.0\.0\.1:8081/),
+    page.getByRole("button", { name: "Sign in" }).click(),
+  ]);
+  await page.fill("#username", "demo");
+  await page.fill("#password", "Demo-Password-1!");
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+
+  await page.goto(`/repos/${fixture.repoId}/merge-requests`);
+  await page.getByRole("button", { name: "New merge request" }).click();
+  await page.locator('button:has-text("Source branch")').click();
+  await page.getByRole("option", { name: fixture.sourceBranch, exact: true }).click();
+  await page.locator('button:has-text("Target branch")').click();
+  await page.getByRole("option", { name: fixture.targetBranch, exact: true }).click();
+  await page.getByPlaceholder("Title").fill("Commits tab check");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/merge-requests/[a-f0-9-]+$`));
+
+  await page.getByRole("tab", { name: /^Commits/ }).click();
+  // "feature work" is `seedMrFixture`'s own real commit message for the
+  // one commit `sourceBranch` has that `targetBranch` doesn't.
+  await expect(page.getByText("feature work", { exact: true })).toBeVisible();
 });

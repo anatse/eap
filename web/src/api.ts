@@ -551,6 +551,13 @@ export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
   return (await res.json()) as MrDiff;
 }
 
+/// `GET /repos/{id}/merge-requests/{mrId}/commits` (UI-4d) -- the real
+/// `target..source` commit range this MR would add, newest first.
+export async function getMrCommits(repoId: string, mrId: string): Promise<CommitInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/commits`), "GET MR commits");
+  return (await res.json()) as CommitInfo[];
+}
+
 /// `GET /repos/{id}/commits/{sha}/check-runs` -- every check run
 /// reported against a commit, most recently updated first. Called with
 /// an MR's own `source_oid` (from `getMrDiff`) for that MR's own
@@ -564,6 +571,16 @@ export async function listCheckRuns(repoId: string, sha: string): Promise<CheckR
 /// and inline) on this commit.
 export async function listComments(repoId: string, sha: string): Promise<CommitComment[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/comments`), "GET comments");
+  return (await res.json()) as CommitComment[];
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment
+/// across this MR's own commit range, not just the current source tip.
+/// Found live: a comment left while an earlier push was the tip went
+/// silently invisible the moment a later push moved it -- `listComments`
+/// (keyed to one exact sha) can't find it, this can.
+export async function getMrComments(repoId: string, mrId: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/comments`), "GET MR comments");
   return (await res.json()) as CommitComment[];
 }
 

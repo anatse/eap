@@ -194,7 +194,7 @@ mod tests {
     fn a_path_matching_no_rule_is_absent_not_empty() {
         let rules = parse("/docs/ @doc-team\n");
         let routed = route(&rules, &paths(&["src/main.rs"]));
-        assert!(routed.get("src/main.rs").is_none());
+        assert!(!routed.contains_key("src/main.rs"));
         assert!(required_reviewers(&rules, &paths(&["src/main.rs"])).is_empty());
     }
 

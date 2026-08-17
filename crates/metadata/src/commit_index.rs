@@ -272,7 +272,7 @@ mod tests {
         let repo = PostgresCommitIndexRepository::new(pool);
 
         let c = commit("a", &["b", "c"]);
-        repo.upsert_commits(repo_id, &[c.clone()]).await.unwrap();
+        repo.upsert_commits(repo_id, std::slice::from_ref(&c)).await.unwrap();
 
         let fetched = repo.get_commit(repo_id, &c.sha).await.unwrap().unwrap();
         assert_eq!(fetched.sha, c.sha);
@@ -336,8 +336,8 @@ mod tests {
         let repo = PostgresCommitIndexRepository::new(pool);
 
         let c = commit("a", &[]);
-        repo.upsert_commits(repo_id, &[c.clone()]).await.unwrap();
-        repo.upsert_commits(repo_id, &[c.clone()]).await.unwrap();
+        repo.upsert_commits(repo_id, std::slice::from_ref(&c)).await.unwrap();
+        repo.upsert_commits(repo_id, std::slice::from_ref(&c)).await.unwrap();
         repo.upsert_commits(repo_id, &[c]).await.unwrap();
 
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_index WHERE repo_id = $1")
@@ -355,7 +355,7 @@ mod tests {
         let repo = PostgresCommitIndexRepository::new(pool);
 
         let c = commit("a", &[]);
-        repo.upsert_commits(repo_id, &[c.clone()]).await.unwrap();
+        repo.upsert_commits(repo_id, std::slice::from_ref(&c)).await.unwrap();
         let fetched = repo.get_commit(repo_id, &c.sha).await.unwrap().unwrap();
         assert!(fetched.parents.is_empty());
     }

@@ -156,10 +156,13 @@ pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String,
     verify_row(pool, presented).await
 }
 
+/// `(subject, token_hash, expires_at, revoked_at, kind)`.
+type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String);
+
 async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind)> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
-    let row: Option<(String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+    let row: Option<PatRow> = sqlx::query_as(
         "SELECT subject, token_hash, expires_at, revoked_at, kind FROM personal_access_token WHERE id = $1",
     )
     .bind(id)

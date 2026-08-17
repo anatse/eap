@@ -46,4 +46,10 @@ function Badge({
   )
 }
 
+// shadcn's own generated file shape: the component and its cva variants
+// travel together so callers can apply badgeVariants() to a non-Badge
+// element (e.g. a Link styled like a badge); splitting it into a second
+// file would deviate from the layout `shadcn` (this project's own
+// generator, see package.json) regenerates on every re-pull.
+// eslint-disable-next-line react-refresh/only-export-components
 export { Badge, badgeVariants }

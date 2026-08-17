@@ -65,10 +65,9 @@ impl SshGitService {
             (SshGitService::UploadPack, rest)
         } else if let Some(rest) = command.strip_prefix("git-receive-pack ") {
             (SshGitService::ReceivePack, rest)
-        } else if let Some(rest) = command.strip_prefix("git receive-pack ") {
-            (SshGitService::ReceivePack, rest)
         } else {
-            return None;
+            let rest = command.strip_prefix("git receive-pack ")?;
+            (SshGitService::ReceivePack, rest)
         };
 
         let rest = rest.trim();

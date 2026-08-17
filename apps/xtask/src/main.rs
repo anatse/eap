@@ -21,14 +21,36 @@
 //! - `bench-search` (P3-5, `tasks/phase-3-scale-out.md`): tantivy commit-
 //!   search indexing throughput and query latency over PFIX-5's own
 //!   50k-commit corpus — see `bench_search.rs`.
+//! - `clippy-report` (2026-08-17, `IMPLEMENTATION_PRINCIPLES.md` §4a):
+//!   what `make lint` actually runs — `cargo clippy -- -D warnings`, plus
+//!   turning any diagnostics into `build-summary.txt`/
+//!   `build-annotations.json` so a real Jenkins job can surface them on
+//!   the PR itself, not just in its own console log — see
+//!   `clippy_report.rs`.
+//! - `weblint-report` (2026-08-17, same rule): what `make web-lint`
+//!   actually runs — `oxlint --deny-warnings`, same treatment as
+//!   `clippy-report` for the web/ frontend — see `weblint_report.rs`.
+//!   Both share their `build-summary.txt`/`build-annotations.json`
+//!   writing logic — see `report.rs`.
+//! - `build-report` (2026-08-17): what `build.sh` calls after running
+//!   `make pr`'s four steps one at a time — always writes a real
+//!   `build-summary.txt` (which steps ran, pass/fail/skip, real
+//!   duration), not just on failure, nesting `clippy-report`/
+//!   `weblint-report`'s own diagnostic list under a failed lint step, or
+//!   a captured log tail under a failed `check`/`web-build` — see
+//!   `build_report.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
 mod bench_search;
 mod bench_storage;
+mod build_report;
+mod clippy_report;
 mod load_test;
+mod report;
 mod seed_pat;
+mod weblint_report;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 use std::collections::HashSet;
@@ -42,9 +64,14 @@ fn main() -> ExitCode {
         Some("bench-search") => bench_search::run(&args[1..]),
         Some("seed-pat") => seed_pat::run(&args[1..]),
         Some("load-test") => load_test::run(&args[1..]),
+        Some("clippy-report") => clippy_report::run(&args[1..]),
+        Some("weblint-report") => weblint_report::run(&args[1..]),
+        Some("build-report") => build_report::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, or `load-test`)");
+            eprintln!(
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, or `build-report`)"
+            );
             ExitCode::FAILURE
         }
     }

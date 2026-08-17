@@ -1,10 +1,11 @@
 import { Fragment, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
+import { FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
+import { createComment, getMrComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { DiffFileTree } from "@/components/DiffFileTree";
 
 const KIND_LABEL: Record<FileChange["kind"], string> = {
   added: "added",
@@ -24,23 +25,27 @@ interface DiffAnnotation {
   message: string;
 }
 
-/// A real GitHub-style unified diff view over UI-4a's `MrDiff` -- one
-/// collapsible file per changed path, real syntax-highlighted hunks
-/// (shiki's own real TextMate grammars, the same engine `RepoBrowsePage`'s
-/// blob view already uses -- see `highlightLines`'s own doc for how a
-/// whole hunk's old-side/new-side snippet is highlighted once and split
-/// by line, rather than each line highlighted in isolation), plus
-/// UI-4c's own inline comments -- real `commit_comments.rs` rows
-/// anchored at `sha` (an MR's own source tip), the same "file_path +
-/// line" primitive that route has carried since P2-7, just given a real
-/// UI for the first time here.
-export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
+/// A real GitHub/Bitbucket-style diff view over UI-4a's `MrDiff` -- a
+/// file tree on the left (`DiffFileTree`), the selected file's real
+/// syntax-highlighted hunks on the right (shiki's own real TextMate
+/// grammars, the same engine `RepoBrowsePage`'s blob view already uses
+/// -- see `highlightLines`'s own doc for how a whole hunk's old-side/
+/// new-side snippet is highlighted once and split by line, rather than
+/// each line highlighted in isolation), plus UI-4c's own inline comments
+/// -- real `commit_comments.rs` rows, fetched across the whole MR's
+/// commit range (`getMrComments`, UI-4f) rather than just `sha` (today's
+/// source tip) alone, so a comment left on an earlier push doesn't go
+/// invisible the moment a later one moves the tip forward. New comments
+/// still POST against `sha` -- the one real, current tip a fresh comment
+/// can anchor to.
+export function DiffView({ diff, repoId, mrId, sha, checkRuns }: { diff: MrDiff; repoId: string; mrId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
 
   useEffect(() => {
     let cancelled = false;
-    listComments(repoId, sha)
+    getMrComments(repoId, mrId)
       .then((c) => {
         if (!cancelled) setComments(c);
       })
@@ -50,7 +55,16 @@ export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoI
     return () => {
       cancelled = true;
     };
-  }, [repoId, sha]);
+  }, [repoId, mrId]);
+
+  // A different MR/diff was loaded (navigating between MRs re-mounts
+  // this component with a new `diff` prop, but React only resets state
+  // on a key/identity change, not a prop value change) -- without this,
+  // the tree would keep the previous diff's selection highlighted, or
+  // worse, pointing at a path that doesn't exist in the new one.
+  useEffect(() => {
+    setSelectedPath(diff.files[0]?.path ?? null);
+  }, [diff]);
 
   function commentsFor(filePath: string, line: number): CommitComment[] {
     return (comments ?? []).filter((c) => c.file_path === filePath && c.line === line);
@@ -80,20 +94,28 @@ export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoI
     setActiveCompose((prev) => (prev?.filePath === filePath && prev.line === line ? null : { filePath, line }));
   }
 
+  if (diff.files.length === 0) {
+    return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
+  }
+
+  const selectedFile = diff.files.find((f) => f.path === selectedPath) ?? diff.files[0];
+
   return (
-    <div className="flex flex-col gap-3">
-      {diff.files.map((file) => (
+    <div className="flex gap-4">
+      <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
+        <DiffFileTree files={diff.files} selected={selectedFile.path} onSelect={setSelectedPath} />
+      </div>
+      <div className="min-w-0 flex-1">
         <FileDiffCard
-          key={`${file.path}:${file.from ?? ""}`}
-          file={file}
+          key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
+          file={selectedFile}
           commentsFor={commentsFor}
           annotationsFor={annotationsFor}
-          activeComposeLine={activeCompose?.filePath === file.path ? activeCompose.line : null}
-          onToggleCompose={(line) => toggleCompose(file.path, line)}
-          onSubmitComment={(line, body) => submitComment(file.path, line, body)}
+          activeComposeLine={activeCompose?.filePath === selectedFile.path ? activeCompose.line : null}
+          onToggleCompose={(line) => toggleCompose(selectedFile.path, line)}
+          onSubmitComment={(line, body) => submitComment(selectedFile.path, line, body)}
         />
-      ))}
-      {diff.files.length === 0 && <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>}
+      </div>
     </div>
   );
 }
@@ -108,17 +130,11 @@ interface FileDiffCardProps {
 }
 
 function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
-  const [collapsed, setCollapsed] = useState(false);
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
     <Card className="overflow-hidden p-0">
-      <button
-        type="button"
-        onClick={() => setCollapsed((v) => !v)}
-        className="flex w-full items-center gap-2 border-b bg-muted/30 px-3 py-2 text-left text-sm hover:bg-muted/50"
-      >
-        {collapsed ? <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />}
+      <div className="flex w-full items-center gap-2 border-b bg-muted/30 px-3 py-2 text-sm">
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 truncate font-mono">{title}</span>
         {file.kind === "renamed" || file.kind === "copied" ? (
@@ -128,13 +144,13 @@ function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, on
         ) : (
           <Badge variant="outline">{KIND_LABEL[file.kind]}</Badge>
         )}
-      </button>
-      {!collapsed &&
-        (file.is_binary ? (
-          <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
-        ) : file.hunks.length === 0 ? (
-          <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
-        ) : (
+      </div>
+      {file.is_binary ? (
+        <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
+      ) : file.hunks.length === 0 ? (
+        <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
+      ) : (
+        <div className="overflow-x-auto">
           <HunkTable
             file={file}
             commentsFor={commentsFor}
@@ -143,7 +159,8 @@ function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, on
             onToggleCompose={onToggleCompose}
             onSubmitComment={onSubmitComment}
           />
-        ))}
+        </div>
+      )}
     </Card>
   );
 }

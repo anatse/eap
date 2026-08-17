@@ -197,12 +197,15 @@ pub async fn create_webhook(
     }
 }
 
+/// `(id, repo_id, url, created_at, transform_wasm)`.
+type WebhookRow = (Uuid, Uuid, String, DateTime<Utc>, Option<Vec<u8>>);
+
 pub async fn list_webhooks(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    let rows: Result<Vec<(Uuid, Uuid, String, DateTime<Utc>, Option<Vec<u8>>)>, sqlx::Error> = sqlx::query_as(
+    let rows: Result<Vec<WebhookRow>, sqlx::Error> = sqlx::query_as(
         "SELECT id, repo_id, url, created_at, transform_wasm FROM webhook_config WHERE repo_id = $1 ORDER BY created_at",
     )
     .bind(id)
