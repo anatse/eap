@@ -64,4 +64,10 @@ function Button({
   )
 }
 
+// shadcn's own generated file shape: the component and its cva variants
+// travel together so callers can apply buttonVariants() to a non-Button
+// element (e.g. a Link styled like a button); splitting it into a
+// second file would deviate from the layout `shadcn` (this project's
+// own generator, see package.json) regenerates on every re-pull.
+// eslint-disable-next-line react-refresh/only-export-components
 export { Button, buttonVariants }
