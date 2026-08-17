@@ -29,7 +29,18 @@ USER jenkins
 ENV JAVA_OPTS="-Djenkins.install.runSetupWizard=false"
 
 COPY plugins.txt /usr/share/jenkins/ref/plugins.txt
-RUN jenkins-plugin-cli --plugin-file /usr/share/jenkins/ref/plugins.txt
+# `-Djava.net.preferIPv4Stack=true`: found live, the hard way -- this
+# host has no real IPv6 route (only a link-local address, `ip -6 route
+# show default` is empty) but DNS still returns AAAA records for the
+# Jenkins update center and its plugin mirrors, and the JVM's own
+# default dual-stack behavior tries each IPv6 candidate first. On the
+# host, that fails instantly ("Сеть недоступна"/network unreachable);
+# inside this build container it instead hangs on a slow per-connection
+# timeout, compounding across dozens of plugin downloads into a genuine
+# 29-minute stall (confirmed: the download process sat at ~12s of real
+# CPU time across that whole wall-clock span -- stuck, not merely slow).
+# Forcing IPv4 makes every one of those connections resolve immediately.
+RUN JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true" jenkins-plugin-cli --plugin-file /usr/share/jenkins/ref/plugins.txt
 
 # Dev-mode only -- see the script's own doc for why disabling security is
 # an acceptable, documented choice on this throwaway demo stand.
