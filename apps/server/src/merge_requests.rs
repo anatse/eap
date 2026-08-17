@@ -566,17 +566,50 @@ pub async fn list_reviews(State(state): State<AppState>, headers: HeaderMap, Pat
 /// are never consulted once one is found.
 const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 
-/// Resolves both sides of an MR's diff: the target branch's real tip in
-/// its own repo, and the source branch's real tip -- either resolved
-/// directly (a same-repo MR) or imported into the target's own store
-/// first (a cross-fork MR, since `diff_tree`/blob reads are scoped to
-/// one `RepoId` and a fork's tip isn't a real object in its upstream's
-/// own store without a real transfer first, §4.6). Shared by
-/// `get_codeowners_for_mr` (UI-4a's own first caller, extracted from it
-/// rather than duplicated) and `get_mr_diff` -- both need exactly this,
-/// and diverging would risk the two disagreeing about which two commits
+/// Resolves both sides of an MR's diff. For an **open or closed** MR,
+/// this is the target branch's real, *live* tip and the source branch's
+/// real, *live* tip -- either resolved directly (a same-repo MR) or
+/// imported into the target's own store first (a cross-fork MR, since
+/// `diff_tree`/blob reads are scoped to one `RepoId` and a fork's tip
+/// isn't a real object in its upstream's own store without a real
+/// transfer first, §4.6). Live tips are exactly right there: an open
+/// MR's diff is supposed to track every further push.
+///
+/// **For an already-`merged` MR, live tips are exactly wrong** -- found
+/// live, user-reported (`tasks/errors.md`, UI-4h): `target_branch` has,
+/// by definition, moved past this MR's own merge point (this MR's merge
+/// commit, plus everything merged after it), so re-resolving it live
+/// shows a diff against a state this MR never actually merged against,
+/// frequently near-empty or nonsensical for an old MR. The real,
+/// permanent record of what this MR changed is its own merge commit's
+/// two parents (`create_commit`'s own call in `merge_merge_request`
+/// below: `&[target_tip, source_tip]`, in that order) -- `diff_tree`
+/// between them is the exact same two-sided diff a reviewer saw right
+/// before merging, frozen forever, the same convention GitHub's own
+/// "Files changed" tab uses for a merged PR. Falls back to live-tip
+/// resolution if `merge_commit_oid` is unset or doesn't have the real
+/// two-parent shape (a defensive case, not expected through this
+/// platform's own real merge path -- some tests mint a bogus single-
+/// parent merge_commit_oid as a shortcut, see `RationaleGraph`'s own
+/// fixtures).
+///
+/// Shared by `get_codeowners_for_mr` (UI-4a's own first caller,
+/// extracted from it rather than duplicated), `get_mr_diff`,
+/// `get_mr_commits`, and `get_mr_comments` -- all four need exactly
+/// this, and diverging would risk disagreeing about which two commits
 /// an MR's diff is even between.
 async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
+    if mr.status == MergeRequestStatus::Merged {
+        if let Some(merge_commit_oid) = &mr.merge_commit_oid {
+            let commits = state.git_backend.commit_log_page(target_repo_id, merge_commit_oid.clone(), 1).await?;
+            if let Some(merge_commit) = commits.into_iter().next() {
+                if let [target_tip, source_tip] = &merge_commit.parents[..] {
+                    return Ok((target_tip.clone(), source_tip.clone()));
+                }
+            }
+        }
+    }
+
     let target_tip = resolve_branch_tip(state, target_repo_id, &mr.target_branch).await?;
     let source_tip = if mr.source_repo_id == target_repo_id {
         resolve_branch_tip(state, mr.source_repo_id, &mr.source_branch).await?

@@ -477,8 +477,9 @@ export async function deleteBranchProtectionRule(repoId: string, ruleId: string)
 
 /// `GET /repos/{id}/merge-requests` -- every MR against this repo (as
 /// target), newest first per the backend's own default ordering.
-export async function listMergeRequests(repoId: string): Promise<MergeRequestInfo[]> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests`), "GET merge requests");
+export async function listMergeRequests(repoId: string, status?: "open" | "merged" | "closed"): Promise<MergeRequestInfo[]> {
+  const qs = status ? `?status=${status}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests${qs}`), "GET merge requests");
   return (await res.json()) as MergeRequestInfo[];
 }
 

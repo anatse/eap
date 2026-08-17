@@ -5763,6 +5763,62 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{merged}");
         }
 
+        /// UI-4h: a merged MR's `/diff` and `/commits` must keep showing
+        /// what it actually merged, forever -- not silently drift once
+        /// `target_branch` moves on with further, unrelated pushes. Found
+        /// live, user-reported: `resolve_mr_diff_tips` used to always
+        /// re-resolve `target_branch`'s own *current* tip even for an
+        /// already-merged MR, so a later push to `main` made an old MR's
+        /// diff mix in an unrelated file it never touched.
+        #[tokio::test]
+        async fn a_merged_mrs_diff_and_commits_survive_a_later_unrelated_push_to_target() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-merged-diff-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            // A real, later, wholly unrelated push straight to `main` --
+            // the exact shape that used to corrupt the merged MR's own
+            // diff once `resolve_mr_diff_tips` re-resolved main's *live*
+            // tip instead of using the merge commit's own frozen parents.
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("h.txt"), b"unrelated later push\n").unwrap();
+            run_git(&["add", "h.txt"], dir).await;
+            run_git(&["commit", "-m", "unrelated later commit"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+            assert_eq!(status, StatusCode::OK, "{diff}");
+            let files = diff["files"].as_array().unwrap();
+            let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+            assert_eq!(paths, vec!["g.txt"], "must keep showing exactly what this MR merged, not h.txt from the later push: {paths:?}");
+            assert_eq!(files[0]["kind"], "added");
+
+            let (status, commits) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
+            assert_eq!(status, StatusCode::OK, "{commits}");
+            let messages: Vec<&str> = commits.as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+            assert_eq!(messages, vec!["commit on feature"], "must keep showing exactly the commits this MR merged, not the later unrelated one: {messages:?}");
+        }
+
         #[tokio::test]
         async fn merge_detects_a_real_conflict_and_leaves_the_mr_open() {
             let repo_root = tempfile::tempdir().unwrap();

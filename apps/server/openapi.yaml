@@ -1575,6 +1575,94 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/commits:
+    get:
+      operationId: getMergeRequestCommits
+      summary: The real target..source commit range this merge request would add (UI-4d).
+      description: >
+        GitBackend::commit_log(exclude=target_tip, include=source_tip) —
+        the same primitive the indexer/search pipelines already use
+        internally, newest first. Shares tip resolution with `.../diff`
+        so the two can never disagree about which two commits a merge
+        request spans. For an already-`merged` merge request, resolves
+        against its own merge commit's real parents instead of the
+        target branch's live tip, so the range never drifts once
+        `target_branch` moves on with later, unrelated commits (UI-4h).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The commits.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitInfoResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/comments:
+    get:
+      operationId: getMergeRequestComments
+      summary: Every comment across this merge request's own commit range, not just the current source tip (UI-4f).
+      description: >
+        A comment anchors at whatever source_oid was current when it was
+        posted; a later push moves the merge request's own source tip
+        forward, so fetching comments for only today's tip silently
+        drops every comment from an earlier revision. This walks the
+        same target..source commit range `.../commits` (UI-4d) exposes
+        and unions commit_comments.list_comments across every commit in
+        it — every prior tip is a real ancestor of the current one (a
+        linear push history, never a rebase), so this always finds it.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The comments, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitCommentResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
   /repos/{id}/commits/{sha}/check-runs:
     get:
       operationId: listCheckRuns

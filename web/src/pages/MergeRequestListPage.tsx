@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, GitPullRequest, Plus } from "lucide-react";
-import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { createMergeRequest, getRefs, listMergeRequests, type MergeRequestInfo, type RefInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "destructive"> = {
   open: "default",
@@ -18,28 +19,39 @@ const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "dest
   closed: "destructive",
 };
 
+const STATUS_FILTERS = ["all", "open", "merged", "closed"] as const;
+type StatusFilter = (typeof STATUS_FILTERS)[number];
+
 export function MergeRequestListPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const statusParam = searchParams.get("status");
+  const statusFilter: StatusFilter = (STATUS_FILTERS as readonly string[]).includes(statusParam ?? "") ? (statusParam as StatusFilter) : "all";
 
   const [mrs, setMrs] = useState<MergeRequestInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
-  async function load() {
+  async function load(status: StatusFilter) {
     try {
-      setMrs(await listMergeRequests(repoId));
+      setMrs(await listMergeRequests(repoId, status === "all" ? undefined : status));
     } catch (e) {
       setError(String(e));
     }
   }
 
   useEffect(() => {
-    void load();
+    setMrs(null);
+    void load(statusFilter);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repoId]);
+  }, [repoId, statusFilter]);
+
+  function selectStatus(status: StatusFilter) {
+    setSearchParams(status === "all" ? {} : { status }, { state: location.state });
+  }
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -70,6 +82,15 @@ export function MergeRequestListPage() {
           New merge request
         </Button>
       </div>
+
+      <Tabs value={statusFilter} onValueChange={(v) => selectStatus(v as StatusFilter)} className="mb-4">
+        <TabsList variant="line" className="border-b">
+          <TabsTrigger value="all">All</TabsTrigger>
+          <TabsTrigger value="open">Open</TabsTrigger>
+          <TabsTrigger value="merged">Merged</TabsTrigger>
+          <TabsTrigger value="closed">Closed</TabsTrigger>
+        </TabsList>
+      </Tabs>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -121,7 +142,7 @@ export function MergeRequestListPage() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         onCreated={async (mr) => {
-          await load();
+          await load(statusFilter);
           navigate(`/repos/${repoId}/merge-requests/${mr.id}`, { state: { repoPath: repoName } });
         }}
       />
