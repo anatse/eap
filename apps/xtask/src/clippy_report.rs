@@ -1,38 +1,24 @@
 //! `xtask clippy-report` (2026-08-17): runs `cargo clippy --workspace
 //! --all-targets --message-format=json -- -D warnings` (the same command
-//! `make lint` gates on) and, when it fails, turns the JSON diagnostic
-//! stream into two artifacts a CI job can surface without a Jenkins
-//! click-through:
-//!
-//! - `build-summary.txt` — a short, human-readable list of every
-//!   warning/error (`file:line: message`), meant to become a check-run's
-//!   `details_json.summary` (already rendered directly on the MR page —
-//!   see `apps/server::failure_summary` and
-//!   `web/src/pages/MergeRequestDetailPage.tsx`).
-//! - `build-annotations.json` — the same findings as a JSON array of
-//!   `{file, line, message}`, the exact shape `POST .../check-runs`'s
-//!   `annotations` field expects (`apps/server::check_runs::
-//!   AnnotationRequest`), so any that land on a line the diff actually
-//!   touches render inline, GitHub-style.
-//!
-//! Both file names are deliberately generic, not clippy-specific —
-//! `demo/jenkins/Jenkinsfile.example` picks them up as "if build.sh (or
-//! whatever it ran) dropped one of these, use it," independent of the
-//! specific tool that produced them.
+//! `make lint` gates on) and, on failure, turns the JSON diagnostic
+//! stream into `build-summary.txt`/`build-annotations.json` via
+//! `crate::report` -- see that module's own doc for the shared format
+//! and why it's Markdown, not plain text.
 //!
 //! Its own subcommand rather than shell in the Makefile/Jenkinsfile: the
-//! JSON parsing and the dedup/truncation policy below (`cargo clippy`
-//! re-emits the same diagnostic once per compilation unit that hits it —
-//! lib, lib tests, bin, bin tests — so a naive pass-through would show
-//! every warning 2-4x) is real logic worth a real test.
+//! JSON parsing and the dedup policy below (`cargo clippy` re-emits the
+//! same diagnostic once per compilation unit that hits it -- lib, lib
+//! tests, bin, bin tests -- so a naive pass-through would show every
+//! warning 2-4x) is real logic worth a real test.
 
-use serde::{Deserialize, Serialize};
+use crate::report::{self, Finding};
+use serde::Deserialize;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::process::{Command, ExitCode, Stdio};
 
-const MAX_ANNOTATIONS: usize = 50;
-const SUMMARY_CHAR_BUDGET: usize = 4000;
+const SUMMARY_PATH: &str = "build-summary.txt";
+const ANNOTATIONS_PATH: &str = "build-annotations.json";
 
 #[derive(Debug, Deserialize)]
 struct CargoMessage {
@@ -56,21 +42,8 @@ struct Span {
     is_primary: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Finding {
-    file: String,
-    line: i32,
-    message: String,
-}
-
 pub fn run(_args: &[String]) -> ExitCode {
-    let summary_path = "build-summary.txt";
-    let annotations_path = "build-annotations.json";
-    // A stale report from a previous failing run must not survive a
-    // now-clean run (or a run that fails for an unrelated, findings-less
-    // reason) -- the Jenkinsfile trusts these files' mere presence.
-    let _ = std::fs::remove_file(summary_path);
-    let _ = std::fs::remove_file(annotations_path);
+    report::clear(SUMMARY_PATH, ANNOTATIONS_PATH);
 
     let mut child = Command::new("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--message-format=json", "--", "-D", "warnings"])
@@ -90,9 +63,10 @@ pub fn run(_args: &[String]) -> ExitCode {
     }
 
     if !findings.is_empty() {
-        write_summary(summary_path, &findings);
-        write_annotations(annotations_path, &findings);
-        eprintln!("xtask clippy-report: FAILED — {} diagnostic(s), see {summary_path}", findings.len());
+        let title = format!("{} clippy diagnostic{}", findings.len(), if findings.len() == 1 { "" } else { "s" });
+        report::write_summary(SUMMARY_PATH, &title, &findings);
+        report::write_annotations(ANNOTATIONS_PATH, &findings);
+        eprintln!("xtask clippy-report: FAILED — {} diagnostic(s), see {SUMMARY_PATH}", findings.len());
     } else {
         eprintln!("xtask clippy-report: FAILED — cargo clippy exited non-zero with no parseable diagnostics (see output above)");
     }
@@ -126,37 +100,6 @@ fn parse_findings(reader: impl BufRead) -> Vec<Finding> {
     findings
 }
 
-fn write_summary(path: &str, findings: &[Finding]) {
-    let mut out = format!(
-        "{} clippy diagnostic(s) — the workspace must be clippy-clean, any warning is a build error:\n",
-        findings.len()
-    );
-    for f in findings {
-        let line = if f.file.is_empty() { format!("- {}\n", f.message) } else { format!("- {}:{}: {}\n", f.file, f.line, f.message) };
-        if out.len() + line.len() > SUMMARY_CHAR_BUDGET {
-            out.push_str("- ...(truncated)\n");
-            break;
-        }
-        out.push_str(&line);
-    }
-    let mut file = std::fs::File::create(path).expect("failed to create build-summary.txt");
-    file.write_all(out.as_bytes()).expect("failed to write build-summary.txt");
-}
-
-#[derive(Serialize)]
-struct AnnotationOut<'a> {
-    file: &'a str,
-    line: i32,
-    message: &'a str,
-}
-
-fn write_annotations(path: &str, findings: &[Finding]) {
-    let annotations: Vec<AnnotationOut> =
-        findings.iter().filter(|f| !f.file.is_empty()).take(MAX_ANNOTATIONS).map(|f| AnnotationOut { file: &f.file, line: f.line, message: &f.message }).collect();
-    let json = serde_json::to_string(&annotations).expect("failed to serialize annotations");
-    std::fs::write(path, json).expect("failed to write build-annotations.json");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,30 +125,5 @@ mod tests {
         let input = concat!(r#"{"reason":"compiler-message","message":{"message":"very complex type used","level":"warning","spans":[]}}"#, "\n");
         let findings = parse_findings(input.as_bytes());
         assert_eq!(findings, vec![Finding { file: String::new(), line: 0, message: "very complex type used".to_string() }]);
-    }
-
-    #[test]
-    fn summary_truncates_past_the_char_budget_instead_of_growing_unbounded() {
-        let findings: Vec<Finding> = (0..2000).map(|i| Finding { file: "src/lib.rs".to_string(), line: i, message: "x".repeat(50) }).collect();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("build-summary.txt");
-        write_summary(path.to_str().unwrap(), &findings);
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.len() < SUMMARY_CHAR_BUDGET + 200, "summary grew past its budget: {} bytes", content.len());
-        assert!(content.contains("truncated"));
-    }
-
-    #[test]
-    fn annotations_only_include_findings_with_a_real_location_capped_at_the_limit() {
-        let mut findings: Vec<Finding> = (0..(MAX_ANNOTATIONS + 10)).map(|i| Finding { file: "src/lib.rs".to_string(), line: i as i32, message: "m".to_string() }).collect();
-        findings.push(Finding { file: String::new(), line: 0, message: "no location".to_string() });
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("build-annotations.json");
-        write_annotations(path.to_str().unwrap(), &findings);
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&content).unwrap();
-        assert_eq!(parsed.len(), MAX_ANNOTATIONS);
-        assert!(parsed.iter().all(|a| a["file"] == "src/lib.rs"));
     }
 }

@@ -27,6 +27,11 @@
 //!   `build-annotations.json` so a real Jenkins job can surface them on
 //!   the PR itself, not just in its own console log — see
 //!   `clippy_report.rs`.
+//! - `weblint-report` (2026-08-17, same rule): what `make web-lint`
+//!   actually runs — `oxlint --deny-warnings`, same treatment as
+//!   `clippy-report` for the web/ frontend — see `weblint_report.rs`.
+//!   Both share their `build-summary.txt`/`build-annotations.json`
+//!   writing logic — see `report.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
@@ -35,7 +40,9 @@ mod bench_search;
 mod bench_storage;
 mod clippy_report;
 mod load_test;
+mod report;
 mod seed_pat;
+mod weblint_report;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 use std::collections::HashSet;
@@ -50,9 +57,12 @@ fn main() -> ExitCode {
         Some("seed-pat") => seed_pat::run(&args[1..]),
         Some("load-test") => load_test::run(&args[1..]),
         Some("clippy-report") => clippy_report::run(&args[1..]),
+        Some("weblint-report") => weblint_report::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, or `clippy-report`)");
+            eprintln!(
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, or `weblint-report`)"
+            );
             ExitCode::FAILURE
         }
     }

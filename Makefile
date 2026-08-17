@@ -32,7 +32,7 @@ help:
 	@echo "  build-release cargo build --workspace --release"
 	@echo "  test          cargo test --workspace --release (needs real infra)"
 	@echo "  web-build     web/: npm ci && npm run build (tsc + vite)"
-	@echo "  web-lint      web/: npm ci && npm run lint (oxlint)"
+	@echo "  web-lint      web/: npm ci && oxlint --deny-warnings (via xtask weblint-report)"
 	@echo "  pr            fmt-check + check + lint + web-lint + web-build (the fast PR gate)"
 	@echo "  ci            pr + test (needs the real dev-stack reachable)"
 	@echo "  clean         cargo clean + web build artifacts"
@@ -86,8 +86,14 @@ web-install:
 web-build: web-install
 	cd web && $(NPM) run build
 
+# Runs through `xtask weblint-report` rather than a bare `npm run lint`:
+# `--deny-warnings` (any oxlint warning is a build failure here too, the
+# same rule the Rust side holds itself to -- IMPLEMENTATION_PRINCIPLES.md
+# §4a), plus the same `build-summary.txt`/`build-annotations.json`
+# artifacts `lint` writes on failure, so a real Jenkins job can surface
+# frontend lint findings on the PR exactly like clippy findings.
 web-lint: web-install
-	cd web && $(NPM) run lint
+	$(CARGO) run --release -p xtask -- weblint-report
 
 # `fmt-check` deliberately not included: this codebase has no
 # rustfmt.toml and has never been run through `cargo fmt` (checked
