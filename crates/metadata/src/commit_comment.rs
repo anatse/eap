@@ -30,6 +30,12 @@ pub trait CommitCommentRepository: Send + Sync {
     /// doc), not this trait method, matching how `merge_request`'s own
     /// state-machine rules live at the API layer, not as a database
     /// constraint doing double duty as business logic.
+    ///
+    /// Each parameter is one `CommitComment` field with no natural
+    /// grouping (a bag-of-fields struct would just move the same count
+    /// one level out), so this is left as-is rather than bundled into
+    /// an artificial params struct.
+    #[allow(clippy::too_many_arguments)]
     async fn create_comment(
         &self,
         id: Uuid,

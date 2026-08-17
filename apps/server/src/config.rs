@@ -185,10 +185,11 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Loads config from environment variables prefixed `APP_` (e.g.
     /// `APP_BIND_ADDR`), layered over defaults.
-    pub fn load() -> Result<Self, figment::Error> {
+    pub fn load() -> Result<Self, Box<figment::Error>> {
         Figment::from(Serialized::defaults(AppConfig::default()))
             .merge(Env::prefixed("APP_"))
             .extract()
+            .map_err(Box::new)
     }
 }
 
@@ -235,6 +236,10 @@ mod tests {
         // figment::Jail gives each test an isolated, temp-dir-scoped
         // process-env sandbox, so this is safe to run in parallel with
         // other tests despite mutating env vars.
+        //
+        // The closure's `Result<(), figment::Error>` return type is
+        // `Jail::expect_with`'s own signature, not ours to shrink.
+        #[allow(clippy::result_large_err)]
         figment::Jail::expect_with(|jail| {
             jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
             let cfg = AppConfig::load().expect("config should load");

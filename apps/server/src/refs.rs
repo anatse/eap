@@ -126,7 +126,7 @@ mod tests {
     const ZERO: &str = "0000000000000000000000000000000000000000";
 
     fn oid(byte: char) -> String {
-        std::iter::repeat(byte).take(40).collect()
+        std::iter::repeat_n(byte, 40).collect()
     }
 
     #[tokio::test]

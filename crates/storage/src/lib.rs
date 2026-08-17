@@ -260,7 +260,7 @@ mod tests {
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let id = repo_id();
 
-        storage.write_object(id.clone(), "info/marker", b"hello storage").await.unwrap();
+        storage.write_object(id, "info/marker", b"hello storage").await.unwrap();
         let bytes = storage.read_object_range(id, "info/marker", 0..13).await.unwrap();
         assert_eq!(&bytes[..], b"hello storage");
     }
@@ -271,7 +271,7 @@ mod tests {
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let id = repo_id();
 
-        storage.write_object(id.clone(), "blob", b"0123456789").await.unwrap();
+        storage.write_object(id, "blob", b"0123456789").await.unwrap();
         let bytes = storage.read_object_range(id, "blob", 3..6).await.unwrap();
         assert_eq!(&bytes[..], b"345");
     }
@@ -282,8 +282,8 @@ mod tests {
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let id = repo_id();
 
-        storage.write_object(id.clone(), "objects/pack/pack-a.pack", b"a").await.unwrap();
-        storage.write_object(id.clone(), "objects/pack/pack-b.pack", b"b").await.unwrap();
+        storage.write_object(id, "objects/pack/pack-a.pack", b"a").await.unwrap();
+        storage.write_object(id, "objects/pack/pack-b.pack", b"b").await.unwrap();
 
         let mut names = storage.list_objects(id, "objects/pack").await.unwrap();
         names.sort();
@@ -305,7 +305,7 @@ mod tests {
         let id = repo_id();
 
         storage
-            .write_object(id.clone(), "objects/pack/pack-x.pack", b"PACK-fake-contents")
+            .write_object(id, "objects/pack/pack-x.pack", b"PACK-fake-contents")
             .await
             .unwrap();
         let mmap = storage.open_pack(id, "pack-x.pack").await.unwrap();

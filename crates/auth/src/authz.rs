@@ -51,7 +51,7 @@
 //!    overlapping action sets — deterministic (it is an `ORDER BY`, not row
 //!    insertion order) and fail-safe. The practical consequence: "read-only
 //!    at this org" is `allow Reader` **alone**. Writing it as `allow Reader`
-//!    + `deny Developer` at the same node takes `read` away too, because
+//!    plus `deny Developer` at the same node takes `read` away too, because
 //!    Developer's action set contains Reader's.
 //!
 //! # P1-6 — the two cache layers, and how `invalidate` replaced the

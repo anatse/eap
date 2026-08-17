@@ -1542,7 +1542,7 @@ mod tests {
         run_git(&["commit", "-m", "c1"], work.path()).await;
         run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
 
-        let refs = backend.list_refs(id.clone()).await.unwrap();
+        let refs = backend.list_refs(id).await.unwrap();
         let real_current = refs[0].target.clone();
         // A real, plausible-but-wrong sha -- deliberately *not* the
         // all-zeros sentinel (that now means "must not exist yet," a
@@ -1554,7 +1554,7 @@ mod tests {
         let new = Oid::new("1".repeat(40)).unwrap();
 
         let err = backend
-            .update_ref(id.clone(), "refs/heads/main", wrong_old, new)
+            .update_ref(id, "refs/heads/main", wrong_old, new)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Other(_)), "a stale CAS old-value should be rejected, got {err:?}");
@@ -1582,7 +1582,7 @@ mod tests {
         run_git(&["commit", "-m", "c1"], work.path()).await;
         run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
 
-        let refs = backend.list_refs(id.clone()).await.unwrap();
+        let refs = backend.list_refs(id).await.unwrap();
         let current = refs[0].target.clone();
         let bogus_old = Oid::new("0".repeat(40)).unwrap();
 
@@ -2281,7 +2281,7 @@ mod tests {
         assert!(merge.conflicts.is_empty());
 
         let squash_commit = backend
-            .create_commit(id, merge.tree, &[ours.clone()], Signature { name: "Squasher".into(), email: "squash@example.com".into() }, "squash merge of clean-theirs")
+            .create_commit(id, merge.tree, std::slice::from_ref(&ours), Signature { name: "Squasher".into(), email: "squash@example.com".into() }, "squash merge of clean-theirs")
             .await
             .unwrap();
 

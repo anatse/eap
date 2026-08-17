@@ -71,6 +71,9 @@ pub struct CodeIntelIndex {
     db_pool: PgPool,
 }
 
+/// `(symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char)`.
+type OccurrenceRow = (String, Option<String>, String, bool, i32, i32, i32, i32);
+
 impl CodeIntelIndex {
     pub fn new(db_pool: PgPool) -> Self {
         Self { db_pool }
@@ -88,7 +91,7 @@ impl CodeIntelIndex {
     pub async fn index_scip_bytes(&self, repo_id: RepoId, commit_sha: &str, scip_bytes: &[u8]) -> Result<usize> {
         let index = Index::parse_from_bytes(scip_bytes).map_err(|e| Error::InvalidInput(format!("failed to parse SCIP index: {e}")))?;
 
-        let mut rows: Vec<(String, Option<String>, String, bool, i32, i32, i32, i32)> = Vec::new();
+        let mut rows: Vec<OccurrenceRow> = Vec::new();
         for doc in &index.documents {
             for occ in &doc.occurrences {
                 if occ.symbol.is_empty() {

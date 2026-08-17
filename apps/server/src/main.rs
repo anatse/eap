@@ -116,6 +116,12 @@ fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
 /// `async` since P1-5: the casbin enforcer parses its model and loads its
 /// policy from Postgres at construction, so building the authorization
 /// component is genuinely I/O, not a struct literal.
+///
+/// Each parameter is an independent construction input with dozens of
+/// call sites (mostly test fixtures) already threading it through
+/// positionally; wrapping them in a params struct here would just move
+/// the same field count into a second type without reducing it.
+#[allow(clippy::too_many_arguments)]
 async fn build_state(
     repo_root: &Path,
     db_pool: sqlx::PgPool,
@@ -1068,9 +1074,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// Creates a repo the way `POST /repos` does (real `GitBackend::create_repo`
-    /// + a real `MetadataRepository::create_repository` row) without going
-    /// through the HTTP API — for tests whose actual subject is something
+    /// Creates a repo the way `POST /repos` does (a real `GitBackend::create_repo`
+    /// call plus a real `MetadataRepository::create_repository` row) without
+    /// going through the HTTP API — for tests whose actual subject is something
     /// downstream of repo creation. **PFIX-2:** the git-HTTP route now
     /// resolves every request through `MetadataRepository::resolve_path`
     /// (Finding 4 — `RepositoryStorage` is back on the hot path), so *every*
@@ -6842,7 +6848,7 @@ mod tests {
         fn declares_status(op: &openapiv3::Operation, status: u16) -> bool {
             op.responses.responses.keys().any(|code| match code {
                 openapiv3::StatusCode::Code(c) => *c == status,
-                openapiv3::StatusCode::Range(r) => (*r as u16) * 100 <= status && status < (*r as u16 + 1) * 100,
+                openapiv3::StatusCode::Range(r) => *r * 100 <= status && status < (*r + 1) * 100,
             })
         }
 
