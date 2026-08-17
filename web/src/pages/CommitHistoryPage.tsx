@@ -109,7 +109,7 @@ export function CommitHistoryPage() {
             <BreadcrumbSeparator />
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to={`/repos/${repoId}/tree${refQuery}`} state={{ repoPath: repoName }} className="font-mono">
+                <Link to={`/repos/${repoId}/tree${refQuery}`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
                   {repoName}
                 </Link>
               </BreadcrumbLink>

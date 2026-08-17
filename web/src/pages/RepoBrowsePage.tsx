@@ -131,10 +131,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             <BreadcrumbSeparator />
             <BreadcrumbItem>
               {segments.length === 0 ? (
-                <BreadcrumbPage className="font-mono">{repoName}</BreadcrumbPage>
+                <BreadcrumbPage className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">{repoName}</BreadcrumbPage>
               ) : (
                 <BreadcrumbLink asChild>
-                  <Link to={`/repos/${repoId}/tree${refQuery}`} state={{ repoPath: repoName }} className="font-mono">
+                  <Link
+                    to={`/repos/${repoId}/tree${refQuery}`}
+                    state={{ repoPath: repoName }}
+                    className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom"
+                  >
                     {repoName}
                   </Link>
                 </BreadcrumbLink>
@@ -158,7 +162,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             ))}
           </BreadcrumbList>
         </Breadcrumb>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <RefSwitcher
             repoId={repoId}
             currentRef={currentRef}
