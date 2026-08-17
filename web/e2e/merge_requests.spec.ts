@@ -48,18 +48,23 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await expect(page.getByText("No content changes.")).not.toBeVisible();
   await expect(page.getByText(fixture.addedFileContent.split("\n")[0])).toBeVisible();
 
-  // --- UI-5: the failed check's own status, its `details_json` behind a
-  // "Details" toggle, and its annotation rendered inline on the exact
-  // diff line it targets ---
+  // --- UI-5: the failed check's own status, its `details_json.summary`
+  // shown inline (real UI fix, found live: this used to be hidden behind
+  // a "Details" toggle for every check, success included, so a passing
+  // check's own real summary was never visible anywhere but the raw
+  // JSON dump), the raw `details_json` behind a separate "Raw details"
+  // toggle, and its annotation rendered inline on the exact diff line
+  // it targets ---
   const checkRow = page.locator("li", { hasText: "lint" });
   await expect(checkRow.getByText("lint", { exact: true })).toBeVisible();
   await expect(checkRow.getByText("failure", { exact: true })).toBeVisible();
   await expect(page.getByText("unused parameter `a`")).toBeVisible();
-  await expect(page.getByText("1 error, 0 warnings")).not.toBeVisible();
-  await page.getByRole("button", { name: "Details" }).click();
-  await expect(page.getByText("1 error, 0 warnings")).toBeVisible();
-  await page.getByRole("button", { name: "Hide details" }).click();
-  await expect(page.getByText("1 error, 0 warnings")).not.toBeVisible();
+  await expect(checkRow.getByText("1 error, 0 warnings", { exact: true })).toBeVisible();
+  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
+  await checkRow.getByRole("button", { name: "Raw details" }).click();
+  await expect(checkRow.getByText('"summary"')).toBeVisible();
+  await checkRow.getByRole("button", { name: "Hide raw details" }).click();
+  await expect(checkRow.getByText('"summary"')).not.toBeVisible();
 
   // --- Review: approve, then request changes (upsert, not a duplicate row) ---
   await expect(page.getByText("No reviews yet.")).toBeVisible();
