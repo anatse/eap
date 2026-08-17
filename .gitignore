@@ -27,8 +27,9 @@ Cargo.lock.bak
 
 tasks/common
 
-# xtask clippy-report (make lint): generated only when the lint gate
-# fails, picked up by demo/jenkins/Jenkinsfile.example for the PR's
-# check-run -- never committed
+# xtask clippy-report/weblint-report/build-report (build.sh): generated
+# by a real build.sh run, picked up by demo/jenkins/Jenkinsfile.example
+# for the PR's check-run -- never committed
 /build-summary.txt
 /build-annotations.json
+/build-step-*.log

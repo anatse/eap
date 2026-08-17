@@ -34,4 +34,50 @@ fi
 # itself was already on PATH.
 rustup component add clippy rustfmt
 
-exec make pr
+# Runs `make pr`'s own four steps one at a time -- not `exec make pr` as
+# one opaque call -- so `xtask build-report` can write a real
+# `build-summary.txt` regardless of outcome: which steps ran, real
+# pass/fail/skip, real duration. Asked directly, live: a *passing*
+# build's own check-run summary was just the canned "build.sh passed,"
+# not "what was actually verified." `check`/`web-build` have no
+# structured diagnostic writer of their own (unlike `lint`/`web-lint`,
+# see `xtask clippy-report`/`weblint-report`), so their own output is
+# captured to `build-step-<name>.log` for `build-report` to tail on
+# failure.
+rm -f build-step-*.log build-summary.txt build-annotations.json
+
+overall_status=0
+skip_rest=0
+step_args=""
+
+for step in check lint web-lint web-build; do
+  if [ "$skip_rest" = "1" ]; then
+    step_args="$step_args --step ${step}:skip:0"
+    continue
+  fi
+
+  start=$(date +%s)
+  if make "$step" >"build-step-${step}.log" 2>&1; then
+    status=pass
+  else
+    status=fail
+    overall_status=1
+    skip_rest=1
+  fi
+  end=$(date +%s)
+  step_args="$step_args --step ${step}:${status}:$((end - start))"
+
+  # A passing step's own log is just build noise -- only a failing
+  # step's is worth `build-report` reading back.
+  if [ "$status" = "pass" ]; then
+    rm -f "build-step-${step}.log"
+  else
+    cat "build-step-${step}.log"
+  fi
+done
+
+# shellcheck disable=SC2086
+cargo run --release -p xtask -- build-report $step_args
+rm -f build-step-*.log
+
+exit "$overall_status"

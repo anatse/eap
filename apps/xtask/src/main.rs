@@ -32,12 +32,20 @@
 //!   `clippy-report` for the web/ frontend — see `weblint_report.rs`.
 //!   Both share their `build-summary.txt`/`build-annotations.json`
 //!   writing logic — see `report.rs`.
+//! - `build-report` (2026-08-17): what `build.sh` calls after running
+//!   `make pr`'s four steps one at a time — always writes a real
+//!   `build-summary.txt` (which steps ran, pass/fail/skip, real
+//!   duration), not just on failure, nesting `clippy-report`/
+//!   `weblint-report`'s own diagnostic list under a failed lint step, or
+//!   a captured log tail under a failed `check`/`web-build` — see
+//!   `build_report.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
 mod bench_search;
 mod bench_storage;
+mod build_report;
 mod clippy_report;
 mod load_test;
 mod report;
@@ -58,10 +66,11 @@ fn main() -> ExitCode {
         Some("load-test") => load_test::run(&args[1..]),
         Some("clippy-report") => clippy_report::run(&args[1..]),
         Some("weblint-report") => weblint_report::run(&args[1..]),
+        Some("build-report") => build_report::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, or `weblint-report`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, or `build-report`)"
             );
             ExitCode::FAILURE
         }
