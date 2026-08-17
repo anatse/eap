@@ -574,6 +574,16 @@ export async function listComments(repoId: string, sha: string): Promise<CommitC
   return (await res.json()) as CommitComment[];
 }
 
+/// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment
+/// across this MR's own commit range, not just the current source tip.
+/// Found live: a comment left while an earlier push was the tip went
+/// silently invisible the moment a later push moved it -- `listComments`
+/// (keyed to one exact sha) can't find it, this can.
+export async function getMrComments(repoId: string, mrId: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/comments`), "GET MR comments");
+  return (await res.json()) as CommitComment[];
+}
+
 /// `POST /repos/{id}/commits/{sha}/comments` -- `filePath`/`line` must
 /// both be set (an inline comment) or both omitted (a general one),
 /// enforced server-side.

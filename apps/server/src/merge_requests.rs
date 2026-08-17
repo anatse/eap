@@ -19,6 +19,7 @@
 //! | `GET .../{mr_id}/codeowners` | `read` on the target repo |
 //! | `GET .../{mr_id}/diff` | `read` on the target repo |
 //! | `GET .../{mr_id}/commits` | `read` on the target repo |
+//! | `GET .../{mr_id}/comments` | `read` on the target repo |
 //!
 //! **P2-5: reviews are `read`-level, not `write`.** Real review tools
 //! (GitHub included) let anyone who can *see* a repository approve or
@@ -802,4 +803,57 @@ pub async fn get_mr_commits(State(state): State<AppState>, headers: HeaderMap, P
         }
         Err(e) => error_response(e),
     }
+}
+
+/// `GET /repos/{id}/merge-requests/{mr_id}/comments` — every inline or
+/// general comment left anywhere across this MR's own commit range
+/// (`target..source`, the same range `get_mr_commits` walks), not just
+/// the ones anchored at the *current* source tip.
+///
+/// Found live: `commit_comments.create_comment` anchors a comment at
+/// whatever `source_oid` was current the moment it was posted
+/// (`DiffView`'s own `sha` prop); a later push moves the MR's source tip
+/// forward, and a caller that only ever fetched comments for *today's*
+/// tip (`get_mr_diff`'s `source_oid`) made every comment from an earlier
+/// revision silently vanish from the diff -- not deleted, just
+/// unreachable through the one sha the UI ever asked about. Every prior
+/// tip is still a real ancestor of the current one (this MR's history is
+/// linear pushes, never a rebase), so it is always inside `target..
+/// source` and this walk always finds it. A comment's own `file_path`/
+/// `line` isn't re-anchored to the current diff's line numbers if the
+/// file changed in between (a real limitation, same class every code
+/// review tool solves with diff-position remapping) — but for the
+/// common case of a file untouched by later commits, the old line
+/// number is still the right one.
+pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
+        return response;
+    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
+
+    let commits = match state.git_backend.commit_log(target_repo_id, Some(target_tip), source_tip).await {
+        Ok(commits) => commits,
+        Err(e) => return error_response(e),
+    };
+
+    let mut comments = Vec::new();
+    for commit in &commits {
+        match state.commit_comments.list_comments(target_repo_id, &commit.oid).await {
+            Ok(sha_comments) => comments.extend(sha_comments),
+            Err(e) => return error_response(e),
+        }
+    }
+    comments.sort_by_key(|c| c.created_at);
+
+    let comments: Vec<crate::commit_comments::CommitCommentResponse> = comments.into_iter().map(crate::commit_comments::CommitCommentResponse::from).collect();
+    Json(comments).into_response()
 }

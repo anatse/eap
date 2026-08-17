@@ -646,6 +646,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
         // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
         .route("/repos/{id}/merge-requests/{mr_id}/commits", get(merge_requests::get_mr_commits))
+        // UI-4f: every comment across the MR's own commit range, not just the current tip (`merge_requests::get_mr_comments`).
+        .route("/repos/{id}/merge-requests/{mr_id}/comments", get(merge_requests::get_mr_comments))
         // P2-8: inbound Check Run API (`check_runs.rs`).
         .route(
             "/repos/{id}/commits/{sha}/check-runs",
@@ -1014,6 +1016,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
         RouteSpec {
             method: "POST",
@@ -6386,6 +6389,77 @@ mod tests {
 
             // Unauthenticated -> 401.
             let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// Found live: a real reviewer's inline comment, left while an
+        /// MR's source tip was `sha1`, went silently invisible the
+        /// moment a later, unrelated push moved the tip to `sha2` --
+        /// `/comments` must still surface it, since `sha1` is a real
+        /// ancestor of `sha2` (a linear push history, never a rebase).
+        #[tokio::test]
+        async fn get_mr_comments_finds_a_comment_left_on_an_earlier_push_of_the_same_mr() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-comments-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "first push"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+            let sha1 = rev_parse(dir, "feature").await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            // A real reviewer comment, anchored at today's source tip --
+            // exactly what `DiffView`'s own `sha` prop does.
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{sha1}/comments"),
+                serde_json::json!({ "body": "hardcoded string, why?", "file_path": "f.txt", "line": 2 }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            // A later, unrelated push -- a new file, f.txt untouched --
+            // moves the MR's own source tip forward.
+            std::fs::write(work_dir.path().join("g.txt"), "unrelated\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "second push, unrelated file"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let (status, comments) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+            assert_eq!(status, StatusCode::OK, "{comments}");
+            let comments = comments.as_array().unwrap();
+            assert_eq!(comments.len(), 1, "the comment from the superseded tip must still be found: {comments:?}");
+            assert_eq!(comments[0]["body"], "hardcoded string, why?");
+            assert_eq!(comments[0]["file_path"], "f.txt");
+            assert_eq!(comments[0]["line"], 2);
+            assert_eq!(comments[0]["sha"], sha1, "the comment keeps its own real anchor sha, not today's tip");
+
+            // Unauthenticated -> 401.
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
+import { createComment, getMrComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -32,17 +32,20 @@ interface DiffAnnotation {
 /// -- see `highlightLines`'s own doc for how a whole hunk's old-side/
 /// new-side snippet is highlighted once and split by line, rather than
 /// each line highlighted in isolation), plus UI-4c's own inline comments
-/// -- real `commit_comments.rs` rows anchored at `sha` (an MR's own
-/// source tip), the same "file_path + line" primitive that route has
-/// carried since P2-7, just given a real UI for the first time here.
-export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
+/// -- real `commit_comments.rs` rows, fetched across the whole MR's
+/// commit range (`getMrComments`, UI-4f) rather than just `sha` (today's
+/// source tip) alone, so a comment left on an earlier push doesn't go
+/// invisible the moment a later one moves the tip forward. New comments
+/// still POST against `sha` -- the one real, current tip a fresh comment
+/// can anchor to.
+export function DiffView({ diff, repoId, mrId, sha, checkRuns }: { diff: MrDiff; repoId: string; mrId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
 
   useEffect(() => {
     let cancelled = false;
-    listComments(repoId, sha)
+    getMrComments(repoId, mrId)
       .then((c) => {
         if (!cancelled) setComments(c);
       })
@@ -52,7 +55,7 @@ export function DiffView({ diff, repoId, sha, checkRuns }: { diff: MrDiff; repoI
     return () => {
       cancelled = true;
     };
-  }, [repoId, sha]);
+  }, [repoId, mrId]);
 
   // A different MR/diff was loaded (navigating between MRs re-mounts
   // this component with a new `diff` prop, but React only resets state

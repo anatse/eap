@@ -251,7 +251,7 @@ export function MergeRequestDetailPage() {
                   ))}
                 </div>
               )}
-              {diff && <DiffView diff={diff} repoId={repoId} sha={diff.source_oid} checkRuns={checkRuns} />}
+              {diff && <DiffView diff={diff} repoId={repoId} mrId={mrId} sha={diff.source_oid} checkRuns={checkRuns} />}
             </TabsContent>
 
             <TabsContent value="commits">
