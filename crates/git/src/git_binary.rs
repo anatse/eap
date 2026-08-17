@@ -453,9 +453,35 @@ fn text_hunks(old_data: &[u8], new_data: &[u8]) -> Vec<DiffHunk> {
 
 /// Converts one `gix` tree-diff change into our own [`FileChange`],
 /// including line-level hunks for non-binary content changes.
-fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached) -> Result<FileChange> {
+/// `None` for a change whose entry is a directory, not a file -- gix's
+/// own tree-diff reports a change for *every* tree entry whose oid
+/// differs between the two commits, which includes an `Addition`/
+/// `Deletion`/`Modification` for each intermediate directory a changed
+/// file lives under (its own doc, `ChangeDetached::Addition`: "like the
+/// addition of a file **or directory**"), not just the file itself.
+/// `diff_tree`'s own callers (this platform's real diff viewer among
+/// them) want git's familiar `--name-status` semantics -- real files
+/// only -- so those directory-level entries are filtered out here
+/// rather than surfaced as if `apps/` or `crates/` were themselves
+/// changed blobs. Found live, 2026-08-17: a real MR whose diff spanned
+/// several directories rendered each directory itself as a bogus
+/// zero-content "modified file" in the new file-tree UI, one per
+/// intermediate path segment.
+fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached) -> Result<Option<FileChange>> {
     use gix::bstr::ByteSlice;
     use gix::object::tree::diff::ChangeDetached;
+
+    match &change {
+        ChangeDetached::Addition { entry_mode, .. } | ChangeDetached::Deletion { entry_mode, .. } | ChangeDetached::Modification { entry_mode, .. } => {
+            if entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
+        // A rewrite (rename/copy) can never be a directory -- its own
+        // doc: "Entries are considered rewritten if they are not
+        // trees...".
+        ChangeDetached::Rewrite { .. } => {}
+    }
 
     match change {
         // A real bug lived here, found 2026-08-14 via UI-4b's own diff
@@ -478,27 +504,27 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
             let data = blob_data(repo, id)?;
             let is_binary = looks_binary(&data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&[], &data) };
-            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks })
+            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
         }
         ChangeDetached::Deletion { location, id, .. } => {
             let data = blob_data(repo, id)?;
             let is_binary = looks_binary(&data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&data, &[]) };
-            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks })
+            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks }))
         }
         ChangeDetached::Modification { location, previous_id, id, .. } => {
             let old_data = blob_data(repo, previous_id)?;
             let new_data = blob_data(repo, id)?;
             let is_binary = looks_binary(&old_data) || looks_binary(&new_data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&old_data, &new_data) };
-            Ok(FileChange {
+            Ok(Some(FileChange {
                 path: location.to_str_lossy().into_owned(),
                 kind: ChangeKind::Modified,
                 old_oid: Some(Oid::new(previous_id.to_string())?),
                 new_oid: Some(Oid::new(id.to_string())?),
                 is_binary,
                 hunks,
-            })
+            }))
         }
         ChangeDetached::Rewrite { source_location, source_id, id, location, diff, copy, .. } => {
             let old_data = blob_data(repo, source_id)?;
@@ -511,7 +537,7 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
             let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
             let from = source_location.to_str_lossy().into_owned();
             let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
-            Ok(FileChange { path: location.to_str_lossy().into_owned(), kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks })
+            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
         }
     }
 }
@@ -692,7 +718,9 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         let mut files = Vec::with_capacity(changes.len());
         for change in changes {
-            files.push(file_change_from_gix(&repo, change)?);
+            if let Some(file) = file_change_from_gix(&repo, change)? {
+                files.push(file);
+            }
         }
 
         Ok(TreeDiff { files })
@@ -2540,6 +2568,62 @@ mod tests {
         // relative to what git actually sees.
         assert_eq!(oracle_text.lines().count(), 5, "oracle: {oracle_text}");
         assert_eq!(diff.files.len(), 5, "should report exactly the same number of changes as the oracle: {:#?}", diff.files);
+    }
+
+    /// Found live, 2026-08-17: gix's own tree-diff reports a change for
+    /// *every* tree entry whose oid differs, including each intermediate
+    /// directory a changed file lives under, not just the file leaf
+    /// itself. `file_change_from_gix` filters those out (`entry_mode.
+    /// is_tree()`); this pins that a real nested-directory diff reports
+    /// only the real files, never `"apps"`/`"apps/server"`-shaped
+    /// directory entries -- the previous version of this test suite had
+    /// no case with any subdirectory at all, which is exactly why this
+    /// shipped unnoticed since P2-3.
+    #[tokio::test]
+    async fn diff_tree_never_reports_a_directory_itself_as_a_changed_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::create_dir_all(w.join("apps/server/src")).unwrap();
+        std::fs::write(w.join("apps/server/src/main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(w.join("README.md"), b"root file\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        // Modify the deeply nested file (changes apps/server/src/main.rs's
+        // own blob oid AND, necessarily, every ancestor tree's oid --
+        // apps/server/src, apps/server, apps -- the exact shape gix's own
+        // diff reports a change for unless filtered) and add a brand-new
+        // file one directory level up.
+        std::fs::write(w.join("apps/server/src/main.rs"), b"fn main() { println!(\"hi\"); }\n").unwrap();
+        std::fs::create_dir_all(w.join("apps/xtask/src")).unwrap();
+        std::fs::write(w.join("apps/xtask/src/main.rs"), b"fn main() {}\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c2"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+
+        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "exactly the two real changed files, no directory-level entries: {paths:?}");
+        assert!(paths.contains(&"apps/server/src/main.rs"));
+        assert!(paths.contains(&"apps/xtask/src/main.rs"));
+        for bogus_dir in ["apps", "apps/server", "apps/server/src", "apps/xtask", "apps/xtask/src"] {
+            assert!(!paths.contains(&bogus_dir), "a directory must never appear as its own changed entry, got {paths:?}");
+        }
     }
 
     /// The hunk content itself, checked precisely (not just "non-empty")
