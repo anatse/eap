@@ -218,3 +218,8 @@ mod tests {
         assert_eq!(required_reviewers(&rules, &paths(&["a.txt", "b.txt", "c.txt"])), vec!["@global-owner"], "one owner, however many paths route to them");
     }
 }
+
+#[allow(dead_code)]
+fn deliberate_clippy_warning_for_live_ci_verification() -> String {
+    std::iter::repeat('y').take(5).collect()
+}
