@@ -35,6 +35,14 @@ A task is done when, and only when:
 
 No SLOs, chaos tests, load tests, or per-phase regression-gate ceremony at this stage. Those belong to a funded product team with something to protect; we add them when there is something, and someone, to protect. (`DELIVERY_PLAN.md` keeps the heavier DoDs as the *eventual* bar; this is the *working* bar now.)
 
+## 4a. The build is clippy-clean, always — any warning is an error
+
+`cargo clippy --workspace --all-targets` must report **zero warnings** on `master` at all times, not "zero *new* warnings" or "N pre-existing, accepted." `make lint` (part of `make pr`, the PR gate `build.sh` runs in the real Jenkins job) runs clippy with `-D warnings`, so a warning fails the build the same as a compile error.
+
+- When a warning can be fixed for real (an unneeded `.clone()`, a missing type alias, a genuinely simpler expression), fix it — don't suppress it.
+- When the lint is firing on something that is a deliberate design choice (e.g. `too_many_arguments` on a composition-root function with dozens of call sites where a params-struct would just move the same field count into a second type), silence it with a narrowly scoped `#[allow(clippy::lint_name)]` **and a comment saying why**, not a blanket crate-level allow.
+- If new warnings creep in (a dependency bump, a new clippy version, drift), fix them before or alongside the change that surfaced them — never leave `master` non-clean "for later."
+
 ## 5. Task & context tracking — the AI author owns this, every session
 
 Because the AI author starts cold each session, durable, in-repo tracking is not optional — it is the memory.

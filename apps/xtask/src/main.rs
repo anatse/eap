@@ -21,12 +21,19 @@
 //! - `bench-search` (P3-5, `tasks/phase-3-scale-out.md`): tantivy commit-
 //!   search indexing throughput and query latency over PFIX-5's own
 //!   50k-commit corpus — see `bench_search.rs`.
+//! - `clippy-report` (2026-08-17, `IMPLEMENTATION_PRINCIPLES.md` §4a):
+//!   what `make lint` actually runs — `cargo clippy -- -D warnings`, plus
+//!   turning any diagnostics into `build-summary.txt`/
+//!   `build-annotations.json` so a real Jenkins job can surface them on
+//!   the PR itself, not just in its own console log — see
+//!   `clippy_report.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
 mod bench_merge;
 mod bench_search;
 mod bench_storage;
+mod clippy_report;
 mod load_test;
 mod seed_pat;
 
@@ -42,9 +49,10 @@ fn main() -> ExitCode {
         Some("bench-search") => bench_search::run(&args[1..]),
         Some("seed-pat") => seed_pat::run(&args[1..]),
         Some("load-test") => load_test::run(&args[1..]),
+        Some("clippy-report") => clippy_report::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
-            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, or `load-test`)");
+            eprintln!("xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, or `clippy-report`)");
             ExitCode::FAILURE
         }
     }

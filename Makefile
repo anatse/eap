@@ -26,7 +26,7 @@ help:
 	@echo "  check         cargo check --workspace --all-targets"
 	@echo "  fmt           cargo fmt --all"
 	@echo "  fmt-check     cargo fmt --all -- --check"
-	@echo "  lint          cargo clippy --workspace --all-targets + lint-deps"
+	@echo "  lint          cargo clippy --workspace --all-targets -D warnings + lint-deps (via xtask clippy-report)"
 	@echo "  lint-deps     xtask lint-deps (crate dependency-direction check)"
 	@echo "  build         cargo build --workspace"
 	@echo "  build-release cargo build --workspace --release"
@@ -49,8 +49,16 @@ fmt-check:
 # `lint-deps` first: a forbidden crate-dependency edge is a real
 # architecture violation (ARCHITECTURE.md §4.1), worth failing on before
 # spending time on clippy's own, slower full-workspace lint pass.
+#
+# Runs through `xtask clippy-report` rather than a bare `cargo clippy`:
+# same `-D warnings` gate (any clippy warning is a build failure here,
+# not just advisory noise -- see IMPLEMENTATION_PRINCIPLES.md §4a), but
+# on failure it also drops `build-summary.txt`/`build-annotations.json`
+# at the repo root so a CI job can show the real diagnostics on the PR
+# itself (see `demo/jenkins/Jenkinsfile.example`), not just its own
+# console log.
 lint: lint-deps
-	$(CARGO) clippy --workspace --all-targets
+	$(CARGO) run --release -p xtask -- clippy-report
 
 lint-deps:
 	$(CARGO) run --release -p xtask -- lint-deps
