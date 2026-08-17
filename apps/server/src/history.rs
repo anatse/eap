@@ -7,16 +7,30 @@
 //!
 //! **`Action::Read`-gated, same as `browse.rs`** — browsing a repository's
 //! history is exactly as privileged as browsing its content.
+//!
+//! **UI-2d (2026-08-17, user-reported gap):** `GET /repos/{id}/commits/{sha}/diff`
+//! — a single commit's own real diff, over the same `GitBackend::diff_tree`
+//! `merge_requests::get_mr_diff` (UI-4a) already exposes for a two-tip
+//! range. Diffs `sha` against its own first real parent (`commit_log_page`'s
+//! own `.parents`, the same lookup UI-4h's `resolve_mr_diff_tips` uses to
+//! pin a merged MR's frozen diff) — matching `git show <sha>`'s own real
+//! default for a merge commit (diff against the first parent, not every
+//! parent). A root commit (no parents at all) is a real, named, deliberate
+//! gap: diffing "everything" against an empty tree needs either a real
+//! empty-tree object this specific repository may never have stored, or a
+//! from-scratch recursive tree walk neither `diff_tree` nor this route
+//! attempts yet — a clear `400`, not a silently wrong diff.
 
 use crate::authn;
 use crate::browse::resolve_ref;
+use crate::merge_requests::FileChangeResponse;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use common::RepoId;
+use common::{Oid, RepoId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -215,6 +229,56 @@ pub async fn get_blame(State(state): State<AppState>, headers: HeaderMap, Path(i
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, path = %query.path, "blame failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute blame").into_response()
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitDiffResponse {
+    pub oid: String,
+    pub parent_oid: String,
+    pub files: Vec<FileChangeResponse>,
+}
+
+/// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) — this commit's own real
+/// changes, diffed against its first real parent. See this module's own
+/// doc for the merge-commit and root-commit conventions.
+pub async fn get_commit_diff(State(state): State<AppState>, headers: HeaderMap, Path((id, sha)): Path<(Uuid, String)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(e);
+    }
+    let sha_oid = match Oid::new(sha.clone()) {
+        Ok(oid) => oid,
+        Err(_) => return (StatusCode::BAD_REQUEST, format!("{sha:?} is not a valid commit oid")).into_response(),
+    };
+
+    let commit = match state.git_backend.commit_log_page(repo_id, sha_oid.clone(), 1).await {
+        Ok(commits) => match commits.into_iter().next() {
+            Some(commit) => commit,
+            None => return (StatusCode::NOT_FOUND, "no such commit").into_response(),
+        },
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha_oid, "commit_log_page failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load commit").into_response();
+        }
+    };
+    let Some(parent_oid) = commit.parents.into_iter().next() else {
+        return (StatusCode::BAD_REQUEST, "this is a root commit (no parent) — diffing it is not yet supported").into_response();
+    };
+
+    match state.git_backend.diff_tree(repo_id, parent_oid.clone(), sha_oid.clone()).await {
+        Ok(diff) => {
+            let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
+            Json(CommitDiffResponse { oid: sha_oid.to_string(), parent_oid: parent_oid.to_string(), files }).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha_oid, "diff_tree failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute the commit diff").into_response()
         }
     }
 }

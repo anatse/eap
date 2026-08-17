@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, getMrComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange, type MrDiff } from "@/api";
+import { createComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -25,27 +25,46 @@ interface DiffAnnotation {
   message: string;
 }
 
-/// A real GitHub/Bitbucket-style diff view over UI-4a's `MrDiff` -- a
-/// file tree on the left (`DiffFileTree`), the selected file's real
-/// syntax-highlighted hunks on the right (shiki's own real TextMate
-/// grammars, the same engine `RepoBrowsePage`'s blob view already uses
-/// -- see `highlightLines`'s own doc for how a whole hunk's old-side/
-/// new-side snippet is highlighted once and split by line, rather than
-/// each line highlighted in isolation), plus UI-4c's own inline comments
-/// -- real `commit_comments.rs` rows, fetched across the whole MR's
-/// commit range (`getMrComments`, UI-4f) rather than just `sha` (today's
-/// source tip) alone, so a comment left on an earlier push doesn't go
-/// invisible the moment a later one moves the tip forward. New comments
-/// still POST against `sha` -- the one real, current tip a fresh comment
-/// can anchor to.
-export function DiffView({ diff, repoId, mrId, sha, checkRuns }: { diff: MrDiff; repoId: string; mrId: string; sha: string; checkRuns?: CheckRunInfo[] | null }) {
+/// A real GitHub/Bitbucket-style diff view over any `{files}`-shaped
+/// diff -- UI-4a's own `MrDiff` or UI-2d's single-commit `CommitDiff`,
+/// neither field beyond `files` is ever read here. A file tree on the
+/// left (`DiffFileTree`), the selected file's real syntax-highlighted
+/// hunks on the right (shiki's own real TextMate grammars, the same
+/// engine `RepoBrowsePage`'s blob view already uses -- see
+/// `highlightLines`'s own doc for how a whole hunk's old-side/new-side
+/// snippet is highlighted once and split by line, rather than each line
+/// highlighted in isolation), plus UI-4c's own inline comments -- real
+/// `commit_comments.rs` rows. When `mrId` is given, comments are fetched
+/// across the whole MR's commit range (`getMrComments`, UI-4f) rather
+/// than just `sha` (today's source tip) alone, so a comment left on an
+/// earlier push doesn't go invisible the moment a later one moves the
+/// tip forward; without an `mrId` (a standalone single-commit view,
+/// UI-2d), there is no range to aggregate over, so this falls back to
+/// `listComments(repoId, sha)` -- exactly right there, since a single
+/// historical commit's own comments really are anchored at that one sha
+/// and nowhere else. New comments always POST against `sha` -- the one
+/// real, current tip (or the one real historical commit) a comment can
+/// anchor to.
+export function DiffView({
+  diff,
+  repoId,
+  mrId,
+  sha,
+  checkRuns,
+}: {
+  diff: { files: FileChange[] };
+  repoId: string;
+  mrId?: string;
+  sha: string;
+  checkRuns?: CheckRunInfo[] | null;
+}) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
 
   useEffect(() => {
     let cancelled = false;
-    getMrComments(repoId, mrId)
+    (mrId ? getMrComments(repoId, mrId) : listComments(repoId, sha))
       .then((c) => {
         if (!cancelled) setComments(c);
       })
@@ -55,7 +74,7 @@ export function DiffView({ diff, repoId, mrId, sha, checkRuns }: { diff: MrDiff;
     return () => {
       cancelled = true;
     };
-  }, [repoId, mrId]);
+  }, [repoId, mrId, sha]);
 
   // A different MR/diff was loaded (navigating between MRs re-mounts
   // this component with a new `diff` prop, but React only resets state

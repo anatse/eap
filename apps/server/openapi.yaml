@@ -356,6 +356,46 @@ paths:
           description: Authenticated, but lacks read on this repository.
         "404":
           description: path does not exist at this ref.
+  /repos/{id}/commits/{sha}/diff:
+    get:
+      operationId: getCommitDiff
+      summary: A single commit's own real diff, against its first real parent (UI-2d).
+      description: >
+        Same GitBackend::diff_tree primitive GET .../merge-requests/{mr_id}/diff
+        (UI-4a) uses for a two-tip range, exposed here for one commit
+        instead. Diffs against the commit's own first parent, matching
+        `git show <sha>`'s own default for a merge commit (diff against
+        parent 1, not every parent).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The diff.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitDiffResponse"
+        "400":
+          description: sha is not a valid commit oid, or this is a root commit (no parent) -- diffing it is not yet supported.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such commit on this repository.
   /repos/{id}/branch-protection:
     get:
       operationId: listBranchProtection
@@ -2762,6 +2802,20 @@ components:
         source_oid:
           type: string
           description: The source branch's real tip -- for a cross-fork MR, this is the imported commit's own oid in the target repo's store, not the fork's own local oid (the same object, reached through a different repository).
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileChangeResponse"
+    CommitDiffResponse:
+      type: object
+      required: [oid, parent_oid, files]
+      properties:
+        oid:
+          type: string
+          description: The commit this diff is for.
+        parent_oid:
+          type: string
+          description: This commit's own first real parent -- what it was diffed against (matching `git show <sha>`'s own default for a merge commit).
         files:
           type: array
           items:

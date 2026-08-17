@@ -587,6 +587,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/commits", get(history::get_commits))
         .route("/repos/{id}/refs", get(history::get_refs))
         .route("/repos/{id}/blame", get(history::get_blame))
+        // UI-2d: a single commit's own real diff (`history::get_commit_diff`).
+        .route("/repos/{id}/commits/{sha}/diff", get(history::get_commit_diff))
         // P1-7: branch protection admin API (`branch_protection.rs`).
         .route(
             "/repos/{id}/branch-protection",
@@ -968,6 +970,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/refs", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blame", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
@@ -10057,6 +10060,65 @@ mod tests {
 
         // Unauthenticated -> 401.
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/commits")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// UI-2d: a single commit's own real diff, over the same `diff_tree`
+    /// primitive UI-4a's `/merge-requests/{mr_id}/diff` already uses,
+    /// exposed for a single sha instead of a two-tip range this time.
+    #[tokio::test]
+    async fn get_commit_diff_returns_the_real_change_against_the_first_parent() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("commitdifftest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "root"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        let root_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "main"]).current_dir(w).output().await.unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(work.path().join("f.txt"), "one\nTWO CHANGED\nthree\n").unwrap();
+        std::fs::write(work.path().join("new.txt"), "brand new\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "second commit"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        let second_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "main"]).current_dir(w).output().await.unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{second_sha}/diff")).await;
+        assert_eq!(status, StatusCode::OK, "{diff}");
+        assert_eq!(diff["oid"], second_sha);
+        assert_eq!(diff["parent_oid"], root_sha);
+        let files = diff["files"].as_array().unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths.len(), 2, "exactly f.txt (modified) and new.txt (added): {paths:?}");
+        assert!(paths.contains(&"f.txt"));
+        assert!(paths.contains(&"new.txt"));
+
+        // A root commit has no parent -- a real, named limitation, not a
+        // silently wrong diff.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{root_sha}/diff")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/commits/{second_sha}/diff")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 

@@ -5,6 +5,7 @@ import { handleCallback, isAuthenticated, isCallback, login, logout } from "./au
 import { AppHeader } from "@/components/AppHeader";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
+import { CommitDiffPage } from "@/pages/CommitDiffPage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
@@ -89,6 +90,7 @@ function App() {
         <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
         <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
         <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
+        <Route path="/repos/:repoId/commits/:sha" element={<CommitDiffPage />} />
         <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
         <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
         <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />

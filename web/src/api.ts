@@ -161,6 +161,15 @@ export interface MrDiff {
   files: FileChange[];
 }
 
+/// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) -- a single commit's own
+/// diff, against its real first parent. Same shape as `MrDiff` in
+/// everything but field names, so `DiffView` accepts either.
+export interface CommitDiff {
+  oid: string;
+  parent_oid: string;
+  files: FileChange[];
+}
+
 /// A commit comment (P2-7) -- general (`file_path`/`line` both absent)
 /// or inline (both present). UI-4c anchors an MR's own inline comments
 /// at its source tip sha, the same real anchor `DiffView` already shows
@@ -573,6 +582,12 @@ export async function listCheckRuns(repoId: string, sha: string): Promise<CheckR
 export async function listComments(repoId: string, sha: string): Promise<CommitComment[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/comments`), "GET comments");
   return (await res.json()) as CommitComment[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/diff` (UI-2d).
+export async function getCommitDiff(repoId: string, sha: string): Promise<CommitDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/diff`), "GET commit diff");
+  return (await res.json()) as CommitDiff;
 }
 
 /// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment

@@ -262,6 +262,7 @@ export function MergeRequestDetailPage() {
 
             <TabsContent value="overview">
               <OverviewTab
+                repoId={repoId}
                 mr={mr}
                 reviews={reviews}
                 commits={commits}
@@ -284,7 +285,7 @@ export function MergeRequestDetailPage() {
             </TabsContent>
 
             <TabsContent value="commits">
-              <CommitsTab commits={commits} />
+              <CommitsTab repoId={repoId} commits={commits} />
             </TabsContent>
 
             <TabsContent value="builds">
@@ -330,6 +331,7 @@ function buildActivity(
 }
 
 function OverviewTab({
+  repoId,
   mr,
   reviews,
   commits,
@@ -338,6 +340,7 @@ function OverviewTab({
   reviewPending,
   onReview,
 }: {
+  repoId: string;
   mr: MergeRequestInfo;
   reviews: MrReviewInfo[] | null;
   commits: CommitInfo[] | null;
@@ -374,7 +377,7 @@ function OverviewTab({
         {activity && activity.length > 0 && (
           <ul className="flex flex-col gap-3">
             {activity.map((event) => (
-              <ActivityRow key={`${event.kind}-${activityKey(event)}`} event={event} />
+              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} event={event} />
             ))}
           </ul>
         )}
@@ -396,7 +399,7 @@ function activityKey(event: ActivityEvent): string {
   }
 }
 
-function ActivityRow({ event }: { event: ActivityEvent }) {
+function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }) {
   const at = new Date(event.at);
 
   if (event.kind === "commit") {
@@ -405,7 +408,9 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
         <GitCommitHorizontal className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <span>pushed </span>
-          <span className="font-mono text-xs text-muted-foreground">{event.commit.oid.slice(0, 7)}</span>
+          <Link to={`/repos/${repoId}/commits/${event.commit.oid}`} className="font-mono text-xs text-muted-foreground hover:underline">
+            {event.commit.oid.slice(0, 7)}
+          </Link>
           <span className="text-muted-foreground"> — {firstLine(event.commit.message)}</span>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
@@ -475,7 +480,7 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
   );
 }
 
-function CommitsTab({ commits }: { commits: CommitInfo[] | null }) {
+function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[] | null }) {
   if (commits === null) {
     return (
       <div className="flex flex-col gap-2">
@@ -490,15 +495,17 @@ function CommitsTab({ commits }: { commits: CommitInfo[] | null }) {
     <Card className="p-0">
       <ul className="divide-y">
         {commits.map((commit) => (
-          <li key={commit.oid} className="flex items-start gap-3 px-4 py-3">
-            <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm">{firstLine(commit.message)}</p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
-              </p>
-            </div>
-            <span className="shrink-0 font-mono text-xs text-muted-foreground">{commit.oid.slice(0, 7)}</span>
+          <li key={commit.oid}>
+            <Link to={`/repos/${repoId}/commits/${commit.oid}`} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
+              <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm">{firstLine(commit.message)}</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
+                </p>
+              </div>
+              <span className="shrink-0 font-mono text-xs text-muted-foreground">{commit.oid.slice(0, 7)}</span>
+            </Link>
           </li>
         ))}
         {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No commits ahead of the target branch.</li>}

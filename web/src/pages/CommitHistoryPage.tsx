@@ -159,15 +159,21 @@ export function CommitHistoryPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {commits.map((commit) => (
-              <li key={commit.oid} className="flex items-start gap-3 px-4 py-3">
-                <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm">{firstLine(commit.message)}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
-                  </p>
-                </div>
-                <span className="shrink-0 font-mono text-xs text-muted-foreground">{commit.oid.slice(0, 7)}</span>
+              <li key={commit.oid}>
+                <Link
+                  to={`/repos/${repoId}/commits/${commit.oid}`}
+                  state={{ repoPath: repoName }}
+                  className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50"
+                >
+                  <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm">{firstLine(commit.message)}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-mono text-xs text-muted-foreground">{commit.oid.slice(0, 7)}</span>
+                </Link>
               </li>
             ))}
             {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No commits yet.</li>}
