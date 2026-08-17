@@ -70,7 +70,9 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   // --- Blame: real per-line attribution across three real commits ---
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree`));
-  await page.getByRole("link", { name: fixture.blameFile }).click();
+  // Scoped to the directory-listing card, not the persistent tree pane
+  // (UI-1d) alongside it -- both real, both link to the same file.
+  await page.locator('[data-slot="card"]').getByRole("link", { name: fixture.blameFile }).click();
   await expect(page).toHaveURL(new RegExp(`/blob/${fixture.blameFile}`));
 
   await page.getByRole("button", { name: "Blame", exact: true }).click();

@@ -38,6 +38,10 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   // shell"), so the exact same files the source fixture seeded are
   // immediately visible with no extra push.
   await expect(page).not.toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
-  await expect(page.getByRole("link", { name: "README.md" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "src", exact: true })).toBeVisible();
+  // Scoped to the directory-listing card, not the persistent tree pane
+  // (UI-1d) alongside it -- both real, both link to the same files, so
+  // an unscoped role query is ambiguous between the two.
+  const listing = page.locator('[data-slot="card"]');
+  await expect(listing.getByRole("link", { name: "README.md" })).toBeVisible();
+  await expect(listing.getByRole("link", { name: "src", exact: true })).toBeVisible();
 });

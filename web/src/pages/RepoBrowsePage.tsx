@@ -8,6 +8,7 @@ import { CloneUrls } from "@/components/CloneUrls";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { RefSwitcher } from "@/components/RefSwitcher";
+import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   Breadcrumb,
@@ -119,7 +120,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   }, [repoId, mode, path, currentRef]);
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
+    <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
@@ -233,86 +234,100 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         </Alert>
       )}
 
-      {notFoundReason && !error && isEmptyRepoAtRoot ? (
+      {notFoundReason && !error && isEmptyRepoAtRoot && (
         <EmptyRepoSetup repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
-      ) : (
-        notFoundReason &&
-        !error && (
-          <Alert className="mb-4">
-            <AlertCircle />
-            <AlertTitle>Not found</AlertTitle>
-            <AlertDescription>{notFoundReason}</AlertDescription>
-          </Alert>
-        )
       )}
 
-      {loading && (
-        <div className="flex flex-col gap-2">
-          {[...Array(4)].map((_, i) => (
-            <Skeleton key={i} className="h-10 w-full rounded-lg" />
-          ))}
-        </div>
-      )}
+      {!(notFoundReason && isEmptyRepoAtRoot) && !error && (
+        <div className="flex gap-4">
+          {/* UI-1d: a persistent tree pane, the same split-layout shape
+              DiffView (UI-4e) already established for the MR Diff tab --
+              browsing into a file no longer replaces the directory
+              listing with the file's content full-page; both stay on
+              screen together. */}
+          <div className="hidden w-56 shrink-0 border-r pr-2 sm:block">
+            <RepoTree repoId={repoId} refName={currentRef} repoName={repoName} refQuery={refQuery} activePath={path} activeIsDir={mode === "tree"} />
+          </div>
 
-      {!loading && mode === "tree" && entries && (
-        <Card className="p-0">
-          <ul className="divide-y">
-            {entries
-              .slice()
-              .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
-              .map((entry) => {
-                const entryPath = path ? `${path}/${entry.name}` : entry.name;
-                return (
-                  <li key={entry.oid + entry.name}>
-                    <Link
-                      to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}${refQuery}`}
-                      state={{ repoPath: repoName }}
-                      className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50"
-                    >
-                      {entry.is_dir ? (
-                        <Folder className="size-4 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <File className="size-4 shrink-0 text-muted-foreground" />
-                      )}
-                      <span className="truncate font-mono text-sm">{entry.name}</span>
-                    </Link>
-                  </li>
-                );
-              })}
-            {entries.length === 0 && (
-              <li className="px-4 py-6 text-center text-sm text-muted-foreground">This directory is empty.</li>
-            )}
-          </ul>
-        </Card>
-      )}
-
-      {!loading && mode === "blob" && blob && (
-        <>
-          {!blob.is_binary && (
-            <div className="mb-2 flex justify-end">
-              <Button variant="outline" size="sm" onClick={() => setShowBlame((v) => !v)}>
-                <UserRound className="size-3.5 text-muted-foreground" />
-                {showBlame ? "Hide blame" : "Blame"}
-              </Button>
-            </div>
-          )}
-          <Card className="overflow-hidden p-0">
-            {blob.is_binary ? (
-              <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-                Binary file ({blob.size} bytes) — no preview available.
+          <div className="min-w-0 flex-1">
+            {loading && (
+              <div className="flex flex-col gap-2">
+                {[...Array(4)].map((_, i) => (
+                  <Skeleton key={i} className="h-10 w-full rounded-lg" />
+                ))}
               </div>
-            ) : showBlame ? (
-              <BlameView repoId={repoId} path={path} refName={currentRef} />
-            ) : highlighted === null ? (
-              <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
-            ) : (
-              // shiki's own `codeToHtml` output -- real, sanitized-by-construction
-              // syntax-highlighted markup (it only ever emits styled spans
-              // around the escaped source text, never raw user HTML).
-              <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
             )}
-          </Card>
-        </>
+
+            {!loading && mode === "tree" && entries && (
+              <Card className="p-0">
+                <ul className="divide-y">
+                  {entries
+                    .slice()
+                    .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+                    .map((entry) => {
+                      const entryPath = path ? `${path}/${entry.name}` : entry.name;
+                      return (
+                        <li key={entry.oid + entry.name}>
+                          <Link
+                            to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}${refQuery}`}
+                            state={{ repoPath: repoName }}
+                            className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50"
+                          >
+                            {entry.is_dir ? (
+                              <Folder className="size-4 shrink-0 text-muted-foreground" />
+                            ) : (
+                              <File className="size-4 shrink-0 text-muted-foreground" />
+                            )}
+                            <span className="truncate font-mono text-sm">{entry.name}</span>
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  {entries.length === 0 && (
+                    <li className="px-4 py-6 text-center text-sm text-muted-foreground">This directory is empty.</li>
+                  )}
+                </ul>
+              </Card>
+            )}
+
+            {!loading && mode === "blob" && blob && (
+              <>
+                {!blob.is_binary && (
+                  <div className="mb-2 flex justify-end">
+                    <Button variant="outline" size="sm" onClick={() => setShowBlame((v) => !v)}>
+                      <UserRound className="size-3.5 text-muted-foreground" />
+                      {showBlame ? "Hide blame" : "Blame"}
+                    </Button>
+                  </div>
+                )}
+                <Card className="overflow-hidden p-0">
+                  {blob.is_binary ? (
+                    <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+                      Binary file ({blob.size} bytes) — no preview available.
+                    </div>
+                  ) : showBlame ? (
+                    <BlameView repoId={repoId} path={path} refName={currentRef} />
+                  ) : highlighted === null ? (
+                    <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
+                  ) : (
+                    // shiki's own `codeToHtml` output -- real, sanitized-by-construction
+                    // syntax-highlighted markup (it only ever emits styled spans
+                    // around the escaped source text, never raw user HTML).
+                    <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
+                  )}
+                </Card>
+              </>
+            )}
+
+            {!loading && notFoundReason && !isEmptyRepoAtRoot && (
+              <Alert className="mb-4">
+                <AlertCircle />
+                <AlertTitle>Not found</AlertTitle>
+                <AlertDescription>{notFoundReason}</AlertDescription>
+              </Alert>
+            )}
+          </div>
+        </div>
       )}
 
       <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
