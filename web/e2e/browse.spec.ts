@@ -57,6 +57,23 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await tree.getByRole("link", { name: "README.md" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/README.md$`));
 
+  // UI-1e: a markdown file defaults to a real rendered preview (GitHub's
+  // own blob-view convention) -- **bold** renders as a real <strong>,
+  // and the ```mermaid fence renders as a real diagram (an <svg> mermaid
+  // itself produced), not a code block. Toggling to "Source" shows the
+  // raw markdown, fence markers included; toggling back returns to the
+  // same rendered preview.
+  await expect(page.locator("strong", { hasText: "bold" })).toBeVisible();
+  await expect(page.locator("svg[aria-roledescription='flowchart-v2']")).toBeVisible();
+  await expect(page.getByText("```mermaid")).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Source" }).click();
+  await expect(page.getByText("```mermaid")).toBeVisible();
+  await expect(page.locator("strong", { hasText: "bold" })).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Preview" }).click();
+  await expect(page.locator("strong", { hasText: "bold" })).toBeVisible();
+
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
   await listing.getByRole("link", { name: "logo.png" }).click();

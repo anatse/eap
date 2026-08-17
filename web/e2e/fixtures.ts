@@ -85,7 +85,13 @@ export async function seedBrowseFixture(): Promise<BrowseFixture> {
     git(["config", "user.name", "E2E"], work);
 
     mkdirSync(join(work, "src"), { recursive: true });
-    writeFileSync(join(work, "README.md"), "# E2E browse fixture\n");
+    // UI-1e: a real bold span and a real ```mermaid fenced block, so the
+    // markdown preview/source toggle and Mermaid diagram rendering both
+    // have something real to assert against.
+    writeFileSync(
+      join(work, "README.md"),
+      ["# E2E browse fixture", "", "Some **bold** text.", "", "```mermaid", "graph TD", "  Start --> End", "```", ""].join("\n"),
+    );
     writeFileSync(join(work, "src", "lib.rs"), "pub struct Widget {\n    pub id: u64,\n}\n");
     writeFileSync(join(work, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 

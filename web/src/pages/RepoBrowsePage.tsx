@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, Code, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -7,6 +7,7 @@ import { BlameView } from "@/components/BlameView";
 import { CloneUrls } from "@/components/CloneUrls";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { ForkRepoDialog } from "@/components/ForkRepoDialog";
+import { Markdown } from "@/components/Markdown";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -64,16 +65,24 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   // reason text (`browse.rs`'s unborn-HEAD branch), not by path alone,
   // and only ever shown at the repo's own root.
   const isEmptyRepoAtRoot = mode === "tree" && path === "" && (notFoundReason?.includes("no commits yet") ?? false);
+  const isMarkdown = /\.mdx?$/i.test(path);
   const [loading, setLoading] = useState(true);
   const [showBlame, setShowBlame] = useState(false);
+  // Defaults to rendered preview for a markdown file (GitHub's own blob
+  // view convention), with a toggle to the highlighted raw source --
+  // `true` here means "showing source," so a non-markdown file (where
+  // the toggle button never renders) is unaffected either way.
+  const [showSource, setShowSource] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
 
-  // A different file (or a different ref) is a different blame -- drop
-  // back to the regular highlighted view rather than showing stale
-  // attribution for whatever file/ref used to be on screen.
+  // A different file (or a different ref) is a different blame/preview --
+  // drop back to the defaults rather than showing blame, or raw source
+  // for what's now a different markdown file, held over from whatever
+  // used to be on screen.
   useEffect(() => {
     setShowBlame(false);
+    setShowSource(false);
   }, [repoId, path, currentRef]);
 
   useEffect(() => {
@@ -293,7 +302,13 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             {!loading && mode === "blob" && blob && (
               <>
                 {!blob.is_binary && (
-                  <div className="mb-2 flex justify-end">
+                  <div className="mb-2 flex justify-end gap-2">
+                    {isMarkdown && (
+                      <Button variant="outline" size="sm" onClick={() => setShowSource((v) => !v)}>
+                        {showSource ? <Eye className="size-3.5 text-muted-foreground" /> : <Code className="size-3.5 text-muted-foreground" />}
+                        {showSource ? "Preview" : "Source"}
+                      </Button>
+                    )}
                     <Button variant="outline" size="sm" onClick={() => setShowBlame((v) => !v)}>
                       <UserRound className="size-3.5 text-muted-foreground" />
                       {showBlame ? "Hide blame" : "Blame"}
@@ -307,6 +322,8 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                     </div>
                   ) : showBlame ? (
                     <BlameView repoId={repoId} path={path} refName={currentRef} />
+                  ) : isMarkdown && !showSource ? (
+                    <Markdown className="p-4">{blob.content ?? ""}</Markdown>
                   ) : highlighted === null ? (
                     <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
                   ) : (
