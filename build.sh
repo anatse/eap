@@ -17,10 +17,21 @@
 set -eu
 
 if ! command -v cargo >/dev/null 2>&1; then
-  echo "build.sh: cargo not found -- installing a minimal Rust toolchain via rustup"
+  echo "build.sh: cargo not found -- installing a Rust toolchain via rustup"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-  # shellcheck disable=SC1091
-  . "$HOME/.cargo/env"
 fi
+# shellcheck disable=SC1091
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+
+# Idempotent (a no-op, fast, if already present) -- always checked, not
+# just on a fresh install. Found live, the hard way: `--profile minimal`
+# alone gives rustc/cargo but not clippy, and a from-scratch Jenkins
+# agent's own first real run installed exactly that (before this fix
+# existed) -- `make lint` then failed on "'cargo-clippy' is not
+# installed for the toolchain," not on anything this project's own code
+# got wrong. Re-running this after that partial install must still add
+# the missing component rather than silently skipping because `cargo`
+# itself was already on PATH.
+rustup component add clippy rustfmt
 
 exec make pr
