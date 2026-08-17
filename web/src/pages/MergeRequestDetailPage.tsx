@@ -263,7 +263,7 @@ export function MergeRequestDetailPage() {
                             )}
                           </div>
                         </div>
-                        {summary && <p className="pl-[1.375rem] text-xs text-muted-foreground">{summary}</p>}
+                        {summary && <p className="whitespace-pre-wrap pl-[1.375rem] text-xs text-muted-foreground">{summary}</p>}
                         {hasRawDetails && expanded && (
                           <pre className="overflow-x-auto rounded-md border bg-muted/30 p-2 text-xs">{JSON.stringify(run.details_json, null, 2)}</pre>
                         )}
