@@ -15,14 +15,24 @@
 # real toolchain version one `rustup` command away from current, not
 # pinned to whatever this base image's own Debian release happens to
 # package.
+#
+# Node via NodeSource's own setup script, not the base image's Debian
+# package -- found live: `npm ci` on a real build printed a real
+# EBADENGINE warning, because Debian's packaged `nodejs` (20.19.2 here)
+# is older than `react-router@8`'s own declared `engines.node` floor
+# (>=22.22.0). The point of this project's "any warning is an error"
+# rule (IMPLEMENTATION_PRINCIPLES.md §4a) is to fix the real cause, not
+# add a suppression -- so the agent gets an actually-current Node LTS
+# instead.
 FROM docker.io/jenkins/jenkins:lts-jdk17
 
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       git curl openssl ca-certificates \
+       git curl openssl ca-certificates gnupg \
        make build-essential pkg-config libssl-dev \
-       nodejs npm \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 USER jenkins
 
