@@ -16,6 +16,7 @@ import {
   type MrReviewInfo,
 } from "@/api";
 import { DiffView } from "@/components/DiffView";
+import { Markdown } from "@/components/Markdown";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -263,7 +264,7 @@ export function MergeRequestDetailPage() {
                             )}
                           </div>
                         </div>
-                        {summary && <p className="whitespace-pre-wrap pl-[1.375rem] text-xs text-muted-foreground">{summary}</p>}
+                        {summary && <Markdown className="pl-[1.375rem] text-xs text-muted-foreground">{summary}</Markdown>}
                         {hasRawDetails && expanded && (
                           <pre className="overflow-x-auto rounded-md border bg-muted/30 p-2 text-xs">{JSON.stringify(run.details_json, null, 2)}</pre>
                         )}
