@@ -551,6 +551,13 @@ export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
   return (await res.json()) as MrDiff;
 }
 
+/// `GET /repos/{id}/merge-requests/{mrId}/commits` (UI-4d) -- the real
+/// `target..source` commit range this MR would add, newest first.
+export async function getMrCommits(repoId: string, mrId: string): Promise<CommitInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/commits`), "GET MR commits");
+  return (await res.json()) as CommitInfo[];
+}
+
 /// `GET /repos/{id}/commits/{sha}/check-runs` -- every check run
 /// reported against a commit, most recently updated first. Called with
 /// an MR's own `source_oid` (from `getMrDiff`) for that MR's own

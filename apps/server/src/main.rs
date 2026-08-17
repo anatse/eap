@@ -644,6 +644,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
         // UI-4a: real diff content for an MR (`merge_requests::get_mr_diff`).
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
+        // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
+        .route("/repos/{id}/merge-requests/{mr_id}/commits", get(merge_requests::get_mr_commits))
         // P2-8: inbound Check Run API (`check_runs.rs`).
         .route(
             "/repos/{id}/commits/{sha}/check-runs",
@@ -1011,6 +1013,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
         RouteSpec {
             method: "POST",
@@ -6333,6 +6336,56 @@ mod tests {
 
             // Unauthenticated -> 401.
             let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// UI-4d: `/commits` is the real `target..source` range, not
+        /// every commit reachable from the source branch -- the base
+        /// commit both branches share must be excluded, only the two
+        /// real feature commits included, newest first.
+        #[tokio::test]
+        async fn get_mr_commits_returns_only_the_real_range_ahead_of_target() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-commits-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base commit"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+            run_git(&["commit", "-q", "-am", "first feature commit"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+            run_git(&["commit", "-q", "-am", "second feature commit"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, commits) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
+            assert_eq!(status, StatusCode::OK, "{commits}");
+            let commits = commits.as_array().unwrap();
+            let messages: Vec<&str> = commits.iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+            assert_eq!(messages, vec!["second feature commit", "first feature commit"], "newest first, base commit excluded, got {messages:?}");
+            assert!(commits.iter().all(|c| c["oid"].as_str().unwrap().len() == 40));
+
+            // Unauthenticated -> 401.
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/commits")).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 

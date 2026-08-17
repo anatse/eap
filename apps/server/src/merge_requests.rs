@@ -17,6 +17,8 @@
 //! | `POST .../{mr_id}/reviews` | `read` on the target repo |
 //! | `GET .../{mr_id}/reviews` | `read` on the target repo |
 //! | `GET .../{mr_id}/codeowners` | `read` on the target repo |
+//! | `GET .../{mr_id}/diff` | `read` on the target repo |
+//! | `GET .../{mr_id}/commits` | `read` on the target repo |
 //!
 //! **P2-5: reviews are `read`-level, not `write`.** Real review tools
 //! (GitHub included) let anyone who can *see* a repository approve or
@@ -84,6 +86,7 @@
 
 use crate::authn;
 use crate::codeowners;
+use crate::history::CommitInfoResponse;
 use crate::merge_gate;
 use crate::outbox;
 use crate::refs;
@@ -764,6 +767,38 @@ pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(diff) => {
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
             Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files }).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /repos/{id}/merge-requests/{mr_id}/commits` — the actual set of
+/// commits this MR would add to `target_branch`: `commit_log(exclude =
+/// target_tip, include = source_tip)`, the same `git log target..source`
+/// range a real `Merge` button acts on, newest first (`GitBackend::
+/// commit_log`'s own walk order). Shares `resolve_mr_diff_tips` with
+/// `get_mr_diff`/`get_codeowners_for_mr` for the same reason those two
+/// already do: the three must never disagree about which two commits an
+/// MR actually spans.
+pub async fn get_mr_commits(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
+        return response;
+    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
+
+    match state.git_backend.commit_log(target_repo_id, Some(target_tip), source_tip).await {
+        Ok(commits) => {
+            let commits: Vec<CommitInfoResponse> = commits.into_iter().map(CommitInfoResponse::from).collect();
+            Json(commits).into_response()
         }
         Err(e) => error_response(e),
     }
