@@ -6913,11 +6913,12 @@ mod tests {
                 &app,
                 Some(&owner),
                 &format!("/orgs/{org_id}/task-reference-patterns"),
-                serde_json::json!({ "tracker_name": "jira", "pattern": "[A-Z]+-[0-9]+" }),
+                serde_json::json!({ "tracker_name": "jira", "pattern": "[A-Z]+-[0-9]+", "url_template": "https://acme.atlassian.net/browse/{ref}" }),
             )
             .await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
             assert_eq!(created["tracker_name"], "jira");
+            assert_eq!(created["url_template"], "https://acme.atlassian.net/browse/{ref}", "{created}");
             let pattern_id = created["id"].as_str().unwrap();
 
             let (status, listed) = get_json_as(&app, Some(&owner), &format!("/orgs/{org_id}/task-reference-patterns")).await;
@@ -7004,6 +7005,69 @@ mod tests {
             assert_eq!(listed.len(), 1, "{listed:?}");
             assert_eq!(listed[0]["reference_text"], "ACME-42");
             assert_eq!(listed[0]["resolved_title"], "Fix the widget");
+            // This repo has no org (`create_test_repo`, not
+            // `create_test_repo_in_new_org`) -- patterns are org-scoped,
+            // so there's nothing to resolve a `url` against here. That's
+            // the real, expected shape (asserted explicitly so a
+            // regression that silently drops the field, rather than
+            // nulling it, doesn't slip past `listed[0]["url"] ==
+            // serde_json::Value::Null` accidentally matching a *missing*
+            // key too).
+            assert!(listed[0].get("url").is_some(), "{listed:?}");
+            assert_eq!(listed[0]["url"], serde_json::Value::Null, "{listed:?}");
+        }
+
+        /// UI-8a end to end: a pattern's own `url_template` resolves a
+        /// matched reference into a real, clickable `url` -- not just
+        /// stored and echoed back on the pattern itself (already covered
+        /// above), but actually substituted (with percent-encoding) on
+        /// every reference `list_references` returns.
+        #[tokio::test]
+        async fn a_matched_reference_resolves_a_real_url_from_its_org_own_pattern() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let org_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap())
+                .await
+                .unwrap();
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            let disk_path = state.storage.repo_dir(repo_id);
+            state
+                .metadata
+                .create_repository(repo_id, common::RepoPath::new("url-pattern-repo").unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+                .await
+                .unwrap();
+            let owner = authenticated_as(&state.db_pool, "url-pattern-owner").await;
+            bind_and_invalidate(&state, org_id, "url-pattern-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+            state
+                .task_references
+                .create_pattern(Uuid::new_v4(), org_id.as_uuid(), "jira", "[A-Z]+-[0-9]+", Some("https://acme.atlassian.net/browse/{ref}"))
+                .await
+                .unwrap();
+            let sha = a_sha();
+            let sha_oid = common::Oid::new(sha.clone()).unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha_oid, "ACME-42", "jira").await.unwrap();
+            // A tracker_name with no matching pattern (a real case: an
+            // org that removed a pattern, or a reference extracted under
+            // a tracker this org never configured a url_template for)
+            // resolves to no url, not an error or a broken link.
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha_oid, "Fixes #7", "unconfigured-tracker").await.unwrap();
+            let app = build_app(state);
+
+            let (status, listed) = get_json_as(&app, Some(&owner), &format!("/repos/{repo_id}/commits/{sha}/task-references")).await;
+            assert_eq!(status, StatusCode::OK);
+            let listed = listed.as_array().unwrap();
+            assert_eq!(listed.len(), 2, "{listed:?}");
+
+            let jira_ref = listed.iter().find(|r| r["reference_text"] == "ACME-42").expect("ACME-42 present");
+            assert_eq!(jira_ref["url"], "https://acme.atlassian.net/browse/ACME-42", "{listed:?}");
+
+            let unconfigured_ref = listed.iter().find(|r| r["reference_text"] == "Fixes #7").expect("Fixes #7 present");
+            assert_eq!(unconfigured_ref["url"], serde_json::Value::Null, "{listed:?}");
         }
     }
 

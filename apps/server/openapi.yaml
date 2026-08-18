@@ -2945,6 +2945,14 @@ components:
         pattern:
           type: string
           description: A regex, e.g. "[A-Z]+-[0-9]+" for a Jira-style project key.
+        url_template:
+          type: string
+          nullable: true
+          description: >-
+            e.g. "https://acme.atlassian.net/browse/{ref}" -- the literal `{ref}` placeholder
+            is substituted with a matched reference's own text (percent-encoded) to resolve
+            `TaskReferenceResponse.url`. Optional; a pattern with none configured simply never
+            resolves a url on its own matches.
     TaskReferencePatternResponse:
       type: object
       required: [id, org_id, tracker_name, pattern]
@@ -2959,6 +2967,9 @@ components:
           type: string
         pattern:
           type: string
+        url_template:
+          type: string
+          nullable: true
     TaskReferenceResponse:
       type: object
       required: [id, repo_id, sha, reference_text, tracker_name]
@@ -2979,6 +2990,13 @@ components:
           type: string
           nullable: true
           description: Filled in best-effort by `TaskTrackerConnector::resolve()`; may stay null indefinitely.
+        url:
+          type: string
+          nullable: true
+          description: >-
+            `reference_text` resolved against the matching pattern's own `url_template`. Null
+            when the repo has no org, the pattern predates `url_template`, or no pattern with
+            this tracker_name still exists.
     AuditEventResponse:
       type: object
       required: [id, event_type, payload, occurred_at]

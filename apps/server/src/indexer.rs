@@ -470,7 +470,7 @@ mod tests {
         let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(metadata::PostgresCommitIndexRepository::new(pool.clone()));
         let metadata_repo: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
         let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(metadata::PostgresTaskReferenceRepository::new(pool));
-        task_references.create_pattern(uuid::Uuid::new_v4(), org_id, "jira", r"[A-Z]+-[0-9]+").await.unwrap();
+        task_references.create_pattern(uuid::Uuid::new_v4(), org_id, "jira", r"[A-Z]+-[0-9]+", None).await.unwrap();
 
         let work = tempfile::tempdir().unwrap();
         let w = work.path();

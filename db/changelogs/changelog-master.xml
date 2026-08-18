@@ -41,4 +41,5 @@
     <include file="0027-decision-record.sql" relativeToChangelogFile="true"/>
     <include file="0028-commit-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0029-agent-provenance-outcome-values.sql" relativeToChangelogFile="true"/>
+    <include file="0030-task-reference-pattern-url-template.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

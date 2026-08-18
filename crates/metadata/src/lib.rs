@@ -50,7 +50,7 @@ pub use organization::{Organization, OrganizationRepository, PostgresOrganizatio
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
-pub use task_reference::{extract_references, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
+pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {

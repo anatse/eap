@@ -9,6 +9,11 @@ rust-version.workspace = true
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 common = { workspace = true }
+# UI-8a: `reference_text` can contain characters a URL path segment
+# can't hold raw ("Fixes #42" has a `#` and a space) -- percent-encoding
+# it before substituting into a pattern's own `url_template` is what
+# keeps that case from silently producing a broken/truncated link.
+percent-encoding = "2.3"
 # P2-7: org-configurable task-reference extraction patterns are real regexes
 # ("a Jira project-key regex", ARCHITECTURE.md §4.8's own example).
 regex = "1.11.3"

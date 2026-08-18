@@ -16,10 +16,21 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId, Result};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// RFC 3986's own "unreserved" set (`ALPHA / DIGIT / "-" / "." / "_" /
+/// "~"`) passes through unescaped, so a common ticket key like
+/// `"ACME-123"` stays readable in the resolved URL; everything else
+/// (spaces, `#`, ...) gets percent-encoded.
+const URL_PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskReferencePattern {
@@ -27,6 +38,28 @@ pub struct TaskReferencePattern {
     pub org_id: Uuid,
     pub tracker_name: String,
     pub pattern: String,
+    /// UI-8a: an org-supplied URL shape for this tracker (e.g.
+    /// `"https://acme.atlassian.net/browse/{ref}"`) -- `None` for a
+    /// pattern that predates this column, or one an org simply never
+    /// configured a link for. [`resolve_reference_url`] does the actual
+    /// `{ref}` substitution.
+    pub url_template: Option<String>,
+}
+
+/// Substitutes the literal `{ref}` placeholder in `url_template` with
+/// `reference_text` (the whole matched string, e.g. `"ACME-123"` --
+/// exactly what [`extract_references`] itself returns, so a frontend
+/// never has to re-derive or re-parse anything from the raw text),
+/// percent-encoded for a URL path segment first -- a reference text like
+/// `"Fixes #42"` (a real, already-supported match shape, see
+/// `two_different_trackers_own_patterns_both_apply` below) would
+/// otherwise corrupt the URL via its own `#`/space. Not a real
+/// templating engine: one placeholder, one substitution, matching the
+/// task doc's own "`{ref}` substitution" scope -- a genuine template
+/// language would be real, unrequested scope for a single field.
+pub fn resolve_reference_url(url_template: &str, reference_text: &str) -> String {
+    let encoded = utf8_percent_encode(reference_text, URL_PATH_SEGMENT).to_string();
+    url_template.replace("{ref}", &encoded)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +110,7 @@ pub trait TaskReferenceRepository: Send + Sync {
         org_id: Uuid,
         tracker_name: &str,
         pattern: &str,
+        url_template: Option<&str>,
     ) -> Result<TaskReferencePattern>;
     async fn list_patterns(&self, org_id: Uuid) -> Result<Vec<TaskReferencePattern>>;
     async fn delete_pattern(&self, org_id: Uuid, id: Uuid) -> Result<()>;
@@ -119,7 +153,7 @@ impl PostgresTaskReferenceRepository {
     }
 }
 
-type PatternRow = (Uuid, Uuid, String, String);
+type PatternRow = (Uuid, Uuid, String, String, Option<String>);
 type ReferenceRow = (
     Uuid,
     Uuid,
@@ -136,6 +170,7 @@ fn row_to_pattern(row: PatternRow) -> TaskReferencePattern {
         org_id: row.1,
         tracker_name: row.2,
         pattern: row.3,
+        url_template: row.4,
     }
 }
 
@@ -159,15 +194,17 @@ impl TaskReferenceRepository for PostgresTaskReferenceRepository {
         org_id: Uuid,
         tracker_name: &str,
         pattern: &str,
+        url_template: Option<&str>,
     ) -> Result<TaskReferencePattern> {
         let row: PatternRow = sqlx::query_as(
-            "INSERT INTO task_reference_pattern (id, org_id, tracker_name, pattern) VALUES ($1, $2, $3, $4) \
-             RETURNING id, org_id, tracker_name, pattern",
+            "INSERT INTO task_reference_pattern (id, org_id, tracker_name, pattern, url_template) VALUES ($1, $2, $3, $4, $5) \
+             RETURNING id, org_id, tracker_name, pattern, url_template",
         )
         .bind(id)
         .bind(org_id)
         .bind(tracker_name)
         .bind(pattern)
+        .bind(url_template)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -175,7 +212,7 @@ impl TaskReferenceRepository for PostgresTaskReferenceRepository {
     }
 
     async fn list_patterns(&self, org_id: Uuid) -> Result<Vec<TaskReferencePattern>> {
-        let rows: Vec<PatternRow> = sqlx::query_as("SELECT id, org_id, tracker_name, pattern FROM task_reference_pattern WHERE org_id = $1 ORDER BY created_at")
+        let rows: Vec<PatternRow> = sqlx::query_as("SELECT id, org_id, tracker_name, pattern, url_template FROM task_reference_pattern WHERE org_id = $1 ORDER BY created_at")
             .bind(org_id)
             .fetch_all(&self.pool)
             .await
@@ -273,6 +310,7 @@ mod tests {
             org_id: Uuid::new_v4(),
             tracker_name: tracker.to_string(),
             pattern: pattern.to_string(),
+            url_template: None,
         }
     }
 
@@ -341,6 +379,38 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // resolve_reference_url
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_plain_ticket_key_substitutes_readably_with_no_encoding_noise() {
+        assert_eq!(
+            resolve_reference_url("https://acme.atlassian.net/browse/{ref}", "ACME-123"),
+            "https://acme.atlassian.net/browse/ACME-123"
+        );
+    }
+
+    #[test]
+    fn a_reference_text_with_url_unsafe_characters_is_percent_encoded() {
+        // "Fixes #42" is a real, already-supported match shape (see
+        // `two_different_trackers_own_patterns_both_apply` above) --
+        // substituted raw, its own `#` would truncate the URL into a
+        // fragment and the space would break it outright.
+        assert_eq!(
+            resolve_reference_url("https://tracker.example/issues?q={ref}", "Fixes #42"),
+            "https://tracker.example/issues?q=Fixes%20%2342"
+        );
+    }
+
+    #[test]
+    fn a_template_with_no_ref_placeholder_is_returned_unchanged() {
+        assert_eq!(
+            resolve_reference_url("https://tracker.example/all-issues", "ACME-123"),
+            "https://tracker.example/all-issues"
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Repository tests
     // ------------------------------------------------------------------
 
@@ -380,9 +450,19 @@ mod tests {
         let repo = PostgresTaskReferenceRepository::new(pool);
 
         let created = repo
-            .create_pattern(Uuid::new_v4(), org_id, "jira", r"[A-Z]+-[0-9]+")
+            .create_pattern(
+                Uuid::new_v4(),
+                org_id,
+                "jira",
+                r"[A-Z]+-[0-9]+",
+                Some("https://acme.atlassian.net/browse/{ref}"),
+            )
             .await
             .unwrap();
+        assert_eq!(
+            created.url_template.as_deref(),
+            Some("https://acme.atlassian.net/browse/{ref}")
+        );
         let listed = repo.list_patterns(org_id).await.unwrap();
         assert_eq!(listed, vec![created.clone()]);
 
