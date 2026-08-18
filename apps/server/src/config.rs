@@ -126,6 +126,16 @@ pub struct AppConfig {
     /// every one of them; an operator who *has* done the Kata install
     /// opts in explicitly by setting this.
     pub kata_runtime_class: Option<String>,
+    /// NF-1 (`tasks/new_features_plan.md`): the only container images
+    /// `validate_proposed_change` will run, comma-separated (this
+    /// struct's own existing convention for a list-shaped field — see
+    /// `region_role`'s doc for why free text over a `Vec` here). The
+    /// empty default is deliberately fail-closed: an operator who hasn't
+    /// set this yet gets a validation tool that refuses every call, not
+    /// one that silently runs whatever image a caller names. Parsed once
+    /// into a real `Vec<String>` at startup (`main()`), same shape as
+    /// `region_role` being parsed once into `state::RegionRole`.
+    pub validation_image_allowlist: String,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
@@ -176,6 +186,7 @@ impl Default for AppConfig {
             tls_key_path: "./data/server_tls_key.pem".to_string(),
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
+            validation_image_allowlist: String::new(),
             region_role: "primary".to_string(),
             primary_base_url: None,
         }
@@ -227,6 +238,7 @@ mod tests {
         assert_eq!(cfg.tls_key_path, "./data/server_tls_key.pem");
         assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.kata_runtime_class, None);
+        assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
     }

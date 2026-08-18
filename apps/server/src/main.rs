@@ -277,6 +277,7 @@ async fn build_state(
         // through as parameters.
         git_clone_base_url: "http://127.0.0.1:8080".to_string(),
         kata_runtime_class: None,
+        validation_image_allowlist: Vec::new(),
         region_role: state::RegionRole::Primary,
         primary_base_url: None,
     }
@@ -415,6 +416,12 @@ async fn main() {
     // doesn't take.
     state.git_clone_base_url = cfg.git_clone_base_url.clone();
     state.kata_runtime_class = cfg.kata_runtime_class.clone();
+    // NF-1 (`tasks/new_features_plan.md`): comma-separated, matching
+    // `region_role`'s own free-text-parsed-once convention; empty
+    // segments dropped so a trailing comma or stray whitespace doesn't
+    // become a real (and confusing) empty-string "allowed image".
+    state.validation_image_allowlist =
+        cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
     // `read_replica` with no `primary_base_url` to forward writes to
@@ -695,6 +702,7 @@ fn build_app(state: AppState) -> Router {
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
                 state.task_tracker.clone(),
+                state.validation_image_allowlist.clone(),
             )),
         )
         .route(
@@ -9218,6 +9226,10 @@ mod tests {
         let mcp_port = mcp_listener.local_addr().unwrap().port();
         let mut state = state;
         state.git_clone_base_url = format!("http://{node_ip}:{mcp_port}");
+        // NF-1: the allowlist defaults to empty (fail-closed) since that
+        // task landed -- this test's own real image must be explicitly
+        // opted in, same as a real deployment's operator would.
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
         let git_backend = state.git_backend.clone();
         let app = build_app(state);
         tokio::spawn(async move {
@@ -9304,6 +9316,196 @@ mod tests {
         let expected_sha = refs.iter().find(|r| r.name == "refs/heads/main").expect("expected a real refs/heads/main").target.to_string();
         assert_eq!(entries[0]["resource_ref"], serde_json::json!(expected_sha), "resource_ref must be the real validated sha, got {activity}");
         assert_eq!(entries[0]["outcome"], serde_json::json!("completed"), "the real outcome must be recorded immediately, not left null, got {activity}");
+    }
+
+    /// NF-1 (`tasks/new_features_plan.md`, §1's minimum security fix):
+    /// `validate_proposed_change` used to accept *any* caller-supplied
+    /// `image` and run it as a real Kubernetes Job behind a bare
+    /// `Action::Read` check. Needs no reachable cluster -- the allowlist
+    /// is checked, and this call refused, before any Job would ever be
+    /// created.
+    #[tokio::test]
+    async fn mcp_validate_proposed_change_tool_refuses_an_image_outside_the_allowlist() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", hook_addr.port())).await;
+        let pool = state.db_pool.clone();
+        // Configured, but deliberately does not contain the image this
+        // test calls with -- proves a real, non-empty allowlist still
+        // refuses an image it doesn't name, not just the empty default.
+        state.validation_image_allowlist = vec!["docker.io/library/rust:1.83".to_string()];
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Validate Allowlist Org", common::OrgSlug::new(format!("mcp_validate_allow_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-validate-allowlist-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-validate-allow-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-validate-allowlist-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "validate_proposed_change",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "main", "image": "docker.io/attacker/whatever:latest", "command": ["echo", "hi"] }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "an image outside the configured allowlist must be refused, got {denied}");
+    }
+
+    /// NF-1: `validate_proposed_change` was gated on `Action::Read`, the
+    /// same standing a merely-reading principal already has. Bumped to
+    /// `Action::Write` -- this is the acceptance test for that bump, and
+    /// it must run against an **org-scoped** repository, not an org-less
+    /// one, or it would pass even without the fix (`Decision::AllowedUnscoped`
+    /// grants `Write` too on an org-less repo).
+    #[tokio::test]
+    async fn mcp_validate_proposed_change_tool_refuses_a_read_only_principal_on_an_org_scoped_repo() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", hook_addr.port())).await;
+        let pool = state.db_pool.clone();
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Validate Reader Org", common::OrgSlug::new(format!("mcp_validate_reader_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Reader, not Developer -- `Role::Reader` grants `Action::Read`
+        // only (`auth::authz`'s own role ladder), so this binding is
+        // real standing to *read* the repo, deliberately not enough to
+        // run a validation job against it once this task's own fix is
+        // in place.
+        bind_and_invalidate(&state, org_id, "mcp-validate-reader-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-validate-reader-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-validate-reader-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "validate_proposed_change",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "main", "image": "docker.io/alpine/git:latest", "command": ["echo", "hi"] }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "a Read-only principal must not be able to run a validation job on an org-scoped repo, got {denied}");
+    }
+
+    /// NF-2 (`tasks/new_features_plan.md`): `run_validation_job` used to
+    /// create the `ci-jobs` namespace itself if absent -- a real
+    /// bypass, found live: any `NetworkPolicy` an operator applied to it
+    /// was undone the moment the namespace was deleted and silently
+    /// recreated bare on the next call. This proves the fix: a missing
+    /// namespace is now a loud, clear error, never a silent recreate.
+    /// `#[ignore]`d: deletes and recreates the one real, shared
+    /// `ci-jobs` namespace every other `validate_proposed_change` test
+    /// in this file also depends on -- running it in parallel with those
+    /// (a normal `cargo test --workspace` sweep) would be a real,
+    /// disruptive race, not a test artifact. Run in isolation:
+    /// `cargo test -p server -- --ignored --test-threads=1
+    /// mcp_validate_proposed_change_tool_fails_loudly_when_the_ci_jobs_namespace_is_missing_instead_of_recreating_it`.
+    #[tokio::test]
+    #[ignore]
+    async fn mcp_validate_proposed_change_tool_fails_loudly_when_the_ci_jobs_namespace_is_missing_instead_of_recreating_it() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let kube_client = kube::Client::try_default().await.unwrap_or_else(|e| {
+            panic!("this test needs a reachable Kubernetes cluster (KUBECONFIG / ~/.kube/config): {e}")
+        });
+        let namespaces: kube::Api<k8s_openapi::api::core::v1::Namespace> = kube::Api::all(kube_client);
+        if namespaces.get_opt("ci-jobs").await.expect("failed to check the ci-jobs namespace").is_some() {
+            namespaces.delete("ci-jobs", &kube::api::DeleteParams::default()).await.expect("failed to delete the ci-jobs namespace for this test's own setup");
+            // Real deletion is asynchronous -- poll until it's actually gone
+            // rather than assuming the delete call's own return means it is.
+            for _ in 0..60 {
+                if namespaces.get_opt("ci-jobs").await.expect("failed to poll the ci-jobs namespace").is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", hook_addr.port())).await;
+        let pool = state.db_pool.clone();
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Validate Namespace Org", common::OrgSlug::new(format!("mcp_validate_ns_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-validate-ns-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-validate-ns-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-validate-ns-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "validate_proposed_change",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "main", "image": "docker.io/alpine/git:latest", "command": ["echo", "hi"] }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "a missing ci-jobs namespace must be a loud error, not a silently-recovered success, got {denied}");
+        let error_text = serde_json::to_string(&denied).unwrap();
+        assert!(error_text.contains("ci-jobs"), "the error must name the real missing namespace, got {denied}");
+
+        // Real cleanup, not just a courtesy -- restores the one thing
+        // every *other* validate_proposed_change test in this file
+        // depends on existing, the same namespace+policy manifest a real
+        // operator would apply.
+        let status = tokio::process::Command::new("kubectl")
+            .args(["apply", "-f", concat!(env!("CARGO_MANIFEST_DIR"), "/../../k8s/ci-jobs-networkpolicy.yaml")])
+            .status()
+            .await
+            .expect("failed to run kubectl apply for cleanup");
+        assert!(status.success(), "failed to reapply k8s/ci-jobs-networkpolicy.yaml as this test's own cleanup");
     }
 
     /// The fourth MCP slice, and the Agent Gateway's first write-capable

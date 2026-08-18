@@ -180,7 +180,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// The MCP server state — cheap to clone (all `Arc`/pool handles), which
@@ -207,6 +208,19 @@ pub struct AgentGateway {
     /// it at all (see that module's own doc for the full reasoning).
     task_references: Arc<dyn TaskReferenceRepository>,
     task_tracker: Arc<dyn TaskTrackerConnector>,
+    /// NF-1 (`tasks/new_features_plan.md`): the only images
+    /// `validate_proposed_change` will run. Config-driven, never
+    /// caller-supplied — an empty list is a deliberate fail-closed
+    /// default (refuse every call), not "allow anything," so an operator
+    /// who hasn't configured this yet gets a validation tool that
+    /// visibly does nothing rather than one that silently runs an
+    /// arbitrary image.
+    image_allowlist: Vec<String>,
+    /// NF-1: one running validation Job per principal at a time — real,
+    /// process-wide shared state (this whole struct is cheap-cloned once
+    /// per MCP session, `Arc` makes every clone see the same map). See
+    /// [`try_acquire_validation_slot`] for the acquire/release mechanics.
+    validation_in_flight: Arc<Mutex<HashMap<String, ()>>>,
 }
 
 impl AgentGateway {
@@ -227,6 +241,7 @@ impl AgentGateway {
         kata_runtime_class: Option<String>,
         task_references: Arc<dyn TaskReferenceRepository>,
         task_tracker: Arc<dyn TaskTrackerConnector>,
+        image_allowlist: Vec<String>,
     ) -> Self {
         Self {
             db_pool,
@@ -244,6 +259,8 @@ impl AgentGateway {
             kata_runtime_class,
             task_references,
             task_tracker,
+            image_allowlist,
+            validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -412,12 +429,19 @@ impl AgentGateway {
     const LOG_BYTE_LIMIT: usize = 64 * 1024;
 
     /// Runs `command` against `sha`, checked out fresh inside a real,
-    /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`] —
-    /// creating that namespace first if this is the first call to ever
-    /// need it, the same "an MCP tool shouldn't need out-of-band cluster
-    /// setup" convenience this crate's other tools already give a
-    /// caller. Always attempts cleanup (the Job and its Pods) before
-    /// returning, success or failure alike.
+    /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`].
+    /// Always attempts cleanup (the Job and its Pods) before returning,
+    /// success or failure alike.
+    ///
+    /// NF-2 (`tasks/new_features_plan.md`): this used to create
+    /// [`Self::VALIDATION_NAMESPACE`] itself if absent — a real,
+    /// found-live security gap: any `NetworkPolicy` an operator applied
+    /// to that namespace was trivially bypassable by deleting the
+    /// namespace and letting the next call recreate it bare, policy-free.
+    /// A missing namespace is now a loud, clear operator error instead —
+    /// `k8s/ci-jobs-networkpolicy.yaml` (namespace + a default-deny-egress
+    /// `NetworkPolicy` in one manifest, so they can't be applied apart)
+    /// is the one real way this namespace comes to exist now.
     #[allow(clippy::too_many_arguments)]
     async fn run_validation_job(
         &self,
@@ -433,12 +457,21 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("no reachable Kubernetes cluster: {e}"), None))?;
 
         let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(client.clone());
-        if namespaces.get_opt(Self::VALIDATION_NAMESPACE).await.map_err(|e| McpError::internal_error(format!("failed to check the validation namespace: {e}"), None))?.is_none() {
-            let ns = serde_json::json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": Self::VALIDATION_NAMESPACE } });
-            namespaces
-                .create(&PostParams::default(), &serde_json::from_value(ns).expect("hand-built Namespace JSON must be valid"))
-                .await
-                .map_err(|e| McpError::internal_error(format!("failed to create the validation namespace: {e}"), None))?;
+        if namespaces
+            .get_opt(Self::VALIDATION_NAMESPACE)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to check the validation namespace: {e}"), None))?
+            .is_none()
+        {
+            return Err(McpError::internal_error(
+                format!(
+                    "the {:?} namespace does not exist -- apply k8s/ci-jobs-networkpolicy.yaml before running a validation \
+                     (this tool no longer creates the namespace itself: a namespace an operator can delete-and-have-silently-\
+                     recreated can never be trusted to keep its own NetworkPolicy)",
+                    Self::VALIDATION_NAMESPACE
+                ),
+                None,
+            ));
         }
 
         let job_name = format!("agent-validate-{}", Uuid::new_v4().simple());
@@ -577,6 +610,67 @@ fn inject_credential(url: &str, token: &str) -> String {
         format!("http://git:{token}@{rest}")
     } else {
         url.to_string()
+    }
+}
+
+/// NF-1 (`tasks/new_features_plan.md`): holds one principal's slot in
+/// [`AgentGateway::validation_in_flight`] for as long as this guard is
+/// alive — released on drop, so every exit path out of
+/// `validate_proposed_change` (success, a mid-job error, an early `?`)
+/// frees the slot, never leaving a subject permanently locked out by a
+/// panic or a forgotten explicit release.
+struct InFlightGuard {
+    subject: String,
+    in_flight: Arc<Mutex<HashMap<String, ()>>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().expect("validation_in_flight mutex poisoned").remove(&self.subject);
+    }
+}
+
+/// Refuses a second concurrent `validate_proposed_change` for the same
+/// principal — a burst of calls from one caller should fail fast, not
+/// each independently consume a real Kubernetes Job's worth of cluster
+/// resources. `None` means the subject already holds the one slot it's
+/// allowed.
+fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subject: &str) -> Option<InFlightGuard> {
+    let mut guard = in_flight.lock().expect("validation_in_flight mutex poisoned");
+    if guard.contains_key(subject) {
+        None
+    } else {
+        guard.insert(subject.to_string(), ());
+        Some(InFlightGuard { subject: subject.to_string(), in_flight: Arc::clone(in_flight) })
+    }
+}
+
+#[cfg(test)]
+mod in_flight_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_acquire_for_the_same_subject_is_refused_while_the_first_is_held() {
+        let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
+        let first = try_acquire_validation_slot(&in_flight, "alice").expect("first acquire for a free subject must succeed");
+        assert!(try_acquire_validation_slot(&in_flight, "alice").is_none(), "a second concurrent acquire for the same subject must be refused");
+        drop(first);
+    }
+
+    #[test]
+    fn releasing_the_guard_frees_the_slot_for_reacquisition() {
+        let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
+        let first = try_acquire_validation_slot(&in_flight, "alice").expect("first acquire must succeed");
+        drop(first);
+        assert!(try_acquire_validation_slot(&in_flight, "alice").is_some(), "the slot must be free again once the guard holding it is dropped");
+    }
+
+    #[test]
+    fn two_different_subjects_each_get_their_own_slot() {
+        let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
+        let alice = try_acquire_validation_slot(&in_flight, "alice");
+        let bob = try_acquire_validation_slot(&in_flight, "bob");
+        assert!(alice.is_some() && bob.is_some(), "one subject's in-flight validation must never block a different subject's own");
     }
 }
 
@@ -1243,11 +1337,34 @@ impl AgentGateway {
     ) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        // NF-1 (`tasks/new_features_plan.md`): this ran an arbitrary
+        // caller-supplied container image and command behind a bare
+        // `Action::Read` check — bumped to `Action::Write`, the same
+        // standing `git push` itself needs. Named honestly: on an
+        // org-less repository this bump alone changes nothing today
+        // (`Authorizer::enforce` returns `Decision::AllowedUnscoped` for
+        // `Write` too) — the image allowlist and per-principal quota
+        // below are what actually close the hole until a strict-mode
+        // authorization flag (a later task) lands.
+        self.authorize_write(&claims, repo_id).await?;
 
         if params.command.is_empty() {
             return Err(McpError::invalid_request("command must not be empty", None));
         }
+        // NF-1: fail closed. An empty allowlist refuses every call
+        // rather than allowing every image, so an operator who hasn't
+        // configured `image_allowlist` yet gets a validation tool that
+        // visibly does nothing, never one that silently runs anything a
+        // caller names.
+        if !self.image_allowlist.iter().any(|allowed| allowed == &params.image) {
+            return Err(McpError::invalid_request(format!("image {:?} is not on the configured validation image allowlist", params.image), None));
+        }
+        // NF-1: refuse a second concurrent validation for this same
+        // principal before doing any real work (minting a credential,
+        // resolving a ref) — held for the rest of this call via RAII, so
+        // it releases on every exit path, including an early `?` below.
+        let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, &claims.subject)
+            .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
         let timeout_secs = params.timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;

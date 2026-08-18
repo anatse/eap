@@ -191,6 +191,12 @@ pub struct AppState {
     pub git_clone_base_url: String,
     /// See `config::AppConfig::kata_runtime_class`'s own doc.
     pub kata_runtime_class: Option<String>,
+    /// Parsed once from `config::AppConfig::validation_image_allowlist`
+    /// at startup (see that field's own doc for the fail-closed-empty
+    /// reasoning). `build_state` defaults this to empty, the same
+    /// "sensible default, only `main()`'s real boot path overrides it"
+    /// shape as `git_clone_base_url`/`kata_runtime_class`.
+    pub validation_image_allowlist: Vec<String>,
     /// Phase 5, P5-4: parsed once from `config::AppConfig::region_role`
     /// at startup (see that field's own doc) — a real, loud panic on an
     /// unrecognized value rather than a silent fallback to `Primary`.
