@@ -17,6 +17,8 @@
 
 **Where it lives:** a new top-level `web/` directory, sibling to `apps/`/`crates/` — **not** inside `apps/` (that directory is the Cargo workspace's own `apps/*` member list; a TypeScript project isn't a Cargo crate and doesn't belong there just because it's "an app").
 
+**Continuation notice (2026-08-18):** this file's own narrative is complete and closed through UI-9 follow-up 4 — every row below is `DONE`. New frontend work continues as `UI-10` onward, but its planning lives in `tasks/new_features_plan.md` (a second multi-agent panel's task breakdown for `tasks/new_features.md`'s product roadmap), not here — that file's rows are still `TODO`. When a `UI-n` row from there is actually implemented, its real DoD narrative belongs back in this file, in this file's own style, the same way every row below was written after the fact, not planned in it.
+
 **Status legend:** `TODO` → `DOING` → `TESTING` → `TESTED` → `DONE` · `BLOCKED`
 **Context & decisions:** kept separately in [`ui-workstream-context.md`](./ui-workstream-context.md).
 **Maps to `DELIVERY_PLAN.md`:** the `[UI-n]` tag on each row is the DELIVERY_PLAN task this slice implements — carried through 1:1 (already task-sized, no re-slicing needed), with `UI-1` further decomposed below since even DELIVERY_PLAN's own **L** sizing (1–3 person-weeks) is too large for one session.
