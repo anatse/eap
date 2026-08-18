@@ -106,7 +106,7 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
   await tree.getByRole("link", { name: "logo.png" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/logo.png$`));
-  await expect(page.getByText(/Binary file \(\d+ bytes\) — no preview available\./)).toBeVisible();
+  await expect(page.getByText(/Binary file \([\d.]+ (B|KB)\) — no preview available\./)).toBeVisible();
 
   await page.getByRole("link", { name: "Repositories" }).click();
   await expect(page).toHaveURL("/");

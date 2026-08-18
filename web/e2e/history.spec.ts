@@ -80,7 +80,8 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await page.getByRole("navigation", { name: "Repository files" }).getByRole("link", { name: fixture.blameFile }).click();
   await expect(page).toHaveURL(new RegExp(`/blob/${fixture.blameFile}`));
 
-  await page.getByRole("button", { name: "Blame", exact: true }).click();
+  // GitVerse-style Code/Blame tabs (UI-9 follow-up), not a toggle button.
+  await page.getByRole("tab", { name: "Blame", exact: true }).click();
   const blameRows = page.locator("table tbody tr");
   await expect(blameRows).toHaveCount(fixture.blameAuthors.length);
   for (const [i, author] of fixture.blameAuthors.entries()) {
@@ -88,6 +89,6 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
     await expect(blameRows.nth(i)).toContainText(`line by ${author}`);
   }
 
-  await page.getByRole("button", { name: "Hide blame" }).click();
+  await page.getByRole("tab", { name: "Code", exact: true }).click();
   await expect(page.locator("table")).toHaveCount(0);
 });

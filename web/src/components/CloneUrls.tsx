@@ -1,25 +1,6 @@
 import { useEffect, useState } from "react";
-import { Check, Copy } from "lucide-react";
 import { buildCloneUrls, resolveRepoAddress } from "@/lib/cloneUrl";
-import { Button } from "@/components/ui/button";
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <Button
-      variant="ghost"
-      size="sm"
-      className="absolute top-1.5 right-1.5 h-6 w-6 p-0"
-      onClick={() => {
-        void navigator.clipboard.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
-    >
-      {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-    </Button>
-  );
-}
+import { CopyButton } from "@/components/CopyButton";
 
 /// GitHub-style HTTPS/SSH clone-URL toggle, shared by `EmptyRepoSetup`
 /// (a genuinely empty repo's own "Quick setup" panel) and
@@ -79,7 +60,7 @@ export function CloneUrls({
       </div>
       <div className="relative">
         <pre className="overflow-x-auto rounded-md bg-muted p-3 pr-9 font-mono text-xs whitespace-pre-wrap">{url}</pre>
-        <CopyButton text={url} />
+        <CopyButton text={url} className="absolute top-1.5 right-1.5" />
       </div>
     </div>
   );

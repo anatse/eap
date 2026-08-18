@@ -5,6 +5,7 @@ import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "
 import { highlight } from "@/highlight";
 import { BlameView } from "@/components/BlameView";
 import { CloneUrls } from "@/components/CloneUrls";
+import { CopyButton } from "@/components/CopyButton";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { Markdown } from "@/components/Markdown";
@@ -24,6 +25,15 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+/// A short, human-scale size (GitVerse/GitHub's own blob-header
+/// convention) -- this repo only ever deals in individual file blobs,
+/// never anything large enough to need MB/GB tiers.
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
 
 /// Builds `/repos/<id>/tree/<segments up to and including index i>` --
 /// every breadcrumb entry except the last (the current file/directory)
@@ -285,60 +295,94 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
 
             {!loading && mode === "blob" && blob && (
               <>
-                {!blob.is_binary && (
-                  <div className="mb-2 flex justify-end gap-2">
-                    {isMarkdown && (
-                      <Button variant="outline" size="sm" onClick={() => setShowSource((v) => !v)}>
-                        {showSource ? <Eye className="size-3.5 text-muted-foreground" /> : <Code className="size-3.5 text-muted-foreground" />}
-                        {showSource ? "Preview" : "Source"}
-                      </Button>
-                    )}
-                    <Button variant="outline" size="sm" onClick={() => setShowBlame((v) => !v)}>
-                      <UserRound className="size-3.5 text-muted-foreground" />
-                      {showBlame ? "Hide blame" : "Blame"}
-                    </Button>
-                  </div>
-                )}
-                <Card className="overflow-hidden p-0">
-                  {blob.is_binary ? (
+                {blob.is_binary ? (
+                  <Card className="overflow-hidden p-0">
                     <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-                      Binary file ({blob.size} bytes) — no preview available.
+                      Binary file ({formatSize(blob.size)}) — no preview available.
                     </div>
-                  ) : showBlame ? (
-                    <BlameView repoId={repoId} path={path} refName={currentRef} />
-                  ) : isMarkdown && !showSource ? (
-                    <Markdown className="p-4">{blob.content ?? ""}</Markdown>
-                  ) : highlighted === null ? (
-                    <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
-                  ) : (
-                    // shiki's own `codeToHtml` output -- real, sanitized-by-construction
-                    // syntax-highlighted markup (it only ever emits styled spans
-                    // around the escaped source text, never raw user HTML).
-                    // User-reported, 2026-08-18: `overflow-x-auto` here sits on
-                    // this wrapping div, not on `pre` itself -- `pre` (a block
-                    // element) defaulted to 100% of the div's own width, so a
-                    // long line's own overflowing text spilled out past the
-                    // *right edge of pre's own painted background*, showing raw
-                    // white page background once scrolled. `w-max` (grow to fit
-                    // the longest real line) + `min-w-full` (still fill the
-                    // container for short files) makes pre's own box -- and so
-                    // its own background -- as wide as its real scrollable
-                    // content, matching what the outer div actually scrolls.
-                    //
-                    // Line-number gutter (`.code-line-numbers`, index.css):
-                    // a real CSS counter over shiki's own per-line
-                    // `<span class="line">` markup (already relied on by
-                    // `highlightLines`' identical selector) -- no extra shiki
-                    // transformer/plugin needed, and it's scoped to this one
-                    // class so it never applies to `Markdown.tsx`'s fenced
-                    // blocks or `DiffView.tsx`'s own real `<td>` line-number
-                    // columns.
-                    <div
-                      className="code-line-numbers overflow-x-auto text-sm [&_pre]:w-max [&_pre]:min-w-full [&_pre]:p-4"
-                      dangerouslySetInnerHTML={{ __html: highlighted }}
-                    />
-                  )}
-                </Card>
+                  </Card>
+                ) : (
+                  // GitVerse-style Code/Blame tabs (UI-9 follow-up) in
+                  // place of the earlier single "Blame"/"Hide blame"
+                  // toggle button -- same two states, `showBlame` still
+                  // the one source of truth, just driving `Tabs`' own
+                  // `value` instead of a button label.
+                  <Tabs value={showBlame ? "blame" : "code"} onValueChange={(v) => setShowBlame(v === "blame")}>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <TabsList>
+                        <TabsTrigger value="code">
+                          <Code className="size-3.5 text-muted-foreground" />
+                          Code
+                        </TabsTrigger>
+                        <TabsTrigger value="blame">
+                          <UserRound className="size-3.5 text-muted-foreground" />
+                          Blame
+                        </TabsTrigger>
+                      </TabsList>
+                      {isMarkdown && !showBlame && (
+                        <Button variant="outline" size="sm" onClick={() => setShowSource((v) => !v)}>
+                          {showSource ? <Eye className="size-3.5 text-muted-foreground" /> : <Code className="size-3.5 text-muted-foreground" />}
+                          {showSource ? "Preview" : "Source"}
+                        </Button>
+                      )}
+                    </div>
+                    <TabsContent value="code">
+                      {/* GitVerse-style file-stats bar (path, line count,
+                          size, copy-content button) above the blob itself --
+                          `blob.content`'s own line count, not a fetched
+                          separate value; the backend already sends the
+                          whole file, no extra request needed. */}
+                      <div className="mb-2 flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+                        <span className="truncate font-mono">{path || blob.path}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span>{(blob.content ?? "").split("\n").length} lines</span>
+                          <span>·</span>
+                          <span>{formatSize(blob.size)}</span>
+                          <CopyButton text={blob.content ?? ""} />
+                        </div>
+                      </div>
+                      <Card className="overflow-hidden p-0">
+                        {isMarkdown && !showSource ? (
+                          <Markdown className="p-4">{blob.content ?? ""}</Markdown>
+                        ) : highlighted === null ? (
+                          <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
+                        ) : (
+                          // shiki's own `codeToHtml` output -- real, sanitized-by-construction
+                          // syntax-highlighted markup (it only ever emits styled spans
+                          // around the escaped source text, never raw user HTML).
+                          // User-reported, 2026-08-18: `overflow-x-auto` here sits on
+                          // this wrapping div, not on `pre` itself -- `pre` (a block
+                          // element) defaulted to 100% of the div's own width, so a
+                          // long line's own overflowing text spilled out past the
+                          // *right edge of pre's own painted background*, showing raw
+                          // white page background once scrolled. `w-max` (grow to fit
+                          // the longest real line) + `min-w-full` (still fill the
+                          // container for short files) makes pre's own box -- and so
+                          // its own background -- as wide as its real scrollable
+                          // content, matching what the outer div actually scrolls.
+                          //
+                          // Line-number gutter (`.code-line-numbers`, index.css):
+                          // a real CSS counter over shiki's own per-line
+                          // `<span class="line">` markup (already relied on by
+                          // `highlightLines`' identical selector) -- no extra shiki
+                          // transformer/plugin needed, and it's scoped to this one
+                          // class so it never applies to `Markdown.tsx`'s fenced
+                          // blocks or `DiffView.tsx`'s own real `<td>` line-number
+                          // columns.
+                          <div
+                            className="code-line-numbers overflow-x-auto text-sm [&_pre]:w-max [&_pre]:min-w-full [&_pre]:p-4"
+                            dangerouslySetInnerHTML={{ __html: highlighted }}
+                          />
+                        )}
+                      </Card>
+                    </TabsContent>
+                    <TabsContent value="blame">
+                      <Card className="overflow-hidden p-0">
+                        <BlameView repoId={repoId} path={path} refName={currentRef} />
+                      </Card>
+                    </TabsContent>
+                  </Tabs>
+                )}
               </>
             )}
 
