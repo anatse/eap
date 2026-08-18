@@ -174,6 +174,23 @@ export interface CommitDiff {
 /// or inline (both present). UI-4c anchors an MR's own inline comments
 /// at its source tip sha, the same real anchor `DiffView` already shows
 /// line numbers against.
+/// UI-8: a `task_reference` row extracted from this commit's own
+/// message (`indexer::extract_and_resolve_task_references`, run once
+/// per new commit per push -- MR titles/descriptions are never
+/// extracted from, only real commit messages). `url` is already
+/// resolved server-side (`metadata::resolve_reference_url`, UI-8a) --
+/// `null` when the repo has no org, the matching pattern predates
+/// `url_template`, or no pattern with this `tracker_name` exists.
+export interface TaskReference {
+  id: string;
+  repo_id: string;
+  sha: string;
+  reference_text: string;
+  tracker_name: string;
+  resolved_title?: string;
+  url?: string;
+}
+
 export interface CommitComment {
   id: string;
   repo_id: string;
@@ -588,6 +605,12 @@ export async function listComments(repoId: string, sha: string): Promise<CommitC
 export async function getCommitDiff(repoId: string, sha: string): Promise<CommitDiff> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/diff`), "GET commit diff");
   return (await res.json()) as CommitDiff;
+}
+
+/// `GET /repos/{id}/commits/{sha}/task-references` (UI-8b).
+export async function listTaskReferences(repoId: string, sha: string): Promise<TaskReference[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/task-references`), "GET task references");
+  return (await res.json()) as TaskReference[];
 }
 
 /// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment

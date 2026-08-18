@@ -30,6 +30,7 @@ import {
   type MrReviewInfo,
 } from "@/api";
 import { DiffView } from "@/components/DiffView";
+import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -411,7 +412,10 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
           <Link to={`/repos/${repoId}/commits/${event.commit.oid}`} className="font-mono text-xs text-muted-foreground hover:underline">
             {event.commit.oid.slice(0, 7)}
           </Link>
-          <span className="text-muted-foreground"> — {firstLine(event.commit.message)}</span>
+          <span className="text-muted-foreground">
+            {" "}
+            — <LinkedCommitMessage repoId={repoId} sha={event.commit.oid} text={firstLine(event.commit.message)} />
+          </span>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
           {at.toLocaleString()}
@@ -495,16 +499,27 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
     <Card className="p-0">
       <ul className="divide-y">
         {commits.map((commit) => (
-          <li key={commit.oid}>
-            <Link to={`/repos/${repoId}/commits/${commit.oid}`} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
-              <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm">{firstLine(commit.message)}</p>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
-                </p>
-              </div>
-              <span className="shrink-0 font-mono text-xs text-muted-foreground">{commit.oid.slice(0, 7)}</span>
+          // Not a single row-wide `<Link>` (UI-2d's original shape) --
+          // UI-8b's own task-reference links (real `<a>`s, inline within
+          // the message) can't nest inside another `<a>`, so the sha
+          // badge below is the row's own real "open this commit's diff"
+          // link instead, matching `CommitHistoryPage`'s identical fix.
+          <li key={commit.oid} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
+            <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm">
+                <LinkedCommitMessage repoId={repoId} sha={commit.oid} text={firstLine(commit.message)} />
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
+              </p>
+            </div>
+            <Link
+              to={`/repos/${repoId}/commits/${commit.oid}`}
+              aria-label={`View commit ${commit.oid}`}
+              className="shrink-0 font-mono text-xs text-muted-foreground hover:underline"
+            >
+              {commit.oid.slice(0, 7)}
             </Link>
           </li>
         ))}

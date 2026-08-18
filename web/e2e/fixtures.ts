@@ -208,6 +208,79 @@ export async function seedRepoInOrg(accessToken: string, orgId: string): Promise
   return { repoId: repo.id, repoPath };
 }
 
+/// UI-8b: a real org repo with a real `task_reference_pattern`
+/// (`url_template` included, UI-8a) and one real commit whose message
+/// matches it -- extraction only happens on the `outbox -> Kafka ->
+/// indexer` path a *real HTTP push* triggers (`seedSearchableCommit`'s
+/// own doc, immediately above: a push straight to `disk_path` never
+/// reaches it), so this mints a real PAT and pushes through the real
+/// HTTP remote, then polls the real `task-references` endpoint the same
+/// way `seedSearchableCommit` polls search -- returning only once
+/// extraction (and UI-8a's own url resolution) has actually landed, not
+/// racing the indexer.
+export async function seedTaskReferenceFixture(accessToken: string, orgId: string): Promise<{ repoId: string; repoPath: string; sha: string; referenceText: string; url: string }> {
+  const patternRes = await fetch(`${API_BASE}/orgs/${orgId}/task-reference-patterns`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ tracker_name: "jira", pattern: "[A-Z]+-[0-9]+", url_template: "https://acme.atlassian.net/browse/{ref}" }),
+  });
+  if (!patternRes.ok) {
+    throw new Error(`failed to create the e2e task-reference-pattern fixture: HTTP ${patternRes.status}`);
+  }
+
+  const { repoId, repoPath } = await seedRepoInOrg(accessToken, orgId);
+
+  const patRes = await fetch(`${API_BASE}/pats`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: `ui8b-e2e-${Date.now()}` }),
+  });
+  if (!patRes.ok) {
+    throw new Error(`failed to mint a PAT for the e2e task-reference fixture: HTTP ${patRes.status}`);
+  }
+  const pat = (await patRes.json()) as { token: string };
+
+  // An org-scoped repo's real git address is org-path-qualified
+  // (`resolve_org_qualified_path`, backend) -- `<org.path with dots as
+  // slashes>/<repoPath>`, not the bare repoPath `seedSearchableCommit`'s
+  // own org-less fixture pushes to (`web/src/lib/cloneUrl.ts`'s own
+  // identical resolution, shared with the real Clone dialog).
+  const orgRes = await fetch(`${API_BASE}/orgs/${orgId}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const org = (await orgRes.json()) as { path: string };
+  const address = `${org.path.replace(/\./g, "/")}/${repoPath}`;
+
+  const referenceText = "ACME-42";
+  const remoteUrl = `${API_BASE.replace("://", `://git:${pat.token}@`)}/${address}.git`;
+  const work = mkdtempSync(join(tmpdir(), "ui8b-taskref-e2e-"));
+  let sha: string;
+  try {
+    git(["init", "-q", "--initial-branch=main"], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+    writeFileSync(join(work, "a.txt"), "hello\n");
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", `Fixes ${referenceText} for real this time`], work);
+    git(["-c", "http.sslVerify=false", "push", "-q", remoteUrl, "main"], work);
+    sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: work }).toString().trim();
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+
+  // 45s, same generous deadline `seedSearchableCommit` uses for the
+  // identical outbox/Kafka contention reasoning.
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const res = await fetch(`${API_BASE}/repos/${repoId}/commits/${sha}/task-references`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const refs = (await res.json()) as { reference_text: string; url?: string }[];
+    const match = refs.find((r) => r.reference_text === referenceText);
+    if (match?.url) {
+      return { repoId, repoPath, sha, referenceText, url: match.url };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(`e2e task-reference fixture: "${referenceText}" was not extracted+resolved within 45s`);
+}
+
 export interface MrFixture {
   repoId: string;
   repoPath: string;

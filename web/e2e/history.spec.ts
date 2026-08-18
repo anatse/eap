@@ -55,12 +55,15 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await expect(page.getByText("Alice adds a line")).toBeVisible();
   await expect(page.getByRole("button", { name: "Load more" })).not.toBeVisible();
 
-  // --- UI-2d: clicking a commit row opens that commit's own real diff ---
+  // --- UI-2d: clicking a commit row's own sha opens that commit's real
+  // diff (UI-8b restructured the row so the sha, not the whole row, is
+  // the link -- the message text can now hold its own real, separate
+  // task-reference links, and an `<a>` can't nest inside another `<a>`).
   // Carol's commit, not Alice's -- Alice's is the repo's own root commit
   // (no parent), which the endpoint correctly rejects with a 400 rather
   // than a silently wrong diff (see `history.rs`'s own `get_commit_diff`
   // doc); Carol's has a real parent (Bob's) to diff against.
-  await page.getByText("Carol adds a line").click();
+  await page.locator("li", { hasText: "Carol adds a line" }).getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits/[0-9a-f]{40}$`));
   await expect(page.getByText(fixture.blameFile, { exact: false }).first()).toBeVisible();
   await expect(page.getByText("line by Carol", { exact: false }).first()).toBeVisible();
