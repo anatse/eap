@@ -8,7 +8,7 @@
 //!
 //! **`resolved_title` is filled in separately from extraction, and may
 //! stay `NULL` indefinitely — that's not a failure state.** `resolve()`
-//! (`apps/server::task_tracker`) is "best-effort and async" (this
+//! (`task_tracker`, this crate's own sibling module as of UI-8d) is "best-effort and async" (this
 //! section's own words) — a tracker outage delays the title, never
 //! blocks the commit from being indexed or the reference from being
 //! recorded.

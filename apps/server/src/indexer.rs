@@ -39,17 +39,16 @@
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
-use crate::task_tracker::TaskTrackerConnector;
 use common::{Oid, RepoId};
 use git::GitBackend;
-use metadata::{CommitIndexRepository, MetadataRepository, NewCommit, TaskReferenceRepository};
+use metadata::{CommitIndexRepository, MetadataRepository, NewCommit, TaskReferenceRepository, TaskTrackerConnector};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const INDEXER_DLQ_TOPIC: &str = "commit-indexer.dlq";
-/// `apps/server::check_runs` reported check runs and `apps/server::task_tracker`
+/// `apps/server::check_runs` reported check runs and `metadata::task_tracker`
 /// resolve/transition every attempt to move a ticket to. No org-configurable
 /// target state exists yet — a real, named follow-up once a second use case
 /// needs one.
@@ -240,7 +239,7 @@ mod tests {
     /// ever reached. Panics loudly if it's wrong about that.
     struct UnreachableTaskTracker;
     #[async_trait::async_trait]
-    impl crate::task_tracker::TaskTrackerConnector for UnreachableTaskTracker {
+    impl metadata::TaskTrackerConnector for UnreachableTaskTracker {
         async fn resolve(&self, reference: &str) -> common::Result<Option<String>> {
             panic!("resolve() should never be called for an org-less repo, got reference {reference:?}");
         }
@@ -420,7 +419,7 @@ mod tests {
         transitioned: std::sync::Mutex<Vec<(String, String)>>,
     }
     #[async_trait::async_trait]
-    impl crate::task_tracker::TaskTrackerConnector for RecordingTaskTracker {
+    impl metadata::TaskTrackerConnector for RecordingTaskTracker {
         async fn resolve(&self, reference: &str) -> common::Result<Option<String>> {
             self.resolved.lock().unwrap().push(reference.to_string());
             Ok(self.titles.get(reference).cloned())

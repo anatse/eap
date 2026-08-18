@@ -17,6 +17,13 @@ percent-encoding = "2.3"
 # P2-7: org-configurable task-reference extraction patterns are real regexes
 # ("a Jira project-key regex", ARCHITECTURE.md §4.8's own example).
 regex = "1.11.3"
+# UI-8d: `TaskTrackerConnector` moved here from `apps/server` (a bin-only
+# crate `agentgw`, a library, structurally cannot depend on) -- `metadata`
+# is the one crate both `apps/server` and `agentgw` already depend on, so
+# this is the real, minimal-new-edges home for a trait they both need,
+# not a new shared crate. Version pinned to match `apps/server`'s own
+# existing `reqwest` exactly (this *is* that same client, just relocated).
+reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 # P2-8: `details_json` on a check run is a real, structured JSONB blob (build/deploy metadata,
 # not just pass/fail) -- `sqlx`'s `json` feature is what lets `serde_json::Value` bind directly.
 serde_json = "1.0.151"
@@ -24,5 +31,11 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
+# UI-8d: `TaskTrackerConnector`'s own test suite (moved with it) spawns a
+# real in-process HTTP double via `axum::serve`, the same "real bound
+# listener, not a mocked trait impl" pattern P1-14's chaos tests use --
+# test-only, so this doesn't touch `agentgw`'s own deliberate "no axum"
+# production-dependency boundary (that crate's own doc, `Cargo.toml`).
+axum = "0.8.9"
 test-support = { workspace = true }
-tokio = { version = "1.53.1", features = ["rt", "macros"] }
+tokio = { version = "1.53.1", features = ["rt", "macros", "net"] }

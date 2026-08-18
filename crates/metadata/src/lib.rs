@@ -30,6 +30,7 @@ pub mod mr_review;
 pub mod organization;
 pub mod role_binding;
 pub mod task_reference;
+pub mod task_tracker;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -51,6 +52,7 @@ pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
 pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
+pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {

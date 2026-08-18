@@ -9,11 +9,11 @@ use auth::IdentityProvider;
 use common::RepoId;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
-use crate::task_tracker::TaskTrackerConnector;
 use git::GitBackend;
 use metadata::{
     BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository, TaskReferenceRepository,
+    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository,
+    TaskReferenceRepository, TaskTrackerConnector,
 };
 use secrets::SecretStore;
 use std::sync::Arc;

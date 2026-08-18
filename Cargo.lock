@@ -4754,10 +4754,12 @@ name = "metadata"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "chrono",
  "common",
  "percent-encoding",
  "regex",
+ "reqwest 0.13.4",
  "serde_json",
  "sqlx",
  "test-support",

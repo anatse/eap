@@ -53,7 +53,6 @@ mod ssh_keys;
 mod ssh_server;
 mod state;
 mod task_references;
-mod task_tracker;
 mod webhooks;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -65,18 +64,17 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, PostgresBranchProtectionRepository,
-    PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresCommitIndexRepository,
-    PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository, PostgresMrReviewRepository,
-    PostgresOrganizationRepository, PostgresRoleBindingRepository, PostgresTaskReferenceRepository, RoleBindingRepository,
-    TaskReferenceRepository,
+    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, HttpTaskTrackerConnector,
+    MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
+    PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
+    PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
+    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository,
+    PostgresTaskReferenceRepository, RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
-use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 
 /// Phase 7, 7C: the real ONNX embedding model, loaded exactly once per
 /// process regardless of how many times [`build_state`] runs — see that
@@ -695,6 +693,8 @@ fn build_app(state: AppState) -> Router {
                 state.organizations.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
+                state.task_references.clone(),
+                state.task_tracker.clone(),
             )),
         )
         .route(
@@ -926,11 +926,12 @@ mod tests {
 
     /// P2-7: every `build_state` call site needs a task-tracker base URL.
     /// None of these tests exercise `TaskTrackerConnector` directly (that's
-    /// `task_tracker.rs`'s own test suite, against a real in-process HTTP
-    /// double) — this just points at the same default the reference double
-    /// binds to, matching `test_vault_config`'s own "no test-specific
-    /// override needed" precedent. Nothing in this file's tests ever
-    /// actually reaches this URL.
+    /// `metadata::task_tracker`'s own test suite, against a real in-process
+    /// HTTP double -- moved there from this crate by UI-8d, so `agentgw`
+    /// can reach it too) — this just points at the same default the
+    /// reference double binds to, matching `test_vault_config`'s own "no
+    /// test-specific override needed" precedent. Nothing in this file's
+    /// tests ever actually reaches this URL.
     fn test_task_tracker_url() -> String {
         "http://127.0.0.1:9300".to_string()
     }
@@ -9923,6 +9924,94 @@ mod tests {
         .await;
         let denied_record_is_error = denied_record["error"].is_object() || denied_record["result"]["isError"] == serde_json::json!(true);
         assert!(denied_record_is_error, "recording a decision in a repo the agent cannot read must be rejected, got {denied_record}");
+    }
+
+    /// UI-8d: `resolve_task_references` returns a real, resolved `url`
+    /// (UI-8a) *and* a freshly-fetched `live_title` from a real tracker
+    /// double -- deliberately a different title than the cached
+    /// `resolved_title` seeded below, so a passing assertion on
+    /// `live_title` proves this tool made a real, fresh HTTP call in this
+    /// same request rather than just echoing the cached value
+    /// `explain_commit`'s own `task_references` already exposes.
+    #[tokio::test]
+    async fn mcp_resolve_task_references_tool_returns_a_real_link_and_a_live_tracker_title() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // A real in-process HTTP double speaking `metadata::task_tracker`'s
+        // own minimal REST shape -- the same "real bound listener, not a
+        // mocked trait impl" pattern that module's own test suite uses.
+        let tracker_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tracker_listener.set_nonblocking(true).unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+        let tracker_app = axum::Router::new().route(
+            "/issue/{key}",
+            axum::routing::get(|axum::extract::Path(key): axum::extract::Path<String>| async move {
+                if key == "ACME-7" {
+                    axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({ "title": "Live title from the real tracker" })))
+                } else {
+                    axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND)
+                }
+            }),
+        );
+        let tokio_tracker_listener = tokio::net::TcpListener::from_std(tracker_listener).unwrap();
+        tokio::spawn(async move {
+            axum::serve(tokio_tracker_listener, tracker_app).await.unwrap();
+        });
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            format!("http://127.0.0.1:{}", addr.port()),
+            internal_tls::HookClientPaths::unused(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            format!("http://127.0.0.1:{}", tracker_addr.port()),
+        )
+        .await;
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Task Ref Org", common::OrgSlug::new(format!("mcp_taskref_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-taskref-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-taskref-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        state
+            .task_references
+            .create_pattern(Uuid::new_v4(), org_id.as_uuid(), "jira", "[A-Z]+-[0-9]+", Some("https://acme.atlassian.net/browse/{ref}"))
+            .await
+            .unwrap();
+        let sha = common::Oid::new("c".repeat(40)).unwrap();
+        state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha, "ACME-7", "jira").await.unwrap();
+        state.task_references.set_resolved_title(repo_id, &sha, "ACME-7", "Stale cached title").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-taskref-agent", "taskref agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let resolved = mcp_call_tool(&app, &session_id, Some(&bearer), "resolve_task_references", serde_json::json!({ "repo_id": repo_id.as_uuid(), "commit": sha.as_str() })).await;
+        let structured = &resolved["result"]["structuredContent"];
+        assert_eq!(structured["commit_sha"], serde_json::json!(sha.as_str()), "got {resolved}");
+        let refs = structured["references"].as_array().unwrap_or_else(|| panic!("expected references, got {resolved}"));
+        assert_eq!(refs.len(), 1, "got {resolved}");
+        assert_eq!(refs[0]["reference_text"], serde_json::json!("ACME-7"));
+        assert_eq!(refs[0]["tracker_name"], serde_json::json!("jira"));
+        assert_eq!(refs[0]["cached_title"], serde_json::json!("Stale cached title"), "got {resolved}");
+        assert_eq!(refs[0]["live_title"], serde_json::json!("Live title from the real tracker"), "a real, fresh tracker call must win over the stale cached title, got {resolved}");
+        assert_eq!(refs[0]["url"], serde_json::json!("https://acme.atlassian.net/browse/ACME-7"), "got {resolved}");
     }
 
     #[tokio::test]

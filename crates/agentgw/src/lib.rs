@@ -134,17 +134,18 @@
 //! same standing `index_repository` already has for deriving a report
 //! from existing content.
 //!
-//! **Scope, named honestly.** Thirteen tools total
+//! **Scope, named honestly.** Fourteen tools total
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
 //! `list_agent_activity`, `index_repository`, `find_code_references`,
 //! `explain_commit`, `record_decision`, `semantic_search_commits`,
-//! `validate_proposed_change`) — enough to browse, search (both keyword
-//! and semantic), propose a real change, see what agents have done,
-//! query real code intelligence, see (or add to) a commit's own
-//! rationale, and validate a proposed change in a real isolated sandbox
-//! before opening an MR, through MCP. No audit-event
-//! emission yet (there is no "an MCP tool was
+//! `validate_proposed_change`, `resolve_task_references`) — enough to
+//! browse, search (both keyword and semantic), propose a real change,
+//! see what agents have done, query real code intelligence, see (or add
+//! to) a commit's own rationale, validate a proposed change in a real
+//! isolated sandbox before opening an MR, and verify a change against
+//! its own referenced task's real, live tracker data, through MCP. No
+//! audit-event emission yet (there is no "an MCP tool was
 //! called" domain event today — inventing one is real, separate scope,
 //! not silently assumed here); no rate-limit or kill-switch yet (nothing
 //! to rate-limit or kill with no real multi-caller traffic yet); no
@@ -154,8 +155,14 @@
 //! automatic indexing (7B's `index_repository` is on-demand only);
 //! `validate_proposed_change` isn't wired into `propose_file_change`/
 //! `open_merge_request` automatically — a caller invokes it as its own
-//! explicit step. All named as follow-up in `tasks/phase-7-context.md`,
-//! not claimed done here.
+//! explicit step; `resolve_task_references` only covers one commit at a
+//! time, no MR-wide (target..source range) aggregation across every
+//! commit an MR would add -- a real, deliberate scope cut (unlike
+//! UI-8b's frontend one, this data genuinely exists per-commit; adding
+//! it here means reproducing `apps/server::merge_requests`'s own real
+//! two-tip diff-range resolution, a separate, non-trivial slice, not
+//! attempted in this one). All named as follow-up in
+//! `tasks/phase-7-context.md`, not claimed done here.
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
@@ -165,7 +172,7 @@ use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
-use metadata::{MergeRequestRepository, MetadataRepository, OrganizationRepository};
+use metadata::{MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -194,6 +201,12 @@ pub struct AgentGateway {
     organizations: Arc<dyn OrganizationRepository>,
     git_clone_base_url: String,
     kata_runtime_class: Option<String>,
+    /// UI-8d: `resolve_task_references`'s own two new dependencies --
+    /// `TaskTrackerConnector` moved to `crates/metadata` specifically so
+    /// this crate (a library, unlike bin-only `apps/server`) could hold
+    /// it at all (see that module's own doc for the full reasoning).
+    task_references: Arc<dyn TaskReferenceRepository>,
+    task_tracker: Arc<dyn TaskTrackerConnector>,
 }
 
 impl AgentGateway {
@@ -212,6 +225,8 @@ impl AgentGateway {
         organizations: Arc<dyn OrganizationRepository>,
         git_clone_base_url: String,
         kata_runtime_class: Option<String>,
+        task_references: Arc<dyn TaskReferenceRepository>,
+        task_tracker: Arc<dyn TaskTrackerConnector>,
     ) -> Self {
         Self {
             db_pool,
@@ -227,6 +242,8 @@ impl AgentGateway {
             organizations,
             git_clone_base_url,
             kata_runtime_class,
+            task_references,
+            task_tracker,
         }
     }
 
@@ -959,6 +976,45 @@ pub struct ExplainCommitOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResolveTaskReferencesParams {
+    pub repo_id: Uuid,
+    /// A branch/tag short name, a full ref, or a raw commit sha —
+    /// resolved the same way every other ref-accepting tool here does.
+    /// Empty means this repository's own default branch's current tip.
+    #[serde(default)]
+    pub commit: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ResolvedTaskReference {
+    pub reference_text: String,
+    pub tracker_name: String,
+    /// Cached at index time (`indexer::extract_and_resolve_task_references`'s
+    /// own best-effort `TaskTrackerConnector::resolve()` call) -- may be
+    /// stale, or `None` if that call hasn't succeeded yet.
+    pub cached_title: Option<String>,
+    /// Fetched fresh, in this same call -- the actual point of this tool
+    /// over `explain_commit`'s own (cache-only) `task_references`. `None`
+    /// when the tracker is unreachable/erroring (best-effort, same
+    /// "a tracker outage delays a title, never blocks" contract this
+    /// platform already applies at index time) or genuinely has no such
+    /// issue -- both real, ordinary outcomes, not this tool call failing.
+    pub live_title: Option<String>,
+    /// Resolved from the matching pattern's own `url_template` (UI-8a),
+    /// same as `GET /repos/{id}/commits/{sha}/task-references` (UI-8b's
+    /// own REST route) returns -- `None` under the identical real
+    /// conditions that route already documents (no org, no
+    /// `url_template` configured, or no pattern left for this tracker).
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ResolveTaskReferencesOutput {
+    pub commit_sha: String,
+    pub references: Vec<ResolvedTaskReference>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecordDecisionParams {
     pub repo_id: Uuid,
     pub title: String,
@@ -1517,6 +1573,67 @@ impl AgentGateway {
             mr_decision_records: bundle.mr_decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
             task_references: bundle.task_references.into_iter().map(TaskReferenceSummary::from).collect(),
         }))
+    }
+
+    /// UI-8d: lets an agent verify a proposed/actual change against what
+    /// its referenced task claims -- `explain_commit`'s own
+    /// `task_references` only ever surfaces `resolved_title` (cached at
+    /// index time, possibly stale), never the resolved `url` (UI-8a) and
+    /// never a fresh tracker fetch. A dedicated tool, not folded into
+    /// `explain_commit`, because a live tracker call has a genuinely
+    /// different performance/reliability profile (real network I/O, can
+    /// be slow or fail) than the rest of that tool's own graph
+    /// traversal -- an agent opts into it explicitly.
+    ///
+    /// `Action::Read` only: no state here changes (this never calls
+    /// `TaskTrackerConnector::transition`, only `resolve`).
+    #[tool(
+        name = "resolve_task_references",
+        description = "For a commit, return its matched task references with a real resolved link and a freshly-fetched live title from the tracker (when reachable) -- lets an agent verify a change against what its referenced task actually says"
+    )]
+    async fn resolve_task_references(
+        &self,
+        Parameters(params): Parameters<ResolveTaskReferencesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ResolveTaskReferencesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_read(&claims, repo_id).await?;
+
+        let sha = self.resolve_ref(repo_id, &params.commit).await?;
+        let refs = self
+            .task_references
+            .list_references(repo_id, &sha)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list task references: {e}"), None))?;
+
+        // Same org-pattern url_template lookup `apps/server::task_references::list_references`
+        // does over REST (UI-8b), kept in step deliberately -- a small,
+        // real duplication, the same shape `resolve_ref` above already
+        // accepts for this crate rather than exposing new public surface
+        // on `MetadataRepository`/`TaskReferenceRepository` for one caller.
+        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
+            Ok(repo) => match repo.org_id {
+                Some(org_id) => match self.task_references.list_patterns(org_id).await {
+                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
+                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
+                },
+                None => Default::default(),
+            },
+            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
+        };
+
+        let mut references = Vec::with_capacity(refs.len());
+        for r in refs {
+            let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
+            // Best-effort: an unreachable/erroring tracker never fails
+            // this whole call, the identical contract `indexer.rs`'s own
+            // best-effort `resolve()` call already has at index time.
+            let live_title = self.task_tracker.resolve(&r.reference_text).await.unwrap_or(None);
+            references.push(ResolvedTaskReference { reference_text: r.reference_text, tracker_name: r.tracker_name, cached_title: r.resolved_title, live_title, url });
+        }
+
+        Ok(Json(ResolveTaskReferencesOutput { commit_sha: sha.to_string(), references }))
     }
 
     /// Records one `decision_record` row (`intelligence::RationaleGraph::create_decision_record`)

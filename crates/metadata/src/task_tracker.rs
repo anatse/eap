@@ -5,10 +5,19 @@
 //! best-effort and async, per that same section: a tracker outage delays
 //! a title or a transition, it never blocks indexing a commit.
 //!
+//! **Moved here from `apps/server` (UI-8d)**: `crates/agentgw`'s own new
+//! `resolve_task_references` MCP tool needs a *live* tracker fetch, not
+//! just this module's own cached `resolved_title` (a `metadata::TaskReference`
+//! field, written by `apps/server::indexer`'s best-effort call at index
+//! time). `agentgw` is a library crate and `apps/server` is bin-only, so
+//! `agentgw` cannot depend on it at all -- `metadata` is the one crate
+//! both already depend on, making it the real, minimal-new-edges home
+//! for this trait, not a new shared crate.
+//!
 //! **Dev-target decision (recorded in `tasks/phase-2-context.md` before
-//! this module was written, per this task's own instruction): a
-//! reference HTTP double, not a real Jira instance** — this sandbox has
-//! no Jira credentials or reachable instance. [`HttpTaskTrackerConnector`]
+//! this module was originally written, per that task's own instruction):
+//! a reference HTTP double, not a real Jira instance** — this sandbox
+//! has no Jira credentials or reachable instance. [`HttpTaskTrackerConnector`]
 //! speaks a minimal, honestly-documented REST shape
 //! (`GET /issue/{key}`, `POST /issue/{key}/transition`) — **not** a
 //! byte-faithful clone of Jira's real API (which needs a transition-ID
