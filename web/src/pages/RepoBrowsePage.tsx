@@ -140,7 +140,13 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   }, [repoId, mode, path, currentRef]);
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8">
+    // GitVerse-style full-width layout (user-requested, tasks/gitvers.png):
+    // code-viewing pages fill the real window width instead of sitting in a
+    // centered `max-w-6xl` column -- unlike the app's other pages (lists,
+    // forms, settings), this one's own content (the tree pane + a long code
+    // line) genuinely benefits from real estate a fixed narrow column wastes
+    // on anything wider than a laptop screen.
+    <div className="px-6 py-8">
       <div className="mb-4 flex items-center justify-between gap-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>

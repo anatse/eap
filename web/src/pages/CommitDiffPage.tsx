@@ -32,7 +32,10 @@ export function CommitDiffPage() {
   }, [repoId, sha]);
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8">
+    // GitVerse-style full-width layout (user-requested) -- a diff view is
+    // exactly the case a fixed centered column hurts most (long lines,
+    // side-by-side hunks), matching RepoBrowsePage's identical change.
+    <div className="px-6 py-8">
       <Breadcrumb className="mb-4">
         <BreadcrumbList>
           <BreadcrumbItem>

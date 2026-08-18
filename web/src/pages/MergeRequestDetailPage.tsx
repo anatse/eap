@@ -172,7 +172,11 @@ export function MergeRequestDetailPage() {
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8">
+    // GitVerse-style full-width layout (user-requested) -- the Diff tab's
+    // own hunks are the same long-line/wide-content case RepoBrowsePage's
+    // identical change addresses; the Overview/Commits/Activity tabs ride
+    // along rather than getting their own separate width.
+    <div className="px-6 py-8">
       <Breadcrumb className="mb-4">
         <BreadcrumbList>
           <BreadcrumbItem>
