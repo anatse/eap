@@ -8,6 +8,7 @@ import { CloneUrls } from "@/components/CloneUrls";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
 import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { Markdown } from "@/components/Markdown";
+import { ReadmePreview } from "@/components/ReadmePreview";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -253,8 +254,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
               DiffView (UI-4e) already established for the MR Diff tab --
               browsing into a file no longer replaces the directory
               listing with the file's content full-page; both stay on
-              screen together. */}
-          <div className="hidden w-56 shrink-0 border-r pr-2 sm:block">
+              screen together. `sticky` + its own `overflow-y-auto`
+              (rather than growing to match the content pane's height,
+              its default flex behavior) is what makes the two scroll
+              independently -- found live: without this, the tree had
+              `overflow-y-auto` set but no height constraint to ever
+              actually overflow *within*, so scrolling the page just
+              carried both panes together as one long column. */}
+          <div className="sticky top-4 hidden max-h-[calc(100vh-2rem)] w-56 shrink-0 self-start overflow-y-auto border-r pr-2 sm:block">
             <RepoTree repoId={repoId} refName={currentRef} repoName={repoName} refQuery={refQuery} activePath={path} activeIsDir={mode === "tree"} />
           </div>
 
@@ -298,6 +305,8 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                 </ul>
               </Card>
             )}
+
+            {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} path={path} refName={currentRef} entries={entries} />}
 
             {!loading && mode === "blob" && blob && (
               <>

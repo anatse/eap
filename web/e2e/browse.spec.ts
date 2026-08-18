@@ -37,6 +37,25 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(listing.getByRole("link", { name: "src", exact: true })).toBeVisible();
   await expect(listing.getByRole("link", { name: "logo.png" })).toBeVisible();
 
+  // User-reported, 2026-08-18: browsing a directory with nothing else
+  // selected showed only the flat listing -- GitHub's own convention
+  // (and the explicit ask) is to also render that directory's own
+  // README right below it, without navigating into it first.
+  await expect(page.getByRole("heading", { name: "E2E browse fixture" })).toBeVisible();
+
+  // User-reported, 2026-08-18: scrolling the tree pane (UI-1d) moved the
+  // content pane's own scroll position with it, and vice versa -- the
+  // real fix gives each pane its own independent scroll container.
+  // `seedBrowseFixture`'s own 30 extra files are what make the tree pane
+  // genuinely overflow its real height constraint here.
+  const treePane = page.getByRole("navigation", { name: "Repository files" }).locator("xpath=..");
+  const pageScrollBefore = await page.evaluate(() => window.scrollY);
+  await treePane.evaluate((el) => {
+    el.scrollTop = 200;
+  });
+  await expect.poll(() => treePane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(pageScrollBefore);
+
   await listing.getByRole("link", { name: "src", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree/src$`));
   await expect(listing.getByRole("link", { name: "lib.rs" })).toBeVisible();
@@ -66,6 +85,17 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(page.locator("strong", { hasText: "bold" })).toBeVisible();
   await expect(page.locator("svg[aria-roledescription='flowchart-v2']")).toBeVisible();
   await expect(page.getByText("```mermaid")).not.toBeVisible();
+
+  // User-reported, 2026-08-18: a real GFM `| a | b |` table rendered as
+  // literal, unparsed pipe-delimited text (react-markdown's own default
+  // is strict CommonMark, no table syntax) -- must be a real <table>
+  // with real cells, not text containing "|" characters. A fenced
+  // ```rust block had no syntax highlighting at all -- shiki's own
+  // output carries a real `shiki` class, not a bare `<code>`.
+  await expect(page.locator("table")).toBeVisible();
+  await expect(page.locator("td", { hasText: "foo" })).toBeVisible();
+  await expect(page.locator("td", { hasText: "1" })).toBeVisible();
+  await expect(page.locator("pre.shiki")).toContainText("fn main()");
 
   await page.getByRole("button", { name: "Source" }).click();
   await expect(page.getByText("```mermaid")).toBeVisible();

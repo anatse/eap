@@ -414,7 +414,7 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
           </Link>
           <span className="text-muted-foreground">
             {" "}
-            — <LinkedCommitMessage repoId={repoId} sha={event.commit.oid} text={firstLine(event.commit.message)} />
+            — <LinkedCommitMessage repoId={repoId} sha={event.commit.oid} text={firstLine(event.commit.message)} linkTo={`/repos/${repoId}/commits/${event.commit.oid}`} />
           </span>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
@@ -500,15 +500,14 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
       <ul className="divide-y">
         {commits.map((commit) => (
           // Not a single row-wide `<Link>` (UI-2d's original shape) --
-          // UI-8b's own task-reference links (real `<a>`s, inline within
-          // the message) can't nest inside another `<a>`, so the sha
-          // badge below is the row's own real "open this commit's diff"
-          // link instead, matching `CommitHistoryPage`'s identical fix.
+          // `LinkedCommitMessage`'s own `linkTo` makes every non-reference
+          // part of the message its own small real link to the commit
+          // diff instead, matching `CommitHistoryPage`'s identical fix.
           <li key={commit.oid} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
             <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm">
-                <LinkedCommitMessage repoId={repoId} sha={commit.oid} text={firstLine(commit.message)} />
+                <LinkedCommitMessage repoId={repoId} sha={commit.oid} text={firstLine(commit.message)} linkTo={`/repos/${repoId}/commits/${commit.oid}`} />
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}

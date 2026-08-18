@@ -28,6 +28,10 @@ test("full merge request review flow: create, diff, review, inline comment, merg
 
   // --- Create a real MR through the real UI ---
   await page.goto(`/repos/${fixture.repoId}/merge-requests`);
+  // User-reported, 2026-08-18: the list defaulted to the "All" tab --
+  // "Open" (most viewers only care about MRs still awaiting action) is
+  // both the more useful default and GitHub's own convention.
+  await expect(page.getByRole("tab", { name: "Open", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByText("No merge requests yet.")).toBeVisible();
   await page.getByRole("button", { name: "New merge request" }).click();
 

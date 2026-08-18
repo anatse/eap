@@ -104,7 +104,7 @@ export function RepoTree({
   }
 
   return (
-    <nav aria-label="Repository files" className="flex flex-col gap-0.5 overflow-y-auto text-sm">
+    <nav aria-label="Repository files" className="flex flex-col gap-0.5 text-sm">
       <TreeLevel
         dirPath=""
         depth={0}

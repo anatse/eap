@@ -87,13 +87,40 @@ export async function seedBrowseFixture(): Promise<BrowseFixture> {
     mkdirSync(join(work, "src"), { recursive: true });
     // UI-1e: a real bold span and a real ```mermaid fenced block, so the
     // markdown preview/source toggle and Mermaid diagram rendering both
-    // have something real to assert against.
+    // have something real to assert against. A real GFM table and a real
+    // ```rust fenced block (user-reported, 2026-08-18): tables need
+    // `remark-gfm` (react-markdown's own default is strict CommonMark,
+    // no table syntax at all) and a fenced block needs real shiki
+    // highlighting, not react-markdown's own bare `<code>` fallback.
     writeFileSync(
       join(work, "README.md"),
-      ["# E2E browse fixture", "", "Some **bold** text.", "", "```mermaid", "graph TD", "  Start --> End", "```", ""].join("\n"),
+      [
+        "# E2E browse fixture",
+        "",
+        "Some **bold** text.",
+        "",
+        "| Name | Value |",
+        "| --- | --- |",
+        "| foo | 1 |",
+        "",
+        "```rust",
+        "fn main() {}",
+        "```",
+        "",
+        "```mermaid",
+        "graph TD",
+        "  Start --> End",
+        "```",
+        "",
+      ].join("\n"),
     );
     writeFileSync(join(work, "src", "lib.rs"), "pub struct Widget {\n    pub id: u64,\n}\n");
     writeFileSync(join(work, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    // User-reported, 2026-08-18: scrolling the tree pane (UI-1d) moved
+    // the content pane with it, and vice versa -- real only when the
+    // tree pane actually has enough entries to overflow its own real
+    // height constraint; three entries never would.
+    for (let i = 0; i < 30; i++) writeFileSync(join(work, `extra-${String(i).padStart(2, "0")}.txt`), `extra file ${i}\n`);
 
     git(["add", "-A"], work);
     git(["commit", "-q", "-m", "seed e2e browse fixture"], work);

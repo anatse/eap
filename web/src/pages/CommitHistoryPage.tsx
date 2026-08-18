@@ -162,15 +162,23 @@ export function CommitHistoryPage() {
             {commits.map((commit) => (
               // Not a single row-wide `<Link>` (UI-2d's original shape) --
               // UI-8b's own task-reference links (real `<a>`s, inline
-              // within the message) can't nest inside another `<a>`, so
-              // the sha badge below is the row's own real, unambiguous
-              // "open this commit's diff" link instead, matching GitHub's
-              // own convention (the abbreviated sha is the link).
+              // within the message) can't nest inside another `<a>`.
+              // `LinkedCommitMessage`'s own `linkTo` instead makes every
+              // non-reference part of the message its own small real link
+              // to the same commit diff -- several sibling anchors, not
+              // one wrapping one, so the whole row still reads and clicks
+              // as "one clickable row" the way it did before UI-8b.
               <li key={commit.oid} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
                 <GitCommitHorizontal className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm">
-                    <LinkedCommitMessage repoId={repoId} sha={commit.oid} text={firstLine(commit.message)} />
+                    <LinkedCommitMessage
+                      repoId={repoId}
+                      sha={commit.oid}
+                      text={firstLine(commit.message)}
+                      linkTo={`/repos/${repoId}/commits/${commit.oid}`}
+                      linkState={{ repoPath: repoName }}
+                    />
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}

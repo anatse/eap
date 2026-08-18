@@ -29,7 +29,11 @@ export function MergeRequestListPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const statusParam = searchParams.get("status");
-  const statusFilter: StatusFilter = (STATUS_FILTERS as readonly string[]).includes(statusParam ?? "") ? (statusParam as StatusFilter) : "all";
+  // Defaults to "open" (GitHub's own convention, and simply the most
+  // useful default -- most MRs a viewer cares about are still open) --
+  // "all" is a real, explicit choice a viewer opts into, not the
+  // fallback when no `?status=` is present.
+  const statusFilter: StatusFilter = (STATUS_FILTERS as readonly string[]).includes(statusParam ?? "") ? (statusParam as StatusFilter) : "open";
 
   const [mrs, setMrs] = useState<MergeRequestInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +54,7 @@ export function MergeRequestListPage() {
   }, [repoId, statusFilter]);
 
   function selectStatus(status: StatusFilter) {
-    setSearchParams(status === "all" ? {} : { status }, { state: location.state });
+    setSearchParams(status === "open" ? {} : { status }, { state: location.state });
   }
 
   return (

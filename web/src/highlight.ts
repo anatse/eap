@@ -55,6 +55,22 @@ export async function highlight(code: string, path: string): Promise<string> {
   });
 }
 
+/// A fenced markdown code block already names its own language directly
+/// (the ```rust/```ts info string), unlike a blob view's own
+/// `languageForPath` guess-from-extension -- this just hands that
+/// straight to shiki, falling back to plain `"text"` for a language
+/// shiki doesn't recognize (an unknown/typo'd fence tag, e.g. ```mermaid
+/// itself before `Markdown.tsx`'s own `PreWithMermaid` intercepts it,
+/// or a real language shiki's bundled grammar set doesn't cover) rather
+/// than surfacing a thrown error as a broken code block.
+export async function highlightCode(code: string, lang: string): Promise<string> {
+  try {
+    return await codeToHtml(code, { lang, theme: "github-dark" });
+  } catch {
+    return codeToHtml(code, { lang: "text", theme: "github-dark" });
+  }
+}
+
 /// UI-4b: per-line highlighted HTML for a real code snippet -- shiki's
 /// own HTML renderer wraps each source line in its own `<span
 /// class="line">`, so highlighting the *whole* snippet at once (real
