@@ -133,3 +133,29 @@ body {
     @apply font-sans;
   }
 }
+
+/* UI-9 (GitVerse-style code view): a real CSS-counter line-number gutter
+   over shiki's own per-line `<span class="line">` markup. Written as
+   real CSS, not composed from several arbitrary-value Tailwind `before:`
+   utilities on the same pseudo-element -- each of those utilities emits
+   its own `content: var(--tw-content)` declaration for `.line::before`,
+   and with several separate rules all targeting the identical selector,
+   Tailwind's own internal ordering (not authoring order) decides which
+   one's `--tw-content` wins -- found live: the line numbers silently
+   never rendered because a later, unrelated utility (`select-none`)
+   happened to reset `content` back to empty. One real rule sidesteps
+   the whole ordering problem. */
+.code-line-numbers code {
+  counter-reset: line;
+}
+.code-line-numbers .line::before {
+  counter-increment: line;
+  content: counter(line);
+  display: inline-block;
+  width: 2rem;
+  margin-right: 1rem;
+  text-align: right;
+  user-select: none;
+  color: var(--muted-foreground);
+  opacity: 0.6;
+}

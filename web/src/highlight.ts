@@ -51,7 +51,7 @@ export function languageForPath(path: string): string {
 export async function highlight(code: string, path: string): Promise<string> {
   return codeToHtml(code, {
     lang: languageForPath(path),
-    theme: "github-dark",
+    theme: "github-light",
   });
 }
 
@@ -84,7 +84,7 @@ export async function highlightCode(code: string, lang: string): Promise<string>
 export async function highlightLines(code: string, path: string): Promise<string[]> {
   const html = await codeToHtml(code, {
     lang: languageForPath(path),
-    theme: "github-dark",
+    theme: "github-light",
   });
   const doc = new DOMParser().parseFromString(html, "text/html");
   const lineSpans = doc.querySelectorAll("code > .line");

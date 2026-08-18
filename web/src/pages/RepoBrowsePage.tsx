@@ -324,7 +324,19 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                     // container for short files) makes pre's own box -- and so
                     // its own background -- as wide as its real scrollable
                     // content, matching what the outer div actually scrolls.
-                    <div className="overflow-x-auto text-sm [&_pre]:w-max [&_pre]:min-w-full [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
+                    //
+                    // Line-number gutter (`.code-line-numbers`, index.css):
+                    // a real CSS counter over shiki's own per-line
+                    // `<span class="line">` markup (already relied on by
+                    // `highlightLines`' identical selector) -- no extra shiki
+                    // transformer/plugin needed, and it's scoped to this one
+                    // class so it never applies to `Markdown.tsx`'s fenced
+                    // blocks or `DiffView.tsx`'s own real `<td>` line-number
+                    // columns.
+                    <div
+                      className="code-line-numbers overflow-x-auto text-sm [&_pre]:w-max [&_pre]:min-w-full [&_pre]:p-4"
+                      dangerouslySetInnerHTML={{ __html: highlighted }}
+                    />
                   )}
                 </Card>
               </>
