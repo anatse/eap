@@ -74,9 +74,10 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   // --- Blame: real per-line attribution across three real commits ---
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree`));
-  // Scoped to the directory-listing card, not the persistent tree pane
-  // (UI-1d) alongside it -- both real, both link to the same file.
-  await page.locator('[data-slot="card"]').getByRole("link", { name: fixture.blameFile }).click();
+  // The persistent tree pane (UI-1d) is the only navigation surface now --
+  // the content area's own flat listing was removed (user-reported,
+  // 2026-08-18: it duplicated the tree pane).
+  await page.getByRole("navigation", { name: "Repository files" }).getByRole("link", { name: fixture.blameFile }).click();
   await expect(page).toHaveURL(new RegExp(`/blob/${fixture.blameFile}`));
 
   await page.getByRole("button", { name: "Blame", exact: true }).click();

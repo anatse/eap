@@ -28,19 +28,20 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
-  // Scoped to the directory-listing card, not the persistent tree pane
-  // (UI-1d) alongside it -- both real, both link to the same files, so
-  // an unscoped role query is ambiguous between the two (and racy: it
-  // would only pass before the tree pane's own async fetch resolves).
-  const listing = page.locator('[data-slot="card"]');
-  await expect(listing.getByRole("link", { name: "README.md" })).toBeVisible();
-  await expect(listing.getByRole("link", { name: "src", exact: true })).toBeVisible();
-  await expect(listing.getByRole("link", { name: "logo.png" })).toBeVisible();
+  // The persistent tree pane (UI-1d) is the only real navigation surface
+  // now -- the content area's own flat listing was removed (user-reported,
+  // 2026-08-18: it duplicated the tree pane, a real redundant second
+  // navigation surface for the exact same entries).
+  const tree = page.getByRole("navigation", { name: "Repository files" });
+  await expect(tree.getByRole("link", { name: "README.md" })).toBeVisible();
+  await expect(tree.getByRole("link", { name: "src", exact: true })).toBeVisible();
+  await expect(tree.getByRole("link", { name: "logo.png" })).toBeVisible();
 
   // User-reported, 2026-08-18: browsing a directory with nothing else
   // selected showed only the flat listing -- GitHub's own convention
   // (and the explicit ask) is to also render that directory's own
-  // README right below it, without navigating into it first.
+  // README right below it, without navigating into it first. Now the
+  // *only* thing the content pane shows in tree mode.
   await expect(page.getByRole("heading", { name: "E2E browse fixture" })).toBeVisible();
 
   // User-reported, 2026-08-18: scrolling the tree pane (UI-1d) moved the
@@ -48,7 +49,7 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   // real fix gives each pane its own independent scroll container.
   // `seedBrowseFixture`'s own 30 extra files are what make the tree pane
   // genuinely overflow its real height constraint here.
-  const treePane = page.getByRole("navigation", { name: "Repository files" }).locator("xpath=..");
+  const treePane = tree.locator("xpath=..");
   const pageScrollBefore = await page.evaluate(() => window.scrollY);
   await treePane.evaluate((el) => {
     el.scrollTop = 200;
@@ -56,21 +57,18 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect.poll(() => treePane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   expect(await page.evaluate(() => window.scrollY)).toBe(pageScrollBefore);
 
-  await listing.getByRole("link", { name: "src", exact: true }).click();
+  await tree.getByRole("link", { name: "src", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree/src$`));
-  await expect(listing.getByRole("link", { name: "lib.rs" })).toBeVisible();
+  await expect(tree.getByRole("link", { name: "lib.rs" })).toBeVisible();
 
-  await listing.getByRole("link", { name: "lib.rs" }).click();
+  await tree.getByRole("link", { name: "lib.rs" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/src/lib.rs$`));
   await expect(page.locator("pre")).toContainText("struct Widget");
 
   // UI-1d: the tree pane stays on screen while viewing a file's own
   // content (no full-page swap into a bare content-only view), and is
   // itself a real, working nav surface -- auto-expanded to reveal
-  // `src/lib.rs`, the file currently open. Click back to the repo root
-  // through the tree pane itself, not the listing (which doesn't exist
-  // in blob mode), to prove it's functional, not decorative.
-  const tree = page.getByRole("navigation", { name: "Repository files" });
+  // `src/lib.rs`, the file currently open.
   await expect(tree.getByRole("link", { name: "lib.rs" })).toBeVisible();
   await expect(tree.getByRole("link", { name: "README.md" })).toBeVisible();
   await tree.getByRole("link", { name: "README.md" }).click();
@@ -106,7 +104,7 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
 
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
-  await listing.getByRole("link", { name: "logo.png" }).click();
+  await tree.getByRole("link", { name: "logo.png" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/logo.png$`));
   await expect(page.getByText(/Binary file \(\d+ bytes\) — no preview available\./)).toBeVisible();
 

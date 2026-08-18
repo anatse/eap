@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, File, Folder, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitFork, GitPullRequest, History, RefreshCw, UserRound } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -274,38 +274,13 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
               </div>
             )}
 
-            {!loading && mode === "tree" && entries && (
-              <Card className="p-0">
-                <ul className="divide-y">
-                  {entries
-                    .slice()
-                    .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
-                    .map((entry) => {
-                      const entryPath = path ? `${path}/${entry.name}` : entry.name;
-                      return (
-                        <li key={entry.oid + entry.name}>
-                          <Link
-                            to={`/repos/${repoId}/${entry.is_dir ? "tree" : "blob"}/${entryPath}${refQuery}`}
-                            state={{ repoPath: repoName }}
-                            className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/50"
-                          >
-                            {entry.is_dir ? (
-                              <Folder className="size-4 shrink-0 text-muted-foreground" />
-                            ) : (
-                              <File className="size-4 shrink-0 text-muted-foreground" />
-                            )}
-                            <span className="truncate font-mono text-sm">{entry.name}</span>
-                          </Link>
-                        </li>
-                      );
-                    })}
-                  {entries.length === 0 && (
-                    <li className="px-4 py-6 text-center text-sm text-muted-foreground">This directory is empty.</li>
-                  )}
-                </ul>
-              </Card>
-            )}
-
+            {/* User-reported, 2026-08-18: the flat directory listing here
+                duplicated the persistent tree pane (UI-1d) on the left --
+                once that pane exists, this content-area listing is
+                redundant, not a second real navigation surface. Tree mode
+                now shows only the current directory's own README (or the
+                honest "no README" notice), matching GitHub's own newer
+                split-pane browse view. */}
             {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} path={path} refName={currentRef} entries={entries} />}
 
             {!loading && mode === "blob" && blob && (
@@ -339,7 +314,17 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                     // shiki's own `codeToHtml` output -- real, sanitized-by-construction
                     // syntax-highlighted markup (it only ever emits styled spans
                     // around the escaped source text, never raw user HTML).
-                    <div className="overflow-x-auto text-sm [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
+                    // User-reported, 2026-08-18: `overflow-x-auto` here sits on
+                    // this wrapping div, not on `pre` itself -- `pre` (a block
+                    // element) defaulted to 100% of the div's own width, so a
+                    // long line's own overflowing text spilled out past the
+                    // *right edge of pre's own painted background*, showing raw
+                    // white page background once scrolled. `w-max` (grow to fit
+                    // the longest real line) + `min-w-full` (still fill the
+                    // container for short files) makes pre's own box -- and so
+                    // its own background -- as wide as its real scrollable
+                    // content, matching what the outer div actually scrolls.
+                    <div className="overflow-x-auto text-sm [&_pre]:w-max [&_pre]:min-w-full [&_pre]:p-4" dangerouslySetInnerHTML={{ __html: highlighted }} />
                   )}
                 </Card>
               </>

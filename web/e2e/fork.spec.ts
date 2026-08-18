@@ -36,12 +36,12 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   // Lands on the fresh fork's own tree, not the source's -- and the
   // fork is a real, complete ref/object share (P1-8's own "not an empty
   // shell"), so the exact same files the source fixture seeded are
-  // immediately visible with no extra push.
+  // immediately visible with no extra push. The persistent tree pane
+  // (UI-1d) is the only navigation surface now -- the content area's own
+  // flat listing was removed (user-reported, 2026-08-18: it duplicated
+  // the tree pane).
   await expect(page).not.toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
-  // Scoped to the directory-listing card, not the persistent tree pane
-  // (UI-1d) alongside it -- both real, both link to the same files, so
-  // an unscoped role query is ambiguous between the two.
-  const listing = page.locator('[data-slot="card"]');
-  await expect(listing.getByRole("link", { name: "README.md" })).toBeVisible();
-  await expect(listing.getByRole("link", { name: "src", exact: true })).toBeVisible();
+  const tree = page.getByRole("navigation", { name: "Repository files" });
+  await expect(tree.getByRole("link", { name: "README.md" })).toBeVisible();
+  await expect(tree.getByRole("link", { name: "src", exact: true })).toBeVisible();
 });
