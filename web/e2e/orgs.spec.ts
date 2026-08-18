@@ -59,6 +59,20 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await bindingRow.getByTitle("Remove binding").click();
   await expect(page.getByText(fakeSubject)).not.toBeVisible();
 
+  // --- UI-8c: task reference patterns, a real add/delete round trip,
+  // url_template included so it's real, not just the bare pattern. ---
+  await expect(page.getByText("No task reference patterns configured.")).toBeVisible();
+  await page.getByPlaceholder("Tracker name (e.g. jira)").fill("jira");
+  await page.getByPlaceholder("Pattern (regex, e.g. [A-Z]+-[0-9]+)").fill("[A-Z]+-[0-9]+");
+  await page.getByPlaceholder("URL template, optional (https://.../browse/{ref})").fill("https://acme.atlassian.net/browse/{ref}");
+  await page.getByRole("button", { name: "Add pattern" }).click();
+  const patternRow = page.locator("li", { hasText: "jira" });
+  await expect(patternRow).toBeVisible();
+  await expect(patternRow.getByText("https://acme.atlassian.net/browse/{ref}")).toBeVisible();
+
+  await patternRow.getByTitle("Remove pattern").click();
+  await expect(page.getByText("No task reference patterns configured.")).toBeVisible();
+
   // --- Quick setup: this seeded repo was never pushed to, so it's a
   // real, naturally-empty repository -- GitHub's own "Quick setup" page
   // is what should render, with a real, correctly org-qualified clone

@@ -77,6 +77,15 @@ export interface RoleBindingInfo {
   effect: string;
 }
 
+/// UI-8c: an org's own configured `task_reference_pattern` row.
+export interface TaskReferencePatternInfo {
+  id: string;
+  org_id: string;
+  tracker_name: string;
+  pattern: string;
+  url_template?: string;
+}
+
 export interface BranchProtectionRule {
   id: string;
   repo_id: string;
@@ -471,6 +480,34 @@ export async function createRoleBinding(orgId: string, subject: string, role: st
 export async function deleteRoleBinding(orgId: string, bindingId: string): Promise<void> {
   const res = await apiMutate(`/orgs/${orgId}/role-bindings/${bindingId}`, "DELETE");
   await expectOk(res, "DELETE role binding");
+}
+
+/// `GET /orgs/{id}/task-reference-patterns` (UI-8c) -- requires `admin`
+/// on the org, same as role bindings.
+export async function listTaskReferencePatterns(orgId: string): Promise<TaskReferencePatternInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/task-reference-patterns`), "GET task reference patterns");
+  return (await res.json()) as TaskReferencePatternInfo[];
+}
+
+/// `POST /orgs/{id}/task-reference-patterns` -- requires `admin`.
+/// `urlTemplate` omitted (not just empty) when blank, matching the
+/// backend's own "empty string normalizes to no template" handling.
+export async function createTaskReferencePattern(orgId: string, trackerName: string, pattern: string, urlTemplate: string): Promise<TaskReferencePatternInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/task-reference-patterns`, "POST", {
+    tracker_name: trackerName,
+    pattern,
+    ...(urlTemplate.trim() ? { url_template: urlTemplate.trim() } : {}),
+  });
+  await expectOk(res, "POST task reference pattern");
+  return (await res.json()) as TaskReferencePatternInfo;
+}
+
+/// `DELETE /orgs/{id}/task-reference-patterns/{patternId}` -- requires
+/// `admin`. Patterns aren't editable in place (`task_references.rs`'s
+/// own doc) -- change one by deleting and re-creating it.
+export async function deleteTaskReferencePattern(orgId: string, patternId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/task-reference-patterns/${patternId}`, "DELETE");
+  await expectOk(res, "DELETE task reference pattern");
 }
 
 /// `GET /repos/{id}/branch-protection` -- requires `admin` on the repo.

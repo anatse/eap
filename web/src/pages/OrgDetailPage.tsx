@@ -4,6 +4,7 @@ import { Link, useParams } from "react-router";
 import { getOrg, type OrgSummary } from "@/api";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
+import { TaskReferencePatternsPanel } from "@/components/TaskReferencePatternsPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
@@ -62,6 +63,8 @@ export function OrgDetailPage() {
       {org && (
         <Card className="flex flex-col gap-6 p-4">
           <RoleBindingsPanel orgId={org.id} />
+          <Separator />
+          <TaskReferencePatternsPanel orgId={org.id} />
           <Separator />
           <OrgReposPanel orgId={org.id} />
         </Card>
