@@ -1,24 +1,41 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, Clock, XCircle } from "lucide-react";
-import { listWebhookDeliveries, type WebhookDeliveryInfo } from "@/api";
+import { AlertCircle, CheckCircle2, Clock, RotateCw, XCircle } from "lucide-react";
+import { listWebhookDeliveries, redeliverWebhookDelivery, type WebhookDeliveryInfo } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
-/// UI-12: one webhook's delivery log, expanded in place under its row --
-/// the same `border-t bg-muted/20` inset-panel shape
+/// UI-12/UI-13: one webhook's delivery log, expanded in place under its
+/// row -- the same `border-t bg-muted/20` inset-panel shape
 /// `BranchProtectionPanel` already established for `OrgReposPanel`'s
-/// per-row expansion. Read-only: NF-13's own `redeliver`/edit/rotate
-/// actions are UI-13's scope, not this one's.
+/// per-row expansion. Each row's own "Redeliver" button (`NF-13`'s
+/// `POST .../deliveries/{id}/redeliver`) updates that same row in place
+/// from the real response the manual redelivery gets back, rather than
+/// re-fetching the whole list.
 export function WebhookDeliveriesPanel({ repoId, webhookId }: { repoId: string; webhookId: string }) {
   const [deliveries, setDeliveries] = useState<WebhookDeliveryInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [redelivering, setRedelivering] = useState<string | null>(null);
 
   useEffect(() => {
     listWebhookDeliveries(repoId, webhookId)
       .then(setDeliveries)
       .catch((e: unknown) => setError(String(e)));
   }, [repoId, webhookId]);
+
+  async function redeliver(deliveryId: string) {
+    setError(null);
+    setRedelivering(deliveryId);
+    try {
+      const updated = await redeliverWebhookDelivery(repoId, webhookId, deliveryId);
+      setDeliveries((rows) => rows?.map((r) => (r.id === deliveryId ? updated : r)) ?? rows);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRedelivering(null);
+    }
+  }
 
   return (
     <div className="border-t bg-muted/20 px-4 py-3">
@@ -41,6 +58,9 @@ export function WebhookDeliveriesPanel({ repoId, webhookId }: { repoId: string; 
               <DeliveryStatusBadge delivery={d} />
               <span className="text-xs text-muted-foreground">{d.attempt_count} attempt(s)</span>
               <span className="text-xs text-muted-foreground">{new Date(d.delivered_at ?? d.created_at).toLocaleString()}</span>
+              <Button variant="ghost" size="sm" title="Redeliver" disabled={redelivering === d.id} onClick={() => void redeliver(d.id)}>
+                <RotateCw className="size-3.5" />
+              </Button>
             </li>
           ))}
           {deliveries.length === 0 && <li className="px-3 py-3 text-center text-xs text-muted-foreground">No deliveries yet for this webhook.</li>}

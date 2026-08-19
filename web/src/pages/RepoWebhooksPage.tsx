@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, ChevronDown, ChevronRight, Plus, Trash2, Webhook } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight, KeyRound, Pencil, Plus, Trash2, Webhook } from "lucide-react";
 import { Link, useLocation, useParams } from "react-router";
-import { createWebhook, deleteWebhook, listWebhooks, type WebhookConfigInfo } from "@/api";
+import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, rotateWebhookSecret, type WebhookConfigInfo } from "@/api";
 import { WebhookDeliveriesPanel } from "@/components/WebhookDeliveriesPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -24,6 +24,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// expands into its own delivery log via `WebhookDeliveriesPanel`, the
 /// same `OrgReposPanel` -> `BranchProtectionPanel` expand-in-place
 /// pattern.
+///
+/// UI-13: edit (URL) and rotate-secret actions, over `NF-13`'s new
+/// `PATCH`/`rotate-secret` routes. Rotate is its own dedicated dialog,
+/// not folded into edit -- the plan's own sequencing note calls it out
+/// as the one to build first among the three, since its old workaround
+/// (delete+recreate the webhook) was the actively destructive one
+/// (`CASCADE`-deletes the whole delivery log), unlike a merely-annoying
+/// URL typo.
 export function RepoWebhooksPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
@@ -34,6 +42,8 @@ export function RepoWebhooksPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [editing, setEditing] = useState<WebhookConfigInfo | null>(null);
+  const [rotatingId, setRotatingId] = useState<string | null>(null);
 
   async function load() {
     try {
@@ -130,6 +140,12 @@ export function RepoWebhooksPage() {
                     </div>
                   </button>
                   {hook.has_transform && <Badge variant="outline">transform</Badge>}
+                  <Button variant="ghost" size="sm" title="Edit webhook URL" onClick={() => setEditing(hook)}>
+                    <Pencil className="size-3.5" />
+                  </Button>
+                  <Button variant="ghost" size="sm" title="Rotate signing secret" onClick={() => setRotatingId(hook.id)}>
+                    <KeyRound className="size-3.5" />
+                  </Button>
                   <Button variant="ghost" size="sm" title="Delete webhook" disabled={pendingDelete === hook.id} onClick={() => void remove(hook.id)}>
                     <Trash2 className="size-3.5" />
                   </Button>
@@ -143,6 +159,8 @@ export function RepoWebhooksPage() {
       )}
 
       <CreateWebhookDialog repoId={repoId} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+      <EditWebhookDialog repoId={repoId} webhook={editing} onOpenChange={(open) => !open && setEditing(null)} onUpdated={load} />
+      <RotateWebhookSecretDialog repoId={repoId} webhookId={rotatingId} onOpenChange={(open) => !open && setRotatingId(null)} onRotated={load} />
     </div>
   );
 }
@@ -207,6 +225,148 @@ function CreateWebhookDialog({
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !url.trim() || !secret.trim()}>
             {submitting ? "Creating…" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/// UI-13: URL-only edit over `PATCH /repos/{id}/webhooks/{webhook_id}`.
+/// `webhook` (not a bare id/open flag) doubles as both "is this dialog
+/// open" and "what URL to prefill" -- `null` closes it, matching how
+/// `setEditing(null)` is what `onOpenChange(false)` (e.g. pressing
+/// Escape) ends up calling.
+function EditWebhookDialog({
+  repoId,
+  webhook,
+  onOpenChange,
+  onUpdated,
+}: {
+  repoId: string;
+  webhook: WebhookConfigInfo | null;
+  onOpenChange: (open: boolean) => void;
+  onUpdated: () => Promise<void>;
+}) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (webhook) {
+      setUrl(webhook.url);
+      setError(null);
+    }
+  }, [webhook]);
+
+  async function submit() {
+    if (!webhook) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await patchWebhook(repoId, webhook.id, url.trim());
+      onOpenChange(false);
+      await onUpdated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={webhook !== null} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Edit webhook URL</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder="https://example.com/hooks/git" value={url} onChange={(e) => setUrl(e.target.value)} />
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !url.trim()}>
+            {submitting ? "Saving…" : "Save"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/// UI-13: sequenced first among the three new actions per the plan's own
+/// note -- the workaround it replaces (delete+recreate the webhook) was
+/// the actively destructive one, `CASCADE`-deleting the entire delivery
+/// log (`0014-webhook.sql`'s own FK). Rotation itself never touches that
+/// log (`NF-13`'s own doc): a new secret is minted and the config row is
+/// repointed at it in place.
+function RotateWebhookSecretDialog({
+  repoId,
+  webhookId,
+  onOpenChange,
+  onRotated,
+}: {
+  repoId: string;
+  webhookId: string | null;
+  onOpenChange: (open: boolean) => void;
+  onRotated: () => Promise<void>;
+}) {
+  const [secret, setSecret] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (webhookId) {
+      setSecret("");
+      setError(null);
+    }
+  }, [webhookId]);
+
+  async function submit() {
+    if (!webhookId) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await rotateWebhookSecret(repoId, webhookId, secret);
+      onOpenChange(false);
+      await onRotated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={webhookId !== null} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Rotate signing secret</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input
+            type="password"
+            placeholder="New signing secret"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            autoComplete="new-password"
+          />
+          <p className="text-xs text-muted-foreground">
+            Replaces the signing key in place -- the delivery log is untouched, and every delivery from this point on is signed with the new secret.
+          </p>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !secret.trim()}>
+            {submitting ? "Rotating…" : "Rotate"}
           </Button>
         </DialogFooter>
       </DialogContent>

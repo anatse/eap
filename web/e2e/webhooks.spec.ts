@@ -12,6 +12,14 @@ import { API_BASE, pushOverHttp, seedWebhookFixture } from "./fixtures";
 // outbox -> Kafka pipeline a delivery rides, `pushOverHttp`'s own doc),
 // and the real delivery log rendered from real `response_status`/
 // `response_body` columns (NF-13).
+//
+// UI-13 DoD (same test, continuing the same webhook/delivery rather than
+// a separate spec -- edit/rotate/redeliver are naturally a continuation
+// of "a webhook already exists with a real delivery"): editing the URL
+// through the real UI, rotating the secret through the real UI (proven
+// live, not just a 200 response, by redelivering afterward against a
+// receiver that only knows the *new* secret), and redelivering a past
+// delivery through the real UI's own per-row button.
 
 interface ReceivedRequest {
   signatureValid: boolean;
@@ -130,6 +138,45 @@ test("register a webhook through the UI, see a real delivery in its log, then de
 
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.every((r) => r.signatureValid)).toBe(true);
+
+    // --- UI-13: edit the URL through the real UI, repointing at a
+    // second receiver ---
+    const secondSecret = "e2e-webhook-secret-rotated";
+    const { server: server2, url: receiverUrl2, requests: requests2 } = await startWebhookReceiver(secondSecret);
+    try {
+      await page.getByTitle("Edit webhook URL").click();
+      const urlInput = page.getByPlaceholder("https://example.com/hooks/git");
+      await urlInput.fill("");
+      await urlInput.fill(receiverUrl2);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByText(receiverUrl2, { exact: true })).toBeVisible();
+      await expect(page.getByText(receiverUrl, { exact: true })).not.toBeVisible();
+
+      // --- UI-13: rotate the signing secret through the real UI ---
+      await page.getByTitle("Rotate signing secret").click();
+      await page.getByPlaceholder("New signing secret").fill(secondSecret);
+      await page.getByRole("button", { name: "Rotate", exact: true }).click();
+      await expect(page.getByText("Rotate signing secret")).not.toBeVisible();
+
+      // The delivery log must survive both the edit and the rotation --
+      // still exactly the one delivery from the original push, not reset
+      // to empty by either action (the plan's own named danger for
+      // rotation specifically: a delete+recreate workaround would
+      // `CASCADE`-destroy it). Still expanded from earlier -- neither
+      // action collapses the panel, so this isn't a fresh toggle click.
+      await expect(deliveryRow).toBeVisible();
+      await expect(page.getByText("No deliveries yet for this webhook.")).not.toBeVisible();
+
+      // --- UI-13: redeliver through the real UI's own per-row button --
+      // proves the rotation is genuinely live, not a no-op, since only
+      // the *new* secret verifies at the second receiver ---
+      await deliveryRow.getByTitle("Redeliver").click();
+      await expect.poll(() => requests2.length, { timeout: 15_000 }).toBeGreaterThan(0);
+      expect(requests2.every((r) => r.signatureValid)).toBe(true);
+      await expect(deliveryRow.getByText("200", { exact: true })).toBeVisible();
+    } finally {
+      server2.close();
+    }
 
     // --- Delete through the UI ---
     await page.getByTitle("Delete webhook").click();

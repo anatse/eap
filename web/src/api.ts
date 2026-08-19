@@ -829,3 +829,32 @@ export async function listWebhookDeliveries(repoId: string, webhookId: string): 
   const res = await expectOk(await apiFetch(`/repos/${repoId}/webhooks/${webhookId}/deliveries`), "GET webhook deliveries");
   return (await res.json()) as WebhookDeliveryInfo[];
 }
+
+/// `PATCH /repos/{id}/webhooks/{webhook_id}` (UI-13, `NF-13`) -- URL-only
+/// edit; the signing secret has its own dedicated rotation call below.
+export async function patchWebhook(repoId: string, webhookId: string, url: string): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "PATCH", { url });
+  await expectOk(res, "PATCH webhook");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `POST /repos/{id}/webhooks/{webhook_id}/rotate-secret` (UI-13,
+/// `NF-13`) -- rotates the signing secret **in place**: the old
+/// delete-and-recreate workaround this replaces would `CASCADE`-destroy
+/// the entire delivery log (`webhooks.rs`'s own doc), which is exactly
+/// why the plan sequences this action first among the three.
+export async function rotateWebhookSecret(repoId: string, webhookId: string, secret: string): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}/rotate-secret`, "POST", { secret });
+  await expectOk(res, "POST rotate webhook secret");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `POST /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver`
+/// (UI-13, `NF-13`) -- re-sends a past delivery on demand over the same
+/// signing/transform path the automatic pipeline uses, updating the same
+/// delivery row in place (never a new one).
+export async function redeliverWebhookDelivery(repoId: string, webhookId: string, deliveryId: string): Promise<WebhookDeliveryInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}/deliveries/${deliveryId}/redeliver`, "POST");
+  await expectOk(res, "POST redeliver webhook delivery");
+  return (await res.json()) as WebhookDeliveryInfo;
+}
