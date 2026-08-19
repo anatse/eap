@@ -172,7 +172,7 @@ use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
-use metadata::{MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector};
+use metadata::{CheckConclusion, CheckRunRepository, CheckStatus, MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -236,6 +236,13 @@ pub struct AgentGateway {
     /// per MCP session, `Arc` makes every clone see the same map). See
     /// [`try_acquire_validation_slot`] for the acquire/release mechanics.
     validation_in_flight: Arc<Mutex<HashMap<String, ()>>>,
+    /// NF-6 (`tasks/new_features_plan.md`): where `validate_proposed_change`
+    /// posts its outcome as a real `mr_status_check` row -- the exact
+    /// same trait `apps/server::check_runs`'s own inbound REST route
+    /// writes through, so branch protection and the Merge Gate
+    /// (`apps/server::merge_gate`, a pure function over whatever rows
+    /// exist) see it automatically, with zero changes to either.
+    check_runs: Arc<dyn CheckRunRepository>,
 }
 
 impl AgentGateway {
@@ -257,6 +264,7 @@ impl AgentGateway {
         task_references: Arc<dyn TaskReferenceRepository>,
         task_tracker: Arc<dyn TaskTrackerConnector>,
         image_allowlist: Vec<String>,
+        check_runs: Arc<dyn CheckRunRepository>,
     ) -> Self {
         Self {
             db_pool,
@@ -275,6 +283,7 @@ impl AgentGateway {
             task_references,
             task_tracker,
             image_allowlist,
+            check_runs,
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -686,6 +695,47 @@ fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subj
     } else {
         guard.insert(subject.to_string(), ());
         Some(InFlightGuard { subject: subject.to_string(), in_flight: Arc::clone(in_flight) })
+    }
+}
+
+/// NF-6 (`tasks/new_features_plan.md`): a real, pure mapping from
+/// `validate_proposed_change`'s own outcome string (`ValidateProposedChangeOutput::outcome`,
+/// or `"error: {e}"` when the tool call itself failed before a Job could
+/// even run) to a `mr_status_check` status/conclusion pair -- exhaustively
+/// unit-tested below without ever touching a real cluster.
+fn validation_outcome_to_check(outcome: &str) -> (CheckStatus, CheckConclusion) {
+    match outcome {
+        "completed" => (CheckStatus::Completed, CheckConclusion::Success),
+        "job failed" => (CheckStatus::Completed, CheckConclusion::Failure),
+        "timed out" => (CheckStatus::Completed, CheckConclusion::TimedOut),
+        // `"error: {e}"` (a tool-level failure, e.g. no reachable
+        // cluster) and anything else this function doesn't otherwise
+        // recognize both resolve to `ActionRequired` -- a human needs to
+        // look, the same real, honest catch-all the tool's own doc
+        // already uses for an unrecognized case.
+        _ => (CheckStatus::Completed, CheckConclusion::ActionRequired),
+    }
+}
+
+#[cfg(test)]
+mod validation_outcome_to_check_tests {
+    use super::*;
+
+    #[test]
+    fn validation_outcomes_map_onto_check_conclusions_exhaustively() {
+        assert_eq!(validation_outcome_to_check("completed"), (CheckStatus::Completed, CheckConclusion::Success));
+        assert_eq!(validation_outcome_to_check("job failed"), (CheckStatus::Completed, CheckConclusion::Failure));
+        assert_eq!(validation_outcome_to_check("timed out"), (CheckStatus::Completed, CheckConclusion::TimedOut));
+        assert_eq!(
+            validation_outcome_to_check("error: no reachable Kubernetes cluster"),
+            (CheckStatus::Completed, CheckConclusion::ActionRequired),
+            "a tool-level failure (never reached a real Job) must still resolve to a real, human-actionable conclusion, not be silently dropped"
+        );
+        assert_eq!(
+            validation_outcome_to_check("some future outcome string this function doesn't know about yet"),
+            (CheckStatus::Completed, CheckConclusion::ActionRequired),
+            "an unrecognized outcome must fail toward 'a human needs to look', never toward a silent Success"
+        );
     }
 }
 
@@ -1477,6 +1527,24 @@ impl AgentGateway {
         };
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
         self.record_provenance(repo_id, &claims.subject, kind, "validate_proposed_change", sha.as_str(), Some(&outcome), &meta).await;
+
+        // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
+        // row `apps/server::check_runs::report_check_run`'s own inbound
+        // REST route writes -- so branch protection and the Merge Gate
+        // (`apps/server::merge_gate::aggregate_check_state`, a pure
+        // function over whatever rows already exist) see this sandbox
+        // result with zero changes to either. Best-effort, same
+        // "the real action already happened" reasoning `record_provenance`
+        // itself follows -- a write failure here doesn't undo a real
+        // validation Job that already ran.
+        let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
+        let details = match &result {
+            Ok(output) => serde_json::json!({ "outcome": outcome, "logs": output.logs }),
+            Err(_) => serde_json::json!({ "outcome": outcome }),
+        };
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, None, &[]).await {
+            tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
+        }
 
         result.map(Json)
     }

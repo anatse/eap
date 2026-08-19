@@ -703,6 +703,7 @@ fn build_app(state: AppState) -> Router {
                 state.task_references.clone(),
                 state.task_tracker.clone(),
                 state.validation_image_allowlist.clone(),
+                state.check_runs.clone(),
             )),
         )
         .route(
@@ -9394,6 +9395,172 @@ mod tests {
         let expected_sha = refs.iter().find(|r| r.name == "refs/heads/main").expect("expected a real refs/heads/main").target.to_string();
         assert_eq!(entries[0]["resource_ref"], serde_json::json!(expected_sha), "resource_ref must be the real validated sha, got {activity}");
         assert_eq!(entries[0]["outcome"], serde_json::json!("completed"), "the real outcome must be recorded immediately, not left null, got {activity}");
+
+        // NF-6 (`tasks/new_features_plan.md`): a successful validation
+        // must also post a real `mr_status_check` row -- the same one
+        // `apps/server::check_runs`'s own REST route writes, so the
+        // Merge Gate sees it with zero changes on its own side.
+        let (status, conclusion): (String, Option<String>) =
+            sqlx::query_as("SELECT status, conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = 'agent/validate'")
+                .bind(repo_id.as_uuid())
+                .bind(&expected_sha)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "completed", "a successful validation must post a completed check run");
+        assert_eq!(conclusion.as_deref(), Some("success"), "a successful validation must post a success conclusion");
+    }
+
+    /// NF-6's own named acceptance test (`tasks/new_features_plan.md`):
+    /// a failed sandbox validation must actually block the real Merge
+    /// Gate on that sha -- not just post a row nothing reads. Proves the
+    /// full real chain: a real failing Job → a real `mr_status_check`
+    /// row with `conclusion = failure` → a real `POST .../merge` 409,
+    /// with **zero changes to `apps/server::merge_gate`
+    /// itself** (`aggregate_check_state`/`evaluate` are pure functions
+    /// over whatever rows already exist).
+    #[tokio::test]
+    async fn a_failed_sandbox_validation_blocks_the_merge_gate_on_that_sha() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let kube_client = kube::Client::try_default().await.unwrap_or_else(|e| {
+            panic!(
+                "this test needs a reachable Kubernetes cluster (KUBECONFIG / ~/.kube/config): {e}\n\
+                 See k8s/dev-stack/README.md for how this project's own dev cluster is stood up."
+            )
+        });
+        let nodes: kube::Api<k8s_openapi::api::core::v1::Node> = kube::Api::all(kube_client);
+        let node_list = nodes.list(&kube::api::ListParams::default()).await.expect("failed to list cluster nodes");
+        let node_ip = node_list
+            .items
+            .first()
+            .and_then(|n| n.status.as_ref())
+            .and_then(|s| s.addresses.as_ref())
+            .and_then(|addrs| addrs.iter().find(|a| a.type_ == "InternalIP"))
+            .map(|a| a.address.clone())
+            .expect("expected at least one node with a real InternalIP");
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", hook_addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        // Org-less repo -- `AllowedUnscoped` is real standing to read
+        // *and* write here (this test predates strict mode, a later
+        // task), so no explicit role binding is needed for the human
+        // REST calls below either.
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-gate-{}", Uuid::new_v4().simple())).unwrap(), None, "/tmp/unused")
+            .await
+            .unwrap();
+        let bare_repo_path = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare_repo_path).await;
+
+        // A real, divergent `feature` branch off `main` -- the thing
+        // this test will validate (and fail), then try to merge.
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["clone", bare_repo_path.to_str().unwrap(), dir], ".").await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        run_git(&["checkout", "-b", "feature"], dir).await;
+        std::fs::write(work_dir.path().join("g.txt"), b"new content\n").unwrap();
+        run_git(&["add", "g.txt"], dir).await;
+        run_git(&["commit", "-m", "feature work"], dir).await;
+        run_git(&["push", "origin", "feature"], dir).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-gate-agent", "validate agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let mcp_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let mcp_port = mcp_listener.local_addr().unwrap().port();
+        let mut state = state;
+        state.git_clone_base_url = format!("http://{node_ip}:{mcp_port}");
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+        let app = build_app(state);
+        tokio::spawn({
+            let app = app.clone();
+            async move {
+                axum::serve(mcp_listener, app).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let init_resp = client
+            .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let session_id = init_resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+
+        // A real command that fails -- `false` exits 1, so the real Job
+        // container fails, `outcome = "job failed"`.
+        let call_resp = client
+            .post(format!("http://127.0.0.1:{mcp_port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session_id)
+            .header("authorization", &bearer)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "validate_proposed_change",
+                    "arguments": {
+                        "repo_id": repo_id.as_uuid(), "ref": "feature",
+                        "image": "docker.io/alpine/git:latest", "command": ["false"], "timeout_seconds": 120,
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body = call_resp.text().await.unwrap();
+        let json_line = body.lines().filter_map(|l| l.strip_prefix("data: ")).rfind(|d| !d.is_empty()).expect("expected a real SSE data line");
+        let result: serde_json::Value = serde_json::from_str(json_line).unwrap();
+        let structured = &result["result"]["structuredContent"];
+        assert_eq!(structured["succeeded"], serde_json::json!(false), "the real Job must fail, got {result}");
+        assert_eq!(structured["outcome"], serde_json::json!("job failed"), "got {result}");
+
+        let feature_sha = {
+            let out = tokio::process::Command::new("git").args(["rev-parse", "refs/heads/feature"]).current_dir(dir).output().await.unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (status, conclusion): (String, Option<String>) =
+            sqlx::query_as("SELECT status, conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = 'agent/validate'")
+                .bind(repo_id.as_uuid())
+                .bind(&feature_sha)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(conclusion.as_deref(), Some("failure"), "a failed validation must post a failure conclusion");
+
+        // The real point: the Merge Gate must now refuse this MR, with
+        // zero code of its own touched to make that true.
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "Gate-blocked change" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let mr_id = created["id"].as_str().unwrap();
+
+        let (status, blocked) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a merge behind a failing required check must be refused, got {blocked}");
+        let reason = blocked.as_str().unwrap_or_default();
+        assert!(reason.contains("check is failing"), "the real reason must name the real failing check, got {blocked}");
     }
 
     /// NF-1 (`tasks/new_features_plan.md`, §1's minimum security fix):
