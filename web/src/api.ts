@@ -322,6 +322,19 @@ export async function forkRepo(sourceRepoId: string, path: string, orgId?: strin
   return (await res.json()) as RepoSummary;
 }
 
+/// UI-11 (`tasks/new_features_plan.md`): `POST /repos` -- real since
+/// Phase 0, never called from this frontend until now, which is the
+/// concrete reason the platform's org-less repository population
+/// exists at all (`org_id` stays optional server-side today; strict
+/// mode, a later task, is the real §1 fix -- this only stops the
+/// *practical* source of new ones by making the UI itself require an
+/// org, same reasoning `forkRepo`'s own doc already gives for forking).
+export async function createRepo(path: string, orgId: string): Promise<RepoSummary> {
+  const res = await apiMutate("/repos", "POST", { path, org_id: orgId });
+  await expectOk(res, "POST /repos");
+  return (await res.json()) as RepoSummary;
+}
+
 /// A 404 from `getTree`/`getBlob` -- carries the backend's own real
 /// reason text (`browse.rs` returns different bodies for "this repo has
 /// no commits yet" vs. "this specific path doesn't exist," and a UI
@@ -409,10 +422,21 @@ export async function getBlame(repoId: string, path: string, ref?: string): Prom
   return (await res.json()) as BlameLine[];
 }
 
-/// UI-3a's `GET /orgs` -- every root org the caller may read. The org
-/// tree's own entry point; a UI expands a root via `getOrgDescendants`.
-export async function listOrgs(): Promise<OrgSummary[]> {
-  const res = await expectOk(await apiFetch("/orgs"), "GET /orgs");
+/// UI-3a's `GET /orgs` -- every root org the caller may read by default.
+/// NF-8 (`tasks/new_features_plan.md`): `opts.action` filters by a
+/// different `Action` than the default `read` (e.g. `"admin"` for a
+/// repo-creation org picker, since `POST /repos` requires `admin` on
+/// the chosen org), and `opts.flat` returns every org at any depth, not
+/// only roots -- a caller who is `admin` on a sub-org, never a root,
+/// would otherwise never see it. The org tree's own entry point either
+/// way; a UI expands one root via `getOrgDescendants` when not using
+/// `flat`.
+export async function listOrgs(opts?: { action?: "read" | "write" | "admin" | "grant"; flat?: boolean }): Promise<OrgSummary[]> {
+  const qs = new URLSearchParams();
+  if (opts?.action) qs.set("action", opts.action);
+  if (opts?.flat) qs.set("flat", "true");
+  const suffix = qs.toString();
+  const res = await expectOk(await apiFetch(`/orgs${suffix ? `?${suffix}` : ""}`), "GET /orgs");
   return (await res.json()) as OrgSummary[];
 }
 
