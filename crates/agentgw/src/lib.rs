@@ -184,6 +184,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// NF-4 (`tasks/new_features_plan.md`): the three attribution fields
+/// `ARCHITECTURE.md` §4.13 names for `agent_provenance` --
+/// `model_id`/`prompt_hash` are genuinely caller-supplied (this server
+/// has no way to know which LLM or prompt drove an MCP client's call);
+/// left `None` and stored as real, honest NULL when a caller doesn't
+/// send one, never fabricated. `session_id` is the one field that's
+/// *not* caller-asserted -- read server-side from the real transport
+/// header (see `AgentGateway::session_id_header`).
+#[derive(Debug, Default)]
+struct ProvenanceMeta {
+    model_id: Option<String>,
+    session_id: Option<String>,
+    prompt_hash: Option<String>,
+}
+
 /// The MCP server state — cheap to clone (all `Arc`/pool handles), which
 /// matters because `StreamableHttpService`'s `service_factory` clones one
 /// per session (see `service` below).
@@ -350,6 +365,17 @@ impl AgentGateway {
         Ok((Claims::from_subject(subject), kind))
     }
 
+    /// NF-4: the `Mcp-Session-Id` header rmcp's own streamable-HTTP
+    /// transport assigns on `initialize` and expects back on every
+    /// subsequent call (already relied on by this crate's own real
+    /// end-to-end tests, e.g. `apps/server`'s
+    /// `mcp_validate_proposed_change_tool_...` reading it off the
+    /// `initialize` response) -- read here server-side, never
+    /// caller-asserted, unlike `model_id`/`prompt_hash` below.
+    fn session_id_header(parts: &http::request::Parts) -> Option<String> {
+        parts.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_string)
+    }
+
     /// Records one row in `agent_provenance` (7E, `ARCHITECTURE.md`
     /// §4.13's Provenance & Outcome Ledger) — best-effort: the real git/MR
     /// action this call follows has already succeeded by the time this
@@ -368,14 +394,29 @@ impl AgentGateway {
     /// synchronously, in the same call, so leaving `outcome` unset for it
     /// too was a real, avoidable gap, not the same "genuinely unknown yet"
     /// case — this is what closes it, not a schema change.
-    async fn record_provenance(&self, repo_id: RepoId, subject: &str, kind: auth::pat::TokenKind, action: &str, resource_ref: &str, outcome: Option<&str>) {
+    /// NF-4 (`tasks/new_features_plan.md`): `meta` carries the three
+    /// attribution fields `ARCHITECTURE.md` §4.13 already named and
+    /// `agent_provenance` never recorded until now -- see
+    /// [`ProvenanceMeta`]'s own doc for where each one really comes from.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_provenance(
+        &self,
+        repo_id: RepoId,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        resource_ref: &str,
+        outcome: Option<&str>,
+        meta: &ProvenanceMeta,
+    ) {
         let kind_str = match kind {
             auth::pat::TokenKind::Human => "human",
             auth::pat::TokenKind::Agent => "agent",
         };
         let outcome_at = outcome.map(|_| chrono::Utc::now());
         if let Err(e) = sqlx::query(
-            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(repo_id.as_uuid())
         .bind(subject)
@@ -384,6 +425,9 @@ impl AgentGateway {
         .bind(resource_ref)
         .bind(outcome)
         .bind(outcome_at)
+        .bind(&meta.model_id)
+        .bind(&meta.session_id)
+        .bind(&meta.prompt_hash)
         .execute(&self.db_pool)
         .await
         {
@@ -830,6 +874,15 @@ pub struct ValidateProposedChangeParams {
     /// [`VALIDATE_DEFAULT_TIMEOUT_SECS`].
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    /// NF-4: optional, caller-supplied provenance metadata recorded onto
+    /// this call's own `agent_provenance` row -- see [`ProvenanceMeta`]'s
+    /// own doc for why these two (unlike `session_id`) can only ever be
+    /// caller-supplied, and are stored as real NULL, not fabricated,
+    /// when omitted.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -860,6 +913,11 @@ pub struct ProposeFileChangeParams {
     pub message: String,
     pub author_name: String,
     pub author_email: String,
+    /// NF-4: see [`ValidateProposedChangeParams::model_id`]'s own doc.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -889,6 +947,11 @@ pub struct OpenMergeRequestParams {
     /// this tool's own first step toward "an agent can open an MR."
     #[serde(default = "default_true")]
     pub is_draft: bool,
+    /// NF-4: see [`ValidateProposedChangeParams::model_id`]'s own doc.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1120,6 +1183,20 @@ pub struct RecordDecisionParams {
     pub commit: Option<String>,
     #[serde(default)]
     pub mr_id: Option<Uuid>,
+    /// NF-4: see [`ValidateProposedChangeParams::model_id`]'s own doc.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+    /// NF-4: the calling agent's own self-reported confidence in this
+    /// decision record, `0.0..=1.0` -- unlike `author_kind` (derived
+    /// from the token, never caller-asserted), this is a genuine
+    /// self-assessment with no other source, so it's caller-supplied by
+    /// design. Validated at the call site, not just by the DB's own
+    /// `CHECK`, so a bad value gets a real MCP error, not a bare
+    /// constraint-violation message.
+    #[serde(default)]
+    pub confidence: Option<f32>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1305,7 +1382,7 @@ impl AgentGateway {
 
         let hits = self
             .vector_index
-            .search_commits(repo_id, &query_vector, limit)
+            .search_commits(repo_id, self.embedder.model_id(), &query_vector, limit)
             .await
             .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
 
@@ -1398,7 +1475,8 @@ impl AgentGateway {
             Ok(output) => output.outcome.clone(),
             Err(e) => format!("error: {e}"),
         };
-        self.record_provenance(repo_id, &claims.subject, kind, "validate_proposed_change", sha.as_str(), Some(&outcome)).await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.record_provenance(repo_id, &claims.subject, kind, "validate_proposed_change", sha.as_str(), Some(&outcome), &meta).await;
 
         result.map(Json)
     }
@@ -1461,7 +1539,8 @@ impl AgentGateway {
             McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
         })?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None).await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
 
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
@@ -1530,7 +1609,8 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None).await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None, &meta).await;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
@@ -1779,14 +1859,28 @@ impl AgentGateway {
             Some(rref) if !rref.is_empty() => Some(self.resolve_ref(repo_id, rref).await?),
             _ => None,
         };
+        if let Some(confidence) = params.confidence {
+            if !(0.0..=1.0).contains(&confidence) {
+                return Err(McpError::invalid_request(format!("confidence must be between 0.0 and 1.0, got {confidence}"), None));
+            }
+        }
 
+        // NF-4: `author_kind` derives from the real `TokenKind` this call
+        // authenticated with, never from anything the caller could
+        // assert directly -- the same reasoning `record_provenance`'s
+        // own `token_kind` column already follows.
+        let author_kind = match kind {
+            auth::pat::TokenKind::Human => "human",
+            auth::pat::TokenKind::Agent => "agent",
+        };
         let record = self
             .rationale_graph
-            .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id)
+            .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id, author_kind, params.confidence)
             .await
             .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
 
-        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None).await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))
     }

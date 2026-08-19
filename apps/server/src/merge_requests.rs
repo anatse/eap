@@ -324,6 +324,32 @@ pub async fn update_merge_request(
     }
 }
 
+/// NF-5 (`tasks/new_features_plan.md`, §3.3): best-effort update of the
+/// `agent_provenance` row `crates/agentgw::open_merge_request` wrote for
+/// this MR (that tool's own doc: `resource_ref` is the MR id as text) --
+/// turns "what fraction of agent-opened MRs merge as-is / get closed"
+/// from a claim into a real query. A no-op, not an error, when this MR
+/// was never opened through the Agent Gateway (the `UPDATE` simply
+/// matches zero rows). Logged, not propagated, on failure -- the real
+/// merge/close already succeeded by the time this runs, the same
+/// "the action already happened, a provenance-write failure doesn't
+/// undo it" reasoning `crates/agentgw::record_provenance` itself
+/// already follows. **`outcome`'s own `CHECK` (`0029`) also accepts
+/// `'reverted'`, but no revert feature exists anywhere in this codebase
+/// yet -- named honestly as real, separate, deferred scope, not
+/// attempted here.**
+async fn record_provenance_outcome(db_pool: &sqlx::PgPool, mr_id: Uuid, outcome: &str) {
+    if let Err(e) =
+        sqlx::query("UPDATE agent_provenance SET outcome = $1, outcome_at = now() WHERE action = 'open_merge_request' AND resource_ref = $2")
+            .bind(outcome)
+            .bind(mr_id.to_string())
+            .execute(db_pool)
+            .await
+    {
+        tracing::error!(error = %e, mr_id = %mr_id, outcome, "failed to update the agent_provenance outcome for this merge request");
+    }
+}
+
 pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
@@ -336,6 +362,7 @@ pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderM
     match state.merge_requests.close(mr_id).await {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request closed");
+            record_provenance_outcome(&state.db_pool, mr_id, "closed").await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
         Err(e) => error_response(e),
@@ -483,6 +510,7 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     match state.merge_requests.merge_into(mr_id, new_commit.clone()).await {
         Ok(merged) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
+            record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
             (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
         }
         Err(e) => {

@@ -5718,6 +5718,84 @@ mod tests {
             assert_eq!(ref_row.map(|(t,)| t), Some(merge_commit), "the REF read-model should reflect the merge");
         }
 
+        /// NF-5 (`tasks/new_features_plan.md`): merging/closing a merge
+        /// request used to leave the `agent_provenance` row
+        /// `open_merge_request` wrote for it permanently `outcome = NULL`
+        /// -- "what fraction of agent-opened MRs merge as-is" was a
+        /// claim, not a query. Proves both real outcomes land on the
+        /// real row through the real REST routes, not just that the
+        /// merge/close calls themselves still succeed.
+        #[tokio::test]
+        async fn merging_and_closing_a_merge_request_updates_its_own_agent_provenance_outcome() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let agent_token = auth::pat::create_agent(&pool, "nf5-agent", "test agent token", None).await.unwrap();
+            let bearer = format!("Bearer {}", agent_token.token);
+
+            // --- Scenario 1: a real merge must record outcome = "merged" ---
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("nf5-merge-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new content\n").await;
+            let app = build_app(state.clone());
+
+            let session_id = mcp_initialize(&app).await;
+            let opened = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "NF-5 merge scenario", "is_draft": false }),
+            )
+            .await;
+            let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened}")).to_string();
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+            assert_eq!(merged["status"], "merged", "{merged}");
+
+            let row: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+                sqlx::query_as("SELECT outcome, outcome_at FROM agent_provenance WHERE action = 'open_merge_request' AND resource_ref = $1")
+                    .bind(&mr_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(row.0.as_deref(), Some("merged"), "the real merge must be reflected on the real provenance row, not left null");
+            assert!(row.1.is_some(), "outcome_at must be set alongside outcome");
+
+            // --- Scenario 2: a real close must record outcome = "closed" ---
+            // `close_merge_request` never touches git -- the source branch
+            // doesn't need to be mergeable, or even to differ from main.
+            let (repo_id_2, disk_path_2) = create_test_repo(&state, &unique("nf5-close-repo")).await;
+            init_branch_with_commit(&disk_path_2, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path_2, "main", "feature", "h.txt", b"unrelated\n").await;
+
+            let session_id_2 = mcp_initialize(&app).await;
+            let opened_2 = mcp_call_tool(
+                &app,
+                &session_id_2,
+                Some(&bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id_2.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "NF-5 close scenario", "is_draft": false }),
+            )
+            .await;
+            let mr_id_2 = opened_2["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened_2}")).to_string();
+
+            let (status, closed) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id_2}/merge-requests/{mr_id_2}/close")).await;
+            assert_eq!(status, StatusCode::OK, "{closed}");
+            assert_eq!(closed["status"], "closed", "{closed}");
+
+            let row2: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+                sqlx::query_as("SELECT outcome, outcome_at FROM agent_provenance WHERE action = 'open_merge_request' AND resource_ref = $1")
+                    .bind(&mr_id_2)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(row2.0.as_deref(), Some("closed"), "the real close must be reflected on the real provenance row, not left null");
+            assert!(row2.1.is_some(), "outcome_at must be set alongside outcome");
+        }
+
         #[tokio::test]
         async fn merging_a_draft_is_rejected() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -9111,8 +9189,8 @@ mod tests {
             "add CSV export option to the monthly billing report".to_string(),
         ];
         let embeddings = state.embedder.embed(&messages).await.unwrap();
-        state.vector_index.upsert_commit_embedding(repo_id, "auth-sha", &embeddings[0]).await.unwrap();
-        state.vector_index.upsert_commit_embedding(repo_id, "billing-sha", &embeddings[1]).await.unwrap();
+        state.vector_index.upsert_commit_embedding(repo_id, "auth-sha", state.embedder.model_id(), &embeddings[0]).await.unwrap();
+        state.vector_index.upsert_commit_embedding(repo_id, "billing-sha", state.embedder.model_id(), &embeddings[1]).await.unwrap();
 
         let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-agent", "test agent token", None).await.unwrap();
         let bearer = format!("Bearer {}", agent_token.token);
@@ -10126,6 +10204,94 @@ mod tests {
         .await;
         let denied_record_is_error = denied_record["error"].is_object() || denied_record["result"]["isError"] == serde_json::json!(true);
         assert!(denied_record_is_error, "recording a decision in a repo the agent cannot read must be rejected, got {denied_record}");
+    }
+
+    /// NF-4 (`tasks/new_features_plan.md`): `agent_provenance` never
+    /// recorded `model_id`/`session_id`/`prompt_hash` until this task.
+    /// Proves all three land on a real row through the real MCP call
+    /// path -- `model_id`/`prompt_hash` are caller-supplied params
+    /// (asserted verbatim), `session_id` is read server-side from the
+    /// real `Mcp-Session-Id` transport header (asserted equal to the
+    /// session id this test's own `mcp_initialize` was handed, never a
+    /// caller-supplied value). Checked directly against the row, the
+    /// same "assert on the real stored row" discipline
+    /// `pat::tests::db_inspection_a_pat_is_stored_only_as_an_argon2_hash`
+    /// already established for an analogous provenance-adjacent column.
+    #[tokio::test]
+    async fn mcp_write_tools_record_caller_supplied_model_id_and_prompt_hash_and_the_real_session_id() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Provenance Meta Org", common::OrgSlug::new(format!("mcp_prov_meta_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-provenance-meta-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-prov-meta-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-provenance-meta-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "provenance-meta-branch",
+                "path": "f.txt", "content": "hello\n", "message": "propose",
+                "author_name": "Agent", "author_email": "agent@example.com",
+                "model_id": "claude-sonnet-5", "prompt_hash": "sha256:deadbeef",
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], serde_json::json!("provenance-meta-branch"), "got {proposed}");
+
+        let row: (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT model_id, session_id, prompt_hash FROM agent_provenance WHERE action = 'propose_file_change' AND repo_id = $1")
+                .bind(repo_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row.0.as_deref(), Some("claude-sonnet-5"), "model_id must be the real caller-supplied value");
+        assert_eq!(row.1.as_deref(), Some(session_id.as_str()), "session_id must be this call's own real MCP session id, read server-side");
+        assert_eq!(row.2.as_deref(), Some("sha256:deadbeef"), "prompt_hash must be the real caller-supplied value");
+
+        // A call that supplies neither must record real NULLs, not an
+        // empty string or a fabricated placeholder.
+        let session_id_2 = mcp_initialize(&app).await;
+        let decided = mcp_call_tool(
+            &app,
+            &session_id_2,
+            Some(&bearer),
+            "record_decision",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "no meta supplied", "body": "b", "commit": "main" }),
+        )
+        .await;
+        assert!(decided["result"]["structuredContent"]["id"].is_string(), "got {decided}");
+        let row2: (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT model_id, session_id, prompt_hash FROM agent_provenance WHERE action = 'record_decision' AND repo_id = $1")
+                .bind(repo_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row2.0, None, "model_id must be real NULL, not fabricated, when the caller supplies none");
+        assert_eq!(row2.1.as_deref(), Some(session_id_2.as_str()), "session_id is still real -- it never depends on the caller supplying anything");
+        assert_eq!(row2.2, None, "prompt_hash must be real NULL when the caller supplies none");
     }
 
     /// UI-8d: `resolve_task_references` returns a real, resolved `url`

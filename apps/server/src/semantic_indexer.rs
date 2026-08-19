@@ -98,7 +98,7 @@ async fn index(git_backend: &dyn GitBackend, embedder: &dyn Embedder, vector_ind
     };
 
     for (commit, embedding) in commits.iter().zip(embeddings.iter()) {
-        if let Err(e) = vector_index.upsert_commit_embedding(repo_id, commit.oid.as_str(), embedding).await {
+        if let Err(e) = vector_index.upsert_commit_embedding(repo_id, commit.oid.as_str(), embedder.model_id(), embedding).await {
             return HandlerOutcome::Retry(format!("failed to store the embedding for {repo_id}@{}: {e}", commit.oid));
         }
     }

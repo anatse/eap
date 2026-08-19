@@ -194,7 +194,7 @@ impl CodeIntelIndex {
 /// own `CHECK`) -- never neither, which [`RationaleGraph::create_decision_record`]
 /// also validates app-side so a caller gets a clear [`Error::InvalidInput`]
 /// instead of a raw constraint-violation message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRecord {
     pub id: Uuid,
     pub repo_id: RepoId,
@@ -204,6 +204,16 @@ pub struct DecisionRecord {
     pub commit_sha: Option<Oid>,
     pub mr_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// NF-4 (`tasks/new_features_plan.md`): `"human"` or `"agent"`,
+    /// derived from the real `auth::pat::TokenKind` at write time
+    /// (`crates/agentgw::record_decision`) -- never caller-asserted, the
+    /// same immutable-fact reasoning `agent_provenance.token_kind`
+    /// already established.
+    pub author_kind: String,
+    /// The calling agent's own self-reported confidence, `0.0..=1.0` --
+    /// genuinely unrecoverable for a row that predates this column, so
+    /// `None` rather than a fabricated default.
+    pub confidence: Option<f32>,
 }
 
 // sqlx 0.9 requires query strings to be `&'static str` and `RepoId`/`Oid`
@@ -211,7 +221,8 @@ pub struct DecisionRecord {
 // convert by hand" shape `crates/metadata`'s own repositories already use
 // (e.g. `merge_request.rs::row_to_mr`), reused here rather than inventing
 // a different pattern for this crate's own new table.
-type DecisionRecordRow = (Uuid, Uuid, String, String, String, Option<String>, Option<Uuid>, chrono::DateTime<chrono::Utc>);
+type DecisionRecordRow =
+    (Uuid, Uuid, String, String, String, Option<String>, Option<Uuid>, chrono::DateTime<chrono::Utc>, String, Option<f32>);
 
 fn row_to_decision_record(row: DecisionRecordRow) -> Result<DecisionRecord> {
     Ok(DecisionRecord {
@@ -223,6 +234,8 @@ fn row_to_decision_record(row: DecisionRecordRow) -> Result<DecisionRecord> {
         commit_sha: row.5.map(Oid::new).transpose()?,
         mr_id: row.6,
         created_at: row.7,
+        author_kind: row.8,
+        confidence: row.9,
     })
 }
 
@@ -235,7 +248,7 @@ fn row_to_decision_record(row: DecisionRecordRow) -> Result<DecisionRecord> {
 /// not glossed over: a real, honest scope limit, the same "find callers"
 /// discipline this crate's own 7B docs already applied to enclosing-range
 /// resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RationaleBundle {
     pub commit: Option<IndexedCommit>,
     pub decision_records: Vec<DecisionRecord>,
@@ -277,6 +290,11 @@ impl RationaleGraph {
     /// a caller sees [`Error::InvalidInput`], not a raw Postgres
     /// constraint-violation string.
     #[allow(clippy::too_many_arguments)]
+    /// NF-4: `author_kind` is always caller-derived from a real
+    /// `TokenKind` (`crates/agentgw::record_decision`'s own doc explains
+    /// why), never taken on faith from arbitrary input -- callers within
+    /// this workspace, not an external API consumer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_decision_record(
         &self,
         id: Uuid,
@@ -286,14 +304,16 @@ impl RationaleGraph {
         author_subject: &str,
         commit_sha: Option<&Oid>,
         mr_id: Option<Uuid>,
+        author_kind: &str,
+        confidence: Option<f32>,
     ) -> Result<DecisionRecord> {
         if commit_sha.is_none() && mr_id.is_none() {
             return Err(Error::InvalidInput("a decision record must attach to a commit_sha, an mr_id, or both".to_string()));
         }
         let row: DecisionRecordRow = sqlx::query_as(
-            "INSERT INTO decision_record (id, repo_id, title, body, author_subject, commit_sha, mr_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             RETURNING id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at",
+            "INSERT INTO decision_record (id, repo_id, title, body, author_subject, commit_sha, mr_id, author_kind, confidence) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at, author_kind, confidence",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
@@ -302,6 +322,8 @@ impl RationaleGraph {
         .bind(author_subject)
         .bind(commit_sha.map(|s| s.as_str()))
         .bind(mr_id)
+        .bind(author_kind)
+        .bind(confidence)
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store the decision record: {e}")))?;
@@ -331,7 +353,7 @@ impl RationaleGraph {
 
     async fn decision_records_for_commit(&self, repo_id: RepoId, sha: &Oid) -> Result<Vec<DecisionRecord>> {
         let rows: Vec<DecisionRecordRow> = sqlx::query_as(
-            "SELECT id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at \
+            "SELECT id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at, author_kind, confidence \
              FROM decision_record WHERE repo_id = $1 AND commit_sha = $2 ORDER BY created_at",
         )
         .bind(repo_id.as_uuid())
@@ -344,7 +366,7 @@ impl RationaleGraph {
 
     async fn decision_records_for_mr(&self, mr_id: Uuid) -> Result<Vec<DecisionRecord>> {
         let rows: Vec<DecisionRecordRow> = sqlx::query_as(
-            "SELECT id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at \
+            "SELECT id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at, author_kind, confidence \
              FROM decision_record WHERE mr_id = $1 ORDER BY created_at",
         )
         .bind(mr_id)
@@ -373,9 +395,22 @@ pub trait Embedder: Send + Sync {
     /// real, queryable fact, not a silently assumed constant at the call
     /// site.
     fn dimensions(&self) -> usize;
+
+    /// NF-3 (`tasks/new_features_plan.md`; already sketched, never built,
+    /// in `ARCHITECTURE.md` §4.13 -- "recorded alongside every vector"):
+    /// a stable identifier for the real model producing this embedder's
+    /// vectors, written onto every `commit_embedding` row
+    /// (`PgVectorIndex::upsert_commit_embedding`) and used to filter a
+    /// search back down to one model's own vector space
+    /// (`PgVectorIndex::search_commits`). Without this, swapping models
+    /// (NF-38) is undocumented and unreproducible, and a mixed-model
+    /// table would return silently meaningless cross-model cosine
+    /// distances.
+    fn model_id(&self) -> &str;
 }
 
 const BGE_SMALL_DIMENSIONS: usize = 384;
+const BGE_SMALL_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
 
 /// `BAAI/bge-small-en-v1.5` via `fastembed` -- confirmed real/published
 /// (`cargo search`), then spiked live (a throwaway `cargo run` against
@@ -422,6 +457,10 @@ impl Embedder for FastEmbedEmbedder {
     fn dimensions(&self) -> usize {
         BGE_SMALL_DIMENSIONS
     }
+
+    fn model_id(&self) -> &str {
+        BGE_SMALL_MODEL_ID
+    }
 }
 
 /// One semantic search hit. `distance` is pgvector's own real cosine
@@ -443,17 +482,26 @@ pub struct SemanticHit {
 /// named default) is the only real implementation needed today.
 #[async_trait]
 pub trait VectorIndex: Send + Sync {
-    /// Idempotent on `(repo_id, sha)` -- a redelivered `RepositoryUpdated`
-    /// (Kafka's own at-least-once contract) re-embeds and overwrites the
-    /// same row rather than erroring or duplicating, the same tolerance
-    /// `commit_index`'s own upsert already has for the identical reason.
-    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, embedding: &[f32]) -> Result<()>;
+    /// Idempotent on `(repo_id, sha, model_id)` -- a redelivered
+    /// `RepositoryUpdated` (Kafka's own at-least-once contract) re-embeds
+    /// and overwrites the same row rather than erroring or duplicating,
+    /// the same tolerance `commit_index`'s own upsert already has for
+    /// the identical reason. NF-3: `model_id` (the producing embedder's
+    /// own `Embedder::model_id()`) is part of the conflict target, not
+    /// just a stored column -- two models' vectors for the same
+    /// `(repo_id, sha)` coexist rather than one silently overwriting the
+    /// other, which is what makes a safe re-embed (NF-38) possible.
+    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, model_id: &str, embedding: &[f32]) -> Result<()>;
 
-    /// Nearest neighbors by cosine distance, ascending (closest first).
-    /// `repo_id` narrows to one repository -- this crate has no casbin
-    /// dependency, so ACL-filtering happens one layer up, the same
-    /// "the caller filters" split `CodeIntelIndex`'s own queries use.
-    async fn search_commits(&self, repo_id: RepoId, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>>;
+    /// Nearest neighbors by cosine distance, ascending (closest first),
+    /// narrowed to one repository (ACL-filtering happens one layer up,
+    /// the same "the caller filters" split `CodeIntelIndex`'s own
+    /// queries use) **and to one embedding model's own vector space**.
+    /// NF-3: without the `model_id` filter, a table holding more than
+    /// one model's vectors would return silently meaningless cross-model
+    /// cosine distances -- always pass the *querying* embedder's own
+    /// `model_id()`, never a caller-supplied one.
+    async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>>;
 }
 
 pub struct PgVectorIndex {
@@ -468,14 +516,15 @@ impl PgVectorIndex {
 
 #[async_trait]
 impl VectorIndex for PgVectorIndex {
-    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, embedding: &[f32]) -> Result<()> {
+    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
         let vector = pgvector::Vector::from(embedding.to_vec());
         sqlx::query(
-            "INSERT INTO commit_embedding (repo_id, sha, embedding) VALUES ($1, $2, $3) \
-             ON CONFLICT (repo_id, sha) DO UPDATE SET embedding = EXCLUDED.embedding",
+            "INSERT INTO commit_embedding (repo_id, sha, model_id, embedding) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (repo_id, sha, model_id) DO UPDATE SET embedding = EXCLUDED.embedding",
         )
         .bind(repo_id.as_uuid())
         .bind(sha)
+        .bind(model_id)
         .bind(vector)
         .execute(&self.db_pool)
         .await
@@ -483,13 +532,19 @@ impl VectorIndex for PgVectorIndex {
         Ok(())
     }
 
-    async fn search_commits(&self, repo_id: RepoId, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
+    async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
+        // NF-3: `model_id = $2` is a post-filter over the HNSW ANN scan
+        // (pgvector's HNSW indexes `embedding` alone, not `(embedding,
+        // model_id)`) -- correct and cheap at today's corpus size; see
+        // the migration's own comment (`0031-commit-embedding-model-id.sql`)
+        // for why this is deliberate, not an oversight.
         let rows: Vec<(String, f64)> = sqlx::query_as(
-            "SELECT sha, (embedding <=> $2) AS distance FROM commit_embedding \
-             WHERE repo_id = $1 ORDER BY embedding <=> $2 LIMIT $3",
+            "SELECT sha, (embedding <=> $3) AS distance FROM commit_embedding \
+             WHERE repo_id = $1 AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
         )
         .bind(repo_id.as_uuid())
+        .bind(model_id)
         .bind(vector)
         .bind(limit)
         .fetch_all(&self.db_pool)
@@ -674,7 +729,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            g.create_decision_record(Uuid::new_v4(), repo_id, "Why this shape", "because X", "alice", Some(&sha), None).await.unwrap();
+            g.create_decision_record(Uuid::new_v4(), repo_id, "Why this shape", "because X", "alice", Some(&sha), None, "human", None).await.unwrap();
 
             let bundle = g.rationale_for_commit(repo_id, &sha).await.unwrap();
             assert_eq!(bundle.commit.map(|c| c.sha), Some(sha));
@@ -704,12 +759,26 @@ mod tests {
             mr_repo.merge_into(mr.id, merge_sha.clone()).await.unwrap();
             review_repo.submit_review(Uuid::new_v4(), mr.id, "bob", ReviewState::Approved).await.unwrap();
             task_repo.upsert_reference(Uuid::new_v4(), target, &merge_sha, "ACME-42", "acme").await.unwrap();
-            g.create_decision_record(Uuid::new_v4(), target, "Commit-level rationale", "why this diff", "alice", Some(&merge_sha), None)
+            g.create_decision_record(Uuid::new_v4(), target, "Commit-level rationale", "why this diff", "alice", Some(&merge_sha), None, "human", None)
                 .await
                 .unwrap();
-            g.create_decision_record(Uuid::new_v4(), target, "MR-level rationale", "why we approached it this way", "alice", None, Some(mr.id))
-                .await
-                .unwrap();
+            // NF-4: a real agent-authored decision, with a real
+            // self-reported confidence, threaded through and round-tripped
+            // below -- proves both new columns, not just that the call
+            // compiles with them present.
+            g.create_decision_record(
+                Uuid::new_v4(),
+                target,
+                "MR-level rationale",
+                "why we approached it this way",
+                "alice",
+                None,
+                Some(mr.id),
+                "agent",
+                Some(0.8),
+            )
+            .await
+            .unwrap();
 
             let bundle = g.rationale_for_commit(target, &merge_sha).await.unwrap();
             assert_eq!(bundle.merge_request.map(|m| m.id), Some(mr.id), "a real merge commit must resolve the MR it came through");
@@ -717,8 +786,11 @@ mod tests {
             assert_eq!(bundle.mr_reviews[0].reviewer_subject, "bob");
             assert_eq!(bundle.decision_records.len(), 1, "only the sha-attached record, not the MR-attached one");
             assert_eq!(bundle.decision_records[0].title, "Commit-level rationale");
+            assert_eq!(bundle.decision_records[0].author_kind, "human");
             assert_eq!(bundle.mr_decision_records.len(), 1, "only the MR-attached record, not the sha-attached one");
             assert_eq!(bundle.mr_decision_records[0].title, "MR-level rationale");
+            assert_eq!(bundle.mr_decision_records[0].author_kind, "agent");
+            assert_eq!(bundle.mr_decision_records[0].confidence, Some(0.8));
             assert_eq!(bundle.task_references.len(), 1);
             assert_eq!(bundle.task_references[0].reference_text, "ACME-42");
         }
@@ -733,7 +805,7 @@ mod tests {
             let repo_id = make_repo(&pool).await;
             let g = graph(pool);
 
-            let err = g.create_decision_record(Uuid::new_v4(), repo_id, "orphan", "body", "alice", None, None).await.unwrap_err();
+            let err = g.create_decision_record(Uuid::new_v4(), repo_id, "orphan", "body", "alice", None, None, "human", None).await.unwrap_err();
             assert!(matches!(err, Error::InvalidInput(_)));
         }
     }
@@ -798,15 +870,15 @@ mod tests {
             let mut far = vec![0.0_f32; 384];
             far[383] = 1.0;
 
-            index.upsert_commit_embedding(repo_id, "near-sha", &near).await.unwrap();
-            index.upsert_commit_embedding(repo_id, "close-sha", &close_but_not_closest).await.unwrap();
-            index.upsert_commit_embedding(repo_id, "far-sha", &far).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "near-sha", "test-model", &near).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "close-sha", "test-model", &close_but_not_closest).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "far-sha", "test-model", &far).await.unwrap();
 
             let other_repo = make_repo(&pool).await;
-            index.upsert_commit_embedding(other_repo, "other-repo-near-sha", &near).await.unwrap();
+            index.upsert_commit_embedding(other_repo, "other-repo-near-sha", "test-model", &near).await.unwrap();
 
             let query = near.clone();
-            let hits = index.search_commits(repo_id, &query, 10).await.unwrap();
+            let hits = index.search_commits(repo_id, "test-model", &query, 10).await.unwrap();
 
             assert_eq!(hits.len(), 3, "must not include the other repository's own row, got {hits:?}");
             assert_eq!(hits[0].sha, "near-sha", "the identical vector must rank first, got {hits:?}");
@@ -833,15 +905,57 @@ mod tests {
 
             let mut first = vec![0.0_f32; 384];
             first[0] = 1.0;
-            index.upsert_commit_embedding(repo_id, "sha1", &first).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "sha1", "test-model", &first).await.unwrap();
 
             let mut second = vec![0.0_f32; 384];
             second[1] = 1.0;
-            index.upsert_commit_embedding(repo_id, "sha1", &second).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "sha1", "test-model", &second).await.unwrap();
 
-            let hits = index.search_commits(repo_id, &second, 10).await.unwrap();
+            let hits = index.search_commits(repo_id, "test-model", &second, 10).await.unwrap();
             assert_eq!(hits.len(), 1, "re-embedding the same sha must overwrite, not add a second row, got {hits:?}");
             assert!(hits[0].distance < 0.0001, "the stored vector must be the second (latest) one, got {hits:?}");
+        }
+
+        /// NF-3's own real correctness requirement, red-first: two
+        /// models' vectors for the *same* `(repo_id, sha)` must coexist
+        /// (the whole point of widening the primary key to include
+        /// `model_id`), and a search under one model must never surface
+        /// the other model's row -- a mixed-model result would be
+        /// silently meaningless cross-model cosine distances.
+        #[tokio::test]
+        async fn a_search_never_returns_a_hit_embedded_by_a_different_model() {
+            let pool = test_support::ephemeral_db_pool().await;
+            let repo_id = make_repo(&pool).await;
+            let index = PgVectorIndex::new(pool.clone());
+
+            let mut model_a_vector = vec![0.0_f32; 384];
+            model_a_vector[0] = 1.0;
+            let mut model_b_vector = vec![0.0_f32; 384];
+            model_b_vector[1] = 1.0;
+
+            // Same repo_id, same sha, two different models -- must both
+            // land as real, separate rows, not one overwriting the other.
+            index.upsert_commit_embedding(repo_id, "shared-sha", "model-a", &model_a_vector).await.unwrap();
+            index.upsert_commit_embedding(repo_id, "shared-sha", "model-b", &model_b_vector).await.unwrap();
+
+            let hits_a = index.search_commits(repo_id, "model-a", &model_a_vector, 10).await.unwrap();
+            assert_eq!(hits_a.len(), 1, "model-a's own search must see exactly its own row, got {hits_a:?}");
+            assert_eq!(hits_a[0].sha, "shared-sha");
+            assert!(hits_a[0].distance < 0.0001, "model-a's query against its own identical vector should be ~0, got {}", hits_a[0].distance);
+
+            let hits_b = index.search_commits(repo_id, "model-b", &model_b_vector, 10).await.unwrap();
+            assert_eq!(hits_b.len(), 1, "model-b's own search must see exactly its own row, not model-a's, got {hits_b:?}");
+            assert_eq!(hits_b[0].sha, "shared-sha");
+            assert!(hits_b[0].distance < 0.0001, "model-b's query against its own identical vector should be ~0, got {}", hits_b[0].distance);
+
+            // The decisive cross-model check: searching under model-a
+            // with model-b's own vector must not somehow surface
+            // model-b's row (proves the filter is a real WHERE clause,
+            // not merely "the closest row across everything happens to
+            // be right").
+            let cross = index.search_commits(repo_id, "model-a", &model_b_vector, 10).await.unwrap();
+            assert_eq!(cross.len(), 1, "model-a's own vector space must still only contain model-a's row, got {cross:?}");
+            assert_eq!(cross[0].sha, "shared-sha");
         }
     }
 }
