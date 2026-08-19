@@ -138,6 +138,21 @@ pub async fn create_repo(
         {
             return authn::forbidden(e);
         }
+    } else if state.authorizer.is_strict_org_scoping() {
+        // NF-12 follow-up (found live, not assumed): under strict mode,
+        // `CasbinAuthorizer::enforce` denies *every* caller, including
+        // this very request's own subject, from ever reading or writing
+        // an org-less resource -- letting this request through would
+        // create a repository nobody, not even its creator, could ever
+        // reach again. Refused here, before anything is created on disk
+        // or in the database, rather than left to silently succeed into
+        // a permanently orphaned row.
+        return (
+            StatusCode::BAD_REQUEST,
+            "org_id is required under strict org scoping -- an org-less repository would be \
+             unreachable by anyone, including its own creator, the moment it's created",
+        )
+            .into_response();
     } else {
         tracing::debug!(subject = %claims.subject, "creating an org-less repository (P1-5 unscoped default)");
     }

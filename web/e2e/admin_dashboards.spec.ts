@@ -20,6 +20,25 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
 
   const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
 
+  // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+  // outright, so every repo this spec touches now needs a real org
+  // `demo` owns -- created once here, up front, and reused for both the
+  // search fixture below and the mirror repo further down (no reason
+  // for two separate orgs in one spec).
+  const suffix = Date.now();
+  const orgName = `AdminDash ${suffix}`;
+  await page.goto("/orgs");
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(`admin_dash_${suffix}`);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
   // --- Code search: a real commit pushed through the real HTTP git
   // transport (the only path that reaches the outbox/Kafka/search-indexer
   // pipeline at all -- see seedSearchableCommit's own doc), found by a
@@ -29,7 +48,8 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   // just wait longer instead -- `SearchPage` fires one query per Enter
   // press, doesn't retry, so the query below is guaranteed to land after
   // indexing is already done, not race it).
-  const { repoPath, uniqueTerm } = await seedSearchableCommit(accessToken!);
+  const { repoPath, uniqueTerm } = await seedSearchableCommit(accessToken!, org.id);
+  await page.goto("/");
   await page.getByRole("link", { name: "Search", exact: true }).click();
   await expect(page).toHaveURL(/\/search$/);
   await page.getByPlaceholder("Search commit messages…").fill(uniqueTerm);
@@ -50,19 +70,6 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   // `admin`, which an org-less repo has no distinct concept of --
   // `mirrors.rs`'s own doc), created through the real UI so demo is a
   // real Owner, then a real mirror created and listed through the UI ---
-  const suffix = Date.now();
-  const orgName = `MirrorOrg ${suffix}`;
-  await page.goto("/orgs");
-  await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByPlaceholder("Name").fill(orgName);
-  await page.getByPlaceholder("Slug").fill(`mirror_org_${suffix}`);
-  await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByText(orgName)).toBeVisible();
-
-  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
-  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
-  const org = orgs.find((o) => o.name === orgName);
-  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
   const { repoId } = await seedRepoInOrg(accessToken!, org.id);
 
   await page.goto(`/repos/${repoId}/tree`);

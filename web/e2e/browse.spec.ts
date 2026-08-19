@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture } from "./fixtures";
 
 // UI-1c DoD: "a real Playwright test drives a real browser against the
 // real dev server + real backend, login through repo-content-visible."
@@ -10,8 +10,6 @@ import { seedBrowseFixture } from "./fixtures";
 // via real `git` subprocess commands (see ./fixtures.ts).
 
 test("login, browse a real repo's tree, view a highlighted blob, and handle a binary file", async ({ page }) => {
-  const fixture = await seedBrowseFixture();
-
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
   await Promise.all([
@@ -25,6 +23,29 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
 
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
+  // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+  // outright, so this fixture's repo needs a real org `demo` actually
+  // owns -- created through the real UI first, same as `orgs.spec.ts`'s
+  // own precedent.
+  const suffix = Date.now();
+  const orgName = `Acme Browse ${suffix}`;
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(`acme_browse_${suffix}`);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
+  const fixture = await seedBrowseFixture(accessToken!, org.id);
+
+  await page.goto("/");
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 

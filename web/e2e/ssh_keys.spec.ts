@@ -23,7 +23,6 @@ function gitSsh(args: string[], cwd: string, privateKeyPath: string): void {
 }
 
 test("SSH clone URL, key registration, real SSH clone, and immediate revocation", async ({ page }) => {
-  const fixture = await seedBrowseFixture();
   const { dir: keyDir, privateKeyPath, publicKeyOpenssh } = generateSshKeypair();
 
   try {
@@ -37,6 +36,28 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
     await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
+    // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+    // outright, so this fixture's repo needs a real org `demo` owns.
+    const suffix = Date.now();
+    const orgName = `Acme SSH ${suffix}`;
+    const orgSlug = `acme_ssh_${suffix}`;
+    await page.getByRole("link", { name: "Organizations" }).click();
+    await expect(page).toHaveURL(/\/orgs$/);
+    await page.getByRole("button", { name: "New organization" }).click();
+    await page.getByPlaceholder("Name").fill(orgName);
+    await page.getByPlaceholder("Slug").fill(orgSlug);
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page.getByText(orgName)).toBeVisible();
+
+    const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+    const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+    const org = orgs.find((o) => o.name === orgName);
+    if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
+    const fixture = await seedBrowseFixture(accessToken!, org.id);
+    await page.goto("/");
+
     // --- The "Code" button shows a real SSH clone URL alongside HTTPS ---
     // Navigated via a real in-app `<Link>` click, not `page.goto` directly
     // -- `CloneUrls`' `orgId`/`repoPath` come from router `location.state`,
@@ -46,9 +67,14 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     await page.getByRole("link", { name: fixture.repoPath }).click();
     await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
     await page.getByRole("button", { name: "Code", exact: true }).click();
-    await expect(page.getByText(`${API_BASE}/${fixture.repoPath}.git`, { exact: true })).toBeVisible();
+    // NF-12 follow-up: the fixture repo is now org-scoped, so its real
+    // clone address is org-qualified (`resolveRepoAddress`'s own split,
+    // matching `orgs.spec.ts`'s identical assertion), not the bare path
+    // this used to be when the fixture was org-less.
+    const httpsUrl = `${API_BASE}/${orgSlug}/${fixture.repoPath}.git`;
+    await expect(page.getByText(httpsUrl, { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "SSH", exact: true }).click();
-    const sshUrl = `ssh://git@127.0.0.1:2233/${fixture.repoPath}.git`;
+    const sshUrl = `ssh://git@127.0.0.1:2233/${orgSlug}/${fixture.repoPath}.git`;
     await expect(page.getByText(sshUrl, { exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
 

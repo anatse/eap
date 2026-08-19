@@ -27,28 +27,24 @@ import { join } from "node:path";
 // for the identical cert.
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
-const KEYCLOAK_TOKEN_URL = "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token";
 // Keycloak itself is deliberately not part of UI-7's HTTPS switch (its
 // own doc: "a separate dev-infra container, out of this app's own TLS
 // scope") -- only the app + API moved to HTTPS.
 export const API_BASE = "https://127.0.0.1:8080";
 
-async function mintServiceAccountToken(): Promise<string> {
-  const res = await fetch(KEYCLOAK_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "client_credentials",
-      client_id: "platform-server",
-      client_secret: "platform-server-secret",
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`failed to mint a Keycloak service-account token: HTTP ${res.status}`);
-  }
-  const body = (await res.json()) as { access_token: string };
-  return body.access_token;
-}
+// NF-12 follow-up: every fixture below used to authenticate as the
+// `platform-server` Keycloak service account via a minted
+// client-credentials token, which worked only because the repos it
+// created were org-less (`AllowedUnscoped`, open to any authenticated
+// caller). Strict mode's `create_repo` fix now refuses an org-less
+// `POST /repos` outright, and an org-scoped repo needs the *caller's
+// own* real standing on its org (`admin`/`write`), which a
+// service-account subject unrelated to `demo`'s own signed-in session
+// would never have on an org `demo` created through the UI. Every
+// fixture now takes a real `accessToken` (and, where it creates a repo,
+// an `orgId`) from the calling spec's own real login instead -- the
+// service-account token mint this function provided has no remaining
+// callers.
 
 function git(args: string[], cwd: string): void {
   execFileSync("git", args, { cwd, stdio: "pipe" });
@@ -64,14 +60,22 @@ export interface BrowseFixture {
 /// shape `RepoBrowsePage`'s own tree/blob navigation needs to exercise:
 /// a subdirectory, a Rust source file (for a real syntax-highlighting
 /// assertion), and a binary file (for the "no preview" path).
-export async function seedBrowseFixture(): Promise<BrowseFixture> {
-  const token = await mintServiceAccountToken();
+///
+/// NF-12 follow-up: takes `accessToken`/`orgId` the same way
+/// `seedRepoInOrg` always has -- this repo used to be created org-less
+/// via a service-account token, which strict mode's own `create_repo`
+/// fix now refuses outright (an org-less repo would be unreachable by
+/// anyone, including its creator, the moment it exists). The calling
+/// spec creates the org through the real UI first, same as
+/// `orgs.spec.ts`'s own precedent, so `demo`'s real signed-in session
+/// has real standing to browse what it just created.
+export async function seedBrowseFixture(accessToken: string, orgId: string): Promise<BrowseFixture> {
   const repoPath = `e2e-browse-${Date.now()}`;
 
   const createRes = await fetch(`${API_BASE}/repos`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ path: repoPath }),
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
   });
   if (!createRes.ok) {
     throw new Error(`failed to create the e2e fixture repo: HTTP ${createRes.status}`);
@@ -152,8 +156,7 @@ export interface HistoryFixture {
 /// Seeds a repository shaped for UI-2c's own DoD: a real multi-author
 /// blame on one file, a real branch and tag for the ref switcher, and
 /// enough real commits on `main` to force a second real page of history.
-export async function seedHistoryFixture(): Promise<HistoryFixture> {
-  const token = await mintServiceAccountToken();
+export async function seedHistoryFixture(accessToken: string, orgId: string): Promise<HistoryFixture> {
   const repoPath = `e2e-history-${Date.now()}`;
   const blameFile = "blame.txt";
   const branchName = "feature-x";
@@ -162,8 +165,8 @@ export async function seedHistoryFixture(): Promise<HistoryFixture> {
 
   const createRes = await fetch(`${API_BASE}/repos`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ path: repoPath }),
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
   });
   if (!createRes.ok) {
     throw new Error(`failed to create the e2e fixture repo: HTTP ${createRes.status}`);
@@ -390,16 +393,17 @@ export interface MrFixture {
   sourceOid: string;
 }
 
-/// Org-less (no `POST /orgs` step needed, unlike `seedRepoInOrg`) --
-/// an org-less repo's `AllowedUnscoped` read/write is open to any
-/// authenticated caller (`orgs.rs`'s own doc), so `demo`'s own real UI
-/// session can freely open a real MR against it without first needing
-/// any binding minted for that specific identity. `targetBranch` gets
-/// one real commit, `sourceBranch` branches from it with a real
-/// one-line change plus a real new file -- exactly the shape UI-4b's
-/// own diff viewer (modified + added, real hunks for both) needs.
-export async function seedMrFixture(): Promise<MrFixture> {
-  const token = await mintServiceAccountToken();
+/// NF-12 follow-up: used to be org-less (`AllowedUnscoped` read/write
+/// open to any authenticated caller, no `POST /orgs` step needed) --
+/// strict mode's own `create_repo` fix now refuses that outright, so
+/// this takes `accessToken`/`orgId` the same way `seedRepoInOrg` always
+/// has, and the calling spec creates the org through the real UI first
+/// (so `demo` is its own real Owner, with real standing to open an MR
+/// against it) exactly like `orgs.spec.ts` already established.
+/// `targetBranch` gets one real commit, `sourceBranch` branches from it
+/// with a real one-line change plus a real new file -- exactly the shape
+/// UI-4b's own diff viewer (modified + added, real hunks for both) needs.
+export async function seedMrFixture(accessToken: string, orgId: string): Promise<MrFixture> {
   const repoPath = `e2e-mr-${Date.now()}`;
   const targetBranch = "main";
   const sourceBranch = "feature";
@@ -411,8 +415,8 @@ export async function seedMrFixture(): Promise<MrFixture> {
 
   const createRes = await fetch(`${API_BASE}/repos`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ path: repoPath }),
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
   });
   if (!createRes.ok) {
     throw new Error(`failed to create the e2e MR fixture repo: HTTP ${createRes.status}`);
@@ -449,13 +453,15 @@ export async function seedMrFixture(): Promise<MrFixture> {
 /// annotation) against `sha` through the real `POST
 /// .../check-runs` route -- `check_runs.rs`'s own doc: authorization is
 /// just `write` on the repo, the same standing a real CI credential
-/// would hold, so the same service-account token every other fixture in
-/// this file uses is enough.
-export async function reportFailingCheckRun(repoId: string, sha: string, file: string, line: number, message: string): Promise<void> {
-  const token = await mintServiceAccountToken();
+/// would hold. NF-12 follow-up: takes a real `accessToken` now instead
+/// of minting its own service-account one -- the repo this targets is
+/// org-scoped (strict mode), and the service account has no binding on
+/// whatever org the calling spec's own fixture created, so its token
+/// would 403 here where the org-less version never needed to care.
+export async function reportFailingCheckRun(accessToken: string, repoId: string, sha: string, file: string, line: number, message: string): Promise<void> {
   const res = await fetch(`${API_BASE}/repos/${repoId}/commits/${sha}/check-runs`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       context: "lint",
       status: "completed",
@@ -474,12 +480,12 @@ export async function reportFailingCheckRun(repoId: string, sha: string, file: s
 /// report in place (annotations included), the same "fixed the lint
 /// error, CI re-ran" shape a real repo would see, and what
 /// `merge_gate.rs`'s own `CheckState::Failing` needs cleared before a
-/// merge blocked on it can go through.
-export async function resolveCheckRun(repoId: string, sha: string): Promise<void> {
-  const token = await mintServiceAccountToken();
+/// merge blocked on it can go through. NF-12 follow-up: takes a real
+/// `accessToken` now, same reasoning as `reportFailingCheckRun` above.
+export async function resolveCheckRun(accessToken: string, repoId: string, sha: string): Promise<void> {
   const res = await fetch(`${API_BASE}/repos/${repoId}/commits/${sha}/check-runs`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ context: "lint", status: "completed", conclusion: "success" }),
   });
   if (!res.ok) {
@@ -503,27 +509,22 @@ export async function resolveCheckRun(repoId: string, sha: string): Promise<void
 /// never reach the outbox -> Kafka -> search-indexer pipeline at all,
 /// confirmed against a real `search_index_freshness_lag_is_measured_for_real`
 /// Rust test, which pushes the identical way (`http://git:<pat>@...`)
-/// for the exact same reason.
-export async function seedSearchableCommit(accessToken: string): Promise<{ repoPath: string; uniqueTerm: string }> {
-  const patRes = await fetch(`${API_BASE}/pats`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ name: `ui6-e2e-${Date.now()}` }),
-  });
-  if (!patRes.ok) {
-    throw new Error(`failed to mint a PAT for the e2e search fixture: HTTP ${patRes.status}`);
-  }
-  const pat = (await patRes.json()) as { token: string };
-
+/// for the exact same reason. NF-12 follow-up: now takes `orgId` too
+/// (strict mode refuses an org-less `POST /repos` outright) and pushes
+/// via the shared `pushOverHttp` helper below instead of its own
+/// hand-rolled PAT-mint-and-push, which also picks up that helper's own
+/// org-qualified address resolution for free.
+export async function seedSearchableCommit(accessToken: string, orgId: string): Promise<{ repoPath: string; uniqueTerm: string }> {
   const repoPath = `e2e-search-${Date.now()}`;
   const createRes = await fetch(`${API_BASE}/repos`, {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ path: repoPath }),
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
   });
   if (!createRes.ok) {
     throw new Error(`failed to create the e2e search fixture repo: HTTP ${createRes.status}`);
   }
+  const repo = (await createRes.json()) as { id: string };
 
   // Short and alphabetic-only on purpose: tantivy's default tokenizer
   // drops tokens over 40 chars (confirmed against its own source, see
@@ -531,25 +532,7 @@ export async function seedSearchableCommit(accessToken: string): Promise<{ repoP
   // term risks being split across multiple tokens by the tokenizer in a
   // way a single-word query wouldn't match as a whole.
   const uniqueTerm = `uisixsearch${Date.now()}`;
-  // `API_BASE`, not a hardcoded scheme -- UI-7's own self-signed TLS
-  // cert means a real `git push` against it needs `http.sslVerify=false`
-  // too (git validates certs against the system trust store on its own,
-  // independent of Node's `NODE_TLS_REJECT_UNAUTHORIZED` above), the
-  // same "not a security boundary that matters here" exception every
-  // other client of this dev cert already gets.
-  const remoteUrl = `${API_BASE.replace("://", `://git:${pat.token}@`)}/${repoPath}.git`;
-  const work = mkdtempSync(join(tmpdir(), "ui6-search-e2e-"));
-  try {
-    git(["init", "-q", "--initial-branch=main"], work);
-    git(["config", "user.email", "e2e@example.com"], work);
-    git(["config", "user.name", "E2E"], work);
-    writeFileSync(join(work, "a.txt"), "hello\n");
-    git(["add", "-A"], work);
-    git(["commit", "-q", "-m", `commit about ${uniqueTerm}`], work);
-    git(["-c", "http.sslVerify=false", "push", "-q", remoteUrl, "main"], work);
-  } finally {
-    rmSync(work, { recursive: true, force: true });
-  }
+  await pushOverHttp(accessToken, repo.id, repoPath, orgId, "a.txt", "hello\n", `commit about ${uniqueTerm}`);
 
   // Polls the real search API directly, rather than returning
   // immediately and letting the caller's own UI interaction race the
@@ -599,55 +582,53 @@ export interface AgentActivityFixture {
   branch: string;
 }
 
-/// Phase 7, 7E e2e fixture: a real org-less repo, then one real MCP
-/// `propose_file_change` call over the real Streamable HTTP transport
-/// (`initialize` + `tools/call`, the same JSON-RPC/SSE shape
-/// `demo/scenario_agent_gateway.sh` drives over curl) -- so
-/// `AgentActivityPage`'s own spec exercises a real `agent_provenance`
-/// row written through the real MCP path, not a row inserted directly
-/// via SQL that could drift from what a real agent action actually
-/// produces.
-export async function seedAgentActivityFixture(): Promise<AgentActivityFixture> {
-  const token = await mintServiceAccountToken();
+/// Phase 7, 7E e2e fixture: one real MCP `propose_file_change` call over
+/// the real Streamable HTTP transport (`initialize` + `tools/call`, the
+/// same JSON-RPC/SSE shape `demo/scenario_agent_gateway.sh` drives over
+/// curl) -- so `AgentActivityPage`'s own spec exercises a real
+/// `agent_provenance` row written through the real MCP path, not a row
+/// inserted directly via SQL that could drift from what a real agent
+/// action actually produces.
+///
+/// NF-12 follow-up: takes `accessToken`/`orgId` the same way every other
+/// fixture in this file now does -- used to authenticate the whole flow
+/// (repo creation, the seed push, and the `propose_file_change` call
+/// itself) as the service account instead, which strict mode's
+/// `create_repo` fix would now refuse the org-less repo creation for,
+/// and which — even org-scoped — `demo`'s own browser session would
+/// have no standing to view afterward on `AgentActivityPage` anyway
+/// (the service account's own org has no binding for `demo` on it). The
+/// calling spec logs in and creates the org first, so `demo` really is
+/// this fixture's own actor throughout, matching what its own real UI
+/// session can actually observe next. `agent_activity.spec.ts` never
+/// asserted a specific actor subject, only "human"/the branch name, so
+/// this changes nothing that test already checks.
+export async function seedAgentActivityFixture(accessToken: string, orgId: string): Promise<AgentActivityFixture> {
   const repoPath = `e2e-agent-activity-${Date.now()}`;
 
   const createRes = await fetch(`${API_BASE}/repos`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ path: repoPath }),
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repoPath, org_id: orgId }),
   });
   if (!createRes.ok) {
     throw new Error(`failed to create the e2e agent-activity fixture repo: HTTP ${createRes.status}`);
   }
   const repo = (await createRes.json()) as { id: string };
 
+  // A seed commit on main -- propose_file_change's own base_ref needs a
+  // real tip to branch from.
+  await pushOverHttp(accessToken, repo.id, repoPath, orgId, "README.md", "seed\n", "seed");
+
   const patRes = await fetch(`${API_BASE}/pats`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "e2e-agent-activity" }),
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: `e2e-agent-activity-${Date.now()}` }),
   });
   if (!patRes.ok) {
     throw new Error(`failed to mint the e2e agent PAT: HTTP ${patRes.status}`);
   }
   const pat = ((await patRes.json()) as { token: string }).token;
-
-  // A seed commit on main -- propose_file_change's own base_ref needs a
-  // real tip to branch from. A PAT, not the raw Keycloak JWT, for the
-  // git-over-HTTP Basic-auth credential -- `git`'s own smart-HTTP client
-  // needs a real username:password pair (`git:<token>`), the same
-  // convention every other fixture's own git push in this file uses.
-  const work = mkdtempSync(join(tmpdir(), "ui7e-e2e-"));
-  try {
-    git(["init", "-q", "--initial-branch=main"], work);
-    git(["config", "user.email", "e2e@example.com"], work);
-    git(["config", "user.name", "E2E"], work);
-    writeFileSync(join(work, "README.md"), "seed\n");
-    git(["add", "-A"], work);
-    git(["commit", "-q", "-m", "seed"], work);
-    git(["-c", "http.sslVerify=false", "push", "-q", `${API_BASE.replace("://", `://git:${pat}@`)}/${repoPath}.git`, "main"], work);
-  } finally {
-    rmSync(work, { recursive: true, force: true });
-  }
 
   const initRes = await fetch(`${API_BASE}/mcp`, {
     method: "POST",

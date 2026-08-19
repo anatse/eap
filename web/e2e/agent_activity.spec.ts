@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedAgentActivityFixture } from "./fixtures";
+import { API_BASE, seedAgentActivityFixture } from "./fixtures";
 
 // Phase 7, 7E: found live, 2026-08-16 -- the whole Agent Gateway (7A-7F)
 // had no web UI surface at all, only the raw MCP protocol. This proves
@@ -9,8 +9,6 @@ import { seedAgentActivityFixture } from "./fixtures";
 // navigation click, not just asserted via a direct REST call.
 
 test("a real MCP-recorded agent action is visible on the Agent Activity page", async ({ page }) => {
-  const fixture = await seedAgentActivityFixture();
-
   await page.goto("/");
   await Promise.all([page.waitForURL(/127\.0\.0\.1:8081/), page.getByRole("button", { name: "Sign in" }).click()]);
   await page.fill("#username", "demo");
@@ -18,6 +16,29 @@ test("a real MCP-recorded agent action is visible on the Agent Activity page", a
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
+  // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+  // outright, and (even org-scoped) a repo the *service account* owns
+  // would be unreadable to `demo`'s own session below -- the fixture
+  // now runs entirely as `demo`, the same actor viewing this page.
+  const suffix = Date.now();
+  const orgName = `Acme Agent ${suffix}`;
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(`acme_agent_${suffix}`);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
+  const fixture = await seedAgentActivityFixture(accessToken!, org.id);
+
+  await page.goto("/");
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 

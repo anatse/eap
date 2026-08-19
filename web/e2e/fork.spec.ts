@@ -1,18 +1,16 @@
 import { test, expect } from "@playwright/test";
-import { seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture } from "./fixtures";
 
 // P1-8's fork action (`POST /repos/{id}/fork`), driven through the UI's
 // own Fork button for the first time -- same "real browser, real login,
 // real backend, no mocks" shape UI-1c's own `browse.spec.ts` established,
-// reusing its exact fixture (an org-less repo, so forking it needs no
-// destination org_id -- the "org-scoped source requires org_id" 400 path
-// is a separate, backend-level concern already covered by
-// `apps/server`'s own Rust test suite, not re-proven here).
+// reusing its exact fixture. NF-12 follow-up: the fixture repo is now
+// org-scoped (strict mode refuses org-less `POST /repos` outright), so
+// forking it now needs a real destination `org_id` too
+// (`repos::fork_repo`'s own "org-scoped source requires org_id" rule) --
+// the same source org, which `demo` already has `admin` on as its Owner.
 
 test("fork a real repo from its browse page and land on the real fork", async ({ page }) => {
-  const fixture = await seedBrowseFixture();
-  const forkPath = `${fixture.repoPath}-fork-${Date.now()}`;
-
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
   await Promise.all([
@@ -23,7 +21,28 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   await page.fill("#username", "demo");
   await page.fill("#password", "Demo-Password-1!");
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
+  const suffix = Date.now();
+  const orgName = `Acme Fork ${suffix}`;
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(`acme_fork_${suffix}`);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
+  const fixture = await seedBrowseFixture(accessToken!, org.id);
+  const forkPath = `${fixture.repoPath}-fork-${Date.now()}`;
+
+  await page.goto("/");
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
@@ -31,6 +50,7 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   await expect(page.getByRole("heading", { name: `Fork ${fixture.repoPath}` })).toBeVisible();
 
   await page.getByPlaceholder("New repository path").fill(forkPath);
+  await page.getByPlaceholder("Destination organization ID (optional)").fill(org.id);
   await page.getByRole("button", { name: "Fork", exact: true }).last().click();
 
   // Lands on the fresh fork's own tree, not the source's -- and the

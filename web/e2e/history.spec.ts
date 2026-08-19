@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { reportFailingCheckRun, resolveCheckRun, seedHistoryFixture } from "./fixtures";
+import { API_BASE, reportFailingCheckRun, resolveCheckRun, seedHistoryFixture } from "./fixtures";
 
 // UI-2c DoD: a formal, committed Playwright spec covering commit-history
 // pagination, ref switching, and blame -- extending UI-1c's own
@@ -10,8 +10,6 @@ import { reportFailingCheckRun, resolveCheckRun, seedHistoryFixture } from "./fi
 // `git`/REST calls, no mocks.
 
 test("ref switcher, paginated commit history, and per-line blame all reflect real repository state", async ({ page }) => {
-  const fixture = await seedHistoryFixture();
-
   await page.goto("/");
   await Promise.all([
     page.waitForURL(/127\.0\.0\.1:8081/),
@@ -22,6 +20,27 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
+  // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+  // outright, so this fixture's repo needs a real org `demo` owns.
+  const suffix = Date.now();
+  const orgName = `Acme History ${suffix}`;
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(`acme_history_${suffix}`);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+
+  const fixture = await seedHistoryFixture(accessToken!, org.id);
+
+  await page.goto("/");
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
@@ -77,7 +96,7 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   // git history), the real target for a real per-line annotation.
   const commitSha = page.url().match(/\/commits\/([0-9a-f]{40})$/)?.[1];
   if (!commitSha) throw new Error(`expected a real commit sha in the URL, got ${page.url()}`);
-  await reportFailingCheckRun(fixture.repoId, commitSha, fixture.blameFile, 3, "a real lint failure");
+  await reportFailingCheckRun(accessToken!, fixture.repoId, commitSha, fixture.blameFile, 3, "a real lint failure");
   await page.reload();
   // Real content in two real places: the check-runs panel itself
   // (context + conclusion), and DiffView's own inline annotation banner
@@ -87,7 +106,7 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await expect(page.getByText("failure", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("a real lint failure")).toBeVisible();
 
-  await resolveCheckRun(fixture.repoId, commitSha);
+  await resolveCheckRun(accessToken!, fixture.repoId, commitSha);
   await page.reload();
   await expect(page.getByText("success", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("a real lint failure")).not.toBeVisible();

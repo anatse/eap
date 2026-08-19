@@ -4445,6 +4445,28 @@ mod tests {
         assert!(status.success(), "clone of an API-created repo should succeed");
     }
 
+    /// NF-12 follow-up, found live rather than assumed: under strict
+    /// mode `CasbinAuthorizer::enforce` denies *every* caller from ever
+    /// reading or writing an org-less resource, with no carve-out for
+    /// the resource's own creator — so `POST /repos` with no `org_id`
+    /// used to succeed and hand back a `201` for a repository that was
+    /// then permanently unreachable by anyone, including whoever just
+    /// created it. `create_repo` now refuses that request outright
+    /// (`400`) under strict mode, before anything is created on disk or
+    /// in the database.
+    #[tokio::test]
+    async fn creating_an_org_less_repo_is_rejected_outright_under_strict_mode() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        state.authorizer.set_strict_org_scoping(true);
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (status, body) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("nf12-strict-{}", Uuid::new_v4().simple()) })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an org-less repo must be refused under strict mode, not silently created unreachable: {body}");
+    }
+
     /// P1-0's other proof point (the "pure DB-unit test" isolation
     /// mechanism, as opposed to the ephemeral-database-per-run mechanism
     /// the test above exercises): a transaction that is dropped without

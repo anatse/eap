@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { reportFailingCheckRun, resolveCheckRun, seedMrFixture } from "./fixtures";
+import { API_BASE, reportFailingCheckRun, resolveCheckRun, seedMrFixture } from "./fixtures";
 
 // UI-4c DoD: a formal, committed Playwright spec covering the full MR
 // review flow end to end -- create, real diff (modified + added files,
@@ -7,15 +7,7 @@ import { reportFailingCheckRun, resolveCheckRun, seedMrFixture } from "./fixture
 // inline comment that persists, and merge. Real Keycloak login, a real
 // fixture repo with a real base+feature branch pair, no mocks.
 
-test("full merge request review flow: create, diff, review, inline comment, merge", async ({ page }) => {
-  const fixture = await seedMrFixture();
-
-  // UI-5: a real, failed check run reported against the MR's own source
-  // tip, with a real file/line annotation on the added file's own first
-  // line -- exercised before the MR even exists in the UI, the same way
-  // a real CI webhook would race ahead of a human opening the MR.
-  await reportFailingCheckRun(fixture.repoId, fixture.sourceOid, fixture.addedFile, 1, "unused parameter `a`");
-
+async function loginAndCreateOrg(page: import("@playwright/test").Page, orgName: string, orgSlug: string): Promise<{ accessToken: string; orgId: string }> {
   await page.goto("/");
   await Promise.all([
     page.waitForURL(/127\.0\.0\.1:8081/),
@@ -25,6 +17,35 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   await page.fill("#password", "Demo-Password-1!");
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
+
+  // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
+  // outright, so this fixture's repo needs a real org `demo` owns.
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await expect(page).toHaveURL(/\/orgs$/);
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((o) => o.name === orgName);
+  if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
+  return { accessToken: accessToken!, orgId: org.id };
+}
+
+test("full merge request review flow: create, diff, review, inline comment, merge", async ({ page }) => {
+  const suffix = Date.now();
+  const { accessToken, orgId } = await loginAndCreateOrg(page, `Acme MR ${suffix}`, `acme_mr_${suffix}`);
+  const fixture = await seedMrFixture(accessToken, orgId);
+
+  // UI-5: a real, failed check run reported against the MR's own source
+  // tip, with a real file/line annotation on the added file's own first
+  // line -- exercised before the MR even exists in the UI, the same way
+  // a real CI webhook would race ahead of a human opening the MR.
+  await reportFailingCheckRun(accessToken, fixture.repoId, fixture.sourceOid, fixture.addedFile, 1, "unused parameter `a`");
 
   // --- Create a real MR through the real UI ---
   await page.goto(`/repos/${fixture.repoId}/merge-requests`);
@@ -134,7 +155,7 @@ test("full merge request review flow: create, diff, review, inline comment, merg
   // context)`) and confirm the gate clears -- a real "fixed the lint
   // error, CI re-ran" flow, not just deleting the failure out from under
   // the test.
-  await resolveCheckRun(fixture.repoId, fixture.sourceOid);
+  await resolveCheckRun(accessToken, fixture.repoId, fixture.sourceOid);
   await page.reload();
   await page.getByRole("tab", { name: /^Builds/ }).click();
   await expect(checkRow.getByText("success", { exact: true })).toBeVisible();
@@ -145,16 +166,9 @@ test("full merge request review flow: create, diff, review, inline comment, merg
 // UI-4e DoD: the real Commits tab -- the actual target..source range
 // this MR would add, not every commit reachable from the source branch.
 test("commits tab shows the real range of commits this MR would add", async ({ page }) => {
-  const fixture = await seedMrFixture();
-
-  await page.goto("/");
-  await Promise.all([
-    page.waitForURL(/127\.0\.0\.1:8081/),
-    page.getByRole("button", { name: "Sign in" }).click(),
-  ]);
-  await page.fill("#username", "demo");
-  await page.fill("#password", "Demo-Password-1!");
-  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  const suffix = Date.now();
+  const { accessToken, orgId } = await loginAndCreateOrg(page, `Acme MR Commits ${suffix}`, `acme_mr_commits_${suffix}`);
+  const fixture = await seedMrFixture(accessToken, orgId);
 
   await page.goto(`/repos/${fixture.repoId}/merge-requests`);
   await page.getByRole("button", { name: "New merge request" }).click();

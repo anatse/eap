@@ -235,6 +235,16 @@ pub trait Authorizer: Send + Sync {
     /// doc), so the real entry point applies this the same way it applies
     /// those.
     fn set_strict_org_scoping(&self, strict: bool);
+
+    /// The complement read of [`set_strict_org_scoping`](Self::set_strict_org_scoping)
+    /// -- added for `repos::create_repo`'s own NF-12 follow-up fix: under
+    /// strict mode, creating a *new* org-less repository must be refused
+    /// outright rather than silently succeeding into a resource
+    /// `enforce` will then deny everyone, including its own creator,
+    /// from ever reading or writing again (found live: `POST /repos`
+    /// with no `org_id` under strict mode produced exactly that
+    /// permanently orphaned row).
+    fn is_strict_org_scoping(&self) -> bool;
 }
 
 /// The casbin model. `p_eft` + the priority effector is what makes
@@ -669,6 +679,10 @@ impl Authorizer for CasbinAuthorizer {
 
     fn set_strict_org_scoping(&self, strict: bool) {
         self.strict_org_scoping.store(strict, Ordering::Relaxed);
+    }
+
+    fn is_strict_org_scoping(&self) -> bool {
+        self.strict_org_scoping.load(Ordering::Relaxed)
     }
 }
 
