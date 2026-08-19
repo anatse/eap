@@ -585,6 +585,8 @@ fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
+        // NF-9/NF-9b: visibility + archive state (`repos::patch_repo`).
+        .route("/repos/{id}", axum::routing::patch(repos::patch_repo))
         .route("/repos/{id}/fork", post(repos::fork_repo))
         .route("/repos/{id}/tree", get(browse::get_tree))
         .route("/repos/{id}/blob", get(browse::get_blob))
@@ -977,6 +979,7 @@ mod tests {
     const GATED_ROUTES: &[RouteSpec] = &[
         RouteSpec { method: "GET", path: "/repos", body: None },
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
+        RouteSpec { method: "PATCH", path: "/repos/{id}", body: Some(r#"{"visibility":"internal"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits", body: None },
@@ -2892,6 +2895,143 @@ mod tests {
             "an org-less repo's admin check is AllowedUnscoped for everyone -- a rule here would bind nobody, so \
              creation must be refused outright, not silently accepted"
         );
+    }
+
+    /// NF-9/NF-9b: same `AllowedUnscoped` reasoning as `mirror_cannot_be_configured_on_an_org_less_repository`
+    /// and `branch_protection_cannot_be_configured_on_an_org_less_repository`
+    /// -- an org-less repo's `admin` check passes for any authenticated
+    /// caller, and it has no visibility/archive concept in
+    /// `CasbinAuthorizer::enforce` to begin with (it's already maximally
+    /// open via `Decision::AllowedUnscoped`), so `PATCH /repos/{id}` is
+    /// refused outright rather than accepting a setting that would do
+    /// nothing.
+    #[tokio::test]
+    async fn visibility_and_archive_cannot_be_set_on_an_org_less_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("orgless-{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        let (status, _) =
+            patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "visibility": "internal" }))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an org-less repo has no admin distinct from any other caller");
+    }
+
+    /// `PATCH /repos/{id}` requires `admin` -- a `Reader` binding is not
+    /// enough, matching `mirrors.rs`/`branch_protection.rs`'s own
+    /// `authorize` helper.
+    #[tokio::test]
+    async fn patch_repo_requires_admin_on_the_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("repo-{suffix}")).unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let app = build_app(state);
+        let (status, _) = patch_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{}", repo_id.as_uuid()),
+            serde_json::json!({ "visibility": "internal" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a Reader holds no admin standing to change visibility/archive state");
+    }
+
+    /// NF-9/NF-9b end to end over the real HTTP API: `PATCH /repos/{id}`
+    /// writes visibility/archive state, invalidates the authorizer's
+    /// cache exactly like a role-binding write does, and the very next
+    /// decision on a *different* endpoint (`POST .../comments`, `Write`-
+    /// gated) reflects it immediately -- no restart, no waiting out
+    /// `ORG_PATH_CACHE_TTL`. `crates/auth/tests/authz_matrix.rs` already
+    /// proves the enforcer logic in isolation; this proves the real
+    /// `repos.rs` handler is actually wired to it.
+    #[tokio::test]
+    async fn patching_a_repositorys_visibility_and_archive_state_takes_effect_on_the_very_next_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("repo-{suffix}")).unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_url = format!("/repos/{}", repo_id.as_uuid());
+        let comment_url = format!("/repos/{}/commits/{}/comments", repo_id.as_uuid(), "a".repeat(40));
+
+        let app = build_app(state);
+
+        // mallory holds no binding anywhere in this org -- both requests
+        // below are the exact denial NF-9/NF-9b are meant to lift/impose.
+        let (status, _) =
+            post_json_as(&app, Some(&mallory), &comment_url, serde_json::json!({ "body": "x" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "sanity: mallory has no standing before any visibility change");
+
+        let (status, body) = patch_json_as(&app, Some(&alice), &repo_url, serde_json::json!({ "visibility": "internal" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["visibility"], "internal");
+
+        // NF-9: internal visibility opens Read, not Write -- mallory can
+        // now clone/browse but still cannot comment.
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("{repo_url}/tree")).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "internal visibility should have opened Read to mallory immediately");
+        let (status, _) = post_json_as(&app, Some(&mallory), &comment_url, serde_json::json!({ "body": "x" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "internal visibility must not open Write");
+
+        // NF-9b: archiving denies alice's own Write, but she (an Admin)
+        // can still unarchive it -- the trap the plan names by name.
+        let (status, body) = patch_json_as(&app, Some(&alice), &repo_url, serde_json::json!({ "archived": true })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["archived_at"].is_string(), "archived_at should be set: {body}");
+
+        let (status, _) = post_json_as(&app, Some(&alice), &comment_url, serde_json::json!({ "body": "x" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an archived repository must deny Write, even for its own Owner");
+
+        let (status, body) = patch_json_as(&app, Some(&alice), &repo_url, serde_json::json!({ "archived": false })).await;
+        assert_eq!(status, StatusCode::OK, "an archived repository must still be unarchivable by an admin");
+        assert!(body["archived_at"].is_null(), "archived_at should be cleared: {body}");
+
+        let (status, _) = post_json_as(&app, Some(&alice), &comment_url, serde_json::json!({ "body": "x" })).await;
+        assert_eq!(status, StatusCode::CREATED, "Write should be restored the moment the repository is unarchived");
     }
 
     /// Finding 5 (2026-07-30 review), user's call: forbid at the edge, same

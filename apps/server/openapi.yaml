@@ -95,6 +95,46 @@ paths:
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
             already taken in this org's scope).
+  /repos/{id}:
+    patch:
+      operationId: patchRepo
+      summary: Set a repository's visibility and/or archive state (NF-9/NF-9b).
+      description: >
+        Requires `admin` on the repository. Refused (400) on an org-less
+        repository — the same "no admin distinct from any other
+        authenticated caller" restriction branch protection and mirror
+        config already establish for that shape of repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchRepoRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoResponse"
+        "400":
+          description: Invalid visibility value, or the repository has no organization.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such repository.
   /repos/{id}/fork:
     post:
       operationId: forkRepo
@@ -2256,7 +2296,7 @@ components:
           description: The org the fork is created in — same semantics as CreateRepoRequest.org_id.
     RepoResponse:
       type: object
-      required: [id, path, disk_path]
+      required: [id, path, disk_path, visibility]
       properties:
         id:
           type: string
@@ -2282,6 +2322,30 @@ components:
           format: uuid
           nullable: true
           description: The root of this repository's fork network (P1-8). Absent for a non-fork repository.
+        visibility:
+          type: string
+          enum: [private, internal]
+          description: >
+            NF-9. `private` (default): governed strictly by ORG_ROLE_BINDINGs.
+            `internal`: any authenticated caller may read it, regardless of
+            binding. No `public` value yet — see NF-36 (anonymous read).
+        archived_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: NF-9b. Absent/null unless this repository is currently archived.
+    PatchRepoRequest:
+      type: object
+      description: >
+        NF-9/NF-9b. Both fields optional and independently applicable — a
+        caller may flip visibility, archive state, or both in one request;
+        an absent field leaves it untouched.
+      properties:
+        visibility:
+          type: string
+          enum: [private, internal]
+        archived:
+          type: boolean
     TreeEntryResponse:
       type: object
       required: [name, oid, is_dir]

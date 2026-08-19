@@ -91,7 +91,7 @@ use async_trait::async_trait;
 use casbin::{CoreApi, DefaultModel, Enforcer};
 use common::{Error, OrgId, RepoId, Result};
 use metadata::{
-    Effect, MetadataRepository, OrganizationRepository, PolicyLine, Role, RoleBindingRepository,
+    Effect, MetadataRepository, OrganizationRepository, PolicyLine, RepoVisibility, Role, RoleBindingRepository,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,7 +414,25 @@ pub struct CasbinAuthorizer {
     /// stable fact. Both get purged together in [`Self::invalidate`],
     /// since a move/rename is the one write that changes this cache's
     /// answer.
-    org_path_cache: common::StaleWhileErrorCache<Resource, Option<String>>,
+    org_path_cache: common::StaleWhileErrorCache<Resource, ResourceFacts>,
+}
+
+/// What [`CasbinAuthorizer::resource_facts_of`] resolves a [`Resource`] to
+/// — widened from a bare `org_path: Option<String>` by NF-9/NF-9b so a
+/// repository's visibility and archive state ride along in the *same*
+/// already-cached lookup, at zero extra queries (`get_repository` was
+/// already fetching the full row and discarding everything but `org_id`).
+///
+/// `repo_visibility`/`repo_archived` are only ever `Some`/`true` for a
+/// [`Resource::Repository`] that has an `org_id` — an org resource or an
+/// org-less repository carry no visibility/archive concept of their own
+/// (the latter is already maximally open via [`Decision::AllowedUnscoped`],
+/// so neither field could change anything for it).
+#[derive(Debug, Clone, Default)]
+struct ResourceFacts {
+    org_path: Option<String>,
+    repo_visibility: Option<RepoVisibility>,
+    repo_archived: bool,
 }
 
 impl CasbinAuthorizer {
@@ -468,20 +486,26 @@ impl CasbinAuthorizer {
         })
     }
 
-    /// Where in the org tree this resource sits: `None` means "outside the
-    /// tree entirely" (see [`Decision::AllowedUnscoped`]).
-    async fn org_path_of(&self, resource: Resource) -> Result<Option<String>> {
+    /// Where in the org tree this resource sits, plus (NF-9/NF-9b) a
+    /// repository's visibility and archive state, all from the *same*
+    /// cached lookup — see [`ResourceFacts`]'s doc. `org_path: None` means
+    /// "outside the tree entirely" (see [`Decision::AllowedUnscoped`]).
+    async fn resource_facts_of(&self, resource: Resource) -> Result<ResourceFacts> {
         self.org_path_cache
             .get_or_refresh(resource, || async move {
                 match resource {
-                    Resource::Organization(id) => Ok(Some(self.organizations.get_organization(id).await?.path)),
+                    Resource::Organization(id) => {
+                        Ok(ResourceFacts { org_path: Some(self.organizations.get_organization(id).await?.path), ..Default::default() })
+                    }
                     Resource::Repository(id) => {
                         let repository = self.metadata.get_repository(id).await?;
                         match repository.org_id {
-                            None => Ok(None),
-                            Some(org_id) => {
-                                Ok(Some(self.organizations.get_organization(OrgId::new(org_id)).await?.path))
-                            }
+                            None => Ok(ResourceFacts::default()),
+                            Some(org_id) => Ok(ResourceFacts {
+                                org_path: Some(self.organizations.get_organization(OrgId::new(org_id)).await?.path),
+                                repo_visibility: Some(repository.visibility),
+                                repo_archived: repository.archived_at.is_some(),
+                            }),
                         }
                     }
                 }
@@ -508,7 +532,8 @@ impl CasbinAuthorizer {
 #[async_trait]
 impl Authorizer for CasbinAuthorizer {
     async fn enforce(&self, claims: &Claims, resource: Resource, action: Action) -> Result<Decision> {
-        let Some(org_path) = self.org_path_of(resource).await? else {
+        let facts = self.resource_facts_of(resource).await?;
+        let Some(org_path) = facts.org_path else {
             tracing::debug!(
                 subject = %claims.subject,
                 action = action.as_str(),
@@ -518,6 +543,29 @@ impl Authorizer for CasbinAuthorizer {
             // touch the memo either — there is nothing to cache.
             return Ok(Decision::AllowedUnscoped);
         };
+
+        // NF-9: an `internal` repository's `Read` is allowed for any
+        // authenticated caller, resolved *before* the memo lookup and
+        // **never inserted into it**. This has to bypass the memo
+        // entirely, not just be computed ahead of it: the memo's key is
+        // `(subject, org_path, action)` — no repo id — so caching this
+        // repo-specific allow under that key would leak it to every other
+        // (private) repository sharing the same org and action, the exact
+        // trap this plan row names.
+        if action == Action::Read && facts.repo_visibility == Some(RepoVisibility::Internal) {
+            tracing::debug!(
+                subject = %claims.subject, org_path = %org_path,
+                "read allowed: repository visibility is internal (NF-9), not memoized"
+            );
+            return Ok(Decision::Allowed);
+        }
+        // NF-9b: an archived repository denies `Write` only — `Admin`
+        // (and `Read`/`Grant`) stay live so `PATCH /repos/{id}` can still
+        // unarchive it. Same never-memoized reasoning as visibility above:
+        // archive state is per-repository, the memo key is not.
+        if action == Action::Write && facts.repo_archived {
+            return Err(Error::Forbidden(format!("repository at org {org_path} is archived and cannot be written to")));
+        }
 
         let key = (claims.subject.clone(), org_path.clone(), action.as_str());
         {
@@ -563,14 +611,18 @@ impl Authorizer for CasbinAuthorizer {
         self.memo.lock().await.retain(|(_, entry_org_path, _), _| !org_scope_match(entry_org_path, org_path));
         // Finding 3's cache needs the same scoped purge for the same
         // reason: a move/rename changes `organization.path`, so a cached
-        // `org_path_of` answer for a resource in the affected subtree is
-        // exactly as stale as a memo entry would be — and unlike the memo
-        // (short TTL, self-heals fast), this cache's TTL is long enough
-        // that leaving it unpurged would mean evaluating decisions against
-        // a pre-move tree position for up to a minute.
-        self.org_path_cache.retain(|_resource, cached_path| {
-            !cached_path.as_deref().is_some_and(|p| org_scope_match(p, org_path))
-        });
+        // `resource_facts_of` answer for a resource in the affected
+        // subtree is exactly as stale as a memo entry would be — and
+        // unlike the memo (short TTL, self-heals fast), this cache's TTL
+        // is long enough that leaving it unpurged would mean evaluating
+        // decisions against a pre-move tree position for up to a minute.
+        // NF-9/NF-9b reuse this exact same purge for their own staleness
+        // bound: a repository-visibility/archive write calls `invalidate`
+        // with the repo's own org path (`repos.rs`), which evicts this
+        // cached entry just as surely as an org move would, forcing the
+        // next decision to re-fetch the row and see the new value.
+        self.org_path_cache
+            .retain(|_resource, facts| !facts.org_path.as_deref().is_some_and(|p| org_scope_match(p, org_path)));
         Ok(())
     }
 }

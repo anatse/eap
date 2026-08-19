@@ -76,6 +76,11 @@ pub struct RepoResponse {
     pub fork_parent_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork_network_id: Option<Uuid>,
+    /// NF-9: `"private"` or `"internal"`.
+    pub visibility: String,
+    /// NF-9b: `None` unless this repository is currently archived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -87,8 +92,21 @@ impl From<metadata::Repository> for RepoResponse {
             org_id: repository.org_id,
             fork_parent_id: repository.fork_parent_id.map(|id| id.as_uuid()),
             fork_network_id: repository.fork_network_id.map(|id| id.as_uuid()),
+            visibility: repository.visibility.as_str().to_string(),
+            archived_at: repository.archived_at,
         }
     }
+}
+
+/// `PATCH /repos/{id}` request body (NF-9/NF-9b). Both fields optional and
+/// independently applicable — a caller may flip visibility, archive
+/// state, or both in one request; `None` on a field leaves it untouched.
+#[derive(Debug, Deserialize, Default)]
+pub struct PatchRepoRequest {
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -150,6 +168,75 @@ pub async fn create_repo(
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to record repository").into_response()
         }
     }
+}
+
+/// `PATCH /repos/{id}` (NF-9/NF-9b): flips visibility and/or archive
+/// state. Requires `admin` on the repo — the same standing branch
+/// protection and mirror config already require (`branch_protection::authorize`,
+/// `mirrors::authorize`), and the same "org-less repos have no admin
+/// distinct from any other authenticated caller" restriction those two
+/// establish: visibility/archive are meaningless (and unenforceable, since
+/// `CasbinAuthorizer::enforce` only ever consults them for an org-scoped
+/// repo) on a repository nothing in the org tree governs.
+pub async fn patch_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PatchRepoRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Admin).await {
+        return authn::forbidden(e);
+    }
+
+    let mut repository = match state.metadata.get_repository(repo_id).await {
+        Ok(repository) => repository,
+        Err(e) => return error_response(e),
+    };
+    let Some(org_id) = repository.org_id else {
+        return error_response(Error::InvalidInput(
+            "visibility and archive state cannot be set on a repository with no organization -- \
+             org-less repositories have no admin distinct from any other authenticated caller"
+                .to_string(),
+        ));
+    };
+
+    let visibility = match req.visibility.as_deref().map(metadata::RepoVisibility::parse).transpose() {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
+    };
+
+    if let Some(visibility) = visibility {
+        repository = match state.metadata.set_repository_visibility(repo_id, visibility).await {
+            Ok(r) => r,
+            Err(e) => return error_response(e),
+        };
+    }
+    if let Some(archived) = req.archived {
+        repository = match state.metadata.set_repository_archived(repo_id, archived).await {
+            Ok(r) => r,
+            Err(e) => return error_response(e),
+        };
+    }
+
+    // P1-6: both fields ride in `CasbinAuthorizer`'s `resource_facts_of`
+    // cache (NF-9/NF-9b), scoped exactly like a role binding — a write
+    // here must invalidate the same way `role_bindings.rs`/`orgs.rs` do,
+    // or the old value keeps deciding requests for up to `ORG_PATH_CACHE_TTL`.
+    if req.visibility.is_some() || req.archived.is_some() {
+        let org_path = match state.organizations.get_organization(OrgId::new(org_id)).await {
+            Ok(org) => org.path,
+            Err(e) => return error_response(e),
+        };
+        crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org_path)
+            .await;
+    }
+
+    Json(RepoResponse::from(repository)).into_response()
 }
 
 pub async fn fork_repo(

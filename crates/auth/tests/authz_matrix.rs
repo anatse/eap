@@ -24,7 +24,7 @@ use auth::Claims;
 use common::{Error, OrgId, OrgSlug, RepoId, RepoPath};
 use metadata::{
     Effect, MetadataRepository, OrganizationRepository, PostgresMetadataRepository,
-    PostgresOrganizationRepository, PostgresRoleBindingRepository, Role, RoleBindingRepository,
+    PostgresOrganizationRepository, PostgresRoleBindingRepository, RepoVisibility, Role, RoleBindingRepository,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +82,24 @@ impl Fixture {
     /// process that just wrote it invalidates synchronously."
     async fn bind(&self, org: OrgId, subject: &str, role: Role, effect: Effect) {
         self.bindings.create_binding(Uuid::new_v4(), org, subject, role, effect).await.unwrap();
+        let org_path = self.orgs.get_organization(org).await.unwrap().path;
+        self.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// NF-9: sets a repository's visibility and invalidates, mirroring
+    /// what `repos.rs`'s real `PATCH /repos/{id}` handler does after the
+    /// same write — same "the fixture is the real caller's shape"
+    /// reasoning as `bind`.
+    async fn set_visibility(&self, org: OrgId, repo: RepoId, visibility: RepoVisibility) {
+        self.metadata.set_repository_visibility(repo, visibility).await.unwrap();
+        let org_path = self.orgs.get_organization(org).await.unwrap().path;
+        self.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// NF-9b: archives/unarchives a repository and invalidates, same
+    /// reasoning as `set_visibility` above.
+    async fn set_archived(&self, org: OrgId, repo: RepoId, archived: bool) {
+        self.metadata.set_repository_archived(repo, archived).await.unwrap();
         let org_path = self.orgs.get_organization(org).await.unwrap().path;
         self.authorizer.invalidate(&org_path).await.unwrap();
     }
@@ -607,4 +625,86 @@ async fn cache_hit_and_miss_latency_baseline() {
         "a memo hit ({avg_hit:?}) should be faster than a miss ({avg_miss:?}) — \
          if this fails, the cache may not be doing anything"
     );
+}
+
+/// NF-9: `internal` visibility opens `Read` to any authenticated caller
+/// with no binding at all — and does not touch `Write`, which still
+/// requires a real grant.
+#[tokio::test]
+async fn an_internal_repositorys_read_is_open_but_write_still_requires_a_binding() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.set_visibility(org, repo, RepoVisibility::Internal).await;
+
+    // "mallory" has no binding anywhere in this tree.
+    f.assert_allowed("mallory", Resource::Repository(repo), Action::Read).await;
+    f.assert_denied("mallory", Resource::Repository(repo), Action::Write).await;
+}
+
+/// NF-9's named trap #1: the internal-visibility allow must never be
+/// memoized under the `(subject, org_path, action)` key — that key carries
+/// no repo id, so caching this repo-specific allow there would leak it to
+/// every other (private) repository sharing the same org, subject, and
+/// action.
+#[tokio::test]
+async fn an_internal_repositorys_read_allow_is_never_memoized_onto_a_private_sibling() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org = f.org(None, "acme").await;
+    let internal_repo = f.repo_in(Some(org)).await;
+    let private_repo = f.repo_in(Some(org)).await; // stays at its 'private' default
+    f.set_visibility(org, internal_repo, RepoVisibility::Internal).await;
+
+    f.assert_allowed("mallory", Resource::Repository(internal_repo), Action::Read).await;
+    // If the allow above had been written into the shared memo key, this
+    // would incorrectly hit that entry and return Allowed too.
+    f.assert_denied("mallory", Resource::Repository(private_repo), Action::Read).await;
+}
+
+/// NF-9's named trap #2: flipping a repository back to `private` must deny
+/// the very next read, not after the memo/`org_path_cache` TTL — the same
+/// synchronous-invalidation property `invalidate_purges_only_the_memo_entries_in_its_own_subtree`
+/// already proves for role bindings, now proven for visibility too.
+#[tokio::test]
+async fn flipping_a_repository_to_private_denies_the_very_next_read() {
+    let f = Fixture::with_ttl(Duration::from_secs(60)).await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.set_visibility(org, repo, RepoVisibility::Internal).await;
+    f.assert_allowed("mallory", Resource::Repository(repo), Action::Read).await;
+
+    f.set_visibility(org, repo, RepoVisibility::Private).await;
+    f.assert_denied("mallory", Resource::Repository(repo), Action::Read).await;
+}
+
+/// NF-9b: an archived repository denies `Write` only — `Read` and `Admin`
+/// resolve exactly as they would for an unarchived repository.
+#[tokio::test]
+async fn an_archived_repository_denies_write_but_admin_and_read_stay_live() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+    f.set_archived(org, repo, true).await;
+
+    f.assert_denied("alice", Resource::Repository(repo), Action::Write).await;
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Read).await;
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Admin).await;
+}
+
+/// NF-9b's own named test: unarchiving is itself an `Admin` action, so an
+/// archived repository must not deny the operation that reverses it — the
+/// "obvious" wrong implementation ("archive denies everything but Read")
+/// would brick the repository permanently, with no path back.
+#[tokio::test]
+async fn an_archived_repository_can_still_be_unarchived_by_an_admin() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+    f.set_archived(org, repo, true).await;
+
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Admin).await;
+    f.set_archived(org, repo, false).await;
+    f.assert_allowed("alice", Resource::Repository(repo), Action::Write).await;
 }

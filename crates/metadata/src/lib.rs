@@ -36,6 +36,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId, RepoPath, Result};
 use sqlx::PgPool;
+use std::fmt;
 use uuid::Uuid;
 
 pub use branch_protection::{
@@ -54,6 +55,53 @@ pub use role_binding::{
 pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
 pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 
+/// A repository's visibility (NF-9, `tasks/new_features_plan.md` §3.1).
+///
+/// Deliberately two-valued, not three. `Public` does not exist yet — see
+/// `NF-36` (anonymous read): without an anonymous-read path, `public` and
+/// `internal` would be behaviorally identical, and an admin who sets a
+/// value that does nothing is worse off than one with no such value to
+/// set at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepoVisibility {
+    /// Governed strictly by `ORG_ROLE_BINDING`s — today's behaviour,
+    /// preserved exactly, and the default for every repository (new or
+    /// pre-existing, via the migration's own column default).
+    Private,
+    /// Any authenticated caller may `read` (clone/fetch), bypassing role
+    /// bindings entirely for that one action. Write/Admin/Grant are
+    /// unaffected — this is a read-visibility switch, not a second role.
+    Internal,
+}
+
+impl RepoVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepoVisibility::Private => "private",
+            RepoVisibility::Internal => "internal",
+        }
+    }
+
+    /// Parses the stored/wire form. Inherent method rather than `FromStr`
+    /// so the error is `common::Error::InvalidInput`, matching
+    /// `role_binding::Role::parse`'s precedent.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "private" => Ok(RepoVisibility::Private),
+            "internal" => Ok(RepoVisibility::Internal),
+            other => {
+                Err(Error::InvalidInput(format!("unknown visibility {other:?} (expected `private` or `internal`)")))
+            }
+        }
+    }
+}
+
+impl fmt::Display for RepoVisibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repository {
     pub id: RepoId,
@@ -69,6 +117,13 @@ pub struct Repository {
     /// indexed query (`list_fork_network`) instead of a recursive walk up
     /// `fork_parent_id` chains. `None` for a non-fork repository.
     pub fork_network_id: Option<RepoId>,
+    /// NF-9: `private` (the default, current behaviour) or `internal`
+    /// (any authenticated caller may read it).
+    pub visibility: RepoVisibility,
+    /// NF-9b: when this repository was archived, if it was. `Some` denies
+    /// `Write` (only) in `CasbinAuthorizer::enforce` — `Admin` stays live
+    /// so an archived repository can still be unarchived.
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 /// One `ORG_ROLE_BINDING` that applies to a repository — either attached
@@ -180,6 +235,17 @@ pub trait MetadataRepository: Send + Sync {
     /// own P3-1/P3-9 rows already accept, recorded rather than silently
     /// assumed away.
     async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>>;
+
+    /// NF-9: sets a repository's visibility. Returns the updated row so
+    /// the caller (`repos.rs`) can respond with the real post-write state
+    /// rather than assuming the write matched what was asked.
+    async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository>;
+
+    /// NF-9b: archives or unarchives a repository. `archived_at` is set to
+    /// the current time on archive, `NULL` on unarchive — never
+    /// caller-supplied, so the timestamp always reflects when the write
+    /// actually happened, not a client's clock.
+    async fn set_repository_archived(&self, id: RepoId, archived: bool) -> Result<Repository>;
 }
 
 pub struct PostgresMetadataRepository {
@@ -192,7 +258,8 @@ impl PostgresMetadataRepository {
     }
 }
 
-type RepositoryRow = (Uuid, Option<Uuid>, String, String, DateTime<Utc>, Option<Uuid>, Option<Uuid>);
+type RepositoryRow =
+    (Uuid, Option<Uuid>, String, String, DateTime<Utc>, Option<Uuid>, Option<Uuid>, String, Option<DateTime<Utc>>);
 
 fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
     Ok(Repository {
@@ -203,6 +270,8 @@ fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
         created_at: row.4,
         fork_parent_id: row.5.map(RepoId::new),
         fork_network_id: row.6.map(RepoId::new),
+        visibility: RepoVisibility::parse(&row.7)?,
+        archived_at: row.8,
     })
 }
 
@@ -217,7 +286,7 @@ impl MetadataRepository for PostgresMetadataRepository {
     ) -> Result<Repository> {
         let row: RepositoryRow = sqlx::query_as(
             "INSERT INTO repository (id, org_id, path, disk_path) VALUES ($1, $2, $3, $4) \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
         )
         .bind(id.as_uuid())
         .bind(org_id)
@@ -232,7 +301,7 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn get_repository(&self, id: RepoId) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
-            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id \
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at \
              FROM repository WHERE id = $1",
         )
         .bind(id.as_uuid())
@@ -341,7 +410,7 @@ impl MetadataRepository for PostgresMetadataRepository {
         let row: RepositoryRow = sqlx::query_as(
             "INSERT INTO repository (id, org_id, path, disk_path, fork_parent_id, fork_network_id) \
              VALUES ($1, $2, $3, $4, $5, $6) \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
         )
         .bind(id.as_uuid())
         .bind(org_id)
@@ -358,7 +427,7 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>> {
         let rows: Vec<RepositoryRow> = sqlx::query_as(
-            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id \
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at \
              FROM repository WHERE id = $1 OR fork_network_id = $1 ORDER BY created_at",
         )
         .bind(network_id.as_uuid())
@@ -375,6 +444,36 @@ impl MetadataRepository for PostgresMetadataRepository {
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
         Ok(rows.into_iter().map(|(id,)| RepoId::new(id)).collect())
+    }
+
+    async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository> {
+        let row: Option<RepositoryRow> = sqlx::query_as(
+            "UPDATE repository SET visibility = $2 WHERE id = $1 \
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+        )
+        .bind(id.as_uuid())
+        .bind(visibility.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_repository(row.ok_or_else(|| Error::NotFound(format!("repository {id}")))?)
+    }
+
+    async fn set_repository_archived(&self, id: RepoId, archived: bool) -> Result<Repository> {
+        // `archived_at` is set from Postgres's own clock (`now()`), never
+        // a caller-supplied timestamp -- see the trait doc.
+        let row: Option<RepositoryRow> = sqlx::query_as(
+            "UPDATE repository SET archived_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1 \
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+        )
+        .bind(id.as_uuid())
+        .bind(archived)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_repository(row.ok_or_else(|| Error::NotFound(format!("repository {id}")))?)
     }
 }
 
