@@ -128,6 +128,22 @@ impl Action {
             Action::Grant => "grant",
         }
     }
+
+    /// NF-8 (`tasks/new_features_plan.md`): parses the value a caller
+    /// might legitimately name over an untrusted boundary (a REST query
+    /// param, e.g. `GET /orgs?action=admin` — see `orgs::list_orgs`),
+    /// the inverse of [`Self::as_str`]. `None` on anything else, left
+    /// for the caller to turn into a real 400, not a silent fallback to
+    /// some default action.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Action::Read),
+            "write" => Some(Action::Write),
+            "admin" => Some(Action::Admin),
+            "grant" => Some(Action::Grant),
+            _ => None,
+        }
+    }
 }
 
 /// The action set each stored [`Role`] grants — the platform's role ladder,
@@ -562,6 +578,16 @@ impl Authorizer for CasbinAuthorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_parse_is_the_real_inverse_of_as_str_and_rejects_everything_else() {
+        for action in [Action::Read, Action::Write, Action::Admin, Action::Grant] {
+            assert_eq!(Action::parse(action.as_str()), Some(action), "parse(as_str()) must round-trip for {action:?}");
+        }
+        assert_eq!(Action::parse("READ"), None, "case must not be silently coerced");
+        assert_eq!(Action::parse("owner"), None, "a Role name is not an Action");
+        assert_eq!(Action::parse(""), None);
+    }
 
     #[test]
     fn org_scope_match_is_label_boundary_safe() {

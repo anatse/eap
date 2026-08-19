@@ -65,6 +65,14 @@ pub trait OrganizationRepository: Send + Sync {
     /// the HTTP route re-checks `Action::Read` per org, same as
     /// `repos::list_repos` does per repo.
     async fn list_root_organizations(&self) -> Result<Vec<Organization>>;
+    /// NF-8 (`tasks/new_features_plan.md`): every organization, at any
+    /// depth -- `list_root_organizations` alone means a caller who is
+    /// only `Admin` on a *sub*-org (never a root) has no way to
+    /// discover it exists at all, which is exactly the gap that made a
+    /// naive "pick an org to create a repo in" dropdown unbuildable.
+    /// Same flat-sweep, per-org `enforce` shape the REST route already
+    /// uses for `list_root_organizations`.
+    async fn list_all_organizations(&self) -> Result<Vec<Organization>>;
 }
 
 pub struct PostgresOrganizationRepository {
@@ -197,6 +205,16 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
+
+        rows.into_iter().map(row_to_organization).collect()
+    }
+
+    async fn list_all_organizations(&self) -> Result<Vec<Organization>> {
+        let rows: Vec<OrganizationRow> =
+            sqlx::query_as("SELECT id, parent_id, name, slug, path::text, created_at FROM organization ORDER BY path")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
 
         rows.into_iter().map(row_to_organization).collect()
     }
@@ -386,5 +404,22 @@ mod tests {
         assert!(roots.contains(&acme), "expected acme among the roots, got {roots:?}");
         assert!(roots.contains(&globex), "expected globex among the roots, got {roots:?}");
         assert!(!roots.contains(&platform), "a child org must not be listed as a root");
+    }
+
+    /// NF-8: unlike `list_root_organizations`, a sub-org with no root of
+    /// its own visible to the caller must still be discoverable.
+    #[tokio::test]
+    async fn list_all_organizations_includes_a_sub_org_a_roots_only_listing_would_miss() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let acme = OrgId::generate();
+        repo.create_organization(acme, None, "Acme", unique_slug("acme")).await.unwrap();
+        let platform = OrgId::generate();
+        repo.create_organization(platform, Some(acme), "Platform", unique_slug("platform")).await.unwrap();
+
+        let all: Vec<OrgId> = repo.list_all_organizations().await.unwrap().iter().map(|o| o.id).collect();
+        assert!(all.contains(&acme), "expected the root among all orgs, got {all:?}");
+        assert!(all.contains(&platform), "expected the sub-org among all orgs -- list_root_organizations alone would have missed it, got {all:?}");
     }
 }

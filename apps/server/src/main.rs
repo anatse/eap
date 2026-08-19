@@ -10604,6 +10604,72 @@ mod tests {
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     }
 
+    /// NF-8 (`tasks/new_features_plan.md`): `GET /orgs`'s two real gaps —
+    /// roots-only (a sub-org alice is only `admin` on, never a root, was
+    /// otherwise undiscoverable) and `Read`-only filtering (the org
+    /// dropdown a repo-creation UI needs has to filter by `admin`, since
+    /// `POST /repos` requires `admin` on the chosen org). Named exactly
+    /// as the plan's own acceptance test: returns a sub-org the caller
+    /// can create in, and omits one they can only read.
+    #[tokio::test]
+    async fn listing_orgs_for_admin_returns_a_sub_org_the_caller_can_create_in_and_omits_one_they_can_only_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let root = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(root, None, "Root", common::OrgSlug::new(format!("nf8_root_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // A sub-org alice can create repos in (Maintainer -> admin) --
+        // `flat=true` must surface it even though it isn't a root, and
+        // `action=admin` must keep it (not just Read-filter it away).
+        let admin_sub_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(admin_sub_org, Some(root), "Admin Sub Org", common::OrgSlug::new(format!("nf8_adminsub_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, admin_sub_org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        // A sub-org alice can only read -- must appear under the default
+        // action=read, but be excluded once action=admin is requested,
+        // exactly the 403-on-submit trap a naive dropdown would hit.
+        let read_only_sub_org = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(read_only_sub_org, Some(root), "Read Only Sub Org", common::OrgSlug::new(format!("nf8_readsub_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, read_only_sub_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/orgs?action=admin&flat=true").await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let ids: Vec<String> = body.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&admin_sub_org.as_uuid().to_string()), "flat=true&action=admin must surface a sub-org the caller can create repos in, got {body}");
+        assert!(
+            !ids.contains(&read_only_sub_org.as_uuid().to_string()),
+            "action=admin must omit a sub-org the caller can only read -- the exact naive-dropdown 403-on-submit trap, got {body}"
+        );
+
+        // The same call with the default action=read must include the
+        // read-only sub-org too -- action really filters, it isn't
+        // silently ignored.
+        let (status, read_body) = get_json_as(&app, Some(&alice), "/orgs?flat=true").await;
+        assert_eq!(status, StatusCode::OK);
+        let read_ids: Vec<String> = read_body.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
+        assert!(read_ids.contains(&read_only_sub_org.as_uuid().to_string()), "the default action=read must still include a merely-readable org, got {read_body}");
+
+        let (bad_status, _) = get_json_as(&app, Some(&alice), "/orgs?action=nonsense").await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "an unrecognized action must be a real 400, not silently ignored or defaulted");
+    }
+
     /// **The headline UI-1a test.** Real directory content, browsed
     /// through the real REST routes: root listing (ref omitted, so it
     /// must resolve the real default branch via `resolve_head`), a

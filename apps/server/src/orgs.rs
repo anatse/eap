@@ -51,7 +51,7 @@ use crate::authn;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -190,20 +190,56 @@ pub async fn create_org(
 /// already established. The org tree's own entry point: a UI can't call
 /// `list_descendants`/`list_ancestors` without already knowing an org id,
 /// and nothing before this let a caller discover one from scratch.
-pub async fn list_orgs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+/// NF-8 (`tasks/new_features_plan.md`): both fields default to this
+/// route's own original behavior (`action=read`, roots only) -- `Option`/
+/// `#[serde(default)]` throughout, the same "a required query field
+/// would fail extraction before this handler's own auth check runs"
+/// reasoning `history::CommitLogQuery`'s own doc already established,
+/// so an unauthenticated caller still gets a real 401, not a 400 from
+/// query parsing first.
+#[derive(Debug, Deserialize)]
+pub struct ListOrgsQuery {
+    /// Which [`Action`] to filter by. A caller building a "pick an org
+    /// to create a repo in" dropdown needs `admin` here -- `POST /repos`
+    /// requires `admin` on the chosen org, not merely `read` -- or a
+    /// naive dropdown 403s on submit for any org the caller can see but
+    /// not administer.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// `true` returns every org at any depth, not only roots -- a
+    /// caller who is `admin` on a *sub*-org, never a root, otherwise has
+    /// no way to discover it exists at all.
+    #[serde(default)]
+    pub flat: bool,
+}
+
+pub async fn list_orgs(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListOrgsQuery>) -> impl IntoResponse {
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
 
-    let roots = match state.organizations.list_root_organizations().await {
-        Ok(roots) => roots,
+    let action = match query.action.as_deref() {
+        Some(s) => match Action::parse(s) {
+            Some(action) => action,
+            None => return error_response(Error::InvalidInput(format!("unknown action {s:?} (expected read, write, admin, or grant)"))),
+        },
+        None => Action::Read,
+    };
+
+    let candidates = if query.flat {
+        state.organizations.list_all_organizations().await
+    } else {
+        state.organizations.list_root_organizations().await
+    };
+    let candidates = match candidates {
+        Ok(candidates) => candidates,
         Err(e) => return error_response(e),
     };
 
-    let mut orgs = Vec::with_capacity(roots.len());
-    for org in roots {
-        if state.authorizer.enforce(&claims, Resource::Organization(org.id), Action::Read).await.is_ok() {
+    let mut orgs = Vec::with_capacity(candidates.len());
+    for org in candidates {
+        if state.authorizer.enforce(&claims, Resource::Organization(org.id), action).await.is_ok() {
             orgs.push(OrgResponse::from(org));
         }
     }

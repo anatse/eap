@@ -689,25 +689,47 @@ paths:
   /orgs:
     get:
       operationId: listOrgs
-      summary: List every root org the caller may read (UI-3a).
+      summary: List orgs the caller may act on (UI-3a; NF-8).
       description: >
         The org tree's own discovery entry point — casbin-re-checked per
-        root org (Action::Read), the same "ACL-filter at the query
-        boundary" shape GET /repos already established. Only root nodes
-        (parent_id null); a caller wanting a root's subtree calls GET
-        /orgs/{id}/descendants next.
+        org (Action::Read by default), the same "ACL-filter at the query
+        boundary" shape GET /repos already established. Defaults to root
+        nodes only (parent_id null); a caller wanting a root's subtree
+        calls GET /orgs/{id}/descendants next, or passes flat=true here
+        to get every org at any depth in one call — needed by a caller
+        who is only admin on a sub-org, never a root, since a
+        roots-only listing would never surface it. `action` filters by a
+        different Action than the default Read — e.g. action=admin for
+        a "pick an org to create a repo in" picker, since POST /repos
+        requires admin on the chosen org, not merely read.
       security:
         - bearerAuth: []
         - basicAuth: []
+      parameters:
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [read, write, admin, grant]
+            default: read
+        - name: flat
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
-          description: The root orgs this caller may read.
+          description: The orgs this caller may perform `action` on.
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: "#/components/schemas/OrgResponse"
+        "400":
+          description: An unrecognized `action` value.
         "401":
           description: Missing or invalid credentials.
     post:
