@@ -1,0 +1,215 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, ChevronDown, ChevronRight, Plus, Trash2, Webhook } from "lucide-react";
+import { Link, useLocation, useParams } from "react-router";
+import { createWebhook, deleteWebhook, listWebhooks, type WebhookConfigInfo } from "@/api";
+import { WebhookDeliveriesPanel } from "@/components/WebhookDeliveriesPanel";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+
+/// UI-12: admin (per-repo) view over `GET/POST/DELETE
+/// /repos/{id}/webhooks` -- `webhooks.rs`'s own doc: registering or
+/// reading a webhook both require `admin` on this specific repo, the
+/// same gate `RepoMirrorsPage`'s mirrors already need. Structure mirrors
+/// that page (centered `max-w-3xl`, breadcrumb, header `Plus` button,
+/// `Card p-0` + `ul.divide-y`, `Skeleton`, empty state); the delete
+/// button follows `RoleBindingsPanel`'s precedent instead (a bare ghost
+/// icon, immediate delete + reload, no confirm dialog) since
+/// `RepoMirrorsPage` itself has no delete route to copy. Each row
+/// expands into its own delivery log via `WebhookDeliveriesPanel`, the
+/// same `OrgReposPanel` -> `BranchProtectionPanel` expand-in-place
+/// pattern.
+export function RepoWebhooksPage() {
+  const { repoId = "" } = useParams<{ repoId: string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [webhooks, setWebhooks] = useState<WebhookConfigInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      setWebhooks(await listWebhooks(repoId));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  async function remove(webhookId: string) {
+    setError(null);
+    setPendingDelete(webhookId);
+    try {
+      await deleteWebhook(repoId, webhookId);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPendingDelete(null);
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">Repositories</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>Webhooks</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus className="size-3.5" />
+          New webhook
+        </Button>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {webhooks === null && !error && (
+        <div className="flex flex-col gap-2">
+          {[...Array(2)].map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      )}
+
+      {webhooks && (
+        <Card className="p-0">
+          <ul className="divide-y">
+            {webhooks.map((hook) => (
+              <li key={hook.id}>
+                <div className="flex items-center gap-3 px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedId((id) => (id === hook.id ? null : hook.id))}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  >
+                    {expandedId === hook.id ? (
+                      <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <Webhook className="size-4 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-mono text-sm">{hook.url}</p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">registered {new Date(hook.created_at).toLocaleString()}</p>
+                    </div>
+                  </button>
+                  {hook.has_transform && <Badge variant="outline">transform</Badge>}
+                  <Button variant="ghost" size="sm" title="Delete webhook" disabled={pendingDelete === hook.id} onClick={() => void remove(hook.id)}>
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </div>
+                {expandedId === hook.id && <WebhookDeliveriesPanel repoId={repoId} webhookId={hook.id} />}
+              </li>
+            ))}
+            {webhooks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No webhooks configured.</li>}
+          </ul>
+        </Card>
+      )}
+
+      <CreateWebhookDialog repoId={repoId} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+    </div>
+  );
+}
+
+function CreateWebhookDialog({
+  repoId,
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => Promise<void>;
+}) {
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await createWebhook(repoId, url, secret);
+      setUrl("");
+      setSecret("");
+      onOpenChange(false);
+      await onCreated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New webhook</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder="https://example.com/hooks/git" value={url} onChange={(e) => setUrl(e.target.value)} />
+          <Input
+            type="password"
+            placeholder="Signing secret"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            autoComplete="new-password"
+          />
+          <p className="text-xs text-muted-foreground">
+            The secret signs every delivery (<code>X-Hub-Signature-256</code>) and is shown only once -- it isn't stored in plaintext and can't be
+            read back afterward.
+          </p>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !url.trim() || !secret.trim()}>
+            {submitting ? "Creating…" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

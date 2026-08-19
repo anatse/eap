@@ -262,6 +262,37 @@ export interface AgentActivityEntry {
   outcome?: string;
 }
 
+/// UI-12: one registered outbound webhook (`GET/POST /repos/{id}/webhooks`,
+/// `webhooks.rs`). The signing secret is never returned -- `has_transform`
+/// is the only signal a transform plugin exists, same "write-only secret"
+/// shape as `MirrorInfo.credentials_secret_id`.
+export interface WebhookConfigInfo {
+  id: string;
+  repo_id: string;
+  url: string;
+  created_at: string;
+  has_transform: boolean;
+}
+
+/// One row of a webhook's delivery log (`GET
+/// /repos/{id}/webhooks/{webhook_id}/deliveries`). `response_status`/
+/// `response_body` are NF-13 additions -- `null` on a row from before
+/// that migration, or if every attempt so far failed to even connect.
+export interface WebhookDeliveryInfo {
+  id: string;
+  repo: string;
+  ref_name: string;
+  old_oid: string;
+  new_oid: string;
+  status: "pending" | "delivered" | "dead_lettered";
+  attempt_count: number;
+  last_error?: string;
+  delivered_at?: string;
+  created_at: string;
+  response_status?: number;
+  response_body?: string;
+}
+
 /// A registered SSH public key (P3-6, `ssh_keys.rs`) -- `fingerprint` is
 /// always server-derived from the key material itself, never trusted
 /// from the client (`ssh_keys.rs`'s own doc).
@@ -764,4 +795,37 @@ export async function registerSshKey(name: string, publicKeyOpenssh: string): Pr
 /// own doc): a revoked key stops authenticating on its very next attempt.
 export async function revokeSshKey(id: string): Promise<void> {
   await expectOk(await apiMutate(`/ssh-keys/${id}`, "DELETE"), "DELETE ssh key");
+}
+
+/// `GET /repos/{id}/webhooks` (UI-12) -- requires `admin` on the repo,
+/// same gate every other webhook route below needs (`webhooks.rs`'s own
+/// `authorize`).
+export async function listWebhooks(repoId: string): Promise<WebhookConfigInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/webhooks`), "GET webhooks");
+  return (await res.json()) as WebhookConfigInfo[];
+}
+
+/// `POST /repos/{id}/webhooks` -- `secret` is the raw HMAC signing key,
+/// accepted exactly once and never returned (`webhooks.rs`'s own doc).
+/// `transformWasmBase64` is UI-12's own out-of-scope input (no upload UI
+/// yet) -- always omitted from here.
+export async function createWebhook(repoId: string, url: string, secret: string): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks`, "POST", { url, secret });
+  await expectOk(res, "POST webhook");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `DELETE /repos/{id}/webhooks/{webhook_id}` -- `RoleBindingsPanel`'s
+/// own precedent (`deleteRoleBinding`), not `RepoMirrorsPage` (which has
+/// no delete route at all).
+export async function deleteWebhook(repoId: string, webhookId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "DELETE"), "DELETE webhook");
+}
+
+/// `GET /repos/{id}/webhooks/{webhook_id}/deliveries` -- newest first,
+/// same keyset-pagination shape as `GET /audit-events`; UI-12 only ever
+/// requests the first page (no "load more" yet).
+export async function listWebhookDeliveries(repoId: string, webhookId: string): Promise<WebhookDeliveryInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/webhooks/${webhookId}/deliveries`), "GET webhook deliveries");
+  return (await res.json()) as WebhookDeliveryInfo[];
 }

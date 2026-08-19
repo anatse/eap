@@ -308,6 +308,67 @@ export async function seedTaskReferenceFixture(accessToken: string, orgId: strin
   throw new Error(`e2e task-reference fixture: "${referenceText}" was not extracted+resolved within 45s`);
 }
 
+/// UI-12: the "real HTTP push" step `seedSearchableCommit` and
+/// `seedTaskReferenceFixture` above each separately hand-rolled (a
+/// `disk_path` push never reaches the outbox -> Kafka pipeline a webhook
+/// delivery rides, same as both of their own docs already explain) --
+/// factored out here, as their own comments suggested doing, so a third
+/// fixture doesn't rediscover it by hand again. Mints a fresh PAT for
+/// `accessToken`'s own subject, resolves the repo's real git address
+/// (org-qualified via `orgId` when given, matching
+/// `resolve_org_qualified_path` vs. `resolve_path`'s own split), and
+/// pushes one real commit. Returns the pushed commit's own sha.
+export async function pushOverHttp(
+  accessToken: string,
+  repoId: string,
+  repoPath: string,
+  orgId: string | undefined,
+  fileName: string,
+  fileContent: string,
+  commitMessage: string,
+): Promise<string> {
+  const patRes = await fetch(`${API_BASE}/pats`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: `e2e-push-${repoId}-${Date.now()}` }),
+  });
+  if (!patRes.ok) {
+    throw new Error(`failed to mint a PAT for a real HTTP push: HTTP ${patRes.status}`);
+  }
+  const pat = (await patRes.json()) as { token: string };
+
+  let address = repoPath;
+  if (orgId) {
+    const orgRes = await fetch(`${API_BASE}/orgs/${orgId}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const org = (await orgRes.json()) as { path: string };
+    address = `${org.path.replace(/\./g, "/")}/${repoPath}`;
+  }
+  const remoteUrl = `${API_BASE.replace("://", `://git:${pat.token}@`)}/${address}.git`;
+
+  const work = mkdtempSync(join(tmpdir(), "e2e-http-push-"));
+  try {
+    git(["init", "-q", "--initial-branch=main"], work);
+    git(["config", "user.email", "e2e@example.com"], work);
+    git(["config", "user.name", "E2E"], work);
+    writeFileSync(join(work, fileName), fileContent);
+    git(["add", "-A"], work);
+    git(["commit", "-q", "-m", commitMessage], work);
+    git(["-c", "http.sslVerify=false", "push", "-q", remoteUrl, "main"], work);
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: work }).toString().trim();
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/// UI-12: a real, empty org-scoped repo -- `webhooks.rs`'s own `admin`
+/// gate on every route means this needs `seedRepoInOrg`'s own
+/// real-Owner-token shape, not the service-account shortcut. The spec
+/// itself registers the webhook (through the real UI, the thing under
+/// test) and drives the delivery via `pushOverHttp` above.
+export async function seedWebhookFixture(accessToken: string, orgId: string): Promise<{ repoId: string; repoPath: string }> {
+  return seedRepoInOrg(accessToken, orgId);
+}
+
 export interface MrFixture {
   repoId: string;
   repoPath: string;
