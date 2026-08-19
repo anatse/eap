@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { Link, useLocation, useParams } from "react-router";
-import { getCommitDiff, type CommitDiff } from "@/api";
+import { getCommitDiff, listCheckRuns, type CheckRunInfo, type CommitDiff } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Skeleton } from "@/components/ui/skeleton";
+import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { DiffView } from "@/components/DiffView";
 
 /// UI-2d: a real, standalone view of one commit's own diff -- commit
@@ -21,14 +22,27 @@ export function CommitDiffPage() {
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
 
   const [diff, setDiff] = useState<CommitDiff | null>(null);
+  const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setDiff(null);
+    setCheckRuns(null);
     setError(null);
     getCommitDiff(repoId, sha)
       .then(setDiff)
       .catch((e: unknown) => setError(String(e)));
+    // UI-10 (`tasks/new_features_plan.md`): the same real
+    // `GET .../commits/{sha}/check-runs` route `MergeRequestDetailPage`
+    // already calls for an MR's own source tip -- wired here too now
+    // that NF-6 makes `validate_proposed_change` post to it, so a
+    // sandbox result is visible on *any* commit, not only one that
+    // happens to be an MR's current tip. A separate request from the
+    // diff itself, not blocking it -- a check-runs fetch failure
+    // shouldn't hide a diff that loaded fine.
+    listCheckRuns(repoId, sha)
+      .then(setCheckRuns)
+      .catch(() => setCheckRuns([]));
   }, [repoId, sha]);
 
   return (
@@ -82,7 +96,17 @@ export function CommitDiffPage() {
         </div>
       )}
 
-      {diff && <DiffView diff={diff} repoId={repoId} sha={diff.oid} />}
+      {/* UI-10: shown only once there's something real to say -- most
+          historical commits were never validated, and an empty "No
+          checks reported" panel on every one of them would be noise,
+          not signal. */}
+      {checkRuns && checkRuns.length > 0 && (
+        <div className="mb-4">
+          <CheckRunsPanel checkRuns={checkRuns} />
+        </div>
+      )}
+
+      {diff && <DiffView diff={diff} repoId={repoId} sha={diff.oid} checkRuns={checkRuns} />}
     </div>
   );
 }

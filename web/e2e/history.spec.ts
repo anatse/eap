@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { seedHistoryFixture } from "./fixtures";
+import { reportFailingCheckRun, resolveCheckRun, seedHistoryFixture } from "./fixtures";
 
 // UI-2c DoD: a formal, committed Playwright spec covering commit-history
 // pagination, ref switching, and blame -- extending UI-1c's own
@@ -68,6 +68,30 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits/[0-9a-f]{40}$`));
   await expect(page.getByText(fixture.blameFile, { exact: false }).first()).toBeVisible();
   await expect(page.getByText("line by Carol", { exact: false }).first()).toBeVisible();
+
+  // --- UI-10: check runs + inline annotations on a bare commit's own
+  // diff page -- NF-6 makes this reachable from a real sandbox
+  // validation, not only an MR's current source tip, so this must work
+  // here too, not only inside an MR. Carol's commit added line 3 of
+  // blame.txt (Alice=1, Bob=2, Carol=3, `seedHistoryFixture`'s own real
+  // git history), the real target for a real per-line annotation.
+  const commitSha = page.url().match(/\/commits\/([0-9a-f]{40})$/)?.[1];
+  if (!commitSha) throw new Error(`expected a real commit sha in the URL, got ${page.url()}`);
+  await reportFailingCheckRun(fixture.repoId, commitSha, fixture.blameFile, 3, "a real lint failure");
+  await page.reload();
+  // Real content in two real places: the check-runs panel itself
+  // (context + conclusion), and DiffView's own inline annotation banner
+  // anchored on blame.txt's real line 3 -- "lint" and "failure" each
+  // appear in both, so `.first()` is enough to prove either is present.
+  await expect(page.getByText("lint", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("failure", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("a real lint failure")).toBeVisible();
+
+  await resolveCheckRun(fixture.repoId, commitSha);
+  await page.reload();
+  await expect(page.getByText("success", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("a real lint failure")).not.toBeVisible();
+
   await page.goBack();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits(\\?|$)`));
 

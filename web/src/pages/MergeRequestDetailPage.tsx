@@ -1,15 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  AlertCircle,
-  CheckCircle2,
-  CircleDot,
-  ExternalLink,
-  GitCommitHorizontal,
-  GitMerge,
-  Loader2,
-  MessageSquare,
-  XCircle,
-} from "lucide-react";
+import { AlertCircle, CheckCircle2, CircleDot, GitCommitHorizontal, GitMerge, Loader2, MessageSquare, XCircle } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
   closeMergeRequest,
@@ -29,6 +19,7 @@ import {
   type MrDiff,
   type MrReviewInfo,
 } from "@/api";
+import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
@@ -58,34 +49,6 @@ function firstLine(message: string): string {
   return message.split("\n")[0];
 }
 
-/// `details_json` defaults to a bare `null` (see `ReportCheckRunRequest`'s
-/// own `#[serde(default)]`) whenever a caller doesn't report any -- worth
-/// hiding the "Details" toggle entirely rather than showing an expandable
-/// panel for `null` or `{}`.
-function hasDetails(v: unknown): boolean {
-  if (v === null || v === undefined) return false;
-  if (typeof v === "object") return Object.keys(v as object).length > 0;
-  return true;
-}
-
-/// `details_json.summary` (the short, human-facing line a real reporter
-/// sends -- e.g. Jenkinsfile.example's own `"build.sh passed"`/`"build.sh
-/// exited non-zero"`, or `xtask clippy-report`'s real Markdown diagnostic
-/// list) shown inline for every check, not just failures -- found live:
-/// a real successful check-run's own summary was previously only
-/// reachable by expanding the raw JSON, and only for failures at that,
-/// so a passing build's own "what actually ran" was invisible.
-/// `details_json` has no fixed shape (`report_check_run`'s own doc: a
-/// reporter's free-form JSON), so this stays defensive rather than
-/// assuming the field exists or is a string.
-function getSummary(v: unknown): string | undefined {
-  if (v !== null && typeof v === "object" && "summary" in v) {
-    const s = (v as { summary: unknown }).summary;
-    if (typeof s === "string" && s.length > 0) return s;
-  }
-  return undefined;
-}
-
 export function MergeRequestDetailPage() {
   const { repoId = "", mrId = "" } = useParams<{ repoId: string; mrId: string }>();
   const location = useLocation();
@@ -103,7 +66,6 @@ export function MergeRequestDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [reviewPending, setReviewPending] = useState(false);
-  const [expandedCheck, setExpandedCheck] = useState<string | null>(null);
 
   async function load() {
     setError(null);
@@ -294,7 +256,7 @@ export function MergeRequestDetailPage() {
             </TabsContent>
 
             <TabsContent value="builds">
-              <BuildsTab checkRuns={checkRuns} expandedCheck={expandedCheck} setExpandedCheck={setExpandedCheck} />
+              <CheckRunsPanel checkRuns={checkRuns} />
             </TabsContent>
           </Tabs>
         </>
@@ -527,81 +489,6 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
           </li>
         ))}
         {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No commits ahead of the target branch.</li>}
-      </ul>
-    </Card>
-  );
-}
-
-function BuildsTab({
-  checkRuns,
-  expandedCheck,
-  setExpandedCheck,
-}: {
-  checkRuns: CheckRunInfo[] | null;
-  expandedCheck: string | null;
-  setExpandedCheck: (updater: (prev: string | null) => string | null) => void;
-}) {
-  if (checkRuns === null) {
-    return <Skeleton className="h-6 w-full" />;
-  }
-  if (checkRuns.length === 0) {
-    return <p className="text-sm text-muted-foreground">No checks reported for this commit.</p>;
-  }
-
-  return (
-    <Card className="p-4">
-      <ul className="flex flex-col gap-3">
-        {checkRuns.map((run) => {
-          const summary = getSummary(run.details_json);
-          const hasRawDetails = hasDetails(run.details_json);
-          const expanded = expandedCheck === run.id;
-          return (
-            <li key={run.id} className="flex flex-col gap-1 text-sm">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                {run.status !== "completed" ? (
-                  <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-                ) : (
-                  (CHECK_ICON[run.conclusion ?? ""] ?? <CircleDot className="size-3.5 text-muted-foreground" />)
-                )}
-                <span className="font-mono">{run.context}</span>
-                <span className="text-xs text-muted-foreground">{run.status === "completed" ? run.conclusion : run.status}</span>
-                {/* `created_at` is the only real timestamp this row has -- a reporter
-                    posts once, at completion (`report_check_run`'s own doc), so there
-                    is no real "started at" to compute an actual duration from. Shown
-                    as-is rather than fabricating a duration from nothing. */}
-                <span className="text-xs text-muted-foreground" title={new Date(run.created_at).toISOString()}>
-                  {new Date(run.created_at).toLocaleString()}
-                </span>
-                <div className="ml-auto flex items-center gap-3">
-                  {run.target_url && (
-                    <a
-                      href={run.target_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground underline hover:text-foreground"
-                    >
-                      View in Jenkins
-                      <ExternalLink className="size-3" />
-                    </a>
-                  )}
-                  {hasRawDetails && (
-                    <button
-                      type="button"
-                      className="text-xs text-muted-foreground underline hover:text-foreground"
-                      onClick={() => setExpandedCheck((prev) => (prev === run.id ? null : run.id))}
-                    >
-                      {expanded ? "Hide raw details" : "Raw details"}
-                    </button>
-                  )}
-                </div>
-              </div>
-              {summary && <Markdown className="pl-[1.375rem] text-xs text-muted-foreground">{summary}</Markdown>}
-              {hasRawDetails && expanded && (
-                <pre className="overflow-x-auto rounded-md border bg-muted/30 p-2 text-xs">{JSON.stringify(run.details_json, null, 2)}</pre>
-              )}
-            </li>
-          );
-        })}
       </ul>
     </Card>
   );
