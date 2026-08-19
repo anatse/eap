@@ -15,12 +15,13 @@
 //! possession of the *matching* private key at connect time, over the
 //! key this endpoint derives the fingerprint from).
 //!
-//! **Revoke, unlike PAT's, gets a real route.** `auth::pat::revoke`
-//! exists but was never wired to a route (a PAT's own `expires_at` is its
-//! primary lifecycle control). An SSH key has no expiry field at all
-//! (see the migration's own header comment) — revocation is the *only*
-//! way to retire a compromised one, so leaving it unreachable here would
-//! be a real gap, not a deferred nicety.
+//! **Revocation is the only way to retire a key.** An SSH key has no
+//! expiry field at all (see the migration's own header comment), unlike
+//! a PAT's own `expires_at` — so unlike a PAT, which has a secondary
+//! lifecycle control, an SSH key with no route to revoke it would have
+//! no way to retire a compromised one at all. (NF-10 has since given
+//! `auth::pat::revoke` — pre-existing since P1-3 but unrouted until then
+//! — the same real route this module's `revoke_ssh_key` already had.)
 
 use crate::state::AppState;
 use axum::{

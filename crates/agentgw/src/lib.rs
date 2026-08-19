@@ -1512,7 +1512,7 @@ impl AgentGateway {
 
         let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), &params.image, &params.command, timeout_secs).await;
 
-        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id).await {
+        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, &claims.subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
         }
 

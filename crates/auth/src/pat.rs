@@ -50,6 +50,27 @@ impl TokenKind {
             _ => TokenKind::Human,
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TokenKind::Human => "human",
+            TokenKind::Agent => "agent",
+        }
+    }
+
+    /// NF-10 (`tasks/new_features_plan.md`): parses a caller-supplied
+    /// `kind` on `POST /pats`, the untrusted-boundary counterpart to
+    /// [`Self::from_db_str`] (which trusts the CHECK-constrained column
+    /// it reads from and silently defaults instead of erroring). A
+    /// client naming an unknown kind gets a real 400, not a silent
+    /// `Human` fallback — mirrors `role_binding::Role::parse`'s shape.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "human" => Ok(TokenKind::Human),
+            "agent" => Ok(TokenKind::Agent),
+            other => Err(Error::InvalidInput(format!("unknown PAT kind {other:?} (expected `human` or `agent`)"))),
+        }
+    }
 }
 
 /// A freshly minted token: `id` for bookkeeping (revocation, listing),
@@ -60,6 +81,26 @@ impl TokenKind {
 pub struct IssuedToken {
     pub id: Uuid,
     pub token: String,
+}
+
+/// NF-10: one listed PAT. Deliberately carries nothing that could
+/// reconstruct the secret — no `token_hash` field at all, not even a
+/// truncated/masked one — matching [`IssuedToken`]'s own "shown exactly
+/// once" contract; a list endpoint that included the hash would make
+/// that contract a lie the moment someone read the response body instead
+/// of the create-time one.
+#[derive(Debug, Clone)]
+pub struct PatSummary {
+    pub id: Uuid,
+    pub subject: String,
+    pub name: String,
+    pub kind: TokenKind,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    /// `None` for an active token — the same "how would a caller ever
+    /// tell them apart" gap `ssh_key::SshPublicKey::revoked_at` closed
+    /// (UI-7); this is that fix's PAT-side counterpart.
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 /// Mints a new PAT for `subject` (the identity that will own it — the
@@ -101,6 +142,38 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 
     Ok(IssuedToken { id, token: format!("{TOKEN_PREFIX}_{id}_{secret}") })
 }
+
+/// NF-10: "list my tokens" — every PAT `subject` has ever minted, revoked
+/// ones included (same reasoning as `ssh_key::list_for_subject`: an owner
+/// needs to see a revoke actually took, not have the row vanish and
+/// leave them guessing), newest first. Never selects `token_hash` — see
+/// [`PatSummary`]'s own doc.
+pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSummary>> {
+    let rows: Vec<PatSummaryRow> = sqlx::query_as(
+        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at \
+         FROM personal_access_token WHERE subject = $1 ORDER BY created_at DESC",
+    )
+    .bind(subject)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to list PATs: {e}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at)| PatSummary {
+            id,
+            subject,
+            name,
+            kind: TokenKind::from_db_str(&kind),
+            created_at,
+            expires_at,
+            revoked_at,
+        })
+        .collect())
+}
+
+/// `(id, subject, name, kind, created_at, expires_at, revoked_at)`.
+type PatSummaryRow = (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
 /// Classifies a failure to reach `personal_access_token` as
 /// [`Error::Unavailable`] (a connection-level failure — Postgres itself may
@@ -192,15 +265,31 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
 
 /// Revokes a PAT immediately — `verify` above rejects it on the very next
 /// call, not after some cache/TTL delay, matching the DoD's "revoked PAT
-/// rejected immediately" verbatim. Idempotent: revoking an already-revoked
-/// (or nonexistent) token is not an error, since the caller's intent —
-/// "this token must not work" — is already satisfied either way.
-pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
+/// rejected immediately" verbatim.
+///
+/// **NF-10 (`tasks/new_features_plan.md`): scoped to `(id, subject)`,
+/// doubling as the ownership check** — a real behavior change from this
+/// function's pre-NF-10 shape (`revoke(pool, id)`, no ownership scoping
+/// at all, since it had no HTTP route and every caller already trusted
+/// the id). Now that `DELETE /pats/{id}` exists, revoking a token that
+/// exists but belongs to someone else, doesn't exist, or is already
+/// revoked, is `Error::NotFound` — the same "no oracle for which case"
+/// collapse `verify`'s own error already uses, and the exact shape
+/// `ssh_key::revoke` established first. No longer idempotent on an
+/// already-revoked token (it wasn't idempotent for "someone else's
+/// token" either, which is the case that actually matters — see
+/// `ssh_key::revoke`'s doc for why treating a re-revoke as `NotFound`
+/// too is the honest, consistent choice rather than a special case).
+pub async fn revoke(pool: &PgPool, id: Uuid, subject: &str) -> Result<()> {
+    let result = sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL")
         .bind(id)
+        .bind(subject)
         .execute(pool)
         .await
         .map_err(|e| Error::Other(format!("failed to revoke PAT: {e}")))?;
+    if result.rows_affected() == 0 {
+        return Err(Error::NotFound(format!("no PAT {id} owned by this caller")));
+    }
     Ok(())
 }
 
@@ -256,13 +345,58 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_token_is_rejected_immediately() {
         let pool = test_support::ephemeral_db_pool().await;
-        let issued = create(&pool, &unique_subject(), "test token", None).await.unwrap();
+        let subject = unique_subject();
+        let issued = create(&pool, &subject, "test token", None).await.unwrap();
         verify(&pool, &issued.token).await.expect("should verify before revocation");
 
-        revoke(&pool, issued.id).await.unwrap();
+        revoke(&pool, issued.id, &subject).await.unwrap();
 
         let err = verify(&pool, &issued.token).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    /// NF-10: the same ownership scoping `ssh_key::revoke`'s own
+    /// `revoking_someone_elses_key_is_not_found_not_a_silent_success` test
+    /// proves, applied here now that `revoke` takes a `subject`.
+    #[tokio::test]
+    async fn revoking_someone_elses_pat_is_not_found_not_a_silent_success() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let owner = unique_subject();
+        let issued = create(&pool, &owner, "test token", None).await.unwrap();
+
+        let err = revoke(&pool, issued.id, "someone-else").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+
+        // Proves the rejected revoke really did nothing.
+        verify(&pool, &issued.token).await.expect("an impostor's revoke attempt must not have revoked the real owner's token");
+    }
+
+    /// NF-10: `list_for_subject` returns a real `PatSummary` (kind,
+    /// timestamps, revocation state) but never anything that could
+    /// reconstruct the token — the DoD's "listing PATs never returns a
+    /// token or its hash," pinned by construction: `PatSummary` has no
+    /// field capable of carrying either.
+    #[tokio::test]
+    async fn listing_a_subjects_pats_reflects_kind_and_revocation_but_never_a_secret() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let human = create(&pool, &subject, "human token", None).await.unwrap();
+        let agent = create_agent(&pool, &subject, "agent token", None).await.unwrap();
+        revoke(&pool, human.id, &subject).await.unwrap();
+
+        // A different subject's token must never show up in this list.
+        create(&pool, &unique_subject(), "someone else's token", None).await.unwrap();
+
+        let mut listed = list_for_subject(&pool, &subject).await.unwrap();
+        listed.sort_by_key(|p| p.name.clone());
+
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, agent.id);
+        assert_eq!(listed[0].kind, TokenKind::Agent);
+        assert!(listed[0].revoked_at.is_none());
+        assert_eq!(listed[1].id, human.id);
+        assert_eq!(listed[1].kind, TokenKind::Human);
+        assert!(listed[1].revoked_at.is_some(), "a revoked PAT must still be listed, with revoked_at set");
     }
 
     #[tokio::test]

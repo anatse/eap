@@ -636,6 +636,27 @@ paths:
         "403":
           description: Authenticated, but lacks `read` on this repository.
   /pats:
+    get:
+      operationId: listPats
+      summary: List the caller's own personal access tokens, newest first (NF-10).
+      description: >
+        Bearer-only, same reasoning as POST below. Never returns a token or
+        its hash (see PatSummaryResponse) — includes revoked tokens, with
+        revoked_at set, so a revoke is visibly confirmed rather than the row
+        silently vanishing.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's PATs (including revoked ones — see PatSummaryResponse).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PatSummaryResponse"
+        "401":
+          description: Missing or invalid credentials, or credentials were a PAT.
     post:
       operationId: createPat
       summary: Mint a personal access token for the caller.
@@ -658,8 +679,34 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PatResponse"
+        "400":
+          description: Unrecognized `kind` (expected `human` or `agent`).
         "401":
           description: Missing or invalid credentials, or credentials were a PAT.
+  /pats/{id}:
+    delete:
+      operationId: revokePat
+      summary: Revoke one of the caller's own personal access tokens (NF-10).
+      description: >
+        Bearer-only, same reasoning as POST /pats. Rejects on the very next
+        request that presents the revoked token — no cache/TTL delay
+        (auth::pat::revoke's doc).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          description: Missing or invalid credentials, or credentials were a PAT.
+        "404":
+          description: No such PAT owned by this caller.
   /ssh-keys:
     get:
       operationId: listSshKeys
@@ -2259,10 +2306,10 @@ components:
       description: >
         Personal access token (P1-3): the password half carries the
         `pat_<id>_<secret>` token; the username half is free text and is
-        never checked. Accepted on every route except POST /pats and the
-        /ssh-keys routes, which are Bearer-only so a leaked PAT cannot mint
-        its own successor or add an SSH key that would authenticate as its
-        owner over a second transport.
+        never checked. Accepted on every route except the /pats routes and
+        the /ssh-keys routes, which are Bearer-only so a leaked PAT cannot
+        mint, enumerate, or revoke other PATs, or add an SSH key that would
+        authenticate as its owner over a second transport.
   schemas:
     CreateRepoRequest:
       type: object
@@ -2454,6 +2501,12 @@ components:
           type: string
           format: date-time
           nullable: true
+        kind:
+          type: string
+          enum: [human, agent]
+          description: >
+            NF-10. Defaults to `human` when omitted. An unrecognized value
+            is a 400, not a silent fallback.
     PatResponse:
       type: object
       required: [id, token]
@@ -2466,6 +2519,32 @@ components:
           description: >
             The full `pat_<id>_<secret>` token, shown exactly once — nothing
             that could reconstruct it is persisted.
+    PatSummaryResponse:
+      type: object
+      required: [id, name, kind, created_at]
+      description: >
+        NF-10. Deliberately carries nothing that could reconstruct the
+        token — no token/token_hash field exists on this schema at all.
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [human, agent]
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
     RegisterSshKeyRequest:
       type: object
       required: [name, public_key_openssh]

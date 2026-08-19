@@ -779,7 +779,7 @@ mod tests {
     async fn platform_identity_provider_rejects_a_revoked_pat() {
         let pool = test_support::ephemeral_db_pool().await;
         let issued = pat::create(&pool, "someone", "test token", None).await.unwrap();
-        pat::revoke(&pool, issued.id).await.unwrap();
+        pat::revoke(&pool, issued.id, "someone").await.unwrap();
 
         let provider = PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool);
         let err = provider
@@ -840,7 +840,7 @@ mod tests {
             .await
             .expect("should authenticate before revocation, warming the fallback cache");
 
-        pat::revoke(&pool, issued.id).await.unwrap();
+        pat::revoke(&pool, issued.id, "someone").await.unwrap();
 
         let err = provider
             .authenticate(Credentials { principal: "ignored".to_string(), secret: issued.token })

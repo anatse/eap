@@ -608,7 +608,9 @@ fn build_app(state: AppState) -> Router {
         // REST (`agent_activity.rs`) — the same `agent_provenance` rows
         // `list_agent_activity` (MCP) reads, now visible from the web UI.
         .route("/repos/{id}/agent-activity", get(agent_activity::list_agent_activity))
-        .route("/pats", post(pats::create_pat))
+        // NF-10: list + revoke, alongside the pre-existing create.
+        .route("/pats", get(pats::list_pats).post(pats::create_pat))
+        .route("/pats/{id}", axum::routing::delete(pats::revoke_pat))
         // P3-6: SSH public-key self-service (`ssh_keys.rs`).
         .route("/ssh-keys", get(ssh_keys::list_ssh_keys).post(ssh_keys::register_ssh_key))
         .route("/ssh-keys/{id}", axum::routing::delete(ssh_keys::revoke_ssh_key))
@@ -988,6 +990,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/blame", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
+        RouteSpec { method: "GET", path: "/pats", body: None },
+        RouteSpec { method: "DELETE", path: "/pats/{id}", body: None },
         RouteSpec { method: "GET", path: "/ssh-keys", body: None },
         RouteSpec { method: "POST", path: "/ssh-keys", body: Some(r#"{"name":"x","public_key_openssh":"ssh-ed25519 AAAA x"}"#) },
         RouteSpec { method: "DELETE", path: "/ssh-keys/{id}", body: None },
@@ -1778,6 +1782,144 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// NF-10 DoD, verbatim: "a revoked PAT stops authenticating on the
+    /// very next request." `a_revoked_pat_is_rejected_immediately_on_git_http`
+    /// already proves this over git-http; this pins the same property at
+    /// the plain REST layer (Basic auth against `GET /repos`), driven
+    /// entirely through the real `POST`/`DELETE /pats` routes NF-10 adds.
+    #[tokio::test]
+    async fn a_revoked_pat_stops_authenticating_on_the_very_next_request() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let app = build_app(state);
+        let bearer = format!("Bearer {token}");
+
+        let (status, pat) = post_json_as(&app, Some(&bearer), "/pats", serde_json::json!({ "name": "revoke-me-rest" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let pat_id = pat["id"].as_str().unwrap().to_string();
+        let pat_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", pat["token"].as_str().unwrap())));
+
+        let (status, _) = get_json_as(&app, Some(&pat_basic), "/repos").await;
+        assert_eq!(status, StatusCode::OK, "the freshly minted PAT should authenticate before revocation");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/pats/{pat_id}"))
+                    .header("authorization", &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, _) = get_json_as(&app, Some(&pat_basic), "/repos").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a revoked PAT must be rejected on the very next request, no cache/TTL delay");
+    }
+
+    /// NF-10 DoD, verbatim: "listing PATs never returns a token or its
+    /// hash." Also proves `kind` routing (`kind: "agent"` on create shows
+    /// up in the listing) and `revoked_at` visibility (UI-7's own fix,
+    /// applied here identically) in the same pass.
+    #[tokio::test]
+    async fn listing_pats_never_returns_a_token_or_its_hash() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let app = build_app(state);
+        let bearer = format!("Bearer {token}");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let human_name = format!("human-{suffix}");
+        let agent_name = format!("agent-{suffix}");
+
+        let (status, _) = post_json_as(&app, Some(&bearer), "/pats", serde_json::json!({ "name": human_name })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, agent) =
+            post_json_as(&app, Some(&bearer), "/pats", serde_json::json!({ "name": agent_name, "kind": "agent" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let agent_id = agent["id"].as_str().unwrap().to_string();
+
+        // Revoke the agent one, so the listing also proves revoked_at
+        // visibility in the same request.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/pats/{agent_id}"))
+                    .header("authorization", &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, listed) = get_json_as(&app, Some(&bearer), "/pats").await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed.as_array().unwrap();
+        assert!(
+            listed.iter().any(|p| p["name"] == human_name && p["kind"] == "human" && p["revoked_at"].is_null()),
+            "listing should show the human PAT, active: {listed:?}"
+        );
+        assert!(
+            listed.iter().any(|p| p["name"] == agent_name && p["kind"] == "agent" && p["revoked_at"].is_string()),
+            "listing should show the agent PAT, revoked: {listed:?}"
+        );
+        for pat in listed {
+            assert!(pat.get("token").is_none(), "a listed PAT must never carry the token: {pat}");
+            assert!(pat.get("token_hash").is_none(), "a listed PAT must never carry the hash: {pat}");
+        }
+    }
+
+    /// NF-10: `TokenKind::parse`'s real 400, not a silent fallback to
+    /// `human` — see its own doc for why that distinction matters.
+    #[tokio::test]
+    async fn creating_a_pat_with_an_unknown_kind_is_rejected() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    ).await;
+        let app = build_app(state);
+        let bearer = format!("Bearer {token}");
+
+        let (status, _) = post_json_as(&app, Some(&bearer), "/pats", serde_json::json!({ "name": "x", "kind": "robot" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     /// P1-3's proof point: a PAT minted via `POST /pats` — presented as
     /// `Authorization: Basic`, password half — clones and pushes over
     /// Smart HTTP exactly like a Bearer JWT does. Git-over-HTTPS clients
@@ -2031,7 +2173,6 @@ mod tests {
     ).await;
         let repo_path = format!("patrevoke-{}", Uuid::new_v4().simple());
         let (_repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
-        let db_pool = state.db_pool.clone();
 
         let app = build_app(state);
         tokio::spawn(async move {
@@ -2060,7 +2201,17 @@ mod tests {
             .expect("failed to spawn git clone");
         assert!(status.success(), "clone should succeed before revocation");
 
-        auth::pat::revoke(&db_pool, pat_id).await.unwrap();
+        // NF-10: revocation now has a real route -- drive it through the
+        // real HTTP API (the same bearer JWT that minted the PAT) rather
+        // than calling `auth::pat::revoke` directly, so this test also
+        // proves `DELETE /pats/{id}` is wired up end to end.
+        let revoke_resp = reqwest::Client::new()
+            .delete(format!("http://{addr}/pats/{pat_id}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp.status(), reqwest::StatusCode::NO_CONTENT);
 
         let after = tempfile::tempdir().unwrap();
         let status = tokio::process::Command::new("git")
