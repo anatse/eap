@@ -94,7 +94,7 @@ use metadata::{
     Effect, MetadataRepository, OrganizationRepository, PolicyLine, RepoVisibility, Role, RoleBindingRepository,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -196,17 +196,16 @@ pub trait Authorizer: Send + Sync {
     /// `Err(Error::Forbidden)` if not.
     ///
     /// **Org-less resources are allowed for any authenticated caller**
-    /// ([`Decision::AllowedUnscoped`]). Every repository created before
-    /// P1-4 has `org_id IS NULL` and there is no tree above it to carry a
-    /// binding, so the alternatives were: deny them all (breaks every
-    /// existing repository and every Phase-0/P1 regression fixture, for a
-    /// blast radius this task's DoD does not ask for), or invent an
-    /// implicit root org (a fabricated policy node no one granted anything
-    /// at). Preserving today's behaviour for exactly the resources that
-    /// already had it, while real enforcement applies the moment a resource
-    /// has an `org_id`, is the honest middle — but it does mean an org-less
-    /// repository stays as open as it is today until someone gives it an
-    /// org.
+    /// ([`Decision::AllowedUnscoped`]) **unless strict mode is on** (NF-12,
+    /// [`set_strict_org_scoping`](Self::set_strict_org_scoping)). Every
+    /// repository created before P1-4 has `org_id IS NULL` and there is no
+    /// tree above it to carry a binding, so the alternatives were: deny
+    /// them all outright (breaks every existing repository and every
+    /// Phase-0/P1 regression fixture for a blast radius that task's DoD
+    /// never asked for), or invent an implicit root org (a fabricated
+    /// policy node no one granted anything at). Preserving today's
+    /// behaviour by default, with a real flag to close it once operators
+    /// are ready, is the honest middle.
     async fn enforce(&self, claims: &Claims, resource: Resource, action: Action) -> Result<Decision>;
 
     /// Reloads the policy from Postgres and drops every cached decision at
@@ -221,6 +220,21 @@ pub trait Authorizer: Send + Sync {
     /// reloaded in full; only the per-decision memo can be — and is —
     /// narrowed to the affected subtree.
     async fn invalidate(&self, org_path: &str) -> Result<()>;
+
+    /// NF-12: flips whether an org-less resource's [`enforce`](Self::enforce)
+    /// returns [`Decision::AllowedUnscoped`] (off, the default every
+    /// constructor starts with — unchanged Phase-0 behaviour, so the
+    /// existing regression suite is unaffected unless a test opts in) or
+    /// `Err(Error::Forbidden)` (on). A trait method, not a `CasbinAuthorizer`-
+    /// only one, so the one real production call site (`apps/server::main`)
+    /// can flip it through the `Arc<dyn Authorizer>` `AppState.authorizer`
+    /// already holds, matching this project's established "narrow, explicit
+    /// override after construction" shape for every other config-driven
+    /// `AppState` field (`git_clone_base_url`, `region_role`, ...) —
+    /// `build_state` itself deliberately takes no `AppConfig` (see its own
+    /// doc), so the real entry point applies this the same way it applies
+    /// those.
+    fn set_strict_org_scoping(&self, strict: bool);
 }
 
 /// The casbin model. `p_eft` + the priority effector is what makes
@@ -415,6 +429,14 @@ pub struct CasbinAuthorizer {
     /// since a move/rename is the one write that changes this cache's
     /// answer.
     org_path_cache: common::StaleWhileErrorCache<Resource, ResourceFacts>,
+    /// NF-12: `false` (Phase-0 behaviour, unaffected) until
+    /// [`Authorizer::set_strict_org_scoping`] flips it — see that method's
+    /// own doc for why every constructor starts here rather than reading a
+    /// default from somewhere. `AtomicBool` rather than plain `bool` since
+    /// `enforce`/`invalidate` only ever take `&self` (this project's own
+    /// "no `Mutex` where an atomic suffices" precedent, matching
+    /// `memo_hits`/`memo_misses` immediately above).
+    strict_org_scoping: AtomicBool,
 }
 
 /// What [`CasbinAuthorizer::resource_facts_of`] resolves a [`Resource`] to
@@ -483,6 +505,7 @@ impl CasbinAuthorizer {
             memo_hits: AtomicUsize::new(0),
             memo_misses: AtomicUsize::new(0),
             org_path_cache: common::StaleWhileErrorCache::new(ORG_PATH_CACHE_TTL),
+            strict_org_scoping: AtomicBool::new(false),
         })
     }
 
@@ -534,13 +557,31 @@ impl Authorizer for CasbinAuthorizer {
     async fn enforce(&self, claims: &Claims, resource: Resource, action: Action) -> Result<Decision> {
         let facts = self.resource_facts_of(resource).await?;
         let Some(org_path) = facts.org_path else {
-            tracing::debug!(
+            // NF-12: `tracing::warn!`, not `debug!`, regardless of which
+            // branch below fires — so any remaining org-less traffic is
+            // visible in logs *before* strict mode is flipped on, not
+            // just after (the whole point of running with it off for a
+            // while first).
+            if self.strict_org_scoping.load(Ordering::Relaxed) {
+                tracing::warn!(
+                    subject = %claims.subject,
+                    action = action.as_str(),
+                    "denied: resource is outside the org tree and strict mode is enabled (NF-12)"
+                );
+                // Unscoped resources never consult a policy, so they never
+                // touch the memo either — there is nothing to cache, in
+                // either mode.
+                return Err(Error::Forbidden(format!(
+                    "subject {} may not {} an org-less resource under strict mode",
+                    claims.subject,
+                    action.as_str()
+                )));
+            }
+            tracing::warn!(
                 subject = %claims.subject,
                 action = action.as_str(),
-                "authorization skipped: resource is outside the org tree (P1-5 unscoped default)"
+                "authorization skipped: resource is outside the org tree (P1-5 unscoped default, strict mode is off)"
             );
-            // Unscoped resources never consult a policy, so they never
-            // touch the memo either — there is nothing to cache.
             return Ok(Decision::AllowedUnscoped);
         };
 
@@ -624,6 +665,10 @@ impl Authorizer for CasbinAuthorizer {
         self.org_path_cache
             .retain(|_resource, facts| !facts.org_path.as_deref().is_some_and(|p| org_scope_match(p, org_path)));
         Ok(())
+    }
+
+    fn set_strict_org_scoping(&self, strict: bool) {
+        self.strict_org_scoping.store(strict, Ordering::Relaxed);
     }
 }
 

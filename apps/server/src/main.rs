@@ -433,6 +433,12 @@ async fn main() {
         panic!("APP_REGION_ROLE=read_replica requires APP_PRIMARY_BASE_URL to be set");
     }
     state.primary_base_url = cfg.primary_base_url.clone();
+    // NF-12: same "narrow, explicit override after construction" shape --
+    // `authorizer` is an `Arc<dyn Authorizer>`, not a plain field, so the
+    // override goes through the trait method `set_strict_org_scoping`
+    // rather than field assignment, but it's still applied here, once,
+    // right alongside every other config-driven `AppState` override.
+    state.authorizer.set_strict_org_scoping(cfg.strict_org_scoping);
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
     // process; not tied to the axum server's lifetime beyond the process
@@ -6955,6 +6961,38 @@ mod tests {
 
         fn a_sha() -> String {
             "a".repeat(40)
+        }
+
+        /// NF-12's own named acceptance test, verbatim, closing the
+        /// merge-gate-bypass instance found while scoping `NF-6`:
+        /// `report_check_run` gates on `Action::Write`, which is
+        /// `AllowedUnscoped` on an org-less repo -- so with strict mode
+        /// off, any authenticated principal (zero bindings, no standing
+        /// at all) can `POST` a fabricated "passing" check run on an
+        /// org-less repo's commit, and `merge_gate` would honor it as
+        /// real. Strict mode closes exactly that.
+        #[tokio::test]
+        async fn an_unbound_principal_cannot_post_a_passing_check_run_on_an_org_less_repo_under_strict_mode() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            state.authorizer.set_strict_org_scoping(true);
+            let mallory = authenticated_as(&state.db_pool, "mallory-no-bindings").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("strict-check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&mallory),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "agent/validate", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "strict mode must deny an unbound principal posting a check run on an org-less repo"
+            );
         }
 
         #[tokio::test]

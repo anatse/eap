@@ -158,6 +158,18 @@ pub struct AppConfig {
     /// forwarded to Region A"). `None` on a primary node.
     #[serde(default)]
     pub primary_base_url: Option<String>,
+    /// NF-12 (`tasks/new_features_plan.md`): when `true`,
+    /// `auth::authz::CasbinAuthorizer::enforce` denies an org-less
+    /// resource (`Decision::AllowedUnscoped`) instead of allowing it for
+    /// any authenticated caller — the P1-5 unscoped default `ARCHITECTURE.md`
+    /// itself calls out as a real, tracked gap. Defaults `true` **only
+    /// because `NF-11` has already run** on every environment this default
+    /// matters for — the real blast radius (which org-less resources this
+    /// would newly deny) is a *measured* zero on the live dogfood database
+    /// at the time this default flipped, not a guess; a deployment that
+    /// still has org-less repositories (this migration not yet applied)
+    /// should set this `false` explicitly until it has.
+    pub strict_org_scoping: bool,
 }
 
 impl Default for AppConfig {
@@ -189,6 +201,7 @@ impl Default for AppConfig {
             validation_image_allowlist: String::new(),
             region_role: "primary".to_string(),
             primary_base_url: None,
+            strict_org_scoping: true,
         }
     }
 }
@@ -241,6 +254,7 @@ mod tests {
         assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
+        assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
     }
 
     #[test]

@@ -341,6 +341,26 @@ async fn an_org_less_repository_is_unscoped_and_allowed_for_any_authenticated_ca
     }
 }
 
+/// NF-12's own red-first acceptance case, verbatim: "a principal with zero
+/// bindings clones an org-less repo and gets 403 with the flag on,
+/// succeeds with it off." One `Fixture`, the flag flipped both ways, so
+/// the only variable between the two assertions is the flag itself.
+#[tokio::test]
+async fn strict_org_scoping_denies_an_org_less_repository_when_on_and_allows_it_when_off() {
+    let f = Fixture::new().await;
+    let repo = f.repo_in(None).await;
+
+    f.authorizer.set_strict_org_scoping(true);
+    f.assert_denied("anyone-at-all", Resource::Repository(repo), Action::Read).await;
+
+    f.authorizer.set_strict_org_scoping(false);
+    assert_eq!(
+        f.assert_allowed("anyone-at-all", Resource::Repository(repo), Action::Read).await,
+        Decision::AllowedUnscoped,
+        "flipping the flag back off must restore the unscoped default immediately, no cache/TTL delay"
+    );
+}
+
 /// A binding created after the authorizer was constructed takes effect
 /// immediately — the property that makes the P1-6 caching task meaningful
 /// (and the one a naive "load the policy once at startup" implementation
