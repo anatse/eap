@@ -39,6 +39,11 @@
 //!   `weblint-report`'s own diagnostic list under a failed lint step, or
 //!   a captured log tail under a failed `check`/`web-build` — see
 //!   `build_report.rs`.
+//! - `nf11-backfill-report` (`tasks/new_features_plan.md` NF-11):
+//!   read-only dry run for the org-less-repository backfill migration —
+//!   reports the real blast radius (how many repos are org-less today)
+//!   against a real Postgres before the migration ever applies — see
+//!   `nf11_backfill_report.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
@@ -48,6 +53,7 @@ mod bench_storage;
 mod build_report;
 mod clippy_report;
 mod load_test;
+mod nf11_backfill_report;
 mod report;
 mod seed_pat;
 mod weblint_report;
@@ -67,10 +73,11 @@ fn main() -> ExitCode {
         Some("clippy-report") => clippy_report::run(&args[1..]),
         Some("weblint-report") => weblint_report::run(&args[1..]),
         Some("build-report") => build_report::run(&args[1..]),
+        Some("nf11-backfill-report") => nf11_backfill_report::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, or `build-report`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, or `nf11-backfill-report`)"
             );
             ExitCode::FAILURE
         }

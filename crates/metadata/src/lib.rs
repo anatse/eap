@@ -505,6 +505,74 @@ mod tests {
         assert_eq!(fetched.fork_network_id, None);
     }
 
+    /// NF-11 (`tasks/new_features_plan.md` §3.1): the DoD's own test, "no
+    /// repository row has a null org_id after the backfill," proven by
+    /// running the exact two statements
+    /// `db/changelogs/0034-unclaimed-org-repo-backfill.sql` runs against
+    /// a fresh ephemeral database (where the real migration itself is a
+    /// no-op, since no repository rows exist yet when it applies) — this
+    /// instead proves the *mechanism*: an org-less repo is assigned to
+    /// `unclaimed`, an already org-scoped repo is left alone, and no
+    /// `org_id` is null afterward.
+    #[tokio::test]
+    async fn the_nf11_backfill_query_assigns_every_org_less_repo_to_unclaimed_and_leaves_scoped_ones_alone() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+
+        let real_org = orgs
+            .create_organization(
+                common::OrgId::generate(),
+                None,
+                "Acme",
+                common::OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let org_less_id = RepoId::generate();
+        repo.create_repository(org_less_id, unique_path("orgless"), None, "/data/repos/orgless.git").await.unwrap();
+        let scoped_id = RepoId::generate();
+        repo.create_repository(scoped_id, unique_path("scoped"), Some(real_org.id.as_uuid()), "/data/repos/scoped.git")
+            .await
+            .unwrap();
+
+        // The exact two statements 0034's changesets run.
+        sqlx::query(
+            "INSERT INTO organization (id, parent_id, name, slug) \
+             SELECT gen_random_uuid(), NULL, 'Unclaimed', 'unclaimed' \
+             WHERE NOT EXISTS (SELECT 1 FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE repository SET org_id = (SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL) \
+             WHERE org_id IS NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (unclaimed_id,): (Uuid,) =
+            sqlx::query_as("SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let backfilled = repo.get_repository(org_less_id).await.unwrap();
+        assert_eq!(backfilled.org_id, Some(unclaimed_id), "an org-less repo must be assigned to 'unclaimed'");
+
+        let untouched = repo.get_repository(scoped_id).await.unwrap();
+        assert_eq!(untouched.org_id, Some(real_org.id.as_uuid()), "an already org-scoped repo must not be reassigned");
+
+        let (remaining_null,): (i64,) = sqlx::query_as("SELECT count(*) FROM repository WHERE org_id IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_null, 0, "no repository row should have a null org_id after the backfill");
+    }
+
     #[tokio::test]
     async fn create_fork_repository_records_its_lineage() {
         let pool = test_support::ephemeral_db_pool().await;
