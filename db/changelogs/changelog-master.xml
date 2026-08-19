@@ -46,4 +46,5 @@
     <include file="0032-agent-provenance-and-decision-record-attribution.sql" relativeToChangelogFile="true"/>
     <include file="0033-repository-visibility-and-archived-at.sql" relativeToChangelogFile="true"/>
     <include file="0034-unclaimed-org-repo-backfill.sql" relativeToChangelogFile="true"/>
+    <include file="0035-webhook-delivery-response.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -268,6 +268,7 @@ async fn build_state(
         secret_store,
         search_index,
         wasm_host,
+        http_client: reqwest::Client::new(),
         code_intel,
         rationale_graph,
         embedder,
@@ -453,15 +454,17 @@ async fn main() {
     // P1-13: mirrors every domain event onto `audit_event`. One
     // process-lifetime task, same shape as the two consumers above.
     audit::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), "audit-service");
-    // P1-14: delivers signed webhooks on RepositoryUpdated. A fresh
-    // reqwest::Client (connection-pooling, not per-request) dedicated to
-    // outbound webhook delivery.
+    // P1-14: delivers signed webhooks on RepositoryUpdated. NF-13:
+    // `state.http_client`, not a fresh `reqwest::Client::new()` here --
+    // shared with the on-demand redeliver handler (`webhooks::redeliver_delivery`)
+    // so a manual redelivery reuses the same connection pool the
+    // background consumer already warmed up.
     webhooks::spawn_consumer(
         &cfg.kafka_brokers,
         state.db_pool.clone(),
         state.secret_store.clone(),
         state.wasm_host.clone(),
-        reqwest::Client::new(),
+        state.http_client.clone(),
         "webhook-notifier",
     );
     // P2-6: walks new commits via GitBackend on every RepositoryUpdated,
@@ -639,8 +642,17 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/webhooks",
             get(webhooks::list_webhooks).post(webhooks::create_webhook),
         )
-        .route("/repos/{id}/webhooks/{webhook_id}", axum::routing::delete(webhooks::delete_webhook))
+        .route(
+            "/repos/{id}/webhooks/{webhook_id}",
+            axum::routing::delete(webhooks::delete_webhook).patch(webhooks::patch_webhook),
+        )
+        // NF-13: secret rotation and redelivery (`webhooks.rs`).
+        .route("/repos/{id}/webhooks/{webhook_id}/rotate-secret", post(webhooks::rotate_webhook_secret))
         .route("/repos/{id}/webhooks/{webhook_id}/deliveries", get(webhooks::list_deliveries))
+        .route(
+            "/repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver",
+            post(webhooks::redeliver_delivery),
+        )
         // P2-4: Merge Request lifecycle (`merge_requests.rs`).
         .route(
             "/repos/{id}/merge-requests",
@@ -1025,7 +1037,10 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
+        RouteSpec { method: "PATCH", path: "/repos/{id}/webhooks/{webhook_id}", body: Some(r#"{"url":"http://x"}"#) },
+        RouteSpec { method: "POST", path: "/repos/{id}/webhooks/{webhook_id}/rotate-secret", body: Some(r#"{"secret":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks/{webhook_id}/deliveries", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver", body: Some("{}") },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests", body: None },
         RouteSpec {
             method: "POST",
@@ -1081,6 +1096,7 @@ mod tests {
             .replace("{webhook_id}", &id.to_string())
             .replace("{mr_id}", &id.to_string())
             .replace("{pattern_id}", &id.to_string())
+            .replace("{delivery_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -5084,6 +5100,337 @@ mod tests {
 
         let checks = receiver.signature_checks.lock().await;
         assert!(checks.iter().all(|valid| *valid), "the receiver's own signature check must pass against the transformed bytes, not the original: {checks:?}");
+    }
+
+    /// NF-13's first gap, verbatim: `webhook_delivery` never recorded the
+    /// real HTTP response a receiver sent back. A receiver that answers
+    /// `200` with a real body, and one that answers `500` with a real
+    /// body, should each leave that exact status/body on the delivery
+    /// row -- not just "delivered"/"dead_lettered" with no evidence of
+    /// what the receiver actually said.
+    #[tokio::test]
+    async fn webhook_delivery_records_the_real_http_response_status_and_body() {
+        use axum::{routing::post, Router as AxumRouter};
+
+        let status_body = Arc::new(tokio::sync::Mutex::new(("received: rejected payload".to_string(),)));
+        let handler_body = status_body.clone();
+        let handler = move |_headers: axum::http::HeaderMap, _body: axum::body::Bytes| {
+            let handler_body = handler_body.clone();
+            async move {
+                let (body,) = handler_body.lock().await.clone();
+                (StatusCode::UNPROCESSABLE_ENTITY, body)
+            }
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let app_router = AxumRouter::new().route("/webhook", post(handler));
+        tokio::spawn(async move {
+            axum::serve(tokio_listener, app_router).await.unwrap();
+        });
+
+        let secret = "response-capture-secret";
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        std::mem::forget(repo_root);
+
+        let repo_path = format!("webhooktest-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+        let webhook_url = format!("http://{addr}/webhook");
+        let (status, _body) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks"), serde_json::json!({ "url": webhook_url, "secret": secret })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let (_, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let delivery = loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "dead_lettered" {
+                    break row.clone();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'dead_lettered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(delivery["response_status"], serde_json::json!(422), "the real receiver status code should be recorded, got: {delivery}");
+        assert_eq!(
+            delivery["response_body"],
+            serde_json::json!("received: rejected payload"),
+            "the real receiver body should be recorded, got: {delivery}"
+        );
+    }
+
+    /// NF-13's second gap: `POST .../deliveries/{id}/redeliver` re-sends a
+    /// past delivery on demand. Drives one real automatic delivery to a
+    /// receiver that always fails (so the row lands `dead_lettered`),
+    /// then flips the *same, still-listening* receiver to succeed (via a
+    /// shared runtime flag -- `spawn_webhook_receiver`'s own
+    /// `fail_first_n` is fixed at spawn time and can't do this) and
+    /// redelivers manually -- proving the endpoint updates the *same*
+    /// row in place (not a new one) and actually reaches the receiver
+    /// over the real HTTP/HMAC path, not just flips a status column.
+    #[tokio::test]
+    async fn redeliver_endpoint_resends_a_dead_lettered_delivery_and_updates_the_same_row() {
+        use axum::{routing::post, Router as AxumRouter};
+
+        let secret = "redeliver-secret";
+        let should_succeed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signature_checks: Arc<tokio::sync::Mutex<Vec<bool>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let handler_succeed = should_succeed.clone();
+        let handler_checks = signature_checks.clone();
+        let handler = move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let should_succeed = handler_succeed.clone();
+            let checks = handler_checks.clone();
+            async move {
+                let sig_header = headers.get("X-Hub-Signature-256").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+                hmac::Mac::update(&mut mac, &body);
+                let expected = format!("sha256={}", hmac::Mac::finalize(mac).into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+                checks.lock().await.push(sig_header == expected);
+                if should_succeed.load(std::sync::atomic::Ordering::SeqCst) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let app_router = AxumRouter::new().route("/webhook", post(handler));
+        tokio::spawn(async move {
+            axum::serve(tokio_listener, app_router).await.unwrap();
+        });
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        std::mem::forget(repo_root);
+
+        let repo_path = format!("webhooktest-{}", Uuid::new_v4().simple());
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &repo_path).await;
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+        let webhook_url = format!("http://{addr}/webhook");
+        let (status, _) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks"), serde_json::json!({ "url": webhook_url, "secret": secret })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let (_, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let dead_letter = loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "dead_lettered" {
+                    break row.clone();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'dead_lettered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let delivery_id = dead_letter["id"].as_str().unwrap().to_string();
+
+        // Now let the receiver succeed, and redeliver manually.
+        should_succeed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let receiver_calls_before = signature_checks.lock().await.len();
+
+        let (status, _) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver"), serde_json::json!({}))
+                .await;
+        assert_eq!(status, StatusCode::OK, "redeliver should succeed once the receiver accepts");
+
+        let (status, redelivered) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = redelivered.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "redelivery must update the same row in place, not insert a new one -- got {} rows", rows.len());
+        assert_eq!(rows[0]["id"], serde_json::json!(delivery_id));
+        assert_eq!(rows[0]["status"], serde_json::json!("delivered"), "the row should now reflect the successful manual redelivery: {rows:?}");
+        assert_eq!(rows[0]["response_status"], serde_json::json!(200));
+
+        let receiver_calls_after = signature_checks.lock().await.len();
+        assert!(receiver_calls_after > receiver_calls_before, "the redeliver call should have made a real new HTTP request to the receiver");
+        assert!(signature_checks.lock().await.iter().all(|valid| *valid), "every request, including the redelivery, should carry a valid HMAC signature");
+    }
+
+    /// NF-13's third gap: editing a webhook's URL. `PATCH
+    /// /repos/{id}/webhooks/{webhook_id}` should update just the URL and
+    /// leave everything else (id, created_at, has_transform) alone.
+    #[tokio::test]
+    async fn patch_webhook_updates_the_url_in_place() {
+        let secret = "patch-secret";
+        let receiver = spawn_webhook_receiver(secret, 0);
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, secret, None).await;
+        let app = build_app(state.clone());
+
+        let (_, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+        let original_created_at = webhooks_body[0]["created_at"].clone();
+
+        let (status, patched) = patch_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks/{webhook_id}"),
+            serde_json::json!({ "url": "http://example.invalid/new-webhook-url" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(patched["url"], serde_json::json!("http://example.invalid/new-webhook-url"));
+        assert_eq!(patched["id"], serde_json::json!(webhook_id));
+        assert_eq!(patched["created_at"], original_created_at, "editing the URL should not touch created_at");
+
+        let (empty_url_status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}"), serde_json::json!({ "url": "" })).await;
+        assert_eq!(empty_url_status, StatusCode::BAD_REQUEST, "an empty url must be rejected, not applied");
+        let (_, webhooks_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        assert_eq!(webhooks_after[0]["url"], serde_json::json!("http://example.invalid/new-webhook-url"), "the rejected empty-url patch must not have applied");
+    }
+
+    /// NF-13's third gap, the dangerous half, verbatim from the plan's own
+    /// DoD: "rotate in place -- delete+recreate would `CASCADE`-destroy
+    /// the delivery log (`0014-webhook.sql:42`)." Drives one real
+    /// delivery to build up delivery-log history, rotates the secret, and
+    /// proves (a) the delivery log survives with the exact same rows and
+    /// (b) a *new* delivery, signed with the *new* secret, still
+    /// verifies at the receiver -- proving the rotation is real, not just
+    /// a no-op that happens to leave the old secret working.
+    #[tokio::test]
+    async fn rotate_webhook_secret_replaces_the_signing_key_without_destroying_the_delivery_log() {
+        let old_secret = "old-rotate-secret";
+        let receiver = spawn_webhook_receiver(old_secret, 0);
+        let (state, repo_id, alice) = webhook_test_fixture(&receiver, old_secret, None).await;
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        push_and_drain_to_kafka(&state, repo_id, listener).await;
+
+        let app = build_app(state.clone());
+        let (_, webhooks_body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        let webhook_id = webhooks_body[0]["id"].as_str().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
+                if row["status"] == "delivered" {
+                    break;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("webhook delivery never reached 'delivered' before rotation: {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let (_, before_rows) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+        let before_rows = before_rows.as_array().unwrap().clone();
+        assert_eq!(before_rows.len(), 1, "should have exactly one delivery row before rotation");
+
+        // Point the (still-listening) receiver at the new secret so a
+        // post-rotation delivery actually verifies -- the receiver
+        // computes its own HMAC purely from whatever secret it's told,
+        // exactly like a real external receiver would after being told
+        // "the secret changed."
+        let new_secret = "new-rotate-secret";
+        let new_receiver = spawn_webhook_receiver(new_secret, 0);
+
+        let (status, rotated) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/rotate-secret"), serde_json::json!({ "secret": new_secret }))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rotated["id"], serde_json::json!(webhook_id));
+
+        // The delivery log must be untouched by rotation itself.
+        let (_, after_rotation_rows) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+        assert_eq!(after_rotation_rows.as_array().unwrap(), &before_rows, "rotating the secret must not touch the existing delivery log");
+
+        // Repoint the webhook's URL at the new receiver (a different
+        // listener address than the original), then redeliver: this
+        // should now sign with the *new* secret, which only the new
+        // receiver knows, proving the rotation is live.
+        let webhook_url = format!("http://{}/webhook", new_receiver.addr);
+        let (status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}"), serde_json::json!({ "url": webhook_url })).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let delivery_id = before_rows[0]["id"].as_str().unwrap();
+        let (status, _) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver"), serde_json::json!({}))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let checks = new_receiver.signature_checks.lock().await;
+        assert_eq!(checks.len(), 1, "the new receiver should have seen exactly one request, signed with the rotated secret");
+        assert!(checks[0], "the redelivered request should verify against the *new* secret, proving rotation actually took effect");
     }
 
     fn cfg_kafka_brokers() -> String {

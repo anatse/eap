@@ -157,6 +157,17 @@ pub struct AppState {
     /// First real caller is `webhooks.rs`'s optional per-`webhook_config`
     /// payload transform.
     pub wasm_host: Arc<plugin::WasmHost>,
+    /// NF-13 (`tasks/new_features_plan.md`): a shared `reqwest::Client`
+    /// for outbound webhook delivery — used both by `webhooks::spawn_consumer`
+    /// (replacing what used to be a fresh `reqwest::Client::new()` at
+    /// that one call site) and by the new on-demand
+    /// `POST .../deliveries/{delivery_id}/redeliver` handler, so a manual
+    /// redelivery reuses the same connection pool the background
+    /// consumer already warmed up rather than paying a fresh TLS
+    /// handshake every time. Cheap to clone (internally `Arc`'d, per
+    /// `reqwest`'s own docs) — the same "construct once, share" reasoning
+    /// `search_index`/`wasm_host` above already establish.
+    pub http_client: reqwest::Client,
     /// Phase 7, 7B (`ARCHITECTURE.md` §4.13) — the real SCIP code-intel
     /// read-model (`crates/intelligence`). Cheap to hold (a `PgPool`
     /// clone, same as `db_pool` itself); first real caller is

@@ -241,6 +241,121 @@ pub async fn delete_webhook(State(state): State<AppState>, headers: HeaderMap, P
     }
 }
 
+/// NF-13: "edit" — today the only way to fix a typo'd URL was
+/// delete-and-recreate, which (unlike this) throws away the delivery
+/// log via `webhook_delivery`'s `ON DELETE CASCADE` on `webhook_config`
+/// (`0014-webhook.sql:42`). Deliberately URL-only: the signing secret has
+/// its own dedicated `rotate_webhook_secret` below (a materially
+/// different operation — it mints a new `SecretStore` handle, not a
+/// plain column update), and the transform module is a write-once
+/// creation-time input with no established "edit in place" need.
+#[derive(Debug, Deserialize)]
+pub struct PatchWebhookRequest {
+    pub url: String,
+}
+
+pub async fn patch_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, webhook_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<PatchWebhookRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    if req.url.is_empty() {
+        return error_response(Error::InvalidInput("url must not be empty".to_string()));
+    }
+
+    let row: Result<Option<WebhookRow>, sqlx::Error> = sqlx::query_as(
+        "UPDATE webhook_config SET url = $1 WHERE id = $2 AND repo_id = $3 \
+         RETURNING id, repo_id, url, created_at, transform_wasm",
+    )
+    .bind(&req.url)
+    .bind(webhook_id)
+    .bind(id)
+    .fetch_optional(&state.db_pool)
+    .await;
+
+    match row {
+        Ok(Some((id, repo_id, url, created_at, transform_wasm))) => {
+            Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some() }).into_response()
+        }
+        Ok(None) => error_response(Error::NotFound(format!("webhook {webhook_id} on repo {id}"))),
+        Err(e) => error_response(Error::Other(format!("failed to update webhook config: {e}"))),
+    }
+}
+
+/// NF-13: secret rotation, **in place** — the delete-and-recreate
+/// workaround this replaces is the single most actively dangerous of the
+/// three gaps this task closes (`tasks/new_features_plan.md`'s own
+/// UI-13 row calls this out explicitly): deleting a `webhook_config` row
+/// `CASCADE`s to delete every `webhook_delivery` row referencing it
+/// (`0014-webhook.sql:42`), so rotating a secret the old way silently
+/// erased the entire delivery history. `SecretStore` has no in-place
+/// overwrite of an existing handle (`put_secret`/`resolve`/`delete_secret`
+/// only — see `crates/secrets/src/lib.rs`), so "in place" here means: the
+/// `webhook_config`/`webhook_delivery` *rows* are never touched except
+/// one column (`secret_id`) — mint a new secret, point the existing
+/// config row at it, then clean up the orphaned old one. The old
+/// secret's cleanup is best-effort (logged, not fatal) — an admin who
+/// just rotated a leaked secret needs the *new* secret live immediately
+/// far more than they need the old row garbage-collected synchronously.
+#[derive(Debug, Deserialize)]
+pub struct RotateWebhookSecretRequest {
+    pub secret: String,
+}
+
+pub async fn rotate_webhook_secret(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, webhook_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<RotateWebhookSecretRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    if req.secret.is_empty() {
+        return error_response(Error::InvalidInput("secret must not be empty".to_string()));
+    }
+
+    let old: Option<(Uuid,)> =
+        sqlx::query_as("SELECT secret_id FROM webhook_config WHERE id = $1 AND repo_id = $2").bind(webhook_id).bind(id).fetch_optional(&state.db_pool).await.unwrap_or(None);
+    let Some((old_secret_id,)) = old else {
+        return error_response(Error::NotFound(format!("webhook {webhook_id} on repo {id}")));
+    };
+
+    let new_secret_id = match state.secret_store.put_secret(req.secret.as_bytes()).await {
+        Ok(id) => id,
+        Err(e) => return error_response(e),
+    };
+
+    let row: Result<Option<WebhookRow>, sqlx::Error> = sqlx::query_as(
+        "UPDATE webhook_config SET secret_id = $1 WHERE id = $2 AND repo_id = $3 \
+         RETURNING id, repo_id, url, created_at, transform_wasm",
+    )
+    .bind(new_secret_id.as_uuid())
+    .bind(webhook_id)
+    .bind(id)
+    .fetch_optional(&state.db_pool)
+    .await;
+
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_response(Error::NotFound(format!("webhook {webhook_id} on repo {id}"))),
+        Err(e) => return error_response(Error::Other(format!("failed to rotate webhook secret: {e}"))),
+    };
+
+    if let Err(e) = state.secret_store.delete_secret(common::SecretId::new(old_secret_id)).await {
+        tracing::warn!(error = %e, webhook_id = %webhook_id, "failed to delete the old webhook secret after rotation (the new one is already live)");
+    }
+
+    let (id, repo_id, url, created_at, transform_wasm) = row;
+    Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some() }).into_response()
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct WebhookDeliveryResponse {
     pub id: Uuid,
@@ -253,6 +368,14 @@ pub struct WebhookDeliveryResponse {
     pub last_error: Option<String>,
     pub delivered_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// NF-13: the real HTTP status code the receiver returned on the
+    /// *most recent* attempt — `None` if no attempt has ever gotten a
+    /// response back (e.g. every attempt so far failed to even connect).
+    pub response_status: Option<i32>,
+    /// NF-13: the receiver's response body from the most recent attempt,
+    /// truncated to `MAX_RESPONSE_BODY_LEN` bytes — see that constant's
+    /// own doc for why this is a debug aid, not a payload archive.
+    pub response_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,7 +411,8 @@ pub async fn list_deliveries(
     let result = match query.before {
         Some(before) => {
             sqlx::query_as::<_, WebhookDeliveryResponse>(
-                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at \
+                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
+                 response_status, response_body \
                  FROM webhook_delivery WHERE webhook_config_id = $1 AND created_at < $2 ORDER BY created_at DESC LIMIT $3",
             )
             .bind(webhook_id)
@@ -299,7 +423,8 @@ pub async fn list_deliveries(
         }
         None => {
             sqlx::query_as::<_, WebhookDeliveryResponse>(
-                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at \
+                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
+                 response_status, response_body \
                  FROM webhook_delivery WHERE webhook_config_id = $1 ORDER BY created_at DESC LIMIT $2",
             )
             .bind(webhook_id)
@@ -311,6 +436,88 @@ pub async fn list_deliveries(
     match result {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => error_response(Error::Other(format!("failed to list deliveries: {e}"))),
+    }
+}
+
+/// NF-13: `POST .../deliveries/{delivery_id}/redeliver` — re-sends a
+/// past delivery on demand, over the exact same signing/transform path
+/// [`attempt_delivery`] (below) already uses for the real, automatic
+/// pipeline, so a manual redelivery is indistinguishable from a real one
+/// on the receiver's end (same signature scheme, same transform applied).
+/// Reconstructs the original `RepositoryUpdated` event from the stored
+/// `repo`/`ref_name`/`old_oid`/`new_oid` columns rather than needing a
+/// second "raw payload" column — those four fields are already the
+/// event's entire content (`events::RepositoryUpdated`'s own fields,
+/// verbatim), so nothing is lost by not also storing the serialized JSON.
+///
+/// Updates the *same* delivery row in place (never inserts a new one —
+/// `webhook_delivery`'s natural key on those same four columns wouldn't
+/// allow a second row for this event anyway) — a successful manual
+/// redelivery marks it `delivered`; a failed one marks it
+/// `dead_lettered`, since a manual redelivery is itself the final word
+/// (there's no automatic follow-up retry after one, unlike the bounded
+/// background retries `deliver` below performs).
+pub async fn redeliver_delivery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, webhook_id, delivery_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+
+    let delivery: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT wd.repo, wd.ref_name, wd.old_oid, wd.new_oid FROM webhook_delivery wd \
+         JOIN webhook_config wc ON wc.id = wd.webhook_config_id \
+         WHERE wd.id = $1 AND wd.webhook_config_id = $2 AND wc.repo_id = $3",
+    )
+    .bind(delivery_id)
+    .bind(webhook_id)
+    .bind(id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .unwrap_or(None);
+    let Some((repo, ref_name, old_oid, new_oid)) = delivery else {
+        return error_response(Error::NotFound(format!("delivery {delivery_id} on webhook {webhook_id}")));
+    };
+
+    let config: Option<(String, Uuid, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT url, secret_id, transform_wasm FROM webhook_config WHERE id = $1").bind(webhook_id).fetch_optional(&state.db_pool).await.unwrap_or(None);
+    let Some((url, secret_id, transform_wasm)) = config else {
+        return error_response(Error::NotFound(format!("webhook {webhook_id} on repo {id}")));
+    };
+
+    let event = RepositoryUpdated { repo: repo.clone(), r#ref: ref_name.clone(), old: old_oid.clone(), new: new_oid.clone() };
+    let payload = match serde_json::to_vec(&event) {
+        Ok(bytes) => bytes,
+        Err(e) => return error_response(Error::Other(format!("failed to re-encode the delivery event: {e}"))),
+    };
+
+    let outcome = attempt_delivery(&state.secret_store, &state.http_client, &state.wasm_host, &url, secret_id, &payload, transform_wasm.as_deref()).await;
+    let new_status = if outcome.success { "delivered" } else { "dead_lettered" };
+
+    let updated: Result<Option<WebhookDeliveryResponse>, sqlx::Error> = sqlx::query_as(
+        "UPDATE webhook_delivery SET status = $1, attempt_count = attempt_count + 1, last_error = $2, \
+         response_status = $3, response_body = $4, \
+         delivered_at = CASE WHEN $5 THEN now() ELSE delivered_at END \
+         WHERE id = $6 \
+         RETURNING id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
+         response_status, response_body",
+    )
+    .bind(new_status)
+    .bind(&outcome.error)
+    .bind(outcome.status)
+    .bind(&outcome.body)
+    .bind(outcome.success)
+    .bind(delivery_id)
+    .fetch_optional(&state.db_pool)
+    .await;
+
+    match updated {
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => error_response(Error::NotFound(format!("delivery {delivery_id} on webhook {webhook_id}"))),
+        Err(e) => error_response(Error::Other(format!("failed to record the redelivery attempt: {e}"))),
     }
 }
 
@@ -437,37 +644,40 @@ async fn deliver(
 
         let outcome = attempt_delivery(secret_store, http, wasm_host, &url, secret_id, payload, transform_wasm.as_deref()).await;
         let is_final_attempt = attempt >= MAX_RETRIES;
-        match outcome {
-            Ok(()) => {
-                let _ = sqlx::query(
-                    "UPDATE webhook_delivery SET status = 'delivered', delivered_at = now(), attempt_count = attempt_count + 1 \
-                     WHERE webhook_config_id = $1 AND repo = $2 AND ref_name = $3 AND old_oid = $4 AND new_oid = $5",
-                )
-                .bind(config_id)
-                .bind(&event.repo)
-                .bind(&event.r#ref)
-                .bind(&event.old)
-                .bind(&event.new)
-                .execute(db_pool)
-                .await;
-            }
-            Err(reason) => {
-                any_pending = true;
-                let new_status = if is_final_attempt { "dead_lettered" } else { "pending" };
-                let _ = sqlx::query(
-                    "UPDATE webhook_delivery SET attempt_count = attempt_count + 1, last_error = $1, status = $2 \
-                     WHERE webhook_config_id = $3 AND repo = $4 AND ref_name = $5 AND old_oid = $6 AND new_oid = $7",
-                )
-                .bind(&reason)
-                .bind(new_status)
-                .bind(config_id)
-                .bind(&event.repo)
-                .bind(&event.r#ref)
-                .bind(&event.old)
-                .bind(&event.new)
-                .execute(db_pool)
-                .await;
-            }
+        if outcome.success {
+            let _ = sqlx::query(
+                "UPDATE webhook_delivery SET status = 'delivered', delivered_at = now(), attempt_count = attempt_count + 1, \
+                 response_status = $1, response_body = $2 \
+                 WHERE webhook_config_id = $3 AND repo = $4 AND ref_name = $5 AND old_oid = $6 AND new_oid = $7",
+            )
+            .bind(outcome.status)
+            .bind(&outcome.body)
+            .bind(config_id)
+            .bind(&event.repo)
+            .bind(&event.r#ref)
+            .bind(&event.old)
+            .bind(&event.new)
+            .execute(db_pool)
+            .await;
+        } else {
+            any_pending = true;
+            let new_status = if is_final_attempt { "dead_lettered" } else { "pending" };
+            let _ = sqlx::query(
+                "UPDATE webhook_delivery SET attempt_count = attempt_count + 1, last_error = $1, status = $2, \
+                 response_status = $3, response_body = $4 \
+                 WHERE webhook_config_id = $5 AND repo = $6 AND ref_name = $7 AND old_oid = $8 AND new_oid = $9",
+            )
+            .bind(&outcome.error)
+            .bind(new_status)
+            .bind(outcome.status)
+            .bind(&outcome.body)
+            .bind(config_id)
+            .bind(&event.repo)
+            .bind(&event.r#ref)
+            .bind(&event.old)
+            .bind(&event.new)
+            .execute(db_pool)
+            .await;
         }
     }
 
@@ -479,6 +689,46 @@ async fn deliver(
 }
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// NF-13: the real HTTP response a receiver sent back, or the reason
+/// none exists — `status`/`body` are both `None` when delivery never
+/// reached the point of getting a response at all (a transform failure,
+/// a secret-resolve failure, or the request itself erroring out, e.g. a
+/// DNS/connection failure). Before this, the delivery log recorded
+/// nothing beyond a free-text `last_error` string on failure and nothing
+/// at all on success — an admin debugging a receiver had no way to tell
+/// "we never reached it" from "it answered 500" from "it answered 200
+/// with a body explaining why it still rejected the payload."
+struct DeliveryOutcome {
+    success: bool,
+    status: Option<i32>,
+    body: Option<String>,
+    /// The free-text reason, same shape `attempt_delivery`'s old
+    /// `Err(String)` already had — `None` on success.
+    error: Option<String>,
+}
+
+/// A response body longer than this is truncated before being stored —
+/// this is a debug aid for an admin reading the delivery log, not a
+/// payload archive, so an attacker-controlled or misconfigured receiver
+/// echoing back megabytes can't bloat `webhook_delivery` rows without
+/// bound.
+const MAX_RESPONSE_BODY_LEN: usize = 4096;
+
+/// Truncates `body` to at most `max_len` bytes without splitting a
+/// multi-byte UTF-8 character (a plain byte-slice on an arbitrary index
+/// can panic on a non-char-boundary) — real receiver bodies are not
+/// guaranteed ASCII.
+fn truncate_response_body(body: &str, max_len: usize) -> String {
+    if body.len() <= max_len {
+        return body.to_string();
+    }
+    let mut end = max_len;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... (truncated)", &body[..end])
+}
 
 /// Resolves the signing secret, HMAC-SHA256-signs `payload`, and POSTs it
 /// with the signature as `X-Hub-Signature-256: sha256=<hex>` — the same
@@ -493,28 +743,39 @@ async fn attempt_delivery(
     secret_id: Uuid,
     payload: &[u8],
     transform_wasm: Option<&[u8]>,
-) -> Result<(), String> {
+) -> DeliveryOutcome {
+    let no_response = |error: String| DeliveryOutcome { success: false, status: None, body: None, error: Some(error) };
+
     // P4-2: run the configured transform, if any, before signing -- the
     // receiver's own signature check must cover exactly the bytes it
     // actually gets, so this has to happen ahead of `mac.update` below,
     // not as a separate post-signing step.
     let payload: std::borrow::Cow<'_, [u8]> = match transform_wasm {
         Some(wasm) => {
-            let transformed = wasm_host
+            let transformed = match wasm_host
                 .load(wasm, TRANSFORM_WASM_LIMITS)
                 .and_then(|mut module| module.call_bytes_to_bytes(payload))
-                .map_err(|e| format!("webhook payload transform failed: {e}"))?;
+            {
+                Ok(bytes) => bytes,
+                Err(e) => return no_response(format!("webhook payload transform failed: {e}")),
+            };
             std::borrow::Cow::Owned(transformed)
         }
         None => std::borrow::Cow::Borrowed(payload),
     };
 
-    let key = secret_store.resolve(common::SecretId::new(secret_id)).await.map_err(|e| format!("failed to resolve webhook secret: {e}"))?;
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|e| format!("invalid HMAC key: {e}"))?;
+    let key = match secret_store.resolve(common::SecretId::new(secret_id)).await {
+        Ok(key) => key,
+        Err(e) => return no_response(format!("failed to resolve webhook secret: {e}")),
+    };
+    let mut mac = match HmacSha256::new_from_slice(key.as_bytes()) {
+        Ok(mac) => mac,
+        Err(e) => return no_response(format!("invalid HMAC key: {e}")),
+    };
     mac.update(&payload);
     let signature = hex_encode(&mac.finalize().into_bytes());
 
-    let response = http
+    let response = match http
         .post(url)
         .header("content-type", "application/json")
         .header("X-Hub-Signature-256", format!("sha256={signature}"))
@@ -522,12 +783,22 @@ async fn attempt_delivery(
         .body(payload.into_owned())
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(e) => return no_response(format!("request failed: {e}")),
+    };
 
-    if response.status().is_success() {
-        Ok(())
+    let status = response.status();
+    let status_code = status.as_u16() as i32;
+    // A body read can itself fail (connection dropped mid-response) --
+    // that's still a real, reportable response (we did get a status
+    // line), so this degrades to "no body captured," not to `no_response`.
+    let body = response.text().await.ok().map(|b| truncate_response_body(&b, MAX_RESPONSE_BODY_LEN));
+
+    if status.is_success() {
+        DeliveryOutcome { success: true, status: Some(status_code), body, error: None }
     } else {
-        Err(format!("receiver returned {}", response.status()))
+        DeliveryOutcome { success: false, status: Some(status_code), body, error: Some(format!("receiver returned {status}")) }
     }
 }
 

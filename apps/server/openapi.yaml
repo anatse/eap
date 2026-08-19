@@ -1247,6 +1247,97 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such webhook on this repository.
+    patch:
+      operationId: patchWebhook
+      summary: Edit a webhook's URL (NF-13).
+      description: >
+        URL-only: fixing a typo'd endpoint no longer requires
+        delete-and-recreate, which would `CASCADE`-destroy the delivery
+        log. Secret rotation has its own dedicated endpoint below.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchWebhookRequest"
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty url.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/rotate-secret:
+    post:
+      operationId: rotateWebhookSecret
+      summary: Rotate a webhook's HMAC signing secret in place (NF-13).
+      description: >
+        Mints a new SecretStore handle for `secret` and repoints the
+        existing `webhook_config` row at it — the delivery log
+        (`webhook_delivery`) is never touched. Delete-and-recreate would
+        `CASCADE`-destroy it (`0014-webhook.sql`'s own FK), which is
+        exactly what this endpoint exists to avoid.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RotateWebhookSecretRequest"
+      responses:
+        "200":
+          description: Rotated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookConfigResponse"
+        "400":
+          description: Empty secret.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such webhook on this repository.
   /repos/{id}/webhooks/{webhook_id}/deliveries:
     get:
       operationId: listWebhookDeliveries
@@ -1298,6 +1389,52 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such webhook on this repository.
+  /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver:
+    post:
+      operationId: redeliverWebhookDelivery
+      summary: Re-send a past delivery on demand (NF-13).
+      description: >
+        Reconstructs the original `RepositoryUpdated` event from the
+        stored delivery row and re-sends it over the exact same
+        signing/transform path the automatic pipeline uses, updating the
+        *same* row in place (never a new one) — `delivered` on success,
+        `dead_lettered` on failure. There is no automatic follow-up retry
+        after a manual redelivery.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: delivery_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The updated delivery row.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookDeliveryResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such delivery on this webhook.
   /repos/{id}/merge-requests:
     get:
       operationId: listMergeRequests
@@ -3241,6 +3378,39 @@ components:
         created_at:
           type: string
           format: date-time
+        response_status:
+          type: integer
+          nullable: true
+          description: >-
+            The real HTTP status code the receiver returned on the most
+            recent attempt (NF-13). `null` if no attempt has ever gotten a
+            response back.
+        response_body:
+          type: string
+          nullable: true
+          description: >-
+            The receiver's response body from the most recent attempt,
+            truncated (NF-13).
+    PatchWebhookRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          description: >-
+            Edits the webhook's URL in place — unlike delete-and-recreate,
+            this never touches the delivery log
+            (`webhook_delivery` cascades on `webhook_config` deletion).
+    RotateWebhookSecretRequest:
+      type: object
+      required: [secret]
+      properties:
+        secret:
+          type: string
+          description: >-
+            The new raw HMAC signing key. Rotated in place: a new
+            SecretStore handle is minted and the webhook is repointed at
+            it; the delivery log is untouched.
     ClusterNodeResponse:
       type: object
       required: [node_id, joined_at, last_heartbeat_at]
