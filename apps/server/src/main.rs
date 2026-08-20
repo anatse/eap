@@ -11011,7 +11011,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "reader-should-not-be-able-to-do-this",
-                "path": "proposed.txt", "content": "hello", "message": "propose",
+                "files": [{"path": "proposed.txt", "content": "hello"}], "message": "propose",
                 "author_name": "Reader Agent", "author_email": "reader@example.com",
             }),
         )
@@ -11029,7 +11029,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "agent-proposal",
-                "path": "proposed.txt", "content": "hello from an agent\n", "message": "propose a real file change",
+                "files": [{"path": "proposed.txt", "content": "hello from an agent\n"}], "message": "propose a real file change",
                 "author_name": "Writer Agent", "author_email": "writer@example.com",
             }),
         )
@@ -11053,7 +11053,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "agent-proposal",
-                "path": "proposed.txt", "content": "a second, different change\n", "message": "try to overwrite",
+                "files": [{"path": "proposed.txt", "content": "a second, different change\n"}], "message": "try to overwrite",
                 "author_name": "Writer Agent", "author_email": "writer@example.com",
             }),
         )
@@ -11111,7 +11111,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "agent-mr-proposal",
-                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "files": [{"path": "proposed.txt", "content": "hello\n"}], "message": "propose",
                 "author_name": "MR Agent", "author_email": "mr-agent@example.com",
             }),
         )
@@ -11195,7 +11195,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "audit-proposal",
-                "path": "audit.txt", "content": "hello\n", "message": "propose",
+                "files": [{"path": "audit.txt", "content": "hello\n"}], "message": "propose",
                 "author_name": "Audit Agent", "author_email": "audit-agent@example.com",
             }),
         )
@@ -11489,7 +11489,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "nf22-feature",
-                "path": "nf22.txt", "content": "hello from nf22\n", "message": "propose",
+                "files": [{"path": "nf22.txt", "content": "hello from nf22\n"}], "message": "propose",
                 "author_name": "NF22 Agent", "author_email": "nf22-agent@example.com",
             }),
         )
@@ -11613,7 +11613,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "nf22-merge-feature",
-                "path": "merged.txt", "content": "merged content\n", "message": "propose",
+                "files": [{"path": "merged.txt", "content": "merged content\n"}], "message": "propose",
                 "author_name": "NF22 Merge Agent", "author_email": "nf22-merge-agent@example.com",
             }),
         )
@@ -11642,7 +11642,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "nf22-unrelated",
-                "path": "unrelated.txt", "content": "unrelated\n", "message": "unrelated",
+                "files": [{"path": "unrelated.txt", "content": "unrelated\n"}], "message": "unrelated",
                 "author_name": "NF22 Merge Agent", "author_email": "nf22-merge-agent@example.com",
             }),
         )
@@ -11666,6 +11666,80 @@ mod tests {
         let files = diff["result"]["structuredContent"]["files"].as_array().unwrap_or_else(|| panic!("expected a files array, got {diff}"));
         assert_eq!(files.len(), 1, "{diff}");
         assert_eq!(files[0]["path"], "merged.txt", "{diff}");
+    }
+
+    /// NF-23's own named test: multiple files atomically in **one**
+    /// `propose_file_change` call, not one call per file -- a UTF-8
+    /// write, a binary write via `content_base64`, an executable-mode
+    /// write, and a delete of the repo's own real seed file, all landing
+    /// in a single real commit.
+    #[tokio::test]
+    async fn propose_file_change_commits_a_real_multi_file_batch_atomically() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let git_backend = state.git_backend.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF23 Org", common::OrgSlug::new(format!("nf23_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf23-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf23-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare_path).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "nf23-agent", "nf23 agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let binary_bytes: &[u8] = &[0u8, 159, 146, 150, 255, 0, 1, 2];
+        let binary_b64 = base64::engine::general_purpose::STANDARD.encode(binary_bytes);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "nf23-batch",
+                "files": [
+                    { "path": "text.txt", "content": "a real text file\n" },
+                    { "path": "image.bin", "content_base64": binary_b64 },
+                    { "path": "run.sh", "content": "#!/bin/sh\necho hi\n", "mode": "executable" },
+                    { "path": "seed.txt", "delete": true },
+                ],
+                "message": "a real multi-file batch",
+                "author_name": "NF23 Agent", "author_email": "nf23-agent@example.com",
+            }),
+        )
+        .await;
+        let structured = &proposed["result"]["structuredContent"];
+        assert_eq!(structured["branch"], "nf23-batch", "{proposed}");
+        let commit_sha = structured["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {proposed}")).to_string();
+
+        // Real proof, off the real object graph -- not just a
+        // structurally-successful response.
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        let branch_tip = refs.iter().find(|r| r.name == "refs/heads/nf23-batch").unwrap().target.to_string();
+        assert_eq!(branch_tip, commit_sha, "the branch should really point at the returned commit");
+
+        let ls_tree = tokio::process::Command::new("git").args(["--git-dir", ".", "ls-tree", "-r", &commit_sha]).current_dir(&bare_path).output().await.unwrap();
+        let listing = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(listing.contains("text.txt"), "{listing}");
+        assert!(listing.contains("image.bin"), "{listing}");
+        assert!(listing.contains("100755") && listing.contains("run.sh"), "run.sh should carry the executable mode: {listing}");
+        assert!(!listing.contains("seed.txt"), "seed.txt should have been deleted: {listing}");
+
+        let binary_readback = tokio::process::Command::new("git").args(["--git-dir", ".", "show", &format!("{commit_sha}:image.bin")]).current_dir(&bare_path).output().await.unwrap();
+        assert_eq!(binary_readback.stdout, binary_bytes, "the binary content should round-trip exactly through content_base64");
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's
@@ -11726,7 +11800,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "agent-prov-proposal",
-                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "files": [{"path": "proposed.txt", "content": "hello\n"}], "message": "propose",
                 "author_name": "Prov Agent", "author_email": "prov-agent@example.com",
             }),
         )
@@ -11971,7 +12045,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "agent-rationale-proposal",
-                "path": "proposed.txt", "content": "hello\n", "message": "propose",
+                "files": [{"path": "proposed.txt", "content": "hello\n"}], "message": "propose",
                 "author_name": "Rationale Agent", "author_email": "rationale-agent@example.com",
             }),
         )
@@ -12138,7 +12212,7 @@ mod tests {
             "propose_file_change",
             serde_json::json!({
                 "repo_id": repo_id.as_uuid(), "new_branch": "provenance-meta-branch",
-                "path": "f.txt", "content": "hello\n", "message": "propose",
+                "files": [{"path": "f.txt", "content": "hello\n"}], "message": "propose",
                 "author_name": "Agent", "author_email": "agent@example.com",
                 "model_id": "claude-sonnet-5", "prompt_hash": "sha256:deadbeef",
             }),

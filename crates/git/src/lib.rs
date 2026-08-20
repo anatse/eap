@@ -125,6 +125,54 @@ pub struct Signature {
     pub email: String,
 }
 
+/// NF-23: a tracked blob's git mode, the three real shapes `git
+/// update-index --cacheinfo` accepts for a *file* entry. `040000` (tree)
+/// and `160000` (gitlink/submodule) are deliberately not represented
+/// here — both are structural, never something a single blob write
+/// produces, and [`GitBackend::write_tree_with_files`] only ever writes
+/// blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMode {
+    Regular,
+    Executable,
+    /// A symlink's real git content **is** its target path, as plain
+    /// text bytes — the same content a real `ln -s <target> <path>`
+    /// followed by `git add` would hash. No separate "target" field:
+    /// [`FileOp::Write`]'s own `content` carries it.
+    Symlink,
+}
+
+impl FileMode {
+    /// The exact string `git update-index --cacheinfo <mode>,<sha>,<path>`
+    /// expects.
+    pub fn as_cacheinfo_str(&self) -> &'static str {
+        match self {
+            FileMode::Regular => "100644",
+            FileMode::Executable => "100755",
+            FileMode::Symlink => "120000",
+        }
+    }
+}
+
+/// NF-23: one file operation inside a [`GitBackend::write_tree_with_files`]
+/// call — either a real write (add or replace, with a real mode) or a
+/// delete. `path` is the tree path (`git update-index`'s own convention:
+/// no leading `/`, `/`-separated for a nested path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOp {
+    Write { path: String, mode: FileMode, content: Vec<u8> },
+    Delete { path: String },
+}
+
+impl FileOp {
+    fn path(&self) -> &str {
+        match self {
+            FileOp::Write { path, .. } => path,
+            FileOp::Delete { path } => path,
+        }
+    }
+}
+
 /// One commit's full metadata, as [`GitBackend::commit_log`] walks it —
 /// P2-6's own read shape for `ARCHITECTURE.md` §4.8's `COMMIT` read-model
 /// ("sha, author, committer, message, parents, authored/committed
@@ -365,17 +413,24 @@ pub trait GitBackend: Send + Sync {
         strategy: MergeStrategy,
     ) -> Result<MergeResult>;
     /// Implemented for Phase 7, 7A (the `propose_file_change` MCP tool,
-    /// `crates/agentgw`) — builds a new tree from `base` (any tree-ish:
-    /// a tree oid or a commit oid, both accepted the same way `git
-    /// read-tree`/`list_tree`/`read_blob_at_path` already accept either)
-    /// with `content` written at `path`, creating or replacing whatever
-    /// was there. No working tree or checkout involved, matching
+    /// `crates/agentgw`), generalized to N files for NF-23 — builds a new
+    /// tree from `base` (any tree-ish: a tree oid or a commit oid, both
+    /// accepted the same way `git read-tree`/`list_tree`/
+    /// `read_blob_at_path` already accept either) with every `ops` entry
+    /// applied against it, in order, before the one real resulting tree
+    /// is read back. No working tree or checkout involved, matching
     /// `create_commit`/`merge_trees`'s own no-working-copy shape — this
     /// is the one missing primitive between "read a file" (already real,
     /// `read_blob_at_path`) and "commit a change" (already real,
-    /// `create_commit`): building the intermediate tree a single file
-    /// edit produces.
-    async fn write_tree_with_file(&self, id: RepoId, base: Oid, path: &str, content: &[u8]) -> Result<Oid>;
+    /// `create_commit`): building the intermediate tree a real file edit
+    /// (or a batch of them, atomically — one resulting tree, not a
+    /// partial one if a later op in the same call fails) produces.
+    /// **Atomic across `ops`**: every op is staged against the same temp
+    /// index before `write-tree` ever runs, so a failure partway through
+    /// (an invalid path, say) never leaves a not-quite-applied tree
+    /// behind for a caller to accidentally use — there is nothing to
+    /// return until every op has already succeeded.
+    async fn write_tree_with_files(&self, id: RepoId, base: Oid, ops: &[FileOp]) -> Result<Oid>;
     /// Implemented for Phase 7, 7B (the `index_repository` MCP tool,
     /// `crates/agentgw`) — a real working-tree checkout of `commit` at
     /// `dest` (which must already be an empty, existing directory).

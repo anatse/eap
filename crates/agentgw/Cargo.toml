@@ -7,6 +7,11 @@ rust-version.workspace = true
 
 [dependencies]
 auth = { workspace = true }
+# NF-23: decodes `propose_file_change`'s own `content_base64` field (a
+# `content: String` alone is UTF-8-only, no way to propose a binary file
+# change) -- the same version every other crate in this workspace that
+# already needs it pins (`crates/auth`, `apps/server`), not a new one.
+base64 = "0.23.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 # Second slice (2026-08-15): repo tree/blob read tools — the two

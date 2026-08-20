@@ -59,6 +59,7 @@ name = "agentgw"
 version = "0.0.0"
 dependencies = [
  "auth",
+ "base64 0.23.1",
  "chrono",
  "common",
  "git",

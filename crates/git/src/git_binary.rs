@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    BlameLine, ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, GitBackend,
+    BlameLine, ChangeKind, CommitInfo, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileOp, GitBackend,
     MergeResult, MergeStrategy, PackStream, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
@@ -1152,21 +1152,27 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(MergeResult { tree, conflicts })
     }
 
-    /// Implemented for Phase 7, 7A. The classic git plumbing recipe for
-    /// "change one file, no working tree": a fresh temp index (`git
-    /// read-tree` from `base`, which accepts a commit or a tree oid --
-    /// git peels either the same way `list_tree` already relies on),
-    /// `git hash-object -w --stdin` to write the new blob content, `git
-    /// update-index --add --cacheinfo` to stage it at `path` (git builds
-    /// whatever intermediate tree levels a nested path needs at
-    /// `write-tree` time -- no manual tree recursion required), then
-    /// `git write-tree` for the real resulting tree oid. A fresh temp
-    /// index per call, never reused across calls: git's index format has
-    /// no notion of two unrelated tree-building operations sharing one,
-    /// so a shared index would be a real race between concurrent callers.
-    async fn write_tree_with_file(&self, id: RepoId, base: Oid, path: &str, content: &[u8]) -> Result<Oid> {
-        if path.is_empty() || path.starts_with('/') {
-            return Err(Error::InvalidInput(format!("invalid tree path: {path:?}")));
+    /// Implemented for Phase 7, 7A, generalized for NF-23. The classic
+    /// git plumbing recipe for "change files, no working tree": a fresh
+    /// temp index (`git read-tree` from `base`, which accepts a commit
+    /// or a tree oid -- git peels either the same way `list_tree`
+    /// already relies on), then one `git hash-object -w --stdin` +
+    /// `git update-index --add --cacheinfo` pair per real write (or one
+    /// `git update-index --force-remove` per delete, no `hash-object`
+    /// needed), staged in `ops` order against the same index, and
+    /// finally one `git write-tree` for the real resulting tree (git
+    /// builds whatever intermediate tree levels a nested path needs at
+    /// `write-tree` time -- no manual tree recursion required). A fresh
+    /// temp index per call, never reused across calls: git's index
+    /// format has no notion of two unrelated tree-building operations
+    /// sharing one, so a shared index would be a real race between
+    /// concurrent callers.
+    async fn write_tree_with_files(&self, id: RepoId, base: Oid, ops: &[FileOp]) -> Result<Oid> {
+        for op in ops {
+            let path = op.path();
+            if path.is_empty() || path.starts_with('/') {
+                return Err(Error::InvalidInput(format!("invalid tree path: {path:?}")));
+            }
         }
         let dir = self.storage.repo_dir(id);
 
@@ -1183,35 +1189,69 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             return Err(Error::Other(format!("git read-tree {base} failed: {}", String::from_utf8_lossy(&read_tree.stderr))));
         }
 
-        let mut hash_object = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "hash-object", "-w", "--stdin"])
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()?;
-        {
-            use tokio::io::AsyncWriteExt;
-            let mut stdin = hash_object.stdin.take().expect("stdin was requested as piped");
-            stdin.write_all(content).await?;
-            // Dropped here (end of block) -- closes the pipe so
-            // `hash-object` sees EOF and returns; `wait_with_output`
-            // below would otherwise block forever waiting for a stdout
-            // it can't produce until stdin closes.
-        }
-        let hash_object_output = hash_object.wait_with_output().await?;
-        if !hash_object_output.status.success() {
-            return Err(Error::Other(format!("git hash-object failed: {}", String::from_utf8_lossy(&hash_object_output.stderr))));
-        }
-        let blob_oid = String::from_utf8_lossy(&hash_object_output.stdout).trim().to_string();
+        for op in ops {
+            match op {
+                FileOp::Write { path, mode, content } => {
+                    let mut hash_object = tokio::process::Command::new("git")
+                        .args(["--git-dir", ".", "hash-object", "-w", "--stdin"])
+                        .current_dir(&dir)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()?;
+                    {
+                        use tokio::io::AsyncWriteExt;
+                        let mut stdin = hash_object.stdin.take().expect("stdin was requested as piped");
+                        stdin.write_all(content).await?;
+                        // Dropped here (end of block) -- closes the pipe
+                        // so `hash-object` sees EOF and returns;
+                        // `wait_with_output` below would otherwise block
+                        // forever waiting for a stdout it can't produce
+                        // until stdin closes.
+                    }
+                    let hash_object_output = hash_object.wait_with_output().await?;
+                    if !hash_object_output.status.success() {
+                        return Err(Error::Other(format!("git hash-object for {path:?} failed: {}", String::from_utf8_lossy(&hash_object_output.stderr))));
+                    }
+                    let blob_oid = String::from_utf8_lossy(&hash_object_output.stdout).trim().to_string();
 
-        let update_index = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "update-index", "--add", "--cacheinfo", &format!("100644,{blob_oid},{path}")])
-            .current_dir(&dir)
-            .env("GIT_INDEX_FILE", &index_path)
-            .output()
-            .await?;
-        if !update_index.status.success() {
-            return Err(Error::Other(format!("git update-index for {path:?} failed: {}", String::from_utf8_lossy(&update_index.stderr))));
+                    let update_index = tokio::process::Command::new("git")
+                        .args(["--git-dir", ".", "update-index", "--add", "--cacheinfo", &format!("{},{blob_oid},{path}", mode.as_cacheinfo_str())])
+                        .current_dir(&dir)
+                        .env("GIT_INDEX_FILE", &index_path)
+                        .output()
+                        .await?;
+                    if !update_index.status.success() {
+                        return Err(Error::Other(format!("git update-index for {path:?} failed: {}", String::from_utf8_lossy(&update_index.stderr))));
+                    }
+                }
+                FileOp::Delete { path } => {
+                    // `--force-remove` was the first thing tried here —
+                    // it real-world fails outright against a bare repo
+                    // ("this operation must be run in a work tree",
+                    // confirmed live, not assumed): it's a worktree-
+                    // aware command by design, wrong tool for this
+                    // no-checkout recipe. `--index-info`'s own documented
+                    // "mode 0, all-zero sha" line is the real plumbing
+                    // way to remove an entry from an index with no
+                    // work tree involved at all.
+                    let mut update_index = tokio::process::Command::new("git")
+                        .args(["--git-dir", ".", "update-index", "--index-info"])
+                        .current_dir(&dir)
+                        .env("GIT_INDEX_FILE", &index_path)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()?;
+                    {
+                        use tokio::io::AsyncWriteExt;
+                        let mut stdin = update_index.stdin.take().expect("stdin was requested as piped");
+                        stdin.write_all(format!("0 {}\t{path}\n", "0".repeat(40)).as_bytes()).await?;
+                    }
+                    let update_index_output = update_index.wait_with_output().await?;
+                    if !update_index_output.status.success() {
+                        return Err(Error::Other(format!("git update-index --index-info removal for {path:?} failed: {}", String::from_utf8_lossy(&update_index_output.stderr))));
+                    }
+                }
+            }
         }
 
         let write_tree = tokio::process::Command::new("git")
@@ -1509,6 +1549,7 @@ async fn ls_remote(url: &str, dir: &std::path::Path) -> Result<Vec<(String, Oid)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FileMode;
     use std::time::Duration;
     use storage::LocalFilesystemRepositoryStorage;
 
@@ -2307,12 +2348,15 @@ mod tests {
 
         // First edit: change an existing top-level file.
         let after_edit = backend
-            .write_tree_with_file(id, Oid::new(base_commit.clone()).unwrap(), "f.txt", b"changed\n")
+            .write_tree_with_files(id, Oid::new(base_commit.clone()).unwrap(), &[FileOp::Write { path: "f.txt".to_string(), mode: FileMode::Regular, content: b"changed\n".to_vec() }])
             .await
             .unwrap();
         // Second edit, stacked on the first tree: add a brand-new file
         // at a nested path that doesn't exist yet in any tree involved.
-        let final_tree = backend.write_tree_with_file(id, after_edit, "src/new.txt", b"new file\n").await.unwrap();
+        let final_tree = backend
+            .write_tree_with_files(id, after_edit, &[FileOp::Write { path: "src/new.txt".to_string(), mode: FileMode::Regular, content: b"new file\n".to_vec() }])
+            .await
+            .unwrap();
 
         let signature = Signature { name: "Agent".to_string(), email: "agent@example.com".to_string() };
         let commit = backend
@@ -2347,6 +2391,144 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&new_content.stdout), "new file\n");
 
         run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    /// NF-23: multiple files staged in **one real call**, not stacked
+    /// across several -- a write, a delete, and an executable-mode write
+    /// together, proving `write_tree_with_files` really is a batch
+    /// primitive (one temp index, one `write-tree`), not just the old
+    /// single-file recipe called in a loop by the caller.
+    #[tokio::test]
+    async fn write_tree_with_files_applies_a_real_batch_in_one_call() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("keep.txt"), b"keep\n").unwrap();
+        std::fs::write(work.path().join("doomed.txt"), b"about to be deleted\n").unwrap();
+        run_git(&["add", "keep.txt", "doomed.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        let tree = backend
+            .write_tree_with_files(
+                id,
+                Oid::new(base_commit).unwrap(),
+                &[
+                    FileOp::Write { path: "keep.txt".to_string(), mode: FileMode::Regular, content: b"still here, changed\n".to_vec() },
+                    FileOp::Delete { path: "doomed.txt".to_string() },
+                    FileOp::Write { path: "run.sh".to_string(), mode: FileMode::Executable, content: b"#!/bin/sh\necho hi\n".to_vec() },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let ls_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "ls-tree", "-r", tree.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let listing = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(listing.contains("keep.txt"), "keep.txt should still be present: {listing}");
+        assert!(!listing.contains("doomed.txt"), "doomed.txt should have been deleted: {listing}");
+        assert!(listing.contains("100755") && listing.contains("run.sh"), "run.sh should carry the executable mode: {listing}");
+        assert!(listing.contains("100644"), "keep.txt should still carry the regular mode: {listing}");
+
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    /// NF-23: a symlink write's real git content is its target path, as
+    /// plain text -- the exact content a real `ln -s`+`git add` would
+    /// hash, and mode `120000` is what makes `git` (and `git fsck`)
+    /// treat it as a symlink rather than a literal text file containing
+    /// a path string.
+    #[tokio::test]
+    async fn write_tree_with_files_writes_a_real_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("target.txt"), b"real target\n").unwrap();
+        run_git(&["add", "target.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        let tree = backend
+            .write_tree_with_files(id, Oid::new(base_commit).unwrap(), &[FileOp::Write { path: "link.txt".to_string(), mode: FileMode::Symlink, content: b"target.txt".to_vec() }])
+            .await
+            .unwrap();
+
+        let ls_tree = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "ls-tree", tree.as_str()])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        let listing = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(listing.contains("120000") && listing.contains("link.txt"), "link.txt should carry the symlink mode: {listing}");
+
+        let link_content = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "show", &format!("{tree}:link.txt")])
+            .current_dir(&bare_path)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&link_content.stdout), "target.txt", "the symlink's own blob content should be its literal target path");
+
+        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
+    }
+
+    /// NF-23: an invalid op partway through a batch fails the whole call
+    /// -- no tree is ever returned for a partially-applied set, since
+    /// `write-tree` never runs until every op in `ops` has already
+    /// succeeded against the same temp index.
+    #[tokio::test]
+    async fn write_tree_with_files_rejects_the_whole_batch_on_one_bad_path() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"base\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "base"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        let base_commit = rev_parse(work.path(), "main").await;
+
+        let result = backend
+            .write_tree_with_files(
+                id,
+                Oid::new(base_commit).unwrap(),
+                &[
+                    FileOp::Write { path: "ok.txt".to_string(), mode: FileMode::Regular, content: b"fine\n".to_vec() },
+                    FileOp::Write { path: "/leading-slash-is-invalid".to_string(), mode: FileMode::Regular, content: b"bad\n".to_vec() },
+                ],
+            )
+            .await;
+        assert!(result.is_err(), "a batch with one invalid path must fail as a whole, got {result:?}");
     }
 
     /// Phase 7, 7B's own missing primitive: a real checkout on real disk,

@@ -1223,6 +1223,41 @@ pub struct ValidateProposedChangeOutput {
     pub logs: String,
 }
 
+/// NF-23: one file operation inside a `propose_file_change` call.
+/// Exactly one of three shapes, chosen explicitly by `delete` rather than
+/// inferred from "no content given" (which would make an
+/// accidentally-omitted `content` silently become a delete instead of a
+/// caller-visible 400):
+/// - `delete: true` — this path is removed; `content`/`content_base64`/
+///   `mode` must all be absent.
+/// - `content` set — a real write, UTF-8 text.
+/// - `content_base64` set — a real write, arbitrary bytes (the gap a
+///   `String`-only `content` field left: this task's own DoD names it).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileChangeParam {
+    pub path: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    /// `"regular"` (the default when omitted), `"executable"`, or
+    /// `"symlink"` — see `git::FileMode`'s own doc. Ignored (must be
+    /// absent) when `delete` is `true`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+fn parse_file_mode(mode: Option<&str>) -> Result<git::FileMode, McpError> {
+    match mode {
+        None | Some("regular") => Ok(git::FileMode::Regular),
+        Some("executable") => Ok(git::FileMode::Executable),
+        Some("symlink") => Ok(git::FileMode::Symlink),
+        Some(other) => Err(McpError::invalid_request(format!("unknown mode {other:?} (expected regular, executable, or symlink)"), None)),
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProposeFileChangeParams {
     pub repo_id: Uuid,
@@ -1235,8 +1270,11 @@ pub struct ProposeFileChangeParams {
     /// (rather than silently overwriting) if one by this name is already
     /// there, including the repository's own default branch.
     pub new_branch: String,
-    pub path: String,
-    pub content: String,
+    /// NF-23: one real commit, atomically covering every entry — either
+    /// all of them land in the resulting tree, or (a bad path, a
+    /// `git` failure partway through) none do; there is no partially-
+    /// applied tree a caller could ever observe.
+    pub files: Vec<FileChangeParam>,
     pub message: String,
     pub author_name: String,
     pub author_email: String,
@@ -2127,7 +2165,7 @@ impl AgentGateway {
     /// (`ARCHITECTURE.md` §4.13's own "an agent can open an MR... but
     /// cannot push to a protected branch or self-merge" default).
     /// Structurally, not just by convention: this tool can **only ever
-    /// create a brand-new ref** — `write_tree_with_file` builds a tree
+    /// create a brand-new ref** — `write_tree_with_files` builds a tree
     /// with no working copy, `create_commit` makes a real commit object
     /// from it with no ref touched yet, and the final `update_ref` call
     /// uses the all-zeros "must not exist" sentinel (`crates/git`'s own
@@ -2138,16 +2176,23 @@ impl AgentGateway {
     ///
     /// Requires `Action::Write` (the same standing `git push` needs) —
     /// `Action::Read` is not enough to propose a change, matching real
-    /// git: a `Role::Reader` cannot push either.
+    /// git: a `Role::Reader` cannot push either. Checked once per file in
+    /// `params.files` (not once for the call as a whole), so a
+    /// path-scoped token's `path_globs` attenuate against every real
+    /// path this call touches, not just the first.
     ///
     /// **Does not open a Merge Request itself yet.** The new branch is
     /// real and pushable-from immediately (any normal `git fetch`/`git
     /// checkout` sees it), and the existing `POST /repos/{id}/merge-requests`
     /// route (or the web UI) opens the MR from it in a second step — real,
     /// named follow-up scope, not silently assumed done here.
+    ///
+    /// **NF-23**: one real commit built from N file operations
+    /// (`params.files`), not one — see [`FileChangeParam`]'s own doc for
+    /// the write/delete/binary-content shapes each entry may take.
     #[tool(
         name = "propose_file_change",
-        description = "Commit a single file change onto a brand-new branch (never an existing one) — the first step of proposing a change without direct push access to any existing branch"
+        description = "Commit one or more file changes (writes, with a real mode, or deletes) onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch"
     )]
     async fn propose_file_change(
         &self,
@@ -2156,16 +2201,44 @@ impl AgentGateway {
     ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&params.path)).await?;
+        if params.files.is_empty() {
+            return Err(McpError::invalid_request("files must not be empty", None));
+        }
+        for file in &params.files {
+            self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
+        }
 
         if params.new_branch.is_empty() {
             return Err(McpError::invalid_request("new_branch must not be empty", None));
         }
 
+        let mut ops = Vec::with_capacity(params.files.len());
+        for file in &params.files {
+            let op = if file.delete {
+                if file.content.is_some() || file.content_base64.is_some() || file.mode.is_some() {
+                    return Err(McpError::invalid_request(format!("{:?}: delete must not also set content/content_base64/mode", file.path), None));
+                }
+                git::FileOp::Delete { path: file.path.clone() }
+            } else {
+                let mode = parse_file_mode(file.mode.as_deref())?;
+                let content = match (&file.content, &file.content_base64) {
+                    (Some(text), None) => text.clone().into_bytes(),
+                    (None, Some(b64)) => {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| McpError::invalid_request(format!("{:?}: invalid base64 content: {e}", file.path), None))?
+                    }
+                    (None, None) => return Err(McpError::invalid_request(format!("{:?}: set content, content_base64, or delete", file.path), None)),
+                    (Some(_), Some(_)) => return Err(McpError::invalid_request(format!("{:?}: set at most one of content/content_base64", file.path), None)),
+                };
+                git::FileOp::Write { path: file.path.clone(), mode, content }
+            };
+            ops.push(op);
+        }
+
         let base_oid = self.resolve_ref(repo_id, &params.base_ref).await?;
         let new_tree = self
             .git_backend
-            .write_tree_with_file(repo_id, base_oid.clone(), &params.path, params.content.as_bytes())
+            .write_tree_with_files(repo_id, base_oid.clone(), &ops)
             .await
             .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
         let signature = git::Signature { name: params.author_name, email: params.author_email };
