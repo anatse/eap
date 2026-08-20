@@ -87,6 +87,7 @@
 
 use crate::authn;
 use crate::codeowners;
+use crate::events;
 use crate::history::CommitInfoResponse;
 use crate::merge_gate;
 use crate::outbox;
@@ -189,6 +190,43 @@ async fn resolve_branch_tip(state: &AppState, repo_id: RepoId, branch_name: &str
     refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| Error::InvalidInput(format!("branch {branch_name:?} does not exist in repository {repo_id}")))
 }
 
+/// `NF-18`: outbox-backed, not a direct synchronous Kafka publish (the
+/// exact PFIX-4 Finding 3 dual-write shape `outbox.rs`'s own module doc
+/// warns against). **Not composed in the same Postgres transaction as
+/// the MR's own insert/update** — unlike `outbox::record_event`'s own
+/// named NF-17 test, which proves that composability is possible when a
+/// caller holds its own transaction — because `MergeRequestRepository`
+/// (a `crates/metadata` trait spanning many callers, not just this
+/// module) doesn't expose one across the crate boundary. Two sequential
+/// statements outside a shared transaction is a real, narrower gap than
+/// PFIX-4's own (a window where the MR mutation lands but the event
+/// doesn't, versus PFIX-4's "doesn't happen at all on a Kafka hiccup") —
+/// named honestly here rather than silently accepted. Logged, not
+/// propagated: the MR mutation already succeeded by the time this runs.
+async fn publish_mr_opened(state: &AppState, mr: &MergeRequest) {
+    let payload = events::MergeRequestOpened {
+        mr_id: mr.id.to_string(),
+        target_repo_id: mr.target_repo_id.to_string(),
+        target_branch: mr.target_branch.clone(),
+        source_repo_id: mr.source_repo_id.to_string(),
+        source_branch: mr.source_branch.clone(),
+    };
+    let value = serde_json::to_value(&payload).expect("MergeRequestOpened always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::MERGE_REQUEST_OPENED_TOPIC, &mr.id.to_string(), &value).await {
+        tracing::error!(error = %e, mr_id = %mr.id, "merge request opened but failed to record its outbox event");
+    }
+}
+
+/// See `publish_mr_opened`'s own doc — same outbox-backed, non-transactional
+/// shape, shared by every state-changing transition after creation.
+async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
+    let payload = events::MergeRequestUpdated { mr_id: mr.id.to_string(), repo_id: mr.target_repo_id.to_string(), status: mr.status.as_str().to_string() };
+    let value = serde_json::to_value(&payload).expect("MergeRequestUpdated always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::MERGE_REQUEST_UPDATED_TOPIC, &mr.id.to_string(), &value).await {
+        tracing::error!(error = %e, mr_id = %mr.id, "merge request updated but failed to record its outbox event");
+    }
+}
+
 pub async fn create_merge_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -234,6 +272,7 @@ pub async fn create_merge_request(
     {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr.id, target_repo_id = %target_repo_id, source_repo_id = %source_repo_id, "merge request opened");
+            publish_mr_opened(&state, &mr).await;
             (StatusCode::CREATED, Json(MergeRequestResponse::from(mr))).into_response()
         }
         Err(e) => error_response(e),
@@ -318,6 +357,7 @@ pub async fn update_merge_request(
     match state.merge_requests.update_fields(mr_id, req.title.as_deref(), req.description.as_deref()).await {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request updated");
+            publish_mr_updated(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
         Err(e) => error_response(e),
@@ -363,6 +403,7 @@ pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderM
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request closed");
             record_provenance_outcome(&state.db_pool, mr_id, "closed").await;
+            publish_mr_updated(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
         Err(e) => error_response(e),
@@ -381,6 +422,7 @@ pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path(
     match state.merge_requests.mark_ready(mr_id).await {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request marked ready (no longer a draft)");
+            publish_mr_updated(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
         Err(e) => error_response(e),
@@ -511,6 +553,7 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
         Ok(merged) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
+            publish_mr_updated(&state, &merged).await;
             (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
         }
         Err(e) => {
@@ -569,6 +612,16 @@ pub async fn submit_review(
     match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state).await {
         Ok(review) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, state = review.state.as_str(), "merge request review submitted");
+            let payload = events::ReviewSubmitted {
+                mr_id: mr_id.to_string(),
+                repo_id: repo_id.to_string(),
+                reviewer_subject: review.reviewer_subject.clone(),
+                state: review.state.as_str().to_string(),
+            };
+            let value = serde_json::to_value(&payload).expect("ReviewSubmitted always serializes to a valid JSON value");
+            if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::REVIEW_SUBMITTED_TOPIC, &review.id.to_string(), &value).await {
+                tracing::error!(error = %e, mr_id = %mr_id, review_id = %review.id, "review submitted but failed to record its outbox event");
+            }
             (StatusCode::OK, Json(MrReviewResponse::from(review))).into_response()
         }
         Err(e) => error_response(e),

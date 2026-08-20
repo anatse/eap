@@ -31,6 +31,8 @@
 //! re-reports should show 2 annotations, not 5.
 
 use crate::authn;
+use crate::events;
+use crate::outbox;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -178,6 +180,20 @@ pub async fn report_check_run(
             // must not turn a successfully-recorded check into a 500.
             if check.status == CheckStatus::Completed && check.conclusion == Some(CheckConclusion::Failure) {
                 crate::failure_summary::post_failure_summary(&state, repo_id, &sha, &check).await;
+            }
+            // NF-18: only on the terminal status -- see
+            // `CHECK_RUN_COMPLETED_TOPIC`'s own doc for why `queued`/
+            // `in_progress` don't publish. Outbox-backed (`publish_mr_opened`'s
+            // own doc in `merge_requests.rs` explains the same
+            // non-transactional-but-still-outbox-backed shape).
+            if let Some(conclusion) = check.conclusion.filter(|_| check.status == CheckStatus::Completed) {
+                let payload =
+                    events::CheckRunCompleted { repo_id: repo_id.to_string(), sha: sha.as_str().to_string(), context: check.context.clone(), conclusion: conclusion.as_str().to_string() };
+                let value = serde_json::to_value(&payload).expect("CheckRunCompleted always serializes to a valid JSON value");
+                let event_key = format!("{repo_id}:{sha}:{}", check.context);
+                if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::CHECK_RUN_COMPLETED_TOPIC, &event_key, &value).await {
+                    tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, context = %check.context, "check run completed but failed to record its outbox event");
+                }
             }
             (StatusCode::OK, Json(CheckRunResponse::from(check))).into_response()
         }

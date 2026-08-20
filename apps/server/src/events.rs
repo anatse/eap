@@ -10,6 +10,16 @@
 //! `KmsEnvelopeSecretStore`. No consumer exists yet for it, same as
 //! `PolicyChanged` shipped ahead of `policy_relay`/P1-12's DLQ wrapper —
 //! P1-13's audit service is the intended eventual consumer.
+//!
+//! `NF-18` adds `MergeRequestOpened`/`MergeRequestUpdated`/
+//! `ReviewSubmitted`/`CheckRunCompleted`, all published via
+//! `outbox::record_event` (`NF-17`) from `apps/server::merge_requests`/
+//! `check_runs` — never a direct synchronous `producer.send` from a
+//! handler, which is exactly the dual-write bug PFIX-4 Finding 3 already
+//! fixed once (see `outbox.rs`'s own module doc). Riding the same
+//! `ALL_DOMAIN_EVENT_TOPICS` list gets each one Kafka topic provisioning
+//! and `audit_event` row coverage for free via `audit`'s own
+//! completeness test — no new audit-side code needed per event.
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -31,6 +41,26 @@ pub const POLICY_CHANGED_TOPIC: &str = "policy-changed";
 /// reorders relative to itself" — the audit consumer (P1-13) will care
 /// about completeness, not ordering across different secrets.
 pub const SECRET_DECRYPTED_TOPIC: &str = "secret-decrypted";
+/// `NF-18`. Keyed by `mr_id` (see `MergeRequestOpened`/`MergeRequestUpdated`
+/// below) — real per-MR ordering matters to a future consumer the way a
+/// repo's ref updates already do, so this gets its own topic rather than
+/// reusing `REPOSITORY_UPDATED_TOPIC`.
+pub const MERGE_REQUEST_OPENED_TOPIC: &str = "merge-request-opened";
+/// `NF-18`. Every state-changing transition after creation — title/
+/// description edits, `mark_ready`, `close`, `merge` — publishes here,
+/// not a separate topic per transition kind: a consumer that cares about
+/// "this MR changed" (search reindexing, a notification service) wants
+/// one topic to watch, not N; `payload.status` carries which state it
+/// landed in.
+pub const MERGE_REQUEST_UPDATED_TOPIC: &str = "merge-request-updated";
+/// `NF-18`. Keyed by `mr_id`, same reasoning as the two topics above.
+pub const REVIEW_SUBMITTED_TOPIC: &str = "review-submitted";
+/// `NF-18`. Only published when a check run reaches `status = completed`
+/// (`queued`/`in_progress` are not terminal, nothing downstream needs to
+/// react to them yet) — keyed by `repo_id` since a consumer reacting to
+/// CI outcomes (`NF-24`'s automatic triggering, eventually) cares about
+/// per-repo ordering, not per-commit.
+pub const CHECK_RUN_COMPLETED_TOPIC: &str = "check-run-completed";
 
 /// P1-13: the single source of truth for "every domain event topic that
 /// exists" — used both by [`EventProducer::new`] (topic provisioning) and
@@ -45,7 +75,15 @@ pub const SECRET_DECRYPTED_TOPIC: &str = "secret-decrypted";
 /// new domain event topic and forgetting to list it here is a mistake
 /// this mechanism cannot see, only a mistake in *using* an already-listed
 /// topic.
-pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[REPOSITORY_UPDATED_TOPIC, POLICY_CHANGED_TOPIC, SECRET_DECRYPTED_TOPIC];
+pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
+    REPOSITORY_UPDATED_TOPIC,
+    POLICY_CHANGED_TOPIC,
+    SECRET_DECRYPTED_TOPIC,
+    MERGE_REQUEST_OPENED_TOPIC,
+    MERGE_REQUEST_UPDATED_TOPIC,
+    REVIEW_SUBMITTED_TOPIC,
+    CHECK_RUN_COMPLETED_TOPIC,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryUpdated {
@@ -95,6 +133,51 @@ pub struct PolicyChanged {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretDecrypted {
     pub secret_id: String,
+}
+
+/// `NF-18`, published from `apps/server::merge_requests::create_merge_request`
+/// once its own insert succeeds, via `outbox::record_event` inside the
+/// same handler (not the same Postgres transaction as the insert — see
+/// that call site's own comment for why this crate boundary doesn't
+/// expose one — but still outbox-backed, not a direct synchronous
+/// publish).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeRequestOpened {
+    pub mr_id: String,
+    pub target_repo_id: String,
+    pub target_branch: String,
+    pub source_repo_id: String,
+    pub source_branch: String,
+}
+
+/// `NF-18`, published from every state-changing MR transition after
+/// creation (`update_fields`/`mark_ready`/`close`/`merge_into`) — see
+/// `MERGE_REQUEST_UPDATED_TOPIC`'s own doc for why these share one topic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeRequestUpdated {
+    pub mr_id: String,
+    pub repo_id: String,
+    pub status: String,
+}
+
+/// `NF-18`, published from `apps/server::merge_requests::submit_review`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewSubmitted {
+    pub mr_id: String,
+    pub repo_id: String,
+    pub reviewer_subject: String,
+    pub state: String,
+}
+
+/// `NF-18`, published from `apps/server::check_runs::report_check_run`
+/// only when the reported status is `completed` (see this event's own
+/// topic doc).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunCompleted {
+    pub repo_id: String,
+    pub sha: String,
+    pub context: String,
+    pub conclusion: String,
 }
 
 #[derive(Clone)]

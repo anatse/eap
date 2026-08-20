@@ -7379,6 +7379,64 @@ mod tests {
             assert_eq!(reviews[0]["state"], "approved");
         }
 
+        /// NF-18: the real REST lifecycle (open, mark ready, review, close)
+        /// each lands a real outbox row on its own new topic -- not just
+        /// the generic `outbox::record_event` unit coverage `outbox.rs`
+        /// already has, but proof the actual handlers wire it in.
+        #[tokio::test]
+        async fn merge_request_lifecycle_events_land_real_outbox_rows_on_their_own_topics() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x", "draft": true }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let mr_id = created["id"].as_str().unwrap();
+
+            let opened: (serde_json::Value,) =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'merge-request-opened' AND event_key = $1").bind(mr_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(opened.0["mr_id"], mr_id);
+            assert_eq!(opened.0["target_branch"], "main");
+            assert_eq!(opened.0["source_branch"], "feature");
+
+            let (status, review) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            assert_eq!(status, StatusCode::OK, "{review}");
+            let review_id = review["id"].as_str().unwrap();
+            let submitted: (serde_json::Value,) =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'review-submitted' AND event_key = $1").bind(review_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(submitted.0["mr_id"], mr_id);
+            assert_eq!(submitted.0["reviewer_subject"], "alice");
+            assert_eq!(submitted.0["state"], "approved");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let updated_count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'merge-request-updated' AND event_key = $1").bind(mr_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(updated_count, 2, "mark-ready and close each publish their own merge-request-updated row");
+            let closed: (serde_json::Value,) = sqlx::query_as(
+                "SELECT payload FROM outbox WHERE topic = 'merge-request-updated' AND event_key = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(mr_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(closed.0["status"], "closed");
+        }
+
         #[tokio::test]
         async fn submitting_an_unknown_review_state_is_rejected() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -7758,6 +7816,46 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "strict mode must deny an unbound principal posting a check run on an org-less repo"
             );
+        }
+
+        /// NF-18: a real `completed` check run lands a real outbox row on
+        /// `check-run-completed`; a non-terminal report (`queued`) does not.
+        #[tokio::test]
+        async fn a_completed_check_run_lands_a_real_outbox_row_but_a_queued_one_does_not() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("check-repo")).await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "queued" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let queued_count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'check-run-completed' AND repo_id = $1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+            assert_eq!(queued_count, 0, "a non-terminal check status must not publish check-run-completed");
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let completed: (serde_json::Value,) =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'check-run-completed' AND repo_id = $1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+            assert_eq!(completed.0["repo_id"], repo_id.to_string());
+            assert_eq!(completed.0["sha"], sha);
+            assert_eq!(completed.0["context"], "ci/build");
+            assert_eq!(completed.0["conclusion"], "success");
         }
 
         #[tokio::test]
