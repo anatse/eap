@@ -1428,6 +1428,37 @@ paths:
                   $ref: "#/components/schemas/AgentToolResponse"
         "401":
           description: Missing or invalid credentials.
+  /users:
+    get:
+      operationId: listUsers
+      summary: Search real Keycloak users (NF-26) — the real user picker's own data source.
+      description: >
+        Requires authentication only, same posture as `GET /agent-tools`:
+        a user's own `sub`/username/email is identity metadata, not a
+        resource with an ACL of its own, and gating this would make the
+        picker unusable for anyone who isn't already an org admin
+        somewhere. `search` is Keycloak's own fuzzy match across
+        username/email/first/last name; omitted lists every user.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Matching users.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/UserResponse"
+        "401":
+          description: Missing or invalid credentials.
   /repos/{id}/webhooks:
     get:
       operationId: listWebhooks
@@ -3677,6 +3708,21 @@ components:
         name:
           type: string
         description:
+          type: string
+          nullable: true
+    UserResponse:
+      type: object
+      required: [sub, username]
+      properties:
+        sub:
+          type: string
+          description: The stable Keycloak subject id every binding's `subject` is keyed on.
+        username:
+          type: string
+        email:
+          type: string
+          nullable: true
+        display_name:
           type: string
           nullable: true
     CreateWebhookRequest:

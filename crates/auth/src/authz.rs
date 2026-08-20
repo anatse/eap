@@ -245,6 +245,17 @@ pub trait Authorizer: Send + Sync {
     /// with no `org_id` under strict mode produced exactly that
     /// permanently orphaned row).
     fn is_strict_org_scoping(&self) -> bool;
+
+    /// NF-26: wires a real `KeycloakAdminClient` in for team-binding
+    /// (`team:<group_id>` subject) expansion at policy-load time — a trait
+    /// method for the identical reason `set_strict_org_scoping` is one:
+    /// the one real production call site reaches it through `Arc<dyn
+    /// Authorizer>`. Optional by omission, not by an `Option` parameter —
+    /// a team binding with no client ever configured just resolves to
+    /// zero members (logged, not an error); most `CasbinAuthorizer`
+    /// construction call sites (test fixtures with no team-binding
+    /// scenario) never need to call this at all.
+    async fn set_keycloak_admin_client(&self, client: Arc<crate::keycloak_admin::KeycloakAdminClient>);
 }
 
 /// The casbin model. `p_eft` + the priority effector is what makes
@@ -299,7 +310,32 @@ pub fn org_scope_match(request_org: &str, policy_org: &str) -> bool {
 /// expects otherwise.
 struct OrgRoleBindingAdapter {
     bindings: Arc<dyn RoleBindingRepository>,
+    /// NF-26: resolves `team:<group_id>` subjects' current membership at
+    /// load time — see [`load_policy`](casbin::Adapter::load_policy)'s own
+    /// doc on this impl for the expansion this powers.
+    ///
+    /// A *settable* cell, not a constructor parameter — `CasbinAuthorizer::
+    /// new`/`with_memo_ttl` have 40+ real call sites across `apps/server`
+    /// (mostly test fixtures, per that crate's own `build_state` doc:
+    /// "each parameter is an independent construction input with dozens of
+    /// call sites already threading it through positionally"), and every
+    /// one of them constructs the same shared, mostly-unused-by-them
+    /// dependency identically — adding it as a 4th required constructor
+    /// argument would mean editing all of them for a capability most never
+    /// exercise. `set_keycloak_admin_client` (mirroring `set_strict_org_
+    /// scoping`'s own identical "core deps at construction, an optional
+    /// capability wired in after" shape) is the one real production call
+    /// site's job; a team binding with no client ever configured simply
+    /// resolves to zero members (fails closed, logged), same as any other
+    /// per-team expansion failure this adapter already tolerates.
+    keycloak: Arc<Mutex<Option<Arc<crate::keycloak_admin::KeycloakAdminClient>>>>,
 }
+
+/// The stable prefix a `team:<group_id>` subject carries in
+/// `org_role_binding.subject` — NF-26's own resolved "stable join key"
+/// fork: the Keycloak *group id* (a UUID, survives a rename), never the
+/// group's display name/path.
+const TEAM_SUBJECT_PREFIX: &str = "team:";
 
 /// Expands one stored binding into the casbin policy lines it represents:
 /// one per action its role grants, carrying the binding's effect.
@@ -337,8 +373,71 @@ impl casbin::Adapter for OrgRoleBindingAdapter {
             return Ok(());
         };
         for line in &lines {
-            for rule in policy_lines_for(line) {
-                assertion.get_mut_policy().insert(rule);
+            // NF-26's own resolved fork: **expansion, not casbin groups**
+            // (`[role_definition] g = _, _`). A `team:<group_id>` subject
+            // is expanded here, at load time, into one real policy line
+            // per the group's *current* Keycloak member — the matcher
+            // (`m = r.sub == p.sub && ...`) never needs to know teams
+            // exist at all, so this needed zero changes to `MODEL`, the
+            // memo key, or any of the 34+ `.enforce(` call sites the
+            // 4th-dimension alternative would have broken.
+            //
+            // **Pull, not push**: membership is resolved fresh on every
+            // `load_policy()` call, which only re-runs on
+            // `Authorizer::invalidate` (a real write to *some* binding
+            // triggers it) — there is no separate poller watching
+            // Keycloak for membership changes. A named, accepted
+            // staleness bound: a team's membership can drift from
+            // Keycloak's own state until the next write anywhere in the
+            // affected subtree, not a live subscription. Building a real
+            // push listener (Keycloak's own admin-events webhook) is
+            // real, separate infrastructure this task's own DoD doesn't
+            // ask for.
+            //
+            // **Fails closed per-team, not for the whole reload**: a
+            // Keycloak outage (or a group deleted after a binding
+            // referenced it) must not take every *unrelated* binding down
+            // with it — logged and skipped, contributing zero policy
+            // lines for that one team, rather than propagating an error
+            // out of `load_policy` and failing every decision platform-
+            // wide.
+            if let Some(group_id) = line.subject.strip_prefix(TEAM_SUBJECT_PREFIX) {
+                let keycloak = self.keycloak.lock().await.clone();
+                match keycloak {
+                    Some(client) => match client.list_group_members(group_id).await {
+                        Ok(members) => {
+                            for member in members {
+                                let expanded = PolicyLine {
+                                    subject: member.id,
+                                    org_path: line.org_path.clone(),
+                                    role: line.role,
+                                    effect: line.effect,
+                                };
+                                for rule in policy_lines_for(&expanded) {
+                                    assertion.get_mut_policy().insert(rule);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e, group_id = %group_id, org_path = %line.org_path,
+                                "failed to resolve a team binding's Keycloak membership while loading policy -- \
+                                 this team's grant is temporarily withheld, not the whole policy reload"
+                            );
+                        }
+                    },
+                    None => {
+                        tracing::warn!(
+                            group_id = %group_id, org_path = %line.org_path,
+                            "a team-scoped binding exists but no KeycloakAdminClient is configured on this authorizer -- \
+                             this team's grant is withheld"
+                        );
+                    }
+                }
+            } else {
+                for rule in policy_lines_for(line) {
+                    assertion.get_mut_policy().insert(rule);
+                }
             }
         }
         Ok(())
@@ -447,6 +546,9 @@ pub struct CasbinAuthorizer {
     /// "no `Mutex` where an atomic suffices" precedent, matching
     /// `memo_hits`/`memo_misses` immediately above).
     strict_org_scoping: AtomicBool,
+    /// NF-26: the same cell `OrgRoleBindingAdapter::keycloak` reads —
+    /// `set_keycloak_admin_client` is the only writer.
+    keycloak: Arc<Mutex<Option<Arc<crate::keycloak_admin::KeycloakAdminClient>>>>,
 }
 
 /// What [`CasbinAuthorizer::resource_facts_of`] resolves a [`Resource`] to
@@ -488,7 +590,8 @@ impl CasbinAuthorizer {
         let model = DefaultModel::from_str(MODEL)
             .await
             .map_err(|e| Error::Other(format!("failed to parse the casbin model: {e}")))?;
-        let adapter = OrgRoleBindingAdapter { bindings };
+        let keycloak_cell = Arc::new(Mutex::new(None));
+        let adapter = OrgRoleBindingAdapter { bindings, keycloak: keycloak_cell.clone() };
         let mut enforcer = Enforcer::new(model, adapter)
             .await
             .map_err(|e| Error::Other(format!("failed to build the casbin enforcer: {e}")))?;
@@ -516,6 +619,7 @@ impl CasbinAuthorizer {
             memo_misses: AtomicUsize::new(0),
             org_path_cache: common::StaleWhileErrorCache::new(ORG_PATH_CACHE_TTL),
             strict_org_scoping: AtomicBool::new(false),
+            keycloak: keycloak_cell,
         })
     }
 
@@ -729,6 +833,10 @@ impl Authorizer for CasbinAuthorizer {
 
     fn is_strict_org_scoping(&self) -> bool {
         self.strict_org_scoping.load(Ordering::Relaxed)
+    }
+
+    async fn set_keycloak_admin_client(&self, client: Arc<crate::keycloak_admin::KeycloakAdminClient>) {
+        *self.keycloak.lock().await = Some(client);
     }
 }
 

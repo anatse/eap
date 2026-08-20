@@ -91,6 +91,12 @@ pub struct AppState {
     /// that touches an org-scoped resource goes through it; see
     /// `apps/server/src/authn.rs` for the authentication half.
     pub authorizer: Arc<dyn Authorizer>,
+    /// NF-26: a real Keycloak Admin API client (`platform-server`'s own
+    /// service account) — the *same* instance handed to `authorizer.
+    /// set_keycloak_admin_client` (`main()`), so `GET /users` (`users.rs`)
+    /// and the authorizer's own team-binding expansion share one token
+    /// cache rather than each minting their own.
+    pub keycloak: Arc<auth::keycloak_admin::KeycloakAdminClient>,
     /// Publishes domain events (`ARCHITECTURE.md` §4.2) — used by the
     /// outbox relay (`outbox::spawn_relay`, PFIX-4), not by request
     /// handlers directly any more (`hooks::post_receive` only writes

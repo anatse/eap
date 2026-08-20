@@ -108,11 +108,11 @@ impl OpenDalBlobStore {
                     .region(&s3.region)
                     .access_key_id(&s3.access_key_id)
                     .secret_access_key(&s3.secret_access_key);
-                Operator::new(builder).map_err(|e| Error::Other(e.to_string()))?.finish()
+                Operator::new(builder).map_err(|e| Error::Other(e.to_string()))?
             }
             BlobStoreConfig::Fs { root } => {
                 let builder = opendal::services::Fs::default().root(root);
-                Operator::new(builder).map_err(|e| Error::Other(e.to_string()))?.finish()
+                Operator::new(builder).map_err(|e| Error::Other(e.to_string()))?
             }
         };
         Ok(Self { operator })

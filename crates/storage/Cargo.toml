@@ -11,7 +11,7 @@ bytes = "1.12.1"
 common = { workspace = true }
 futures = "0.3"
 memmap2 = "0.9.11"
-opendal = { version = "0.57.0", default-features = false, features = ["services-fs", "services-s3"] }
+opendal = { version = "0.58.1", default-features = false, features = ["services-fs", "services-s3", "auto-register-services", "http-transport-reqwest"] }
 tokio = { version = "1.53.1", features = ["fs", "io-util"] }
 url = "2"
 uuid = { version = "1.24.0", features = ["v4"] }

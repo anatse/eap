@@ -46,6 +46,7 @@
 //! §2 warns against.
 
 pub mod authz;
+pub mod keycloak_admin;
 pub mod pat;
 pub mod ssh_key;
 

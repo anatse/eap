@@ -19,7 +19,7 @@ common = { workspace = true }
 metadata = { workspace = true }
 jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "query", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # Finding 3 (2026-07-30 review): keys `PlatformIdentityProvider`'s PAT

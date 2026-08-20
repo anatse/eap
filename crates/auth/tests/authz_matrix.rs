@@ -20,6 +20,7 @@
 //! of waiting out 30 real seconds.
 
 use auth::authz::{Action, Authorizer, CasbinAuthorizer, Decision, Resource};
+use auth::keycloak_admin::KeycloakAdminClient;
 use auth::Claims;
 use common::{Error, OrgId, OrgSlug, RepoId, RepoPath};
 use metadata::{
@@ -122,6 +123,34 @@ impl Fixture {
         self.bindings.create_binding(Uuid::new_v4(), node.id, subject, role, effect).await.unwrap();
         let org_path = self.orgs.get_organization(org).await.unwrap().path;
         self.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// NF-26: a **team-scoped** binding (`subject: "team:<group_id>"`) —
+    /// the real Keycloak group's own id is the stable join key, never its
+    /// display name (see `authz.rs::TEAM_SUBJECT_PREFIX`'s own doc).
+    /// Requires `with_keycloak` to have wired a real client in first, same
+    /// as any other test needing it explicitly opts in (most of this
+    /// file's scenarios never call it).
+    async fn bind_team(&self, org: OrgId, group_id: &str, role: Role, effect: Effect) {
+        self.bindings.create_binding(Uuid::new_v4(), org, &format!("team:{group_id}"), role, effect).await.unwrap();
+        let org_path = self.orgs.get_organization(org).await.unwrap().path;
+        self.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// Wires a real `KeycloakAdminClient` (the real dev Keycloak,
+    /// `platform-server`'s own service account — the exact production
+    /// credential path, never a mock) into this fixture's authorizer, for
+    /// scenarios that actually exercise team-binding expansion.
+    async fn with_keycloak(self) -> Self {
+        self.authorizer
+            .set_keycloak_admin_client(Arc::new(KeycloakAdminClient::new(
+                "http://127.0.0.1:8081".to_string(),
+                "platform".to_string(),
+                "platform-server".to_string(),
+                "platform-server-secret".to_string(),
+            )))
+            .await;
+        self
     }
 
     async fn check(&self, subject: &str, resource: Resource, action: Action) -> common::Result<Decision> {
@@ -881,4 +910,109 @@ async fn a_repo_scoped_binding_survives_its_org_being_moved() {
     // Never widened to `widgets`' own pre-existing repo, which dave has
     // no binding on at all.
     f.assert_denied("dave", Resource::Repository(widgets_repo), Action::Read).await;
+}
+
+/// The master-realm bootstrap admin (`docker-compose.yml`'s
+/// `KEYCLOAK_ADMIN`/`KEYCLOAK_ADMIN_PASSWORD`) — used only to set up a
+/// real, disposable group+member fixture; never the credential the code
+/// under test itself uses (that's `KeycloakAdminClient`'s own service
+/// account, wired in by `Fixture::with_keycloak`).
+async fn keycloak_bootstrap_admin_token() -> String {
+    #[derive(serde::Deserialize)]
+    struct TokenResponse {
+        access_token: String,
+    }
+    reqwest::Client::new()
+        .post("http://127.0.0.1:8081/realms/master/protocol/openid-connect/token")
+        .form(&[("grant_type", "password"), ("client_id", "admin-cli"), ("username", "admin"), ("password", "admin")])
+        .send()
+        .await
+        .expect("admin token request should complete")
+        .json::<TokenResponse>()
+        .await
+        .expect("admin token response should be JSON")
+        .access_token
+}
+
+/// Creates a real, uniquely-named Keycloak group with `demo` (the realm's
+/// own real seed user) as its one real member — returns `(group_id,
+/// demo_sub)`, both real Keycloak ids, never fabricated.
+async fn create_real_team_with_demo_as_member() -> (String, String) {
+    let token = keycloak_bootstrap_admin_token().await;
+    let http = reqwest::Client::new();
+    let name = format!("nf26-authz-team-{}", Uuid::new_v4().simple());
+    let create_resp = http
+        .post("http://127.0.0.1:8081/admin/realms/platform/groups")
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": name }))
+        .send()
+        .await
+        .expect("group creation request should complete");
+    assert!(create_resp.status().is_success(), "group creation should succeed, got {}", create_resp.status());
+    let location = create_resp.headers().get("location").expect("group creation should return a Location header").to_str().unwrap().to_string();
+    let group_id = location.rsplit('/').next().unwrap().to_string();
+
+    let users: serde_json::Value = http
+        .get("http://127.0.0.1:8081/admin/realms/platform/users?username=demo&exact=true")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("user lookup should complete")
+        .json()
+        .await
+        .expect("user lookup response should be JSON");
+    let demo_sub = users[0]["id"].as_str().expect("demo user should exist").to_string();
+
+    let join_resp = http
+        .put(format!("http://127.0.0.1:8081/admin/realms/platform/users/{demo_sub}/groups/{group_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("group-join request should complete");
+    assert!(join_resp.status().is_success(), "adding demo to the test team should succeed, got {}", join_resp.status());
+
+    (group_id, demo_sub)
+}
+
+/// **NF-26's core proof**: a `team:<group_id>` binding grants access to
+/// exactly the group's *real, current* Keycloak members — resolved via
+/// the real Admin API at policy-load time (the "expansion" fork NF-26's
+/// own DoD resolved in favor of, over a 4th casbin model dimension), never
+/// a member who was never actually added, and never anyone at all before
+/// the client is configured.
+#[tokio::test]
+async fn team_scoped_binding_expands_to_its_real_current_keycloak_members() {
+    let f = Fixture::new().await.with_keycloak().await;
+    let org = f.org(None, "acme").await;
+    let (group_id, demo_sub) = create_real_team_with_demo_as_member().await;
+
+    f.bind_team(org, &group_id, Role::Developer, Effect::Allow).await;
+
+    // The real member, addressed by their real sub -- not the literal
+    // "team:<group_id>" string, which the matcher never sees directly.
+    f.assert_allowed(&demo_sub, Resource::Organization(org), Action::Read).await;
+    f.assert_allowed(&demo_sub, Resource::Organization(org), Action::Write).await;
+    // A subject who was never added to the group gets nothing from this
+    // binding -- the expansion is real membership, not a blanket grant.
+    f.assert_denied("someone-not-in-the-team", Resource::Organization(org), Action::Read).await;
+}
+
+/// A team binding referencing a group that doesn't exist (or does, but
+/// with a client never configured) must resolve to *zero* members — fail
+/// closed, not fail open, and never poison unrelated bindings loaded in
+/// the same `load_policy()` pass.
+#[tokio::test]
+async fn a_team_binding_with_no_keycloak_client_configured_grants_nobody_but_does_not_break_other_bindings() {
+    let f = Fixture::new().await; // deliberately no `.with_keycloak()`
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+
+    f.bind_team(org, "00000000-0000-0000-0000-000000000000", Role::Owner, Effect::Allow).await;
+    // An ordinary, unrelated binding in the very same `load_policy()`
+    // pass -- proves the missing-client team line didn't take the whole
+    // reload down with it.
+    f.bind(org, "eve", Role::Reader, Effect::Allow).await;
+
+    f.assert_denied("anyone", Resource::Repository(repo), Action::Read).await;
+    f.assert_allowed("eve", Resource::Repository(repo), Action::Read).await;
 }

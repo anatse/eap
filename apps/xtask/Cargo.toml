@@ -10,7 +10,7 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
-cargo_metadata = "0.20"
+cargo_metadata = "0.23.1"
 # P2-1: `merge` is not a default gix feature (it pulls in gix-merge, the
 # tree-editor, and blob-diff machinery) -- needed for `bench-merge`'s
 # gitoxide-vs-git-binary merge-readiness comparison.

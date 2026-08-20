@@ -79,6 +79,15 @@
   ],
   "users": [
     {
+      "username": "service-account-platform-server",
+      "enabled": true,
+      "serviceAccountClientId": "platform-server",
+      "clientRoles": {
+        "realm-management": ["view-users", "query-users", "query-groups"]
+      }
+    },
+    {
+      "id": "11111111-1111-1111-1111-111111111111",
       "username": "demo",
       "email": "demo@platform.dev",
       "firstName": "Demo",

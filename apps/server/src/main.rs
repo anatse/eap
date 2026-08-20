@@ -58,6 +58,7 @@ mod ssh_keys;
 mod ssh_server;
 mod state;
 mod task_references;
+mod users;
 mod webhooks;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
@@ -159,6 +160,19 @@ async fn build_state(
             .await
             .expect("failed to build the authorization engine"),
     );
+    // NF-26: real dev defaults, needing no `cfg`/I/O to construct (matches
+    // `test_vault_config`/`test_task_tracker_url`'s own "no test-specific
+    // override needed" reasoning) -- `main()` overrides this with the real
+    // config-derived client afterward, the same "narrow, explicit override
+    // after construction" shape `git_clone_base_url`/`strict_org_scoping`
+    // already use, since `build_state` itself deliberately takes no
+    // `AppConfig` (see this function's own doc).
+    let keycloak = Arc::new(auth::keycloak_admin::KeycloakAdminClient::new(
+        "http://127.0.0.1:8081".to_string(),
+        "platform".to_string(),
+        "platform-server".to_string(),
+        "platform-server-secret".to_string(),
+    ));
     // P1-11: the audit sink is the real Kafka-backed implementation
     // (`secrets_audit::KafkaAuditSink`), wrapping the same `EventProducer`
     // every other domain event goes through — cloned, not moved, since
@@ -258,6 +272,7 @@ async fn build_state(
         task_tracker,
         mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         authorizer,
+        keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
         // function was handed. `pats.rs` (P1-3) doesn't need the concrete
@@ -446,6 +461,20 @@ async fn main() {
     // rather than field assignment, but it's still applied here, once,
     // right alongside every other config-driven `AppState` override.
     state.authorizer.set_strict_org_scoping(cfg.strict_org_scoping);
+    // NF-26: same "narrow, explicit override after construction" shape --
+    // `build_state`'s ~40 test call sites never need a real
+    // `KeycloakAdminClient` (none of them exercise a team-scoped binding),
+    // so only the real entry point wires one in, real-config-derived. The
+    // *same* `Arc` goes to both `AppState.keycloak` (what `GET /users`
+    // reads) and the authorizer (what team-binding expansion reads) --
+    // one token cache, not two.
+    state.keycloak = Arc::new(auth::keycloak_admin::KeycloakAdminClient::new(
+        cfg.keycloak_base_url.clone(),
+        cfg.keycloak_realm.clone(),
+        cfg.keycloak_admin_client_id.clone(),
+        cfg.keycloak_admin_client_secret.clone(),
+    ));
+    state.authorizer.set_keycloak_admin_client(state.keycloak.clone()).await;
     // PFIX-4: the outbox relay is what actually delivers RepositoryUpdated
     // to Kafka now — `hooks::post_receive` only writes rows. One relay per
     // process; not tied to the axum server's lifetime beyond the process
@@ -695,6 +724,8 @@ fn build_app(state: AppState) -> Router {
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
         .route("/agent-tools", get(agent_tools::list_agent_tools))
+        // NF-26: real Keycloak user lookup, for UI-17's user picker.
+        .route("/users", get(users::list_users))
         // P1-14: webhook admin CRUD + delivery log (`webhooks.rs`).
         .route(
             "/repos/{id}/webhooks",
@@ -1108,6 +1139,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
+        RouteSpec { method: "GET", path: "/users", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
@@ -11568,6 +11600,26 @@ mod tests {
         let tools = body.as_array().unwrap();
         assert!(tools.len() >= 14, "expected at least 14 registered tools, got {}: {body}", tools.len());
         assert!(tools.iter().any(|t| t["name"] == "open_merge_request"), "expected open_merge_request to be listed, got {body}");
+    }
+
+    /// NF-26's own named REST route: `GET /users` against the real dev
+    /// Keycloak, through the real `platform-server` service account
+    /// (`build_state`'s own dev-default `KeycloakAdminClient`) -- `demo`
+    /// (`keycloak/realm-export.json`'s seed user) is real, stable content
+    /// every environment that imports this realm has.
+    #[tokio::test]
+    async fn get_users_finds_the_real_seed_user_by_search() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "nf26-users-alice").await;
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/users?search=demo").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let users = body.as_array().unwrap();
+        let demo = users.iter().find(|u| u["username"] == "demo").unwrap_or_else(|| panic!("expected demo among {users:?}"));
+        assert_eq!(demo["email"], "demo@platform.dev");
+        assert!(demo["sub"].as_str().is_some_and(|s| !s.is_empty()), "expected a real, non-empty sub, got {demo}");
     }
 
     /// NF-21's own kill-switch: flipping `AppState::mcp_gateway_enabled`

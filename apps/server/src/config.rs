@@ -31,6 +31,22 @@ pub struct AppConfig {
     /// — without that scope applied, Keycloak's default `aud` is its own
     /// built-in `"account"`, not this.
     pub keycloak_expected_audience: String,
+    /// NF-26: the base URL and realm `KeycloakAdminClient` talks to —
+    /// spelled out explicitly rather than parsed back out of
+    /// `keycloak_jwks_url`, matching this struct's own convention of one
+    /// field per real config knob (`git_clone_base_url` alongside
+    /// `bind_addr` is the same pattern already established here).
+    pub keycloak_base_url: String,
+    pub keycloak_realm: String,
+    /// The server's own Keycloak identity for Admin API calls
+    /// (`platform-server`'s service account) — never used to verify an
+    /// *incoming* token (that's `keycloak_jwks_url`'s job), only to
+    /// authenticate *outgoing* calls to Keycloak itself. Default secret
+    /// matches `keycloak/realm-export.json`'s dev-mode fixed value — same
+    /// "fixed dev secret, never a real deployment's" posture `vault_token`
+    /// and the OTLP credentials below already have.
+    pub keycloak_admin_client_id: String,
+    pub keycloak_admin_client_secret: String,
     /// P1-11 (`ARCHITECTURE.md` §4.10): the dev KMS `SecretStore`'s
     /// KMS-envelope implementation wraps every data-encryption-key under.
     /// Default matches `docker-compose.yml`'s `vault` service (dev-mode,
@@ -182,6 +198,10 @@ impl Default for AppConfig {
             keycloak_jwks_url:
                 "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs".to_string(),
             keycloak_expected_audience: "platform-api".to_string(),
+            keycloak_base_url: "http://127.0.0.1:8081".to_string(),
+            keycloak_realm: "platform".to_string(),
+            keycloak_admin_client_id: "platform-server".to_string(),
+            keycloak_admin_client_secret: "platform-server-secret".to_string(),
             vault_addr: "http://127.0.0.1:8200".to_string(),
             vault_token: "platform-dev-root-token".to_string(),
             vault_transit_key_name: "platform-secrets-kek".to_string(),

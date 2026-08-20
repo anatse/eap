@@ -13,6 +13,6 @@ common = { workspace = true }
 # Default features include WAT-text module parsing, used by this crate's
 # own tests to author small fixture plugins inline without a wasm32
 # toolchain round trip.
-wasmtime = "47.0.3"
+wasmtime = "48.0.0"
 
 [dev-dependencies]
