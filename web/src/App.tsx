@@ -16,6 +16,7 @@ import { ClusterPage } from "@/pages/ClusterPage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
+import { RepoAccessPage } from "@/pages/RepoAccessPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
 import { AgentGrantsPage } from "@/pages/AgentGrantsPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
@@ -98,6 +99,7 @@ function App() {
         <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
         <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
         <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
+        <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
         <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
         <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
         <Route path="/orgs" element={<OrgsPage />} />

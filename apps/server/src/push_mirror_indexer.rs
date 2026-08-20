@@ -38,7 +38,22 @@ use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const PUSH_MIRROR_DLQ_TOPIC: &str = "push-mirror-indexer.dlq";
-const PUSH_MIRROR_GROUP_ID: &str = "push-mirror-indexer";
+/// The real production group id (`main()`'s own call). Real bug found by
+/// hand this session: `group_id` used to be baked in as this literal
+/// directly inside `spawn_consumer`, so every test call site shared it
+/// with every *other* test call site **and with a real, separately
+/// running `apps/server` process on the same broker** — the exact class
+/// of bug `verify_trigger::spawn_consumer`'s own doc already tells the
+/// story of and was built parameterized from day one to avoid. Confirmed
+/// live: `push_mirror_config_drives_a_real_push_to_the_remote_on_a_real_repository_update`
+/// failed consistently, even in isolation, only while a real dogfood
+/// `apps/server` was also running against the same Kafka broker — its
+/// own push-mirror-indexer consumer was winning the single-partition
+/// `repository-updated` topic's assignment in every rebalance, starving
+/// the test's own consumer of the one event it was waiting for. Stopping
+/// that process made the test pass immediately, confirming the cause
+/// before writing this fix.
+pub const PRODUCTION_GROUP_ID: &str = "push-mirror-indexer";
 
 /// Every branch and tag, mirroring `fetch_from_remote`'s own hardcoded
 /// refspec pair (P3-7) — a push-mirror's job is "keep the far side
@@ -50,13 +65,14 @@ fn full_mirror_refspecs() -> Vec<RefSpec> {
 
 pub fn spawn_consumer(
     brokers: &str,
+    group_id: &str,
     git_backend: Arc<dyn GitBackend>,
     mirrors: Arc<dyn MirrorRepository>,
     secret_store: Arc<dyn SecretStore>,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
-        .set("group.id", PUSH_MIRROR_GROUP_ID)
+        .set("group.id", group_id)
         .set("auto.offset.reset", "latest")
         .set("enable.auto.commit", "false")
         .create()

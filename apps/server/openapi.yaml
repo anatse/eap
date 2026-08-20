@@ -1358,6 +1358,41 @@ paths:
           description: Authenticated, but lacks `grant` on this repository.
         "404":
           description: No such binding on this repository.
+  /repos/{id}/permissions:
+    get:
+      operationId: listRepoPermissions
+      summary: "Who can reach this repo, and why (UI-18) — the resolved picture."
+      description: >
+        Every binding that actually applies to this repository, most-
+        specific-first: its own repo-scoped bindings (NF-25), its
+        containing org's direct bindings, and every ancestor org's
+        inherited bindings. Different from `GET .../role-bindings`, which
+        only lists bindings stored directly on the repo's own node —
+        this is the effective, walked-the-whole-tree answer. Requires
+        `admin` on the repository, same as `GET .../role-bindings`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Every applicable permission, most-specific-first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PermissionResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -3181,6 +3216,22 @@ components:
           type: string
         effect:
           type: string
+    PermissionResponse:
+      type: object
+      required: [subject, role, effect, org_path, scope]
+      properties:
+        subject:
+          type: string
+        role:
+          type: string
+        effect:
+          type: string
+        org_path:
+          type: string
+        scope:
+          type: string
+          enum: [repo, org, inherited]
+          description: Where this binding is attached, relative to the repo being queried.
     CreateBranchProtectionRequest:
       type: object
       required: [pattern]

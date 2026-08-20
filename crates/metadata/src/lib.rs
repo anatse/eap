@@ -359,14 +359,21 @@ impl MetadataRepository for PostgresMetadataRepository {
     async fn list_permissions(&self, id: RepoId) -> Result<Vec<Permission>> {
         // `o.path @> ro.path` is "o is an ancestor **or self** of the
         // repository's own org node" — self included deliberately, since
-        // the repository's own node is the most specific place a binding
-        // can sit. Ordering matches `list_policy_lines`'s, for the same
-        // reasons (see its doc).
+        // the repo's own *org* node is the most specific *org-level*
+        // place a binding can sit. `OR o.repo_id = r.id` (NF-25) adds the
+        // repository's own **synthetic** node, one level deeper still —
+        // it can never match the ancestor-or-self test above (its path is
+        // a strict descendant of `ro.path`, never an ancestor of it), so
+        // without this clause a repo-scoped binding would silently never
+        // appear here at all. `nlevel(o.path) DESC` still sorts it first
+        // by construction, same as every other node here. Ordering
+        // matches `list_policy_lines`'s, for the same reasons (see its
+        // doc).
         let rows: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT b.subject, b.role, b.effect, o.path::text \
              FROM repository r \
              JOIN organization ro ON ro.id = r.org_id \
-             JOIN organization o ON o.path @> ro.path \
+             JOIN organization o ON (o.path @> ro.path OR o.repo_id = r.id) \
              JOIN org_role_binding b ON b.org_id = o.id \
              WHERE r.id = $1 \
              ORDER BY nlevel(o.path) DESC, (b.effect = 'deny') DESC, b.subject, b.role",
@@ -808,6 +815,45 @@ mod tests {
         assert_eq!(perms[0].org_path, child_org.path, "the repo's own org node must come first");
         assert_eq!(perms[0].effect, Effect::Deny);
         assert_eq!(perms[1].effect, Effect::Allow, "the inherited ancestor grant is still listed, just second");
+    }
+
+    /// NF-25 follow-up: a repo-scoped binding (on the repository's own
+    /// *synthetic* node, `organization.repo_id`) must appear in
+    /// `list_permissions` too — it never matched the ancestor-or-self
+    /// join alone, since its own path is a *descendant* of the repo's
+    /// real org, never an ancestor of it. Sorts ahead of both the org's
+    /// own direct binding and the inherited root one, matching
+    /// `org_scope_match`'s own most-specific-wins rule.
+    #[tokio::test]
+    async fn list_permissions_includes_a_repo_scoped_binding_ahead_of_org_level_ones() {
+        use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
+        use crate::role_binding::{Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository};
+        use common::{OrgId, OrgSlug};
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let bindings = PostgresRoleBindingRepository::new(pool);
+
+        let acme = OrgId::generate();
+        let acme_slug = OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap();
+        let acme_org = orgs.create_organization(acme, None, "Acme", acme_slug).await.unwrap();
+
+        let repo_id = RepoId::generate();
+        repo.create_repository(repo_id, unique_path("scoped-repo"), Some(acme.as_uuid()), "/data/repos/scoped-repo.git")
+            .await
+            .unwrap();
+
+        bindings.create_binding(Uuid::new_v4(), acme, "carol", Role::Developer, Effect::Allow).await.unwrap();
+        let node = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+        bindings.create_binding(Uuid::new_v4(), node.id, "carol", Role::Reader, Effect::Deny).await.unwrap();
+
+        let perms = repo.list_permissions(repo_id).await.unwrap();
+        assert_eq!(perms.len(), 2, "both the repo-scoped and the org-level binding must be listed: {perms:?}");
+        assert_eq!(perms[0].org_path, node.path, "the repo's own synthetic node must come first, ahead of its real org");
+        assert_eq!(perms[0].effect, Effect::Deny);
+        assert_eq!(perms[1].org_path, acme_org.path, "sanity: still the real org path");
+        assert_eq!(perms[1].effect, Effect::Allow);
     }
 
     /// P1-5: the org-qualified address a `git clone` URL carries for a repo

@@ -544,7 +544,13 @@ async fn main() {
     // (not a periodic sweep) `git push` to every configured push-mirror
     // remote -- `mirror_scheduler.rs`'s own module doc named this as
     // real future scope since P3-T7; closed here.
-    push_mirror_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.mirrors.clone(), state.secret_store.clone());
+    push_mirror_indexer::spawn_consumer(
+        &cfg.kafka_brokers,
+        push_mirror_indexer::PRODUCTION_GROUP_ID,
+        state.git_backend.clone(),
+        state.mirrors.clone(),
+        state.secret_store.clone(),
+    );
     // P3-4: cluster membership -- this node self-registers into
     // `cluster_node` and renews its heartbeat for as long as this process
     // runs. See `cluster_membership`'s own module doc for what "membership"
@@ -720,6 +726,8 @@ fn build_app(state: AppState) -> Router {
             get(repo_role_bindings::list_bindings).post(repo_role_bindings::create_binding),
         )
         .route("/repos/{id}/role-bindings/{binding_id}", axum::routing::delete(repo_role_bindings::delete_binding))
+        // UI-18: the resolved "who can reach this repo and why" view.
+        .route("/repos/{id}/permissions", get(repo_role_bindings::list_permissions))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1128,6 +1136,7 @@ mod tests {
             body: Some(r#"{"subject":"x","role":"reader"}"#),
         },
         RouteSpec { method: "DELETE", path: "/repos/{id}/role-bindings/{binding_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/permissions", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -1798,6 +1807,67 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    }
+
+    /// UI-18's own real end-to-end proof: `GET /repos/{id}/permissions`
+    /// resolves and correctly labels all three real scopes a binding can
+    /// apply from -- a repo-scoped one (NF-25), a direct grant on the
+    /// repo's own containing org, and one inherited from further up the
+    /// tree -- most-specific-first, exactly the order `org_scope_match`
+    /// itself would resolve a real decision in.
+    #[tokio::test]
+    async fn get_repo_permissions_resolves_repo_org_and_inherited_scopes_most_specific_first() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, acme) =
+            post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let acme_id = acme["id"].as_str().unwrap();
+        let (_, widgets) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Widgets", "slug": format!("widgets_{suffix}"), "parent_id": acme_id }),
+        )
+        .await;
+        let widgets_id = widgets["id"].as_str().unwrap();
+
+        let (_, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("repo-{suffix}"), "org_id": widgets_id })).await;
+        let repo_id = repo["id"].as_str().unwrap();
+
+        // Inherited: a binding at the root ancestor.
+        post_json_as(&app, Some(&alice), &format!("/orgs/{acme_id}/role-bindings"), serde_json::json!({ "subject": "carol", "role": "reader" }))
+            .await;
+        // Direct org: a binding at the repo's own containing org.
+        post_json_as(&app, Some(&alice), &format!("/orgs/{widgets_id}/role-bindings"), serde_json::json!({ "subject": "dave", "role": "developer" }))
+            .await;
+        // Repo-scoped: a binding on the repo's own synthetic node.
+        post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/role-bindings"), serde_json::json!({ "subject": "eve", "role": "owner" }))
+            .await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/permissions")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let perms = body.as_array().unwrap();
+
+        let find = |subject: &str| perms.iter().find(|p| p["subject"] == subject).unwrap_or_else(|| panic!("expected {subject} among {perms:?}"));
+        assert_eq!(find("eve")["scope"], "repo");
+        assert_eq!(find("dave")["scope"], "org");
+        assert_eq!(find("carol")["scope"], "inherited");
+        // alice's own auto-granted Owner binding (from creating acme) is
+        // itself an inherited grant from widgets'/the repo's own point of
+        // view.
+        assert_eq!(find("alice")["scope"], "inherited");
+
+        let scopes: Vec<&str> = perms.iter().map(|p| p["scope"].as_str().unwrap()).collect();
+        let repo_idx = scopes.iter().position(|s| *s == "repo").unwrap();
+        let org_idx = scopes.iter().position(|s| *s == "org").unwrap();
+        let inherited_idx = scopes.iter().position(|s| *s == "inherited").unwrap();
+        assert!(repo_idx < org_idx && org_idx < inherited_idx, "expected most-specific-first ordering, got {scopes:?}");
     }
 
     /// Every route P1-5 gates must reject an unauthenticated caller. Swept
@@ -3390,7 +3460,13 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(created["direction"], "push");
 
-        push_mirror_indexer::spawn_consumer(&cfg_kafka_brokers(), state.git_backend.clone(), state.mirrors.clone(), state.secret_store.clone());
+        push_mirror_indexer::spawn_consumer(
+            &cfg_kafka_brokers(),
+            &format!("push-mirror-indexer-test-{}", Uuid::new_v4().simple()),
+            state.git_backend.clone(),
+            state.mirrors.clone(),
+            state.secret_store.clone(),
+        );
         // Same "let the consumer group actually join before racing it
         // with a push" wait `search_index_freshness_lag_is_measured_for_real`
         // already established for an identical `auto.offset.reset =

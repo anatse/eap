@@ -12,9 +12,14 @@
 //! | `GET /repos/{id}/role-bindings` | `admin` on the repository |
 //! | `POST /repos/{id}/role-bindings` | `grant` on the repository |
 //! | `DELETE /repos/{id}/role-bindings/{binding_id}` | `grant` on the repository |
+//! | `GET /repos/{id}/permissions` | `admin` on the repository |
 //!
 //! Same admin-reads/grant-writes split `role_bindings.rs` already
-//! documents, one level down.
+//! documents, one level down. `GET .../permissions` (UI-18) is a
+//! different read from `GET .../role-bindings`: the latter lists only
+//! bindings stored *directly* on this repo's own synthetic node; the
+//! former resolves the *effective* picture across the whole ancestor
+//! chain plus the repo's own node — "who can reach this repo and why."
 
 use crate::authn;
 use crate::role_bindings::{error_response, CreateRoleBindingRequest, RoleBindingResponse};
@@ -177,6 +182,72 @@ pub async fn delete_binding(
                 tracing::warn!(error = %e, repo_id = %repo_id, "failed to clean up an emptied repo role-binding node (non-fatal)");
             }
             StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct PermissionResponse {
+    pub subject: String,
+    pub role: String,
+    pub effect: String,
+    pub org_path: String,
+    /// "repo" (bound directly on this repository's own synthetic node,
+    /// NF-25), "org" (bound directly at the repository's own containing
+    /// org), or "inherited" (bound at some ancestor further up the
+    /// tree) — resolved here, not left for the frontend to guess from
+    /// `org_path` alone, since that would mean duplicating the exact
+    /// same "is this the repo's synthetic node" comparison
+    /// `find_repo_node` already answers.
+    pub scope: &'static str,
+}
+
+/// `GET /repos/{id}/permissions` (UI-18) — "who can reach this repo and
+/// why," resolved: every binding that actually applies here, most-
+/// specific-first (`MetadataRepository::list_permissions`, extended by
+/// NF-25 to include the repo's own synthetic-node bindings), each
+/// labeled with *where* it was granted. This is the view UI-18's own DoD
+/// names as the actual deliverable — the raw binding tables alone answer
+/// nothing a human looking at "can Bob push here" can use directly.
+pub async fn list_permissions(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Admin).await {
+        return response;
+    }
+
+    let repository = match state.metadata.get_repository(repo_id).await {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
+    };
+    let own_org_path = match repository.org_id {
+        Some(org_id) => match state.organizations.get_organization(common::OrgId::new(org_id)).await {
+            Ok(org) => Some(org.path),
+            Err(e) => return error_response(e),
+        },
+        None => None,
+    };
+    let repo_node_path = match state.organizations.find_repo_node(repo_id).await {
+        Ok(node) => node.map(|n| n.path),
+        Err(e) => return error_response(e),
+    };
+
+    match state.metadata.list_permissions(repo_id).await {
+        Ok(perms) => {
+            let responses: Vec<PermissionResponse> = perms
+                .into_iter()
+                .map(|p| {
+                    let scope = if Some(&p.org_path) == repo_node_path.as_ref() {
+                        "repo"
+                    } else if Some(&p.org_path) == own_org_path.as_ref() {
+                        "org"
+                    } else {
+                        "inherited"
+                    };
+                    PermissionResponse { subject: p.subject, role: p.role.to_string(), effect: p.effect.to_string(), org_path: p.org_path, scope }
+                })
+                .collect();
+            Json(responses).into_response()
         }
         Err(e) => error_response(e),
     }

@@ -81,6 +81,19 @@ export interface RoleBindingInfo {
   effect: string;
 }
 
+/// UI-18: one resolved, real applicable-to-this-repo permission --
+/// `scope` distinguishes *where* it's granted (`repo_role_bindings.rs`'s
+/// own doc): `"repo"` (this repository's own synthetic node, NF-25),
+/// `"org"` (the repo's own containing org), or `"inherited"` (some
+/// ancestor further up the tree).
+export interface RepoPermissionInfo {
+  subject: string;
+  role: string;
+  effect: string;
+  org_path: string;
+  scope: "repo" | "org" | "inherited";
+}
+
 /// UI-8c: an org's own configured `task_reference_pattern` row.
 export interface TaskReferencePatternInfo {
   id: string;
@@ -595,6 +608,15 @@ export async function createRoleBinding(orgId: string, subject: string, role: st
 export async function deleteRoleBinding(orgId: string, bindingId: string): Promise<void> {
   const res = await apiMutate(`/orgs/${orgId}/role-bindings/${bindingId}`, "DELETE");
   await expectOk(res, "DELETE role binding");
+}
+
+/// `GET /repos/{id}/permissions` (UI-18) -- requires `admin` on the
+/// repository, enforced server-side. The resolved "who can reach this
+/// repo and why" view -- different from a raw `role-bindings` listing,
+/// this walks the whole ancestor chain plus the repo's own node.
+export async function listRepoPermissions(repoId: string): Promise<RepoPermissionInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/permissions`), "GET repo permissions");
+  return (await res.json()) as RepoPermissionInfo[];
 }
 
 /// UI-17: one real Keycloak user (`GET /users`, NF-26). `sub` is the
