@@ -6760,12 +6760,18 @@ mod tests {
             // The same durability/read-model pipeline a real push gets --
             // this merge went through `outbox::record_push` +
             // `refs::mirror_transaction` directly, not a git hook.
-            let outbox_row: Option<(String,)> = sqlx::query_as("SELECT new_oid FROM outbox WHERE repo_id = $1 AND ref_name = 'refs/heads/main' ORDER BY id DESC LIMIT 1")
-                .bind(repo_id.as_uuid())
-                .fetch_optional(&state.db_pool)
-                .await
-                .unwrap();
-            assert_eq!(outbox_row.map(|(o,)| o), Some(merge_commit.clone()), "the merge should have recorded a real outbox row");
+            let outbox_row: Option<(serde_json::Value,)> = sqlx::query_as(
+                "SELECT payload FROM outbox WHERE repo_id = $1 AND topic = 'repository-updated' AND payload->>'ref' = 'refs/heads/main' ORDER BY id DESC LIMIT 1",
+            )
+            .bind(repo_id.as_uuid())
+            .fetch_optional(&state.db_pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                outbox_row.and_then(|(p,)| p.get("new").and_then(|v| v.as_str()).map(str::to_string)),
+                Some(merge_commit.clone()),
+                "the merge should have recorded a real outbox row"
+            );
 
             let ref_row: Option<(String,)> = sqlx::query_as("SELECT target_oid FROM ref WHERE repo_id = $1 AND name = 'refs/heads/main'")
                 .bind(repo_id.as_uuid())

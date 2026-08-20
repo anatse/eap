@@ -1,16 +1,20 @@
-//! Transactional outbox for `RepositoryUpdated` (Phase FIX, PFIX-4, fixes
-//! Finding 3). The old path (`hooks::post_receive` calling
-//! `EventProducer::publish_repository_updated` directly, synchronously,
-//! inside the HTTP callback) was a dual write with no outbox: a Redpanda
-//! hiccup, or a multi-ref push failing partway through publishing, meant
-//! some ref updates never produced an event — silently, with no retry and
-//! no record. P0-T6's own metric was "published **exactly once** per
-//! successful push"; what existed was at-most-once.
+//! Transactional outbox — a real, generic `record_event(topic, key,
+//! payload)` (NF-17), not just `RepositoryUpdated`'s own original
+//! push-shaped table (Phase FIX, PFIX-4, fixes Finding 3). The old path
+//! (`hooks::post_receive` calling `EventProducer::publish_repository_updated`
+//! directly, synchronously, inside the HTTP callback) was a dual write
+//! with no outbox: a Redpanda hiccup, or a multi-ref push failing
+//! partway through publishing, meant some ref updates never produced an
+//! event — silently, with no retry and no record. P0-T6's own metric was
+//! "published **exactly once** per successful push"; what existed was
+//! at-most-once.
 //!
-//! Now `hooks::post_receive` only writes `outbox` rows — all of one push's
-//! ref updates in a single Postgres transaction ([`record_push`]), so a
-//! push either records every ref update or none, never a silent partial.
-//! A separate relay ([`drain_once`]/[`spawn_relay`]) drains unsent rows to
+//! Now any write path that needs to publish a domain event writes an
+//! `outbox` row **in the same transaction as its own real insert** (the
+//! whole point — see [`record_event`]'s own doc for the "an MR insert
+//! that rolls back publishes nothing" property this makes possible for
+//! free), instead of publishing to Kafka synchronously inline. A
+//! separate relay ([`drain_once`]/[`spawn_relay`]) drains unsent rows to
 //! Kafka independently, on its own schedule, so a broker outage delays
 //! delivery instead of losing it. This makes delivery **at-least-once**,
 //! not exactly-once: a crash between a successful publish and marking the
@@ -24,41 +28,77 @@
 //! unlike every other hot table on this write path (`job_lease`'s
 //! `(repo_id, job_kind)`, `ref`'s `(repo_id, name)`) — a §4.12 shard-key
 //! violation. `db/changelogs/0009-outbox-shard-key.sql` makes the primary
-//! key `(repo_id, id)`; `drain_once`'s per-row `UPDATE` now binds both
+//! key `(repo_id, id)`; `drain_once`'s per-row `UPDATE` still binds both
 //! columns to match, rather than leaning on a UUID's incidental global
-//! uniqueness.
+//! uniqueness — unaffected by NF-17's own schema generalization
+//! (`db/changelogs/0037-outbox-generalize.sql`), which touched only the
+//! payload-shape columns, never the key.
+//!
+//! [`record_push`] is now a thin caller of [`record_event`] — kept as
+//! its own function (not inlined at every call site) because it's still
+//! the one real place that needs "every ref update from one push, one
+//! transaction, all or none," and because `hooks::post_receive` (its
+//! only caller) has no reason to know `record_event`'s own generic
+//! shape.
 
-use crate::events::{EventProducer, RepositoryUpdated};
+use crate::events::EventProducer;
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// NF-17: writes one generic `outbox` row. Takes `executor: impl
+/// PgExecutor` (not a bare `&PgPool`) specifically so a caller that's
+/// already inside its own transaction — inserting a real domain row
+/// (an MR, a review, whatever `NF-18` adds) — can pass `&mut *tx` and
+/// get this row committed or rolled back atomically with that insert,
+/// the same real "an MR insert that rolls back publishes nothing"
+/// guarantee `record_push` already gives a multi-ref push. A caller with
+/// no transaction of its own (there isn't one yet, but a future
+/// single-row write path might not need one) can just pass `pool`
+/// directly — `&PgPool` implements `PgExecutor` too.
+pub async fn record_event<'e, E>(executor: E, repo_id: Uuid, topic: &str, key: &str, payload: &serde_json::Value) -> sqlx::Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+        .bind(repo_id)
+        .bind(topic)
+        .bind(key)
+        .bind(payload)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 /// Writes one `outbox` row per `(old, new, ref)` update, all inside a
 /// single transaction — the all-or-records-all guarantee a multi-ref push
-/// needs.
+/// needs. Each row is a real `RepositoryUpdated` payload, keyed by
+/// `repo_id` — unchanged from before NF-17's own schema generalization,
+/// just built through [`record_event`] now instead of a bespoke insert.
 pub async fn record_push(pool: &PgPool, repo_id: Uuid, updates: &[(String, String, String)]) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     for (old, new, refname) in updates {
-        sqlx::query("INSERT INTO outbox (repo_id, ref_name, old_oid, new_oid) VALUES ($1, $2, $3, $4)")
-            .bind(repo_id)
-            .bind(refname)
-            .bind(old)
-            .bind(new)
-            .execute(&mut *tx)
-            .await?;
+        let event = crate::events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: refname.clone(), old: old.clone(), new: new.clone() };
+        let payload = serde_json::to_value(&event).expect("RepositoryUpdated always serializes to a valid JSON value");
+        record_event(&mut *tx, repo_id, crate::events::REPOSITORY_UPDATED_TOPIC, &repo_id.to_string(), &payload).await?;
     }
     tx.commit().await
 }
 
-type OutboxRow = (Uuid, Uuid, String, String, String);
+type OutboxRow = (Uuid, Uuid, String, String, serde_json::Value);
 
-/// Drains up to `limit` unsent rows, oldest first: publishes each to
-/// Kafka, then marks it `sent_at`. A row whose publish fails is left
-/// unsent — the next call (the relay's next tick) retries it — rather
-/// than being skipped or dropped. Returns how many rows were sent.
+/// Drains up to `limit` unsent rows, oldest first: publishes each's own
+/// `payload` verbatim to its own `topic`/`event_key`, then marks it
+/// `sent_at`. Generic since NF-17 — no per-event-type parsing here at
+/// all, the same "store and forward the raw JSON, no per-type schema
+/// coupling" shape `audit::spawn_consumer`'s own module doc already
+/// established for the identical reason on the *read* side of the event
+/// bus. A row whose publish fails is left unsent — the next call (the
+/// relay's next tick) retries it — rather than being skipped or dropped.
+/// Returns how many rows were sent.
 pub async fn drain_once(pool: &PgPool, producer: &EventProducer, limit: i64) -> sqlx::Result<usize> {
     let rows: Vec<OutboxRow> = sqlx::query_as(
-        "SELECT id, repo_id, ref_name, old_oid, new_oid FROM outbox \
+        "SELECT id, repo_id, topic, event_key, payload FROM outbox \
          WHERE sent_at IS NULL ORDER BY created_at LIMIT $1",
     )
     .bind(limit)
@@ -66,10 +106,10 @@ pub async fn drain_once(pool: &PgPool, producer: &EventProducer, limit: i64) -> 
     .await?;
 
     let mut sent = 0usize;
-    for (id, repo_id, ref_name, old_oid, new_oid) in rows {
-        let event = RepositoryUpdated { repo: repo_id.to_string(), r#ref: ref_name, old: old_oid, new: new_oid };
-        if let Err(e) = producer.publish_repository_updated(&event).await {
-            tracing::warn!(error = %e, outbox_id = %id, "outbox relay: publish failed, will retry next drain");
+    for (id, repo_id, topic, event_key, payload) in rows {
+        let payload_bytes = serde_json::to_vec(&payload).expect("a JSONB column round-trips through serde_json::Value infallibly");
+        if let Err(e) = producer.publish(&topic, &event_key, &payload_bytes).await {
+            tracing::warn!(error = %e, outbox_id = %id, topic = %topic, "outbox relay: publish failed, will retry next drain");
             continue;
         }
         sqlx::query("UPDATE outbox SET sent_at = now() WHERE repo_id = $1 AND id = $2")
@@ -129,13 +169,15 @@ mod tests {
         let repo_id = Uuid::new_v4();
 
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO outbox (repo_id, ref_name, old_oid, new_oid) VALUES ($1, 'refs/heads/main', $2, $3)")
-            .bind(repo_id)
-            .bind("0".repeat(40))
-            .bind("1".repeat(40))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        record_event(
+            &mut *tx,
+            repo_id,
+            crate::events::REPOSITORY_UPDATED_TOPIC,
+            &repo_id.to_string(),
+            &serde_json::json!({"repo": repo_id.to_string(), "ref": "refs/heads/main", "old": "0".repeat(40), "new": "1".repeat(40)}),
+        )
+        .await
+        .unwrap();
         // Dropped without `.commit()` — simulates the transaction never
         // reaching commit (e.g. a later line in the batch failing).
         drop(tx);
@@ -146,5 +188,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0, "an uncommitted batch must leave no partial rows");
+    }
+
+    /// NF-17's own named acceptance test, verbatim from the plan: "an MR
+    /// insert that rolls back publishes nothing." Proves `record_event`
+    /// genuinely composes inside a *caller's own* transaction across two
+    /// different tables (`merge_request`, owned by `crates/metadata`, and
+    /// `outbox`) — not just within `outbox` alone, which the two tests
+    /// above already covered before NF-17.
+    #[tokio::test]
+    async fn an_mr_insert_that_rolls_back_publishes_nothing() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id)
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mr_id = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) \
+             VALUES ($1, $2, 'main', $2, 'feature', 'Add feature', 'alice')",
+        )
+        .bind(mr_id)
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        record_event(&mut *tx, repo_id, "merge-request-opened", &mr_id.to_string(), &serde_json::json!({"mr_id": mr_id.to_string()}))
+            .await
+            .unwrap();
+        // Dropped without `.commit()` — the caller's own insert (the MR)
+        // and this module's own insert (the outbox row) share one
+        // transaction, so rolling back must take both with it.
+        drop(tx);
+
+        let mr_count: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE id = $1").bind(mr_id).fetch_one(&pool).await.unwrap();
+        let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE event_key = $1").bind(mr_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(mr_count, 0, "an uncommitted MR insert must not persist");
+        assert_eq!(outbox_count, 0, "an uncommitted MR insert's own outbox row must not persist either");
     }
 }

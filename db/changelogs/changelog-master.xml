@@ -48,4 +48,5 @@
     <include file="0034-unclaimed-org-repo-backfill.sql" relativeToChangelogFile="true"/>
     <include file="0035-webhook-delivery-response.sql" relativeToChangelogFile="true"/>
     <include file="0036-branch-metadata-single-default.sql" relativeToChangelogFile="true"/>
+    <include file="0037-outbox-generalize.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

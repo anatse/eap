@@ -154,25 +154,28 @@ impl EventProducer {
         Ok(())
     }
 
-    /// Publishes one event, keyed by repo slug (so a future consumer can
-    /// rely on per-repo ordering if it partitions on the key).
-    pub async fn publish_repository_updated(&self, event: &RepositoryUpdated) -> Result<(), String> {
-        let payload = serde_json::to_vec(event).map_err(|e| e.to_string())?;
-        self.producer
-            .send(
-                FutureRecord::to(REPOSITORY_UPDATED_TOPIC)
-                    .key(&event.repo)
-                    .payload(&payload),
-                Duration::from_secs(5),
-            )
-            .await
-            .map_err(|(e, _)| e.to_string())?;
+    /// NF-17: the generic half of every `publish_*` method below — each
+    /// of those is now a thin, typed wrapper over this one send. The
+    /// outbox relay (`outbox::drain_once`) is this method's own first
+    /// caller that never knows a specific event *type* at all, only a
+    /// `topic`/`key`/already-serialized `payload` triple read back from
+    /// a generic `outbox` row (`NF-17`'s own schema generalization) —
+    /// exactly the shape that lets a brand-new domain event (`NF-18`)
+    /// ride the identical transactional-outbox delivery guarantee
+    /// `RepositoryUpdated` has had since Phase FIX, with no new
+    /// `publish_whatever_happened` method needed in this struct at all.
+    pub async fn publish(&self, topic: &str, key: &str, payload: &[u8]) -> Result<(), String> {
+        self.producer.send(FutureRecord::to(topic).key(key).payload(payload), Duration::from_secs(5)).await.map_err(|(e, _)| e.to_string())?;
         Ok(())
     }
 
     /// Publishes a `PolicyChanged`, keyed by `org_path` — same per-key
-    /// ordering reasoning as `publish_repository_updated`, and it gives a
-    /// human something meaningful to grep for in a Kafka UI.
+    /// ordering reasoning `publish` itself documents, and it gives a
+    /// human something meaningful to grep for in a Kafka UI. Unlike
+    /// `RepositoryUpdated` (outbox-backed since Phase FIX, and generic
+    /// since NF-17 — see `outbox::record_push`), this one still publishes
+    /// straight to Kafka: it's deliberately not outbox-backed (see this
+    /// struct's own module doc on `PolicyChanged`).
     pub async fn publish_policy_changed(&self, event: &PolicyChanged) -> Result<(), String> {
         let payload = serde_json::to_vec(event).map_err(|e| e.to_string())?;
         self.producer
