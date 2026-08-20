@@ -24,6 +24,7 @@ pub mod branch_protection;
 pub mod check_run;
 pub mod commit_comment;
 pub mod commit_index;
+pub mod mcp_audit;
 pub mod merge_request;
 pub mod mirror;
 pub mod mr_review;
@@ -45,6 +46,7 @@ pub use branch_protection::{
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use commit_comment::{CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
+pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
 pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};

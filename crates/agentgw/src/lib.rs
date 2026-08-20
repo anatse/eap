@@ -172,7 +172,9 @@ use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
-use metadata::{CheckConclusion, CheckRunRepository, CheckStatus, MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector};
+use metadata::{
+    CheckConclusion, CheckRunRepository, CheckStatus, McpAuditPublisher, MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector,
+};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -243,6 +245,12 @@ pub struct AgentGateway {
     /// (`apps/server::merge_gate`, a pure function over whatever rows
     /// exist) see it automatically, with zero changes to either.
     check_runs: Arc<dyn CheckRunRepository>,
+    /// NF-19: publishes a real domain event (landing in `audit_event` the
+    /// same way `NF-18`'s events do) once per real tool call
+    /// `record_provenance` already records — see that trait's own doc
+    /// (`crates/metadata::mcp_audit`) for why it's a trait here rather
+    /// than a direct `apps/server`-owned publisher.
+    mcp_audit: Arc<dyn McpAuditPublisher>,
 }
 
 impl AgentGateway {
@@ -265,6 +273,7 @@ impl AgentGateway {
         task_tracker: Arc<dyn TaskTrackerConnector>,
         image_allowlist: Vec<String>,
         check_runs: Arc<dyn CheckRunRepository>,
+        mcp_audit: Arc<dyn McpAuditPublisher>,
     ) -> Self {
         Self {
             db_pool,
@@ -284,6 +293,7 @@ impl AgentGateway {
             task_tracker,
             image_allowlist,
             check_runs,
+            mcp_audit,
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -441,6 +451,14 @@ impl AgentGateway {
         .await
         {
             tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to record agent provenance");
+        }
+
+        // NF-19: a real domain event alongside the `agent_provenance` row
+        // above -- every call site already has everything this needs.
+        // Best-effort, same "the action already happened" reasoning the
+        // `agent_provenance` write itself follows.
+        if let Err(e) = self.mcp_audit.publish_tool_call(repo_id, subject, action, resource_ref, outcome).await {
+            tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to publish the mcp-tool-call event");
         }
     }
 

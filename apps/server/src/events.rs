@@ -61,6 +61,14 @@ pub const REVIEW_SUBMITTED_TOPIC: &str = "review-submitted";
 /// CI outcomes (`NF-24`'s automatic triggering, eventually) cares about
 /// per-repo ordering, not per-commit.
 pub const CHECK_RUN_COMPLETED_TOPIC: &str = "check-run-completed";
+/// `NF-19`. Published by `mcp_audit::KafkaMcpAuditPublisher` (the real
+/// implementation of `metadata::McpAuditPublisher`) once per real MCP
+/// tool call that already carries a `repo_id` — keyed by `resource_ref`,
+/// matching the other per-resource topics above; per-repo ordering isn't
+/// a real requirement here (an audit trail cares about completeness, same
+/// reasoning `SECRET_DECRYPTED_TOPIC` already gives), but a per-resource
+/// key still gives a human something to grep an audit UI for.
+pub const MCP_TOOL_CALL_TOPIC: &str = "mcp-tool-call";
 
 /// P1-13: the single source of truth for "every domain event topic that
 /// exists" — used both by [`EventProducer::new`] (topic provisioning) and
@@ -83,6 +91,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     MERGE_REQUEST_UPDATED_TOPIC,
     REVIEW_SUBMITTED_TOPIC,
     CHECK_RUN_COMPLETED_TOPIC,
+    MCP_TOOL_CALL_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -178,6 +187,19 @@ pub struct CheckRunCompleted {
     pub sha: String,
     pub context: String,
     pub conclusion: String,
+}
+
+/// `NF-19`, published from `apps/server::mcp_audit::KafkaMcpAuditPublisher`
+/// (the real impl of `metadata::McpAuditPublisher`), one per real MCP
+/// tool call `crates/agentgw::AgentGateway::record_provenance` already
+/// records — same fields, since that's the one place both already meet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpToolCall {
+    pub repo_id: String,
+    pub subject: String,
+    pub tool: String,
+    pub resource_ref: String,
+    pub outcome: Option<String>,
 }
 
 #[derive(Clone)]

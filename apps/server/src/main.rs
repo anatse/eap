@@ -32,6 +32,7 @@ mod hooks;
 mod indexer;
 mod internal_tls;
 mod lease;
+mod mcp_audit;
 mod merge_gate;
 mod merge_requests;
 mod mirror_scheduler;
@@ -732,6 +733,7 @@ fn build_app(state: AppState) -> Router {
                 state.task_tracker.clone(),
                 state.validation_image_allowlist.clone(),
                 state.check_runs.clone(),
+                Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             )),
         )
         .route(
@@ -11140,6 +11142,77 @@ mod tests {
         merge_requests.mark_ready(mr_id).await.unwrap();
         let after_ready = merge_requests.get(mr_id).await.unwrap();
         assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
+    }
+
+    /// NF-19: a real MCP tool call (`open_merge_request`, over the real
+    /// `/mcp` route, real PAT auth, real casbin) lands a real `outbox`
+    /// row on `mcp-tool-call` -- not just the generic per-topic
+    /// completeness `audit::tests::every_domain_event_topic_produces_an_audit_row`
+    /// already covers, but proof `AgentGateway::record_provenance`'s own
+    /// new call to `mcp_audit.publish_tool_call` actually fires from a
+    /// real tool call, with the right fields.
+    #[tokio::test]
+    async fn a_real_mcp_tool_call_lands_a_real_outbox_row_on_mcp_tool_call() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Audit Org", common::OrgSlug::new(format!("mcp_audit_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-audit-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-audit-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-audit-agent", "audit agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "audit-proposal",
+                "path": "audit.txt", "content": "hello\n", "message": "propose",
+                "author_name": "Audit Agent", "author_email": "audit-agent@example.com",
+            }),
+        )
+        .await;
+
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "source_branch": "audit-proposal", "target_branch": "main",
+                "title": "An audited agent-proposed change",
+            }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}")).to_string();
+
+        let row: (serde_json::Value,) =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'mcp-tool-call' AND repo_id = $1 AND event_key = $2").bind(repo_id.as_uuid()).bind(&mr_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.0["tool"], "open_merge_request");
+        assert_eq!(row.0["subject"], "mcp-audit-agent");
+        assert_eq!(row.0["resource_ref"], mr_id);
+        assert_eq!(row.0["repo_id"], repo_id.to_string());
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's
