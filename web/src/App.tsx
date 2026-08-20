@@ -17,6 +17,7 @@ import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
+import { AgentGrantsPage } from "@/pages/AgentGrantsPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -104,6 +105,7 @@ function App() {
         <Route path="/search" element={<SearchPage />} />
         <Route path="/cluster" element={<ClusterPage />} />
         <Route path="/ssh-keys" element={<SshKeysPage />} />
+        <Route path="/agent-grants" element={<AgentGrantsPage />} />
       </Routes>
     </main>
   );

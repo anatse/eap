@@ -122,6 +122,14 @@ pub struct PatSummary {
     /// tell them apart" gap `ssh_key::SshPublicKey::revoked_at` closed
     /// (UI-7); this is that fix's PAT-side counterpart.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// UI-16: a scoped grant's own real scope, surfaced for real —
+    /// without this, `POST /pats`'s own scope fields would be
+    /// write-only, visible only once at mint time and then invisible for
+    /// the rest of the grant's life, defeating the entire point of an
+    /// "audit surfacing" list. `AgentScope::default()` for a human token
+    /// or an unscoped agent one (every field `None`, matching `POST
+    /// /pats`'s own "no restriction on this axis" convention).
+    pub scope: AgentScope,
 }
 
 /// Mints a new PAT for `subject` (the identity that will own it — the
@@ -191,7 +199,7 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 /// [`PatSummary`]'s own doc.
 pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSummary>> {
     let rows: Vec<PatSummaryRow> = sqlx::query_as(
-        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at \
+        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist \
          FROM personal_access_token WHERE subject = $1 ORDER BY created_at DESC",
     )
     .bind(subject)
@@ -201,7 +209,7 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
 
     Ok(rows
         .into_iter()
-        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at)| PatSummary {
+        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist)| PatSummary {
             id,
             subject,
             name,
@@ -209,12 +217,15 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
             created_at,
             expires_at,
             revoked_at,
+            scope: AgentScope { repo_ids: scope_repo_ids.map(|ids: Vec<Uuid>| ids.into_iter().map(RepoId::new).collect()), path_globs: scope_path_globs, tool_allowlist: scope_tool_allowlist },
         })
         .collect())
 }
 
 /// `(id, subject, name, kind, created_at, expires_at, revoked_at)`.
-type PatSummaryRow = (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+#[allow(clippy::type_complexity)]
+type PatSummaryRow =
+    (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>);
 
 /// Classifies a failure to reach `personal_access_token` as
 /// [`Error::Unavailable`] (a connection-level failure — Postgres itself may

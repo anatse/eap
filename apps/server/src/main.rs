@@ -11402,6 +11402,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert!(created["token"].as_str().unwrap().starts_with("pat_"));
+
+        // UI-16: the scope is real, not write-only -- it must be
+        // readable back through `GET /pats`, the same list an "audit
+        // surfacing" UI renders, not just visible once at mint time.
+        let (status, listed) = get_json_as(&app, Some(&bearer), "/pats").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let scoped = listed.as_array().unwrap().iter().find(|p| p["name"] == "scoped-agent").unwrap_or_else(|| panic!("expected the scoped-agent PAT in the list, got {listed}"));
+        assert_eq!(scoped["repo_ids"], serde_json::json!([repo_id.as_uuid()]), "{scoped}");
+        assert_eq!(scoped["tool_allowlist"], serde_json::json!(["get_repo_tree"]), "{scoped}");
+        assert!(scoped["path_globs"].is_null(), "an axis never scoped at create time should read back as null, got {scoped}");
     }
 
     /// NF-20's own named REST route: `GET /agent-tools` is a real,

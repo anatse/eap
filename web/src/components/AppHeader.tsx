@@ -1,4 +1,4 @@
-import { Building2, GitBranch, KeyRound, LogOut, Search, Server } from "lucide-react";
+import { Bot, Building2, GitBranch, KeyRound, LogOut, Search, Server } from "lucide-react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 
@@ -25,6 +25,10 @@ export function AppHeader({ onSignOut }: { onSignOut: () => void }) {
         <Link to="/ssh-keys" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
           <KeyRound className="size-4" />
           SSH keys
+        </Link>
+        <Link to="/agent-grants" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
+          <Bot className="size-4" />
+          Agent grants
         </Link>
       </div>
       <Button variant="ghost" size="sm" onClick={onSignOut}>

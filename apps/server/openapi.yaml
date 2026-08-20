@@ -2868,6 +2868,23 @@ components:
           type: string
           format: date-time
           nullable: true
+        repo_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          nullable: true
+          description: UI-16. A scoped agent grant's own real repo set — null means no restriction on this axis.
+        path_globs:
+          type: array
+          items:
+            type: string
+          nullable: true
+        tool_allowlist:
+          type: array
+          items:
+            type: string
+          nullable: true
     RegisterSshKeyRequest:
       type: object
       required: [name, public_key_openssh]

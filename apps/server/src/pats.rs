@@ -87,11 +87,30 @@ pub struct PatSummaryResponse {
     /// returns revoked ones (`auth::pat::list_for_subject`'s own doc), so
     /// this is the only way a caller can tell them apart.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// UI-16: a scoped agent grant's own real scope, surfaced for real —
+    /// `null`/omitted on each field means no restriction on that axis,
+    /// matching `POST /pats`'s own request-side convention exactly.
+    #[serde(default)]
+    pub repo_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub path_globs: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 impl From<auth::pat::PatSummary> for PatSummaryResponse {
     fn from(pat: auth::pat::PatSummary) -> Self {
-        Self { id: pat.id, name: pat.name, kind: pat.kind.as_str(), created_at: pat.created_at, expires_at: pat.expires_at, revoked_at: pat.revoked_at }
+        Self {
+            id: pat.id,
+            name: pat.name,
+            kind: pat.kind.as_str(),
+            created_at: pat.created_at,
+            expires_at: pat.expires_at,
+            revoked_at: pat.revoked_at,
+            repo_ids: pat.scope.repo_ids.map(|ids| ids.into_iter().map(|id| id.as_uuid()).collect()),
+            path_globs: pat.scope.path_globs,
+            tool_allowlist: pat.scope.tool_allowlist,
+        }
     }
 }
 

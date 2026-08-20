@@ -904,3 +904,76 @@ export async function redeliverWebhookDelivery(repoId: string, webhookId: string
   await expectOk(res, "POST redeliver webhook delivery");
   return (await res.json()) as WebhookDeliveryInfo;
 }
+
+/// UI-16: one listed personal access token (`pats.rs`). `repo_ids`/
+/// `path_globs`/`tool_allowlist` are only ever non-null for a scoped
+/// agent grant -- `null`/absent on each means no restriction on that
+/// axis, the same convention `POST /pats`'s own request body uses.
+export interface PatInfo {
+  id: string;
+  name: string;
+  kind: "human" | "agent";
+  created_at: string;
+  expires_at?: string;
+  /// Absent/undefined for an active token -- `listPats` intentionally
+  /// still returns revoked ones (an audit trail, not just "my active
+  /// grants"), so this is the only way to tell them apart.
+  revoked_at?: string;
+  repo_ids?: string[];
+  path_globs?: string[];
+  tool_allowlist?: string[];
+}
+
+/// `GET /pats` (NF-10) -- every PAT (human and agent) the signed-in
+/// caller has ever minted.
+export async function listPats(): Promise<PatInfo[]> {
+  const res = await expectOk(await apiFetch("/pats"), "GET /pats");
+  return (await res.json()) as PatInfo[];
+}
+
+/// `POST /pats` (NF-10, scope fields NF-20) -- `repoIds`/`pathGlobs`/
+/// `toolAllowlist` are only ever sent for `kind: "agent"`; the backend
+/// itself 400s if any is present alongside `kind: "human"`. Returns the
+/// full `pat_<id>_<secret>` token, shown to the caller exactly once --
+/// nothing that could reconstruct it is ever returned again.
+export async function createPat(
+  name: string,
+  kind: "human" | "agent",
+  expiresAt?: string,
+  repoIds?: string[],
+  pathGlobs?: string[],
+  toolAllowlist?: string[],
+): Promise<{ id: string; token: string }> {
+  const res = await apiMutate("/pats", "POST", {
+    name,
+    kind,
+    expires_at: expiresAt,
+    repo_ids: repoIds,
+    path_globs: pathGlobs,
+    tool_allowlist: toolAllowlist,
+  });
+  await expectOk(res, "POST /pats");
+  return (await res.json()) as { id: string; token: string };
+}
+
+/// `DELETE /pats/{id}` -- immediate, no cache/TTL delay, the same
+/// "a revoked credential stops authenticating on its very next attempt"
+/// contract `revokeSshKey` already has.
+export async function revokePat(id: string): Promise<void> {
+  await expectOk(await apiMutate(`/pats/${id}`, "DELETE"), "DELETE pat");
+}
+
+/// UI-16: one registered MCP tool (`agent_tools.rs`, NF-20) -- a real,
+/// macro-maintained enumeration, never a hand-maintained frontend array
+/// (that module's own doc: a missing tool here would be a silent
+/// allowlist gap, not a cosmetic one).
+export interface AgentToolInfo {
+  name: string;
+  description?: string;
+}
+
+/// `GET /agent-tools` (NF-20).
+export async function listAgentTools(): Promise<AgentToolInfo[]> {
+  const res = await expectOk(await apiFetch("/agent-tools"), "GET /agent-tools");
+  return (await res.json()) as AgentToolInfo[];
+}
