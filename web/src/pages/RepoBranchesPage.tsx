@@ -1,0 +1,252 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, GitBranch, Plus, Star, Trash2 } from "lucide-react";
+import { Link, useLocation, useParams } from "react-router";
+import { type BranchInfo, createBranch, deleteBranch, listBranches, setDefaultBranch } from "@/api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+
+/// UI-15: branch management (`GET/POST/DELETE /repos/{id}/branches`,
+/// `PATCH /repos/{id}` for `default_branch`), all over `NF-16`'s new
+/// routes. Structure mirrors `RepoWebhooksPage`/`RepoMirrorsPage`
+/// (centered `max-w-3xl`, breadcrumb, header `Plus` button, `Card p-0` +
+/// `ul.divide-y`, `Skeleton`, empty state); delete is `RoleBindingsPanel`'s
+/// bare-ghost-icon-button precedent, immediate + reload, no confirm
+/// dialog.
+///
+/// **Hard precondition honored, not just documented**: create/delete
+/// both go through `NF-16`'s REST routes, which themselves route through
+/// `branch_protection::evaluate_ref_updates` (`NF-14`) server-side — this
+/// page never had to (and structurally couldn't) invent its own copy of
+/// that policy; a `403` from either action just surfaces as a real error
+/// message.
+///
+/// The current default branch's own delete button is intentionally never
+/// offered here — deleting it would leave the repository defaultless
+/// (an "unborn HEAD" state `resolve_head` already treats as normal, but
+/// not a state this UI should invite a click into) — pick a new default
+/// first.
+export function RepoBranchesPage() {
+  const { repoId = "" } = useParams<{ repoId: string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [branches, setBranches] = useState<BranchInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [pendingDefault, setPendingDefault] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      setBranches(await listBranches(repoId));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  /// `name` is the full ref name (`b.name`, matching `pendingDelete`'s
+  /// own comparisons in the row below) -- converted to the short form
+  /// `deleteBranch`'s own route actually expects only right here, the
+  /// one place that needs to know the difference.
+  async function remove(name: string) {
+    setError(null);
+    setPendingDelete(name);
+    try {
+      await deleteBranch(repoId, shortName(name));
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPendingDelete(null);
+    }
+  }
+
+  /// `name` is the full ref name, same reasoning as `remove` above --
+  /// converted to the short form `setDefaultBranch` actually expects
+  /// right here.
+  async function makeDefault(name: string) {
+    setError(null);
+    setPendingDefault(name);
+    try {
+      await setDefaultBranch(repoId, shortName(name));
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPendingDefault(null);
+    }
+  }
+
+  const defaultBranchName = branches?.find((b) => b.is_default)?.name;
+
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-8">
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">Repositories</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>Branches</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus className="size-3.5" />
+          New branch
+        </Button>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {branches === null && !error && (
+        <div className="flex flex-col gap-2">
+          {[...Array(2)].map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      )}
+
+      {branches && (
+        <Card className="p-0">
+          <ul className="divide-y">
+            {branches.map((b) => (
+              <li key={b.name} className="flex items-center gap-3 px-4 py-3">
+                <GitBranch className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-mono text-sm">{shortName(b.name)}</p>
+                  <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{b.target.slice(0, 12)}</p>
+                </div>
+                {b.is_default ? (
+                  <Badge variant="outline" className="gap-1 text-amber-700">
+                    <Star className="size-3.5" />
+                    default
+                  </Badge>
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    <span title={`${b.ahead} commit(s) not on ${defaultBranchName ? shortName(defaultBranchName) : "the default branch"}`}>↑{b.ahead}</span>{" "}
+                    <span title={`${b.behind} commit(s) behind ${defaultBranchName ? shortName(defaultBranchName) : "the default branch"}`}>↓{b.behind}</span>
+                  </span>
+                )}
+                {!b.is_default && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    title="Set as default"
+                    disabled={pendingDefault === b.name}
+                    onClick={() => void makeDefault(b.name)}
+                  >
+                    <Star className="size-3.5" />
+                  </Button>
+                )}
+                {!b.is_default && (
+                  <Button variant="ghost" size="sm" title="Delete branch" disabled={pendingDelete === b.name} onClick={() => void remove(b.name)}>
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                )}
+              </li>
+            ))}
+            {branches.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No branches.</li>}
+          </ul>
+        </Card>
+      )}
+
+      <CreateBranchDialog repoId={repoId} defaultFrom={defaultBranchName ? shortName(defaultBranchName) : ""} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+    </div>
+  );
+}
+
+function shortName(fullRefName: string): string {
+  return fullRefName.replace(/^refs\/(heads|tags)\//, "");
+}
+
+function CreateBranchDialog({
+  repoId,
+  defaultFrom,
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  defaultFrom: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [from, setFrom] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (open) setFrom(defaultFrom);
+  }, [open, defaultFrom]);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await createBranch(repoId, name.trim(), from.trim());
+      setName("");
+      onOpenChange(false);
+      await onCreated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New branch</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder="Branch name" value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder="From (branch, tag, or commit sha)" value={from} onChange={(e) => setFrom(e.target.value)} />
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !name.trim() || !from.trim()}>
+            {submitting ? "Creating…" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

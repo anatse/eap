@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitFork, GitPullRequest, History, RefreshCw, UserRound, Webhook } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, RefreshCw, UserRound, Webhook } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -212,6 +212,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <History className="size-3.5 text-muted-foreground" />
             History
+          </Link>
+          <Link
+            to={`/repos/${repoId}/branches`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <GitBranch className="size-3.5 text-muted-foreground" />
+            Branches
           </Link>
           <Link
             to={`/repos/${repoId}/merge-requests`}

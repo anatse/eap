@@ -49,6 +49,10 @@ export interface CommitLogPage {
 export interface RefInfo {
   name: string;
   target: string;
+  /// UI-14/NF-16: whether this ref is the repository's real, current
+  /// default branch -- resolved fresh server-side on every call, never
+  /// stale. Always false for a tag.
+  is_default: boolean;
 }
 
 export interface BlameLine {
@@ -439,6 +443,48 @@ export async function getRefs(repoId: string): Promise<RefInfo[]> {
   const res = await apiFetch(`/repos/${repoId}/refs`);
   await expectOk(res, "GET refs");
   return (await res.json()) as RefInfo[];
+}
+
+/// UI-15/NF-16: one branch, with real ahead/behind counts against the
+/// repository's real current default (`0`/`0` for the default itself).
+export interface BranchInfo {
+  name: string;
+  target: string;
+  is_default: boolean;
+  ahead: number;
+  behind: number;
+}
+
+/// `GET /repos/{id}/branches` -- every branch (never tags, unlike the
+/// more general `getRefs`), each with real ahead/behind.
+export async function listBranches(repoId: string): Promise<BranchInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/branches`), "GET branches");
+  return (await res.json()) as BranchInfo[];
+}
+
+/// `POST /repos/{id}/branches` -- `from` is a ref name or a raw commit
+/// sha to branch from. Routes through the same branch-protection
+/// rejection matrix a real `git push` does (`NF-14`), so this can 403
+/// on a fully-locked pattern.
+export async function createBranch(repoId: string, name: string, from: string): Promise<BranchInfo> {
+  const res = await apiMutate(`/repos/${repoId}/branches`, "POST", { name, from });
+  await expectOk(res, "POST branch");
+  return (await res.json()) as BranchInfo;
+}
+
+/// `DELETE /repos/{id}/branches/{name}` -- same branch-protection matrix
+/// as `createBranch`; deleting a force-push-protected branch 403s the
+/// same way a real `git push --delete` would.
+export async function deleteBranch(repoId: string, name: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/branches/${encodeURIComponent(name)}`, "DELETE"), "DELETE branch");
+}
+
+/// `PATCH /repos/{id}` with `default_branch` -- moves the repository's
+/// real default branch (`GitBackend::set_head`). The target must already
+/// exist; the route 400s otherwise rather than silently accepting an
+/// unborn HEAD.
+export async function setDefaultBranch(repoId: string, branch: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}`, "PATCH", { default_branch: branch }), "PATCH default_branch");
 }
 
 /// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
