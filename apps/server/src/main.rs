@@ -726,6 +726,8 @@ fn build_app(state: AppState) -> Router {
                 state.git_backend.clone(),
                 state.search_index.clone(),
                 state.merge_requests.clone(),
+                state.mr_reviews.clone(),
+                state.commit_comments.clone(),
                 state.code_intel.clone(),
                 state.rationale_graph.clone(),
                 state.embedder.clone(),
@@ -11446,6 +11448,224 @@ mod tests {
         let bobs_call = mcp_call_tool(&app, &session_id, Some(&bob), "list_repositories", serde_json::json!({})).await;
         let bobs_call_is_error = bobs_call["error"].is_object() || bobs_call["result"]["isError"] == serde_json::json!(true);
         assert!(!bobs_call_is_error, "a different subject's own bucket must be unaffected by alice's, got {bobs_call}");
+    }
+
+    /// NF-22: the six new MCP tools (`get_merge_request`, `submit_review`,
+    /// `list_mr_reviews`, `get_diff`, `list_comments`, `post_check_run`),
+    /// proven together end to end over the real `/mcp` route -- a full
+    /// real lifecycle, not six isolated unit calls.
+    #[tokio::test]
+    async fn nf22_tools_work_end_to_end_over_real_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let git_backend = state.git_backend.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF22 Org", common::OrgSlug::new(format!("nf22_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf22-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf22-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "nf22-agent", "nf22 agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // propose_file_change + open_merge_request -- the same two-call
+        // flow the NF-19/NF-20 tests already establish.
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "nf22-feature",
+                "path": "nf22.txt", "content": "hello from nf22\n", "message": "propose",
+                "author_name": "NF22 Agent", "author_email": "nf22-agent@example.com",
+            }),
+        )
+        .await;
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "nf22-feature", "target_branch": "main", "title": "NF-22 change", "is_draft": false }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}")).to_string();
+
+        // get_merge_request
+        let session_id = mcp_initialize(&app).await;
+        let fetched = mcp_call_tool(&app, &session_id, Some(&bearer), "get_merge_request", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let fetched_content = &fetched["result"]["structuredContent"];
+        assert_eq!(fetched_content["title"], "NF-22 change", "{fetched}");
+        assert_eq!(fetched_content["status"], "open", "{fetched}");
+        assert_eq!(fetched_content["is_draft"], false, "{fetched}");
+
+        // submit_review
+        let session_id = mcp_initialize(&app).await;
+        let reviewed = mcp_call_tool(&app, &session_id, Some(&bearer), "submit_review", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id, "state": "approved" })).await;
+        let reviewed_content = &reviewed["result"]["structuredContent"];
+        assert_eq!(reviewed_content["state"], "approved", "{reviewed}");
+        assert_eq!(reviewed_content["reviewer_subject"], "nf22-agent", "{reviewed}");
+
+        // list_mr_reviews
+        let session_id = mcp_initialize(&app).await;
+        let listed_reviews = mcp_call_tool(&app, &session_id, Some(&bearer), "list_mr_reviews", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let reviews = listed_reviews["result"]["structuredContent"]["reviews"].as_array().unwrap_or_else(|| panic!("expected a reviews array, got {listed_reviews}"));
+        assert_eq!(reviews.len(), 1, "{listed_reviews}");
+        assert_eq!(reviews[0]["state"], "approved", "{listed_reviews}");
+
+        // get_diff -- the real file `propose_file_change` added must show up.
+        let session_id = mcp_initialize(&app).await;
+        let diff = mcp_call_tool(&app, &session_id, Some(&bearer), "get_diff", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let files = diff["result"]["structuredContent"]["files"].as_array().unwrap_or_else(|| panic!("expected a files array, got {diff}"));
+        assert!(files.iter().any(|f| f["path"] == "nf22.txt" && f["kind"] == "added"), "expected nf22.txt to show up as added, got {diff}");
+
+        // list_comments -- empty, then seed one via the real REST route and list again.
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        let main_sha = refs.iter().find(|r| r.name == "refs/heads/main").unwrap().target.to_string();
+        let session_id = mcp_initialize(&app).await;
+        let empty_comments = mcp_call_tool(&app, &session_id, Some(&bearer), "list_comments", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": main_sha })).await;
+        assert_eq!(empty_comments["result"]["structuredContent"]["comments"].as_array().unwrap().len(), 0, "{empty_comments}");
+
+        let basic_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let (status, _) = post_json_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/commits/{main_sha}/comments"), serde_json::json!({ "body": "a real nf22 comment" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let session_id = mcp_initialize(&app).await;
+        let comments = mcp_call_tool(&app, &session_id, Some(&bearer), "list_comments", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": main_sha })).await;
+        let comments_array = comments["result"]["structuredContent"]["comments"].as_array().unwrap_or_else(|| panic!("expected a comments array, got {comments}"));
+        assert_eq!(comments_array.len(), 1, "{comments}");
+        assert_eq!(comments_array[0]["body"], "a real nf22 comment", "{comments}");
+
+        // post_check_run -- requires Write, and rejects `completed` with
+        // no conclusion, matching the REST route's own validation.
+        let session_id = mcp_initialize(&app).await;
+        let rejected =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "post_check_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": main_sha, "context": "ci/nf22", "status": "completed" }))
+                .await;
+        let rejected_is_error = rejected["error"].is_object() || rejected["result"]["isError"] == serde_json::json!(true);
+        assert!(rejected_is_error, "completed with no conclusion must be rejected, got {rejected}");
+
+        let session_id = mcp_initialize(&app).await;
+        let posted = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_check_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": main_sha, "context": "ci/nf22", "status": "completed", "conclusion": "success" }),
+        )
+        .await;
+        let posted_content = &posted["result"]["structuredContent"];
+        assert_eq!(posted_content["context"], "ci/nf22", "{posted}");
+        assert_eq!(posted_content["status"], "completed", "{posted}");
+        assert_eq!(posted_content["conclusion"], "success", "{posted}");
+    }
+
+    /// NF-22's own named reuse requirement: `get_diff` on a **merged** MR
+    /// must still show its real, original two tips -- read back off the
+    /// recorded merge commit's own parents (`AgentGateway::mr_diff_tips`,
+    /// mirroring `apps/server::merge_requests::resolve_mr_diff_tips`) --
+    /// not a naive "diff the live branches" that would go stale (or
+    /// break outright) the moment the target branch moves again after
+    /// the merge.
+    #[tokio::test]
+    async fn get_diff_on_a_merged_mr_uses_the_real_recorded_merge_commit_tips() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF22 Merge Org", common::OrgSlug::new(format!("nf22_merge_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf22-merge-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf22-merge-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "nf22-merge-agent", "nf22 merge agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let basic_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "nf22-merge-feature",
+                "path": "merged.txt", "content": "merged content\n", "message": "propose",
+                "author_name": "NF22 Merge Agent", "author_email": "nf22-merge-agent@example.com",
+            }),
+        )
+        .await;
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "nf22-merge-feature", "target_branch": "main", "title": "NF-22 merge test", "is_draft": false }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}")).to_string();
+
+        // A real merge, over the real REST route.
+        let (status, merged) = post_empty_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+
+        // A further, unrelated push to main -- the whole point of this
+        // test: get_diff must not be fooled by main having moved on.
+        mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "nf22-unrelated",
+                "path": "unrelated.txt", "content": "unrelated\n", "message": "unrelated",
+                "author_name": "NF22 Merge Agent", "author_email": "nf22-merge-agent@example.com",
+            }),
+        )
+        .await;
+        let unrelated_opened = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "nf22-unrelated", "target_branch": "main", "title": "unrelated", "is_draft": false }),
+        )
+        .await;
+        let unrelated_mr_id = unrelated_opened["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+        let (status, _) = post_empty_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/merge-requests/{unrelated_mr_id}/merge")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The original, already-merged MR's diff must still show exactly
+        // `merged.txt` -- not `unrelated.txt`, and not fail outright.
+        let session_id = mcp_initialize(&app).await;
+        let diff = mcp_call_tool(&app, &session_id, Some(&bearer), "get_diff", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let files = diff["result"]["structuredContent"]["files"].as_array().unwrap_or_else(|| panic!("expected a files array, got {diff}"));
+        assert_eq!(files.len(), 1, "{diff}");
+        assert_eq!(files[0]["path"], "merged.txt", "{diff}");
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's

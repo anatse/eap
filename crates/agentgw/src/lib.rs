@@ -173,7 +173,8 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    CheckConclusion, CheckRunRepository, CheckStatus, McpAuditPublisher, MergeRequestRepository, MetadataRepository, OrganizationRepository, TaskReferenceRepository, TaskTrackerConnector,
+    Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus,
+    MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState, TaskReferenceRepository, TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -273,6 +274,10 @@ pub struct AgentGateway {
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
+    /// NF-22: `list_mr_reviews`/`submit_review`'s own backing store.
+    mr_reviews: Arc<dyn MrReviewRepository>,
+    /// NF-22: `list_comments`'s own backing store.
+    commit_comments: Arc<dyn CommitCommentRepository>,
     code_intel: Arc<intelligence::CodeIntelIndex>,
     rationale_graph: Arc<intelligence::RationaleGraph>,
     embedder: Arc<dyn intelligence::Embedder>,
@@ -341,6 +346,8 @@ impl AgentGateway {
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
+        mr_reviews: Arc<dyn MrReviewRepository>,
+        commit_comments: Arc<dyn CommitCommentRepository>,
         code_intel: Arc<intelligence::CodeIntelIndex>,
         rationale_graph: Arc<intelligence::RationaleGraph>,
         embedder: Arc<dyn intelligence::Embedder>,
@@ -362,6 +369,8 @@ impl AgentGateway {
             git_backend,
             search_index,
             merge_requests,
+            mr_reviews,
+            commit_comments,
             code_intel,
             rationale_graph,
             embedder,
@@ -478,6 +487,73 @@ impl AgentGateway {
             }
         }
         common::Oid::new(rref.clone()).map_err(|_| McpError::invalid_request(format!("{rref:?} is not a known ref or a valid oid"), None))
+    }
+
+    /// NF-22: fetches `mr_id` and confirms it actually belongs to
+    /// `repo_id` — the same cross-tenant check
+    /// `apps/server::merge_requests::get_owned` makes over REST (a
+    /// caller with standing on *any* repo must not reach another repo's
+    /// MR just by guessing an id).
+    async fn owned_mr(&self, repo_id: RepoId, mr_id: Uuid) -> Result<MergeRequest, McpError> {
+        let mr = self.merge_requests.get(mr_id).await.map_err(|e| match e {
+            common::Error::NotFound(msg) => McpError::invalid_request(msg, None),
+            e => McpError::internal_error(format!("failed to look up merge request: {e}"), None),
+        })?;
+        if mr.target_repo_id != repo_id {
+            return Err(McpError::invalid_request(format!("merge request {mr_id} on repo {repo_id}"), None));
+        }
+        Ok(mr)
+    }
+
+    /// A branch's real current tip, by exact `refs/heads/{branch}` name
+    /// — the same lookup `apps/server::merge_requests::resolve_branch_tip`
+    /// makes (that function is `apps/server`-private; this crate can't
+    /// call it, so [`Self::mr_diff_tips`] below mirrors its and
+    /// `resolve_mr_diff_tips`'s logic directly instead, since both only
+    /// ever need `GitBackend` and `MergeRequest`, both already available
+    /// here).
+    async fn resolve_branch_tip(&self, repo_id: RepoId, branch: &str) -> Result<common::Oid, McpError> {
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        let ref_name = format!("refs/heads/{branch}");
+        refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| McpError::invalid_request(format!("branch {branch:?} does not exist in this repository"), None))
+    }
+
+    /// NF-22's own `get_diff` needs exactly the two tips
+    /// `apps/server::merge_requests::resolve_mr_diff_tips` computes —
+    /// mirrored here rather than re-derived naively (this task's own
+    /// DoD is explicit about that): a **merged** MR's diff still shows
+    /// its real, original two tips (read back off the recorded merge
+    /// commit's own two parents), not whatever the target branch has
+    /// moved on to since; an **open or closed** MR resolves both
+    /// branches' real, live tips, importing the source's tip into the
+    /// target's own object store first for a cross-fork MR.
+    async fn mr_diff_tips(&self, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(common::Oid, common::Oid), McpError> {
+        if mr.status == MergeRequestStatus::Merged {
+            if let Some(merge_commit_oid) = &mr.merge_commit_oid {
+                let commits = self
+                    .git_backend
+                    .commit_log_page(target_repo_id, merge_commit_oid.clone(), 1)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to look up the merge commit: {e}"), None))?;
+                if let Some(merge_commit) = commits.into_iter().next() {
+                    if let [target_tip, source_tip] = &merge_commit.parents[..] {
+                        return Ok((target_tip.clone(), source_tip.clone()));
+                    }
+                }
+            }
+        }
+        let target_tip = self.resolve_branch_tip(target_repo_id, &mr.target_branch).await?;
+        let source_tip = if mr.source_repo_id == target_repo_id {
+            self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await?
+        } else {
+            let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+            let dest_ref = format!("refs/mr-source/{mr_id}");
+            self.git_backend
+                .import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to import the source branch: {e}"), None))?
+        };
+        Ok((target_tip, source_tip))
     }
 
     /// Resolves the caller's identity from the HTTP request's own
@@ -1215,6 +1291,295 @@ pub struct OpenMergeRequestOutput {
     pub is_draft: bool,
 }
 
+/// NF-22: mirrors `apps/server::merge_requests::MergeRequestResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeRequestDetail {
+    pub id: Uuid,
+    pub target_repo_id: Uuid,
+    pub target_branch: String,
+    pub source_repo_id: Uuid,
+    pub source_branch: String,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub status: &'static str,
+    pub is_draft: bool,
+    pub merge_commit_oid: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<MergeRequest> for MergeRequestDetail {
+    fn from(mr: MergeRequest) -> Self {
+        Self {
+            id: mr.id,
+            target_repo_id: mr.target_repo_id.as_uuid(),
+            target_branch: mr.target_branch,
+            source_repo_id: mr.source_repo_id.as_uuid(),
+            source_branch: mr.source_branch,
+            title: mr.title,
+            description: mr.description,
+            author_subject: mr.author_subject,
+            status: mr.status.as_str(),
+            is_draft: mr.is_draft,
+            merge_commit_oid: mr.merge_commit_oid.map(|o| o.as_str().to_string()),
+            created_at: mr.created_at,
+            updated_at: mr.updated_at,
+            merged_at: mr.merged_at,
+            closed_at: mr.closed_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMergeRequestParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListMrReviewsParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+/// NF-22: mirrors `apps/server::merge_requests::MrReviewResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MrReviewDetail {
+    pub id: Uuid,
+    pub mr_id: Uuid,
+    pub reviewer_subject: String,
+    pub state: &'static str,
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<MrReview> for MrReviewDetail {
+    fn from(r: MrReview) -> Self {
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), submitted_at: r.submitted_at }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListMrReviewsOutput {
+    pub reviews: Vec<MrReviewDetail>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SubmitReviewParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    /// `"approved"` or `"changes_requested"` — see `metadata::ReviewState`.
+    pub state: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetDiffParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+/// NF-22: mirrors `apps/server::merge_requests::ChangeKindResponse`
+/// field-for-field (same reasoning that one's own doc gives for
+/// `#[serde(tag = "kind", ...)]` over a bare enum: `Renamed`/`Copied`
+/// carry data, the others don't).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChangeKindSummary {
+    Added,
+    Deleted,
+    Modified,
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
+}
+
+impl From<git::ChangeKind> for ChangeKindSummary {
+    fn from(kind: git::ChangeKind) -> Self {
+        match kind {
+            git::ChangeKind::Added => Self::Added,
+            git::ChangeKind::Deleted => Self::Deleted,
+            git::ChangeKind::Modified => Self::Modified,
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DiffLineSummary {
+    pub kind: &'static str,
+    pub content: String,
+}
+
+impl From<git::DiffLine> for DiffLineSummary {
+    fn from(line: git::DiffLine) -> Self {
+        let kind = match line.kind {
+            git::DiffLineKind::Context => "context",
+            git::DiffLineKind::Added => "added",
+            git::DiffLineKind::Removed => "removed",
+        };
+        Self { kind, content: line.content }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DiffHunkSummary {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLineSummary>,
+}
+
+impl From<git::DiffHunk> for DiffHunkSummary {
+    fn from(hunk: git::DiffHunk) -> Self {
+        Self {
+            old_start: hunk.old_start,
+            old_lines: hunk.old_lines,
+            new_start: hunk.new_start,
+            new_lines: hunk.new_lines,
+            lines: hunk.lines.into_iter().map(DiffLineSummary::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FileChangeSummary {
+    pub path: String,
+    #[serde(flatten)]
+    pub kind: ChangeKindSummary,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunkSummary>,
+}
+
+impl From<git::FileChange> for FileChangeSummary {
+    fn from(change: git::FileChange) -> Self {
+        Self {
+            path: change.path,
+            kind: change.kind.into(),
+            old_oid: change.old_oid.map(|o| o.to_string()),
+            new_oid: change.new_oid.map(|o| o.to_string()),
+            is_binary: change.is_binary,
+            hunks: change.hunks.into_iter().map(DiffHunkSummary::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetDiffOutput {
+    pub target_oid: String,
+    pub source_oid: String,
+    pub files: Vec<FileChangeSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListCommentsParams {
+    pub repo_id: Uuid,
+    pub sha: String,
+}
+
+/// NF-22: mirrors `apps/server::commit_comments::CommitCommentResponse`
+/// field-for-field, minus `repo_id`/`sha` (already known from the
+/// request).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CommitCommentSummary {
+    pub id: Uuid,
+    pub author_subject: String,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<CommitComment> for CommitCommentSummary {
+    fn from(c: CommitComment) -> Self {
+        Self { id: c.id, author_subject: c.author_subject, body: c.body, file_path: c.file_path, line: c.line, created_at: c.created_at }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListCommentsOutput {
+    pub comments: Vec<CommitCommentSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AnnotationParams {
+    pub file: String,
+    pub line: i32,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PostCheckRunParams {
+    pub repo_id: Uuid,
+    pub sha: String,
+    pub context: String,
+    /// `"queued"`, `"in_progress"`, or `"completed"`.
+    pub status: String,
+    /// Required when `status = "completed"`; see `metadata::CheckConclusion`.
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub details_json: serde_json::Value,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub annotations: Vec<AnnotationParams>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AnnotationSummary {
+    pub file: String,
+    pub line: i32,
+    pub message: String,
+}
+
+impl From<Annotation> for AnnotationSummary {
+    fn from(a: Annotation) -> Self {
+        Self { file: a.file_path, line: a.line, message: a.message }
+    }
+}
+
+/// NF-22: mirrors `apps/server::check_runs::CheckRunResponse`
+/// field-for-field.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CheckRunSummary {
+    pub id: Uuid,
+    pub sha: String,
+    pub context: String,
+    pub status: &'static str,
+    pub conclusion: Option<&'static str>,
+    pub target_url: Option<String>,
+    pub annotations: Vec<AnnotationSummary>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<CheckRun> for CheckRunSummary {
+    fn from(c: CheckRun) -> Self {
+        Self {
+            id: c.id,
+            sha: c.sha.to_string(),
+            context: c.context,
+            status: c.status.as_str(),
+            conclusion: c.conclusion.map(|conc| conc.as_str()),
+            target_url: c.target_url,
+            annotations: c.annotations.into_iter().map(AnnotationSummary::from).collect(),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
 const AGENT_ACTIVITY_DEFAULT_LIMIT: i64 = 50;
 const AGENT_ACTIVITY_MAX_LIMIT: i64 = 200;
 
@@ -1890,6 +2255,139 @@ impl AgentGateway {
         self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None, &meta).await;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+    }
+
+    /// NF-22. `Action::Read` only — fetching one MR's details needs no
+    /// more standing than reading the repository it belongs to,
+    /// mirroring `GET /repos/{id}/merge-requests/{mr_id}`'s own real
+    /// authorization exactly.
+    #[tool(name = "get_merge_request", description = "Fetch one Merge Request's full details by id")]
+    async fn get_merge_request(&self, Parameters(params): Parameters<GetMergeRequestParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MergeRequestDetail>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None).await?;
+        let mr = self.owned_mr(repo_id, params.mr_id).await?;
+        Ok(Json(MergeRequestDetail::from(mr)))
+    }
+
+    /// NF-22. `Action::Read` only, same reasoning as `get_merge_request`
+    /// — reviews are visible to anyone who can read the repository (see
+    /// `apps/server::merge_requests`'s own module doc: "reviewing is
+    /// participation, not a structural change").
+    #[tool(name = "list_mr_reviews", description = "List all reviews submitted on a Merge Request")]
+    async fn list_mr_reviews(&self, Parameters(params): Parameters<ListMrReviewsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListMrReviewsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_mr_reviews", None).await?;
+        self.owned_mr(repo_id, params.mr_id).await?;
+        let reviews = self.mr_reviews.list_reviews(params.mr_id).await.map_err(|e| McpError::internal_error(format!("failed to list reviews: {e}"), None))?;
+        Ok(Json(ListMrReviewsOutput { reviews: reviews.into_iter().map(MrReviewDetail::from).collect() }))
+    }
+
+    /// NF-22. `Action::Read` only, same reviewing-is-participation
+    /// reasoning `list_mr_reviews` documents — upserts on `(mr_id,
+    /// reviewer_subject)`, so a caller's later review supersedes their
+    /// own earlier one, matching the REST route's exact semantics.
+    /// **Does not write `author_kind`** — `mr_review` has no such column
+    /// yet (`NF-41`, gated on the §5.3 policy answer, owns that schema
+    /// change and the "does an agent review count as approval" question
+    /// it unblocks); the caller's real `TokenKind` is still captured, in
+    /// `agent_provenance` via `record_provenance` below, the same place
+    /// every other write tool's provenance already goes.
+    #[tool(name = "submit_review", description = "Submit (or update) a review on a Merge Request -- approved or changes_requested")]
+    async fn submit_review(&self, Parameters(params): Parameters<SubmitReviewParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MrReviewDetail>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
+        self.owned_mr(repo_id, params.mr_id).await?;
+        let review_state = ReviewState::parse(&params.state)
+            .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
+        let review = self
+            .mr_reviews
+            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
+
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.record_provenance(repo_id, &claims.subject, kind, "submit_review", &review.id.to_string(), None, &meta).await;
+
+        Ok(Json(MrReviewDetail::from(review)))
+    }
+
+    /// NF-22. `Action::Read` only, matching `GET .../diff`'s own real
+    /// authorization. Reuses [`Self::mr_diff_tips`] — mirroring
+    /// `apps/server::merge_requests::resolve_mr_diff_tips`'s full logic
+    /// (see that method's own doc), not a naive live-tips-only
+    /// re-derivation, so a merged MR's diff is still correct after the
+    /// target branch has moved on.
+    #[tool(name = "get_diff", description = "Compute the real diff between a Merge Request's two tips (target vs. source)")]
+    async fn get_diff(&self, Parameters(params): Parameters<GetDiffParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetDiffOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_diff", None).await?;
+        let mr = self.owned_mr(repo_id, params.mr_id).await?;
+        let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
+        let diff = self
+            .git_backend
+            .diff_tree(repo_id, target_tip.clone(), source_tip.clone())
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to compute diff: {e}"), None))?;
+        Ok(Json(GetDiffOutput {
+            target_oid: target_tip.to_string(),
+            source_oid: source_tip.to_string(),
+            files: diff.files.into_iter().map(FileChangeSummary::from).collect(),
+        }))
+    }
+
+    /// NF-22. `Action::Read` only, matching
+    /// `GET /repos/{id}/commits/{sha}/comments`'s own real authorization.
+    #[tool(name = "list_comments", description = "List commit comments left on a specific commit")]
+    async fn list_comments(&self, Parameters(params): Parameters<ListCommentsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListCommentsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_comments", None).await?;
+        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+        let comments = self.commit_comments.list_comments(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to list comments: {e}"), None))?;
+        Ok(Json(ListCommentsOutput { comments: comments.into_iter().map(CommitCommentSummary::from).collect() }))
+    }
+
+    /// NF-22. `Action::Write` — the same standing a real `git push`
+    /// needs, matching `POST/PATCH /repos/{id}/commits/{sha}/check-runs`'s
+    /// own real authorization exactly (`ARCHITECTURE.md` §4.2a: "access
+    /// for CI/CD is just another identity-path credential").
+    /// **A named, honest scope limit**: unlike the REST route, this tool
+    /// does not publish `NF-18`'s `check-run-completed` outbox event or
+    /// trigger `apps/server::failure_summary`'s auto-comment on failure
+    /// — this task's own DoD scopes it to "every backing method already
+    /// exists," i.e. a thin wrapper over `CheckRunRepository::upsert_check_run`
+    /// itself, not full parity with the REST handler's own side effects.
+    #[tool(name = "post_check_run", description = "Report (create or update) a check run's status for a commit -- queued, in_progress, or completed with a conclusion")]
+    async fn post_check_run(&self, Parameters(params): Parameters<PostCheckRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CheckRunSummary>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
+        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+        if params.context.is_empty() {
+            return Err(McpError::invalid_request("context must not be empty", None));
+        }
+        let status = CheckStatus::parse(&params.status)
+            .map_err(|_| McpError::invalid_request(format!("unknown status {:?} (expected queued, in_progress, or completed)", params.status), None))?;
+        let conclusion = params
+            .conclusion
+            .as_deref()
+            .map(CheckConclusion::parse)
+            .transpose()
+            .map_err(|_| McpError::invalid_request(format!("unknown conclusion {:?}", params.conclusion), None))?;
+        if status == CheckStatus::Completed && conclusion.is_none() {
+            return Err(McpError::invalid_request("conclusion is required when status is completed", None));
+        }
+        let annotations: Vec<NewAnnotation> = params.annotations.into_iter().map(|a| NewAnnotation { file_path: a.file, line: a.line, message: a.message }).collect();
+        let check = self
+            .check_runs
+            .upsert_check_run(repo_id, &sha, &params.context, status, conclusion, params.details_json, params.target_url.as_deref(), &annotations)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to report check run: {e}"), None))?;
+        Ok(Json(CheckRunSummary::from(check)))
     }
 
     /// 7E's own read side — every `agent_provenance` row recorded for a
