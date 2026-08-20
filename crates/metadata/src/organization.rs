@@ -15,7 +15,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use common::{Error, OrgId, OrgSlug, Result};
+use common::{Error, OrgId, OrgSlug, RepoId, Result};
 use sqlx::PgPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +73,29 @@ pub trait OrganizationRepository: Send + Sync {
     /// Same flat-sweep, per-org `enforce` shape the REST route already
     /// uses for `list_root_organizations`.
     async fn list_all_organizations(&self) -> Result<Vec<Organization>>;
+
+    /// NF-25: the synthetic per-repo node a repo-scoped role binding
+    /// attaches to (`organization.repo_id`) -- `None` if this repository
+    /// has never had one created. See `db/changelogs/0039-...`'s own doc
+    /// for the "deepest ltree label" design this is part of.
+    async fn find_repo_node(&self, repo_id: RepoId) -> Result<Option<Organization>>;
+    /// Idempotently ensures a synthetic node exists for `repo_id`, parented
+    /// at `parent_org_id` (the repository's own real `org_id`) -- creates
+    /// it on the first repo-scoped binding for this repo, returns the
+    /// existing node on every later call. Never re-parents an existing
+    /// node even if `parent_org_id` differs from what's stored: the node's
+    /// parent tracks the repo's org as of *first use*, not live -- if a
+    /// repo is later moved to a different org, its existing repo-scoped
+    /// bindings staying where they are (rather than silently migrating) is
+    /// the conservative default; re-scoping is a separate operation this
+    /// task does not build.
+    async fn get_or_create_repo_node(&self, repo_id: RepoId, parent_org_id: OrgId) -> Result<Organization>;
+    /// Deletes a repo's synthetic node once it has no `org_role_binding`
+    /// rows left (cascading -- there are none by construction at that
+    /// point) -- called after every repo-scoped binding deletion so the
+    /// table doesn't accumulate empty nodes. A no-op, not an error, if
+    /// bindings remain or no node exists at all.
+    async fn delete_repo_node_if_no_bindings_remain(&self, repo_id: RepoId) -> Result<()>;
 }
 
 pub struct PostgresOrganizationRepository {
@@ -198,9 +221,15 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     }
 
     async fn list_root_organizations(&self) -> Result<Vec<Organization>> {
+        // NF-25: `repo_id IS NULL` excludes synthetic per-repo nodes
+        // (`get_or_create_repo_node`) -- they are never a root anyway
+        // (`organization_repo_node_has_parent`'s own CHECK), but every
+        // "enumerate everything" query gets the filter explicitly rather
+        // than leaning on that constraint alone, the same defense-in-depth
+        // posture the constraint's own migration doc names.
         let rows: Vec<OrganizationRow> = sqlx::query_as(
             "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
-             WHERE parent_id IS NULL ORDER BY path",
+             WHERE parent_id IS NULL AND repo_id IS NULL ORDER BY path",
         )
         .fetch_all(&self.pool)
         .await
@@ -210,13 +239,73 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     }
 
     async fn list_all_organizations(&self) -> Result<Vec<Organization>> {
-        let rows: Vec<OrganizationRow> =
-            sqlx::query_as("SELECT id, parent_id, name, slug, path::text, created_at FROM organization ORDER BY path")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?;
+        // NF-25: same `repo_id IS NULL` exclusion as `list_root_organizations`
+        // -- a synthetic repo node must never appear in a "pick an org"
+        // dropdown or an org-tree browser.
+        let rows: Vec<OrganizationRow> = sqlx::query_as(
+            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+             WHERE repo_id IS NULL ORDER BY path",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
 
         rows.into_iter().map(row_to_organization).collect()
+    }
+
+    async fn find_repo_node(&self, repo_id: RepoId) -> Result<Option<Organization>> {
+        let row: Option<OrganizationRow> = sqlx::query_as(
+            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row.map(row_to_organization).transpose()
+    }
+
+    async fn get_or_create_repo_node(&self, repo_id: RepoId, parent_org_id: OrgId) -> Result<Organization> {
+        // Upsert-to-fetch-existing: `DO UPDATE SET repo_id = excluded's
+        // own current value` is a no-op write, but (unlike `DO NOTHING`)
+        // still lets `RETURNING` produce the already-existing row on a
+        // repeat call -- atomic, so two concurrent "create the first
+        // repo-scoped binding for this repo" requests can't race into two
+        // nodes for the same repo (the partial unique index would refuse
+        // the second `INSERT` outright without the `ON CONFLICT` clause).
+        let slug = format!("repo_{}", repo_id.as_uuid().simple());
+        let name = format!("repo:{}", repo_id.as_uuid());
+        let row: OrganizationRow = sqlx::query_as(
+            "INSERT INTO organization (id, parent_id, name, slug, repo_id) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (repo_id) WHERE repo_id IS NOT NULL DO UPDATE SET repo_id = organization.repo_id \
+             RETURNING id, parent_id, name, slug, path::text, created_at",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(parent_org_id.as_uuid())
+        .bind(&name)
+        .bind(&slug)
+        .bind(repo_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_organization(row)
+    }
+
+    async fn delete_repo_node_if_no_bindings_remain(&self, repo_id: RepoId) -> Result<()> {
+        // Atomic check-and-delete -- no separate "list bindings, then
+        // maybe delete" round trip to race against a concurrent create.
+        // A no-op (0 rows) when bindings remain, or when no node exists
+        // at all -- both are valid, ordinary states, not errors.
+        sqlx::query(
+            "DELETE FROM organization WHERE repo_id = $1 \
+             AND NOT EXISTS (SELECT 1 FROM org_role_binding WHERE org_id = organization.id)",
+        )
+        .bind(repo_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -421,5 +510,114 @@ mod tests {
         let all: Vec<OrgId> = repo.list_all_organizations().await.unwrap().iter().map(|o| o.id).collect();
         assert!(all.contains(&acme), "expected the root among all orgs, got {all:?}");
         assert!(all.contains(&platform), "expected the sub-org among all orgs -- list_root_organizations alone would have missed it, got {all:?}");
+    }
+
+    /// NF-25's tests share one repository row per test, created directly
+    /// via `MetadataRepository` (the same crate, no cross-crate fixture
+    /// needed) -- a real row, since `organization.repo_id` is a real FK.
+    async fn create_test_repository(pool: sqlx::PgPool, org_id: uuid::Uuid) -> RepoId {
+        let repo = crate::PostgresMetadataRepository::new(pool);
+        let id = RepoId::generate();
+        let path = common::RepoPath::new(format!("nf25-{}", uuid::Uuid::new_v4().simple())).unwrap();
+        crate::MetadataRepository::create_repository(&repo, id, path, Some(org_id), "/data/repos/nf25-test.git")
+            .await
+            .unwrap();
+        id
+    }
+
+    /// NF-25: idempotent, and never surfaces in the two "enumerate every
+    /// org" listings -- the whole point of `repo_id IS NOT NULL` marking a
+    /// node synthetic rather than adding a second, redundant "kind" column.
+    #[tokio::test]
+    async fn get_or_create_repo_node_is_idempotent_and_invisible_to_org_listings() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+
+        let acme = OrgId::generate();
+        let acme_org = orgs.create_organization(acme, None, "Acme", unique_slug("acme")).await.unwrap();
+        let repo_id = create_test_repository(pool, acme.as_uuid()).await;
+
+        let first = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+        assert_eq!(first.parent_id, Some(acme));
+        assert_eq!(first.path, format!("{}.repo_{}", acme_org.path, repo_id.as_uuid().simple()));
+
+        let second = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+        assert_eq!(second.id, first.id, "a second call must return the same node, not create a duplicate");
+        assert_eq!(second.path, first.path);
+
+        let found = orgs.find_repo_node(repo_id).await.unwrap();
+        assert_eq!(found, Some(first.clone()));
+
+        let roots: Vec<OrgId> = orgs.list_root_organizations().await.unwrap().iter().map(|o| o.id).collect();
+        assert!(!roots.contains(&first.id), "a synthetic repo node must never appear as a root org");
+        let all: Vec<OrgId> = orgs.list_all_organizations().await.unwrap().iter().map(|o| o.id).collect();
+        assert!(!all.contains(&first.id), "a synthetic repo node must never appear in the flat org listing either");
+    }
+
+    /// NF-25: the check-and-delete stays a no-op while a real binding
+    /// still references the node, and only removes it once the last one
+    /// is gone -- proven against `RoleBindingRepository` for real, not
+    /// simulated by inserting/deleting rows this module doesn't own.
+    #[tokio::test]
+    async fn delete_repo_node_if_no_bindings_remain_only_deletes_once_truly_empty() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let bindings = crate::role_binding::PostgresRoleBindingRepository::new(pool.clone());
+
+        let acme = OrgId::generate();
+        orgs.create_organization(acme, None, "Acme", unique_slug("acme")).await.unwrap();
+        let repo_id = create_test_repository(pool, acme.as_uuid()).await;
+        let node = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+
+        use crate::role_binding::{Effect, Role, RoleBindingRepository};
+        let binding_id = uuid::Uuid::new_v4();
+        bindings.create_binding(binding_id, node.id, "alice", Role::Reader, Effect::Allow).await.unwrap();
+
+        orgs.delete_repo_node_if_no_bindings_remain(repo_id).await.unwrap();
+        assert!(orgs.find_repo_node(repo_id).await.unwrap().is_some(), "must not delete the node while a binding still references it");
+
+        bindings.delete_binding(binding_id).await.unwrap();
+        orgs.delete_repo_node_if_no_bindings_remain(repo_id).await.unwrap();
+        assert!(orgs.find_repo_node(repo_id).await.unwrap().is_none(), "must delete the node once its last binding is gone");
+    }
+
+    /// **NF-25's own decisive test, verbatim from its DoD**: "move an org
+    /// that has repo-level bindings under it and assert the repo nodes
+    /// survive `organization_cascade_path`'s depth-rewrite trigger
+    /// correctly." This is the scenario that could actually have killed
+    /// the "synthetic deepest ltree label" design -- if a repo node were
+    /// anything other than an ordinary child row, moving its parent would
+    /// leave its `path` stale, silently breaking every repo-scoped binding
+    /// under it (`org_scope_match` would stop matching the request's *new*
+    /// resolved path). It isn't: `organization_cascade_path` (0007) already
+    /// rewrites every row with `path <@ OLD.path`, and a repo node is just
+    /// such a row.
+    #[tokio::test]
+    async fn moving_the_parent_org_rewrites_a_repo_nodes_path_too() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+
+        let acme = OrgId::generate();
+        let acme_slug = unique_slug("acme");
+        orgs.create_organization(acme, None, "Acme", acme_slug.clone()).await.unwrap();
+        let repo_id = create_test_repository(pool, acme.as_uuid()).await;
+        let node_before = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+
+        let widgets = OrgId::generate();
+        let widgets_org = orgs.create_organization(widgets, None, "Widgets", unique_slug("widgets")).await.unwrap();
+
+        // Move the repo's *own* org (not the node itself) under an
+        // unrelated new parent -- the repo node was never touched
+        // directly, only its ancestor.
+        orgs.move_organization(acme, Some(widgets)).await.unwrap();
+
+        let node_after = orgs.find_repo_node(repo_id).await.unwrap().unwrap();
+        assert_eq!(node_after.id, node_before.id, "the same node, not a new one");
+        assert_eq!(
+            node_after.path,
+            format!("{}.{}.repo_{}", widgets_org.path, acme_slug.as_str(), repo_id.as_uuid().simple()),
+            "the repo node's path must reflect acme's new ancestor, exactly like any other descendant"
+        );
+        assert_ne!(node_after.path, node_before.path, "the path must actually have changed, not just still parse");
     }
 }

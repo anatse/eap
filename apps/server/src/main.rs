@@ -46,6 +46,7 @@ mod policy_relay;
 mod refs;
 mod region_forwarding;
 mod repos;
+mod repo_role_bindings;
 mod role_bindings;
 mod search_api;
 mod search_indexer;
@@ -684,6 +685,12 @@ fn build_app(state: AppState) -> Router {
             get(role_bindings::list_bindings).post(role_bindings::create_binding),
         )
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
+        // NF-25: the repo-scoped sibling (`repo_role_bindings.rs`).
+        .route(
+            "/repos/{id}/role-bindings",
+            get(repo_role_bindings::list_bindings).post(repo_role_bindings::create_binding),
+        )
+        .route("/repos/{id}/role-bindings/{binding_id}", axum::routing::delete(repo_role_bindings::delete_binding))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1083,6 +1090,13 @@ mod tests {
             body: Some(r#"{"subject":"x","role":"reader"}"#),
         },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/role-bindings/{binding_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/role-bindings", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/role-bindings",
+            body: Some(r#"{"subject":"x","role":"reader"}"#),
+        },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/role-bindings/{binding_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -1647,6 +1661,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "revoking a binding needs `grant`, not `admin`");
+    }
+
+    /// NF-25's own end-to-end HTTP proof: a repo-scoped binding grants
+    /// exactly that one repository, to exactly the subject bound, and
+    /// revoking it takes effect immediately -- the same "real clone
+    /// succeeds, revoke through the UI, identical clone fails immediately"
+    /// discipline this codebase already applies everywhere else, adapted
+    /// to a role binding instead of a credential. `GET .../tree` on an
+    /// otherwise-empty repo 404s ("no commits yet") once auth passes,
+    /// rather than 403 -- the distinguishing signal this test actually
+    /// checks, since asserting *content* would need a real push too.
+    #[tokio::test]
+    async fn repo_scoped_role_bindings_grant_and_revoke_access_to_exactly_that_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let bob = authenticated_as(&pool, "bob").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) =
+            post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (_, repo_x) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("repo-x-{suffix}"), "org_id": org_id })).await;
+        let repo_x_id = repo_x["id"].as_str().unwrap();
+        let (_, repo_y) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("repo-y-{suffix}"), "org_id": org_id })).await;
+        let repo_y_id = repo_y["id"].as_str().unwrap();
+
+        // Before any repo-scoped grant, bob has no standing on either repo
+        // (no org-level binding either).
+        let (status, _) = get_json_as(&app, Some(&bob), &format!("/repos/{repo_x_id}/tree")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Alice, Owner-by-creation on the org, holds `grant` on every repo
+        // in it by inheritance -- no separate repo-level grant needed to
+        // administer this.
+        let (status, binding) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_x_id}/role-bindings"),
+            serde_json::json!({ "subject": "bob", "role": "reader" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {binding}");
+        let binding_id = binding["id"].as_str().unwrap();
+
+        // Auth now passes -- the empty repo's own real 404 is the proof,
+        // not a 403.
+        let (status, body) = get_json_as(&app, Some(&bob), &format!("/repos/{repo_x_id}/tree")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "expected auth to pass and a clean 404 for an empty repo, got {body}");
+
+        // Never leaked to the sibling repo in the same org.
+        let (status, _) = get_json_as(&app, Some(&bob), &format!("/repos/{repo_y_id}/tree")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a repo-scoped grant on repo-x must not reach repo-y");
+
+        // Listing (needs only `admin`, which alice also holds by
+        // inheritance) shows the real binding.
+        let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_x_id}/role-bindings")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed.as_array().unwrap().iter().any(|b| b["id"] == binding_id && b["subject"] == "bob"));
+
+        // Revoke, then confirm the very next request is denied -- no
+        // cache/TTL delay (the route invalidates synchronously).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/repos/{repo_x_id}/role-bindings/{binding_id}"))
+                    .header("authorization", &alice)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, _) = get_json_as(&app, Some(&bob), &format!("/repos/{repo_x_id}/tree")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the revoked grant must stop applying immediately");
+    }
+
+    /// An org-less repository has no org tree for a repo-scoped binding's
+    /// synthetic node to attach under -- a real, named scope limit
+    /// (`repo_role_bindings::create_binding`'s own doc), not an oversight.
+    #[tokio::test]
+    async fn creating_a_repo_scoped_binding_on_an_org_less_repository_is_refused() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("orgless-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state);
+
+        let (status, body) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/role-bindings"),
+            serde_json::json!({ "subject": "bob", "role": "reader" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     }
 
     /// Every route P1-5 gates must reject an unauthenticated caller. Swept

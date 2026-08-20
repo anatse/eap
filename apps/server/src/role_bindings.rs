@@ -71,7 +71,7 @@ impl From<RoleBinding> for RoleBindingResponse {
     }
 }
 
-fn error_response(e: Error) -> axum::response::Response {
+pub(crate) fn error_response(e: Error) -> axum::response::Response {
     match e {
         Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
         Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),

@@ -104,6 +104,26 @@ impl Fixture {
         self.authorizer.invalidate(&org_path).await.unwrap();
     }
 
+    /// NF-25: a **repo-scoped** binding — lazily creates `repo`'s own
+    /// synthetic node under `org` (mirroring what a real `POST
+    /// /repos/{id}/role-bindings` handler does), binds there, and
+    /// invalidates at `org`'s own (real) path, **not** the repo node's
+    /// deeper one. `Authorizer::invalidate` purges cache entries whose
+    /// *own* resolved path is at-or-below the path given — a prior
+    /// `enforce` call against this same repo (before its node existed)
+    /// may have cached `resource_facts_of`'s answer at the *org's* path,
+    /// which is an ancestor of the node's path, not a descendant, so
+    /// invalidating at the node's own path would never reach it. Found by
+    /// hand in `apps/server`'s equivalent real HTTP handler (a real grant
+    /// that still 403'd on the very next request) — fixed there and
+    /// mirrored here so this fixture matches the real caller's shape.
+    async fn bind_repo(&self, org: OrgId, repo: RepoId, subject: &str, role: Role, effect: Effect) {
+        let node = self.orgs.get_or_create_repo_node(repo, org).await.unwrap();
+        self.bindings.create_binding(Uuid::new_v4(), node.id, subject, role, effect).await.unwrap();
+        let org_path = self.orgs.get_organization(org).await.unwrap().path;
+        self.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
     async fn check(&self, subject: &str, resource: Resource, action: Action) -> common::Result<Decision> {
         self.authorizer.enforce(&Claims::from_subject(subject.to_string()), resource, action).await
     }
@@ -775,4 +795,90 @@ async fn a_repo_scoped_denial_does_not_poison_the_memo_for_the_unscoped_subject(
     assert!(f.authorizer.enforce(&scoped, Resource::Repository(repo_b), Action::Read).await.is_err());
 
     f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await;
+}
+
+/// NF-25's core proof: a repo-scoped binding grants access to *exactly*
+/// that repository — a sibling repo in the same org, with no repo-level
+/// binding of its own and no org-level grant either, stays denied by
+/// default. Without this second half, a repo-scoped grant that actually
+/// leaked org-wide would still pass a test that only checked the one repo.
+#[tokio::test]
+async fn repo_scoped_allow_reaches_exactly_that_repo_not_its_org_siblings() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo_a = f.repo_in(Some(org)).await;
+    let repo_b = f.repo_in(Some(org)).await;
+
+    // No org-level binding at all -- bob's only standing anywhere is this
+    // one repo-scoped grant.
+    f.bind_repo(org, repo_a, "bob", Role::Developer, Effect::Allow).await;
+
+    f.assert_allowed("bob", Resource::Repository(repo_a), Action::Read).await;
+    f.assert_allowed("bob", Resource::Repository(repo_a), Action::Write).await;
+    f.assert_denied("bob", Resource::Repository(repo_a), Action::Admin).await;
+    f.assert_denied("bob", Resource::Repository(repo_b), Action::Read).await;
+    f.assert_denied("bob", Resource::Organization(org), Action::Read).await;
+}
+
+/// NF-25's most-specific-wins, one level deeper than the existing
+/// org-vs-org-child cases above: an org-level `allow` reaches the repo by
+/// inheritance, but a `deny` at the repo's *own* synthetic node — deeper
+/// still — wins, exactly the same override-deny rule §4.4a already
+/// specifies for org nodes. Proves `org_scope_match`'s ancestor-prefix
+/// test and `list_policy_lines`'s `nlevel(path) DESC` ordering both treat
+/// a repo node as just another, deeper tree node, with no special-casing
+/// needed anywhere in `crates/auth`.
+#[tokio::test]
+async fn repo_scoped_deny_beats_an_inherited_org_level_allow() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    let other_repo = f.repo_in(Some(org)).await;
+
+    f.bind(org, "carol", Role::Developer, Effect::Allow).await;
+    f.bind_repo(org, repo, "carol", Role::Developer, Effect::Deny).await;
+
+    f.assert_denied("carol", Resource::Repository(repo), Action::Write).await;
+    // The sibling repo (no repo-level override) still inherits the org's
+    // own allow -- the deny is scoped to `repo` alone, not the whole org.
+    f.assert_allowed("carol", Resource::Repository(other_repo), Action::Write).await;
+}
+
+/// The `enforce`-level counterpart to `organization::tests::
+/// moving_the_parent_org_rewrites_a_repo_nodes_path_too` (`crates/metadata`)
+/// — that test proves the *storage* survives a re-parent; this one proves
+/// the survived path is still what the *authorizer* actually evaluates
+/// against. Binds at the repo's own node, moves its org, and confirms the
+/// grant is neither lost nor accidentally widened to the new parent's
+/// other children.
+#[tokio::test]
+async fn a_repo_scoped_binding_survives_its_org_being_moved() {
+    let f = Fixture::new().await;
+    let acme = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(acme)).await;
+    f.bind_repo(acme, repo, "dave", Role::Reader, Effect::Allow).await;
+    f.assert_allowed("dave", Resource::Repository(repo), Action::Read).await;
+
+    let widgets = f.org(None, "widgets").await;
+    let widgets_repo = f.repo_in(Some(widgets)).await;
+    // Same both-addresses invalidation the real `orgs::move_org` handler
+    // performs (its own doc: a move changes the exact string every
+    // binding in the subtree is cached under, so both the pre- and
+    // post-move path need purging) -- calling `move_organization` on the
+    // trait directly, as this test does, means replicating that by hand.
+    // Invalidating at `acme`'s *own* old/new path (rather than the repo
+    // node's) is sufficient: the repo node's cached path, before and
+    // after, is a descendant of `acme`'s in both cases, so
+    // `org_scope_match` reaches it either way — no repo-node-specific
+    // invalidation needed here, exactly as none exists in the real
+    // `move_org` handler either.
+    let old_acme_path = f.orgs.get_organization(acme).await.unwrap().path;
+    let moved = f.orgs.move_organization(acme, Some(widgets)).await.unwrap();
+    f.authorizer.invalidate(&old_acme_path).await.unwrap();
+    f.authorizer.invalidate(&moved.path).await.unwrap();
+
+    f.assert_allowed("dave", Resource::Repository(repo), Action::Read).await;
+    // Never widened to `widgets`' own pre-existing repo, which dave has
+    // no binding on at all.
+    f.assert_denied("dave", Resource::Repository(widgets_repo), Action::Read).await;
 }

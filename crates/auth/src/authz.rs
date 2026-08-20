@@ -534,11 +534,33 @@ impl CasbinAuthorizer {
                         let repository = self.metadata.get_repository(id).await?;
                         match repository.org_id {
                             None => Ok(ResourceFacts::default()),
-                            Some(org_id) => Ok(ResourceFacts {
-                                org_path: Some(self.organizations.get_organization(OrgId::new(org_id)).await?.path),
-                                repo_visibility: Some(repository.visibility),
-                                repo_archived: repository.archived_at.is_some(),
-                            }),
+                            Some(org_id) => {
+                                // NF-25: a repo-scoped binding attaches to
+                                // this repo's own synthetic node
+                                // (`organization.repo_id`), one level
+                                // deeper than its real org -- if one
+                                // exists, *that* is the path casbin must
+                                // evaluate the request against, not the
+                                // org's own (an org-level binding still
+                                // matches it, via `org_scope_match`'s
+                                // ancestor-prefix test, exactly as before).
+                                // Falls back to the org's own path,
+                                // preserving today's `NotFound` on a
+                                // dangling `org_id` — a query that
+                                // silently COALESCEd to `None` instead
+                                // would turn a genuinely inconsistent
+                                // reference into a quiet `AllowedUnscoped`,
+                                // not an error.
+                                let org_path = match self.organizations.find_repo_node(id).await? {
+                                    Some(node) => node.path,
+                                    None => self.organizations.get_organization(OrgId::new(org_id)).await?.path,
+                                };
+                                Ok(ResourceFacts {
+                                    org_path: Some(org_path),
+                                    repo_visibility: Some(repository.visibility),
+                                    repo_archived: repository.archived_at.is_some(),
+                                })
+                            }
                         }
                     }
                 }
