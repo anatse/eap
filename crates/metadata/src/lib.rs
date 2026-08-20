@@ -568,10 +568,20 @@ mod tests {
         let untouched = repo.get_repository(scoped_id).await.unwrap();
         assert_eq!(untouched.org_id, Some(real_org.id.as_uuid()), "an already org-scoped repo must not be reassigned");
 
-        let (remaining_null,): (i64,) = sqlx::query_as("SELECT count(*) FROM repository WHERE org_id IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        // Scoped to this test's own two repos, not a bare `WHERE org_id IS
+        // NULL` -- a real flake found by hand: every test in this crate
+        // shares one ephemeral database for the whole binary run (see
+        // `test-support`'s own doc), so an unscoped count here races any
+        // *other* concurrently-running test that creates its own org-less
+        // repo (e.g. `list_permissions_on_an_org_less_repository_is_empty_not_an_error`),
+        // spuriously failing this assertion even though this test's own
+        // backfill behaved correctly.
+        let (remaining_null,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM repository WHERE org_id IS NULL AND id = ANY($1)")
+                .bind([org_less_id.as_uuid(), scoped_id.as_uuid()])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(remaining_null, 0, "no repository row should have a null org_id after the backfill");
     }
 

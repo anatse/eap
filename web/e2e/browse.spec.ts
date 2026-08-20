@@ -123,11 +123,54 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await page.getByRole("button", { name: "Preview" }).click();
   await expect(page.locator("strong", { hasText: "bold" })).toBeVisible();
 
+  // UI-20: the old static "no preview available" wall is now a real,
+  // extensible preview registry -- a genuine `<img>`, not just a message,
+  // and the raw bytes it decoded are byte-identical to what was pushed
+  // (a truncated/wrong-content-type response would fail to decode at all
+  // in a real browser, not just render blank).
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
   await tree.getByRole("link", { name: "logo.png" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/logo.png$`));
+  const img = page.locator('img[src^="blob:"]');
+  await expect(img).toBeVisible();
+  expect(await img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+
+  // A genuinely binary file the registry has no viewer for -- must still
+  // fall back to the honest message, now paired with a real download
+  // button (the raw-bytes route makes one possible for the first time).
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await tree.getByRole("link", { name: "archive.dat" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/archive.dat$`));
   await expect(page.getByText(/Binary file \([\d.]+ (B|KB)\) — no preview available\./)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Download" })).toBeVisible();
+
+  // The real PDF -- rendered via the browser's own native viewer inside
+  // a real `blob:` iframe, not a bundled PDF.js.
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await tree.getByRole("link", { name: "notes.pdf" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/notes.pdf$`));
+  const pdfFrame = page.locator('iframe[title="PDF preview"]');
+  await expect(pdfFrame).toBeVisible();
+  await expect(pdfFrame).toHaveAttribute("src", /^blob:/);
+
+  // The real .docx -- decoded by `mammoth` into real HTML and rendered
+  // inside a sandboxed iframe; the marker text this fixture wrote proves
+  // genuine decoding, not just "didn't throw."
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await tree.getByRole("link", { name: "notes.docx" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/notes.docx$`));
+  await expect(page.frameLocator('iframe[title="Document preview"]').getByText("UI20DOCXMARKER")).toBeVisible();
+
+  // The real .xlsx -- decoded by `exceljs` into a real `<table>` inside
+  // the same sandboxed-iframe shell, marker text and its neighboring
+  // cell both present.
+  await page.getByRole("link", { name: fixture.repoPath }).click();
+  await tree.getByRole("link", { name: "notes.xlsx" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/notes.xlsx$`));
+  const sheetFrame = page.frameLocator('iframe[title="Document preview"]');
+  await expect(sheetFrame.getByText("UI20XLSXMARKER")).toBeVisible();
+  await expect(sheetFrame.getByText("42", { exact: true })).toBeVisible();
 
   await page.getByRole("link", { name: "Repositories" }).click();
   await expect(page).toHaveURL("/");

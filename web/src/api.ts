@@ -415,6 +415,20 @@ export async function getBlob(repoId: string, path: string, ref?: string): Promi
   return (await res.json()) as BlobContent;
 }
 
+/// UI-20's `GET /repos/{id}/blob/raw` -- the byte-exact counterpart to
+/// `getBlob`, for the preview registry (`previewRegistry.tsx`) and the
+/// plain "download this file" link. Returns a real `Blob` with the
+/// backend's own extension-derived `type`, not JSON -- `<img>`/`<iframe>`
+/// and `mammoth`/`exceljs` all want an `ArrayBuffer`/`Blob`, not text.
+export async function getBlobRaw(repoId: string, path: string, ref?: string): Promise<Blob | NotFound> {
+  const qs = new URLSearchParams({ path });
+  if (ref) qs.set("ref", ref);
+  const res = await apiFetch(`/repos/${repoId}/blob/raw?${qs.toString()}`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "path not found" };
+  await expectOk(res, "GET blob/raw");
+  return await res.blob();
+}
+
 /// UI-2a's `GET /repos/{id}/commits` -- a page of history, newest-first.
 /// `cursor`, when supplied, resumes from the previous page's own
 /// `next_cursor`. `ref` empty/omitted means the default branch.

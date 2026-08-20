@@ -642,6 +642,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/fork", post(repos::fork_repo))
         .route("/repos/{id}/tree", get(browse::get_tree))
         .route("/repos/{id}/blob", get(browse::get_blob))
+        .route("/repos/{id}/blob/raw", get(browse::get_blob_raw))
         // UI-2a: commit history, ref listing, blame (`history.rs`).
         .route("/repos/{id}/commits", get(history::get_commits))
         .route("/repos/{id}/refs", get(history::get_refs))
@@ -1056,6 +1057,7 @@ mod tests {
         RouteSpec { method: "PATCH", path: "/repos/{id}", body: Some(r#"{"visibility":"internal"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/blob/raw", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/refs", body: None },
@@ -6429,6 +6431,22 @@ mod tests {
         let json = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, json)
+    }
+
+    /// UI-20: `get_json_as`'s raw-bytes counterpart, for `get_blob_raw` —
+    /// the whole point of that route is a real `Content-Type` header and
+    /// byte-exact (non-JSON-wrapped) content, which `get_json_as`'s
+    /// `serde_json::from_slice` parsing can't observe.
+    async fn get_raw_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let content_type = response.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, content_type, bytes.to_vec())
     }
 
     /// P2-4: `PATCH`, same shape as `post_json_as`.
@@ -12770,6 +12788,7 @@ mod tests {
         std::fs::create_dir_all(work.path().join("src")).unwrap();
         std::fs::write(work.path().join("src").join("main.rs"), b"fn main() {}\n").unwrap();
         std::fs::write(work.path().join("logo.bin"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(work.path().join("pic.png"), [0x89, 0x50, 0x4e, 0x47]).unwrap();
         run_git(&["add", "-A"], w).await;
         run_git(&["commit", "-m", "c1"], w).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
@@ -12812,6 +12831,31 @@ mod tests {
         // Unauthenticated -> 401.
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/tree")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // UI-20: `/blob/raw` returns byte-exact content with a real,
+        // extension-derived `Content-Type` -- the primitive the frontend's
+        // image/PDF/Office preview registry (and a plain download link)
+        // both build on.
+        let (status, content_type, bytes) = get_raw_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob/raw?ref=main&path=README.md")).await;
+        assert_eq!(status, StatusCode::OK);
+        // `.md` isn't in this route's curated preview mime table (it's
+        // served by the JSON `/blob` route's own syntax-highlighted path
+        // instead) -- the honest generic fallback, not a guess.
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(bytes, b"# hello\n", "raw bytes must round-trip exactly, never base64 or otherwise transformed");
+
+        let (status, content_type, _) = get_raw_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob/raw?ref=main&path=logo.bin")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+
+        let (status, content_type, bytes) = get_raw_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob/raw?ref=main&path=pic.png")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("image/png"), "a real, extension-derived Content-Type -- what the frontend's <img> preview relies on");
+        assert_eq!(bytes, vec![0x89, 0x50, 0x4e, 0x47]);
+
+        // Unauthenticated -> 401, exactly the same gate as `/blob`.
+        let (status, _, _) = get_raw_as(&app, None, &format!("/repos/{repo_id}/blob/raw?ref=main&path=README.md")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "blob/raw must be Action::Read-gated exactly like blob");
     }
 
     /// A real bug, found 2026-08-14 via the actual UI hitting it against a

@@ -274,6 +274,55 @@ paths:
           description: Authenticated, but lacks read on this repository.
         "404":
           description: path does not exist in this tree.
+  /repos/{id}/blob/raw:
+    get:
+      operationId: getBlobRaw
+      summary: Read one file's raw bytes at a ref, with a real Content-Type (UI-20).
+      description: >
+        The raw/download route GET /repos/{id}/blob's own description named
+        as future scope — same ref resolution and Action::Read gate. Bytes
+        are returned exactly as stored (never base64), with a real
+        extension-derived Content-Type covering images, PDF, and the OOXML
+        MS Office formats; anything else falls back to
+        application/octet-stream. The enabling primitive for the frontend's
+        image/PDF/Office preview registry and for a plain "download this
+        file" link.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: ref
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The file's raw bytes.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: ref is not a known ref and not a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: path does not exist in this tree.
   /repos/{id}/commits:
     get:
       operationId: getCommits

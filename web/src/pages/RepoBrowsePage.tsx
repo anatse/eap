@@ -3,7 +3,9 @@ import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, Histor
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
+import { formatSize } from "@/lib/format";
 import { BlameView } from "@/components/BlameView";
+import { BlobPreview } from "@/components/BlobPreview";
 import { CloneUrls } from "@/components/CloneUrls";
 import { CopyButton } from "@/components/CopyButton";
 import { EmptyRepoSetup } from "@/components/EmptyRepoSetup";
@@ -26,14 +28,6 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-
-/// A short, human-scale size (GitVerse/GitHub's own blob-header
-/// convention) -- this repo only ever deals in individual file blobs,
-/// never anything large enough to need MB/GB tiers.
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
-}
 
 /// Builds `/repos/<id>/tree/<segments up to and including index i>` --
 /// every breadcrumb entry except the last (the current file/directory)
@@ -318,11 +312,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             {!loading && mode === "blob" && blob && (
               <>
                 {blob.is_binary ? (
-                  <Card className="overflow-hidden p-0">
-                    <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-                      Binary file ({formatSize(blob.size)}) — no preview available.
-                    </div>
-                  </Card>
+                  <BlobPreview repoId={repoId} path={path} rref={currentRef} size={blob.size} />
                 ) : (
                   // GitVerse-style Code/Blame tabs (UI-9 follow-up) in
                   // place of the earlier single "Blame"/"Hide blame"

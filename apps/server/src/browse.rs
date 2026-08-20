@@ -20,7 +20,7 @@ use crate::authn;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use common::{Oid, RepoId};
@@ -160,6 +160,63 @@ pub async fn get_blob(State(state): State<AppState>, headers: HeaderMap, Path(id
             let is_binary = looks_binary || content.is_none();
             Json(BlobResponse { path: query.path.clone(), size: bytes.len(), is_binary, content }).into_response()
         }
+        Ok(None) => (StatusCode::NOT_FOUND, "path not found").into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, path = %query.path, "read_blob_at_path failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to read blob").into_response()
+        }
+    }
+}
+
+/// UI-20: a real extension→mime table, not general-purpose sniffing — this
+/// only ever needs to cover the finite set of types the preview registry
+/// (`web/src/lib/previewRegistry.ts`) and a plain "download this file"
+/// affordance actually care about. Case-insensitive on the extension,
+/// matching every other extension-driven dispatch in this codebase
+/// (`web/src/highlight.ts`'s own `EXTENSION_TO_LANG`).
+fn content_type_for_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// UI-20: the raw-bytes route `get_blob`'s own doc named as deliberate
+/// future scope ("a download/raw-bytes route is real, future scope, not
+/// silently done here under a different name") — now real. Same
+/// `Action::Read` gate as every other browse route; a real `Content-Type`
+/// (not `application/octet-stream` always) is what lets the browser's own
+/// native image/PDF decoders and the frontend's `mammoth`/`xlsx` viewers
+/// work directly against a `blob:` URL built from this response, and
+/// doubles as a genuine "download this file" affordance for everything
+/// else.
+pub async fn get_blob_raw(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<RefPathQuery>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(e);
+    }
+    let oid = match resolve_ref(state.git_backend.as_ref(), repo_id, &query.rref).await {
+        Ok(oid) => oid,
+        Err(response) => return response,
+    };
+    match state.git_backend.read_blob_at_path(repo_id, oid, &query.path).await {
+        Ok(Some(bytes)) => ([(header::CONTENT_TYPE, content_type_for_path(&query.path))], bytes).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "path not found").into_response(),
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, path = %query.path, "read_blob_at_path failed");

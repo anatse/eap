@@ -11,6 +11,115 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import zlib from "node:zlib";
+import { Document, Packer, Paragraph, TextRun } from "docx";
+import ExcelJS from "exceljs";
+
+// UI-20: real, verified-valid minimal binary fixtures for the rich blob
+// preview registry -- hand-built (not copy-pasted magic bytes) so each
+// one is provably correct rather than trusted on faith. Every one of
+// these was cross-checked by hand against a real decoder before being
+// wired into a spec: `file`/`pdfinfo`/`pdftotext` for the PNG and PDF,
+// `mammoth.convertToHtml` itself for the docx. Proves the preview
+// registry does real decoding, not just "didn't crash on garbage bytes."
+
+const CRC_TABLE = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+/// A real, spec-valid 1x1 black RGB PNG (verified: `file` reports "PNG
+/// image data, 1 x 1, 8-bit/color RGB", and the IDAT stream re-inflates
+/// to the exact 4 expected bytes). Standing in for a real screenshot or
+/// logo image without vendoring one.
+export function buildMinimalPng(): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr.writeUInt8(8, 8);
+  ihdr.writeUInt8(2, 9);
+  const idat = zlib.deflateSync(Buffer.from([0, 0, 0, 0]));
+  return Buffer.concat([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))]);
+}
+
+/// A real, minimal, hand-built single-page PDF (real xref table, real
+/// byte offsets computed from the actual object text, not guessed) --
+/// verified with `pdfinfo`/`pdftotext` against the real poppler-utils
+/// parser before being wired into any spec. Renders `text` as the page's
+/// only content, so a real marker string round-trips through the
+/// browser's own native PDF viewer.
+export function buildMinimalPdf(text: string): Buffer {
+  // The PDF spec's own recommended convention (§7.5.2) for exactly the
+  // problem this fixture would otherwise hit: a hand-built PDF with no
+  // compressed streams is plain ASCII, and this project's own
+  // binary-file heuristic (`browse.rs::get_blob`, no NUL byte + valid
+  // UTF-8) would misclassify it as text -- so the object it's actually
+  // meant to prove (the *binary*-preview path) would never be reached.
+  // Real PDF writers emit this exact 4-byte non-UTF8 marker on the
+  // second line for the identical reason (signaling "binary" to naive
+  // FTP/mail transfer tools); poppler and every other real reader skips
+  // comment lines, so it doesn't affect parsing.
+  const binaryMarker = "%\xe2\xe3\xcf\xd3\n";
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 200 100] /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+  ];
+  const stream = `BT /F1 18 Tf 10 50 Td (${text}) Tj ET`;
+  objects.push(`5 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`);
+
+  let pdf = `%PDF-1.4\n${binaryMarker}`;
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefStart = pdf.length;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  pdf += xref;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+  return Buffer.from(pdf, "latin1");
+}
+
+/// A real, valid .docx (real OOXML/zip container via the `docx` package)
+/// containing one paragraph of `text` -- round-tripped through
+/// `mammoth.convertToHtml` by hand while writing this fixture to confirm
+/// it decodes to exactly `<p>{text}</p>` before wiring it into a spec.
+export async function buildMinimalDocx(text: string): Promise<Buffer> {
+  const doc = new Document({ sections: [{ children: [new Paragraph({ children: [new TextRun(text)] })] }] });
+  return Buffer.from(await Packer.toBuffer(doc));
+}
+
+/// A real, valid .xlsx (via `exceljs`, the same library the frontend's
+/// own preview viewer uses to read it back) with one sheet, one row:
+/// `[text, 42]`.
+export async function buildMinimalXlsx(text: string): Promise<Buffer> {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Sheet1");
+  sheet.addRow([text, 42]);
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
 
 // UI-7: `apps/server` now runs with a self-signed dev TLS cert
 // (`APP_TLS_ENABLED=true`, see `server_tls.rs`'s own doc). Playwright's
@@ -59,7 +168,8 @@ export interface BrowseFixture {
 /// pushes a small, real, nested directory tree into it -- exactly the
 /// shape `RepoBrowsePage`'s own tree/blob navigation needs to exercise:
 /// a subdirectory, a Rust source file (for a real syntax-highlighting
-/// assertion), and a binary file (for the "no preview" path).
+/// assertion), and (UI-20) a real PNG/PDF/docx/xlsx, one per rich-preview
+/// viewer, each carrying its own distinctive marker string.
 ///
 /// NF-12 follow-up: takes `accessToken`/`orgId` the same way
 /// `seedRepoInOrg` always has -- this repo used to be created org-less
@@ -119,7 +229,23 @@ export async function seedBrowseFixture(accessToken: string, orgId: string): Pro
       ].join("\n"),
     );
     writeFileSync(join(work, "src", "lib.rs"), "pub struct Widget {\n    pub id: u64,\n}\n");
-    writeFileSync(join(work, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    // UI-20: a real, decodable 1x1 PNG (was a truncated 8-byte magic-only
+    // stub before this task -- enough to prove "binary, no preview" but
+    // not enough for a real `<img>` to ever decode). Plus one real
+    // fixture per rich-preview viewer, each carrying a distinctive marker
+    // string a spec can assert actually round-tripped through the real
+    // decoder (mammoth/exceljs/the browser's own PDF viewer), not just
+    // "didn't crash."
+    writeFileSync(join(work, "logo.png"), buildMinimalPng());
+    // A genuinely binary file (a NUL byte, matching `browse.rs::get_blob`'s
+    // own binary heuristic) of a kind the preview registry has no viewer
+    // for -- proves the "no preview, download" fallback still fires for
+    // real, rather than every binary file now silently going through some
+    // viewer whether it matches or not.
+    writeFileSync(join(work, "archive.dat"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    writeFileSync(join(work, "notes.pdf"), buildMinimalPdf("UI20PDFMARKER"));
+    writeFileSync(join(work, "notes.docx"), await buildMinimalDocx("UI20DOCXMARKER"));
+    writeFileSync(join(work, "notes.xlsx"), await buildMinimalXlsx("UI20XLSXMARKER"));
     // User-reported, 2026-08-18: scrolling the tree pane (UI-1d) moved
     // the content pane with it, and vice versa -- real only when the
     // tree pane actually has enough entries to overflow its own real
