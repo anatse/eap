@@ -728,3 +728,51 @@ async fn an_archived_repository_can_still_be_unarchived_by_an_admin() {
     f.set_archived(org, repo, false).await;
     f.assert_allowed("alice", Resource::Repository(repo), Action::Write).await;
 }
+
+/// NF-20's own named test: a token scoped to `repo_a` must be denied
+/// `repo_b` even though the *subject itself* genuinely holds `Owner` at
+/// the org both repos share — real, unscoped `alice` is allowed on both;
+/// a scoped-down copy of the exact same subject must be denied on the
+/// one outside its scope. Proves attenuation, not merely "a scope field
+/// exists somewhere."
+#[tokio::test]
+async fn a_repo_scoped_token_is_denied_a_repo_its_own_subject_is_allowed() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo_a = f.repo_in(Some(org)).await;
+    let repo_b = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+
+    // The unscoped subject really is allowed on both -- the baseline the
+    // scoped token below must be narrower than.
+    f.assert_allowed("alice", Resource::Repository(repo_a), Action::Read).await;
+    f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await;
+
+    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None });
+    assert!(f.authorizer.enforce(&scoped, Resource::Repository(repo_a), Action::Read).await.is_ok(), "in-scope repo must still be allowed");
+    let denied = f.authorizer.enforce(&scoped, Resource::Repository(repo_b), Action::Read).await;
+    assert!(matches!(denied, Err(Error::Forbidden(_))), "out-of-scope repo must be denied even though the real subject is allowed, got {denied:?}");
+
+    // An org-level resource is refused outright for a repo-scoped token,
+    // not silently intersected against some org standing.
+    let denied_org = f.authorizer.enforce(&scoped, Resource::Organization(org), Action::Read).await;
+    assert!(matches!(denied_org, Err(Error::Forbidden(_))), "a repo-scoped token must never reach an org-level resource, got {denied_org:?}");
+}
+
+/// A repo-scoped denial must never pollute the per-decision memo under
+/// the plain `(subject, org_path, action)` key -- an unscoped call from
+/// the very same subject, right after, must still see its own real,
+/// unscoped answer.
+#[tokio::test]
+async fn a_repo_scoped_denial_does_not_poison_the_memo_for_the_unscoped_subject() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo_a = f.repo_in(Some(org)).await;
+    let repo_b = f.repo_in(Some(org)).await;
+    f.bind(org, "alice", Role::Owner, Effect::Allow).await;
+
+    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None });
+    assert!(f.authorizer.enforce(&scoped, Resource::Repository(repo_b), Action::Read).await.is_err());
+
+    f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await;
+}

@@ -565,6 +565,30 @@ impl CasbinAuthorizer {
 #[async_trait]
 impl Authorizer for CasbinAuthorizer {
     async fn enforce(&self, claims: &Claims, resource: Resource, action: Action) -> Result<Decision> {
+        // NF-20: a capability-scoped agent token's `repo_ids` (the only
+        // half of `AgentScope` this function ever reads — see `Claims::
+        // agent_scope`'s own doc for why `path_globs`/`tool_allowlist`
+        // are checked one layer up instead) **attenuates**, never
+        // widens: checked first, before the memo lookup and before this
+        // resource's own casbin decision, and never itself memoized —
+        // the memo's key is `(subject, org_path, action)` with no token
+        // identity in it, so caching a scope-narrowed denial under that
+        // key would wrongly deny (or the reverse, wrongly allow) a later,
+        // unscoped call from the very same subject. A repo-scoped token
+        // used against anything other than a `Resource::Repository` in
+        // its own set (including every `Resource::Organization`) is
+        // refused outright: the scope names specific repositories, not
+        // an org-tree standing to inherit from.
+        if let Some(repo_ids) = &claims.agent_scope.repo_ids {
+            let in_scope = matches!(resource, Resource::Repository(id) if repo_ids.contains(&id));
+            if !in_scope {
+                return Err(Error::Forbidden(format!(
+                    "subject {} presented a token scoped to a specific repository set that does not include this resource",
+                    claims.subject
+                )));
+            }
+        }
+
         let facts = self.resource_facts_of(resource).await?;
         let Some(org_path) = facts.org_path else {
             // NF-12: `tracing::warn!`, not `debug!`, regardless of which

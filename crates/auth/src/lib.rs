@@ -110,6 +110,18 @@ pub struct Claims {
     /// The full, unmodified claims payload, for anything not modeled above.
     /// The structured fields are additive, not a replacement for this.
     pub raw: serde_json::Value,
+    /// NF-20 (`tasks/new_features_plan.md` §3.1): the scope of the PAT
+    /// this identity was resolved from, when it was resolved from a
+    /// scoped one — `pat::AgentScope::default()` (every field `None`,
+    /// "no restriction") for a JWT-authenticated caller, an SSH-key
+    /// caller, or a plain unscoped PAT, so every pre-NF-20 identity path
+    /// is unaffected. `auth::authz::CasbinAuthorizer::enforce` reads the
+    /// `repo_ids` half directly off this field; `path_globs`/
+    /// `tool_allowlist` are read one layer up, in
+    /// `crates/agentgw::AgentGateway::authorize_tool` — see
+    /// `pat::AgentScope`'s own doc for why `enforce` never touches those
+    /// two itself.
+    pub agent_scope: crate::pat::AgentScope,
 }
 
 impl Claims {
@@ -156,7 +168,7 @@ impl Claims {
             })
             .unwrap_or_default();
 
-        Ok(Claims { subject, preferred_username, client_id, realm_roles, client_roles, raw })
+        Ok(Claims { subject, preferred_username, client_id, realm_roles, client_roles, raw, agent_scope: crate::pat::AgentScope::default() })
     }
 
     /// A display-safe name that's always present: `preferred_username` when
@@ -181,6 +193,18 @@ impl Claims {
     /// strictly the least-privileged shape, and it verifies nothing — a
     /// caller still has to have authenticated to get here.)
     pub fn from_subject(subject: String) -> Self {
+        Self::from_subject_scoped(subject, crate::pat::AgentScope::default())
+    }
+
+    /// NF-20: same as [`Self::from_subject`], but carries a real
+    /// `pat::AgentScope` — the one new real caller,
+    /// `crates/agentgw::AgentGateway::authenticate_with_kind`, uses this
+    /// instead of `from_subject` so `enforce`/`authorize_tool` can
+    /// attenuate against the token's own scope. `from_subject` itself is
+    /// unchanged (still every pre-NF-20 caller's exact behavior) —
+    /// implemented as a thin call into this with `AgentScope::default()`
+    /// rather than duplicating the field list.
+    pub fn from_subject_scoped(subject: String, agent_scope: crate::pat::AgentScope) -> Self {
         Claims {
             preferred_username: None,
             client_id: None,
@@ -188,6 +212,7 @@ impl Claims {
             client_roles: HashMap::new(),
             raw: serde_json::json!({ "sub": subject, "auth_method": "pat" }),
             subject,
+            agent_scope,
         }
     }
 }
@@ -607,7 +632,14 @@ pub struct PlatformIdentityProvider {
     /// (`get_stale_within` never consults it, only `cached_at` against
     /// `pat_cache_max_staleness`) — a zero `Duration` is passed at
     /// construction purely because the constructor requires one.
-    pat_verify_cache: common::StaleWhileErrorCache<String, String>,
+    /// NF-20: the cached value is `(subject, AgentScope)`, not just
+    /// `subject` — a scoped PAT's git-HTTP fallback answer must keep
+    /// carrying its own scope, or a Postgres outage would silently widen
+    /// it back to unscoped for the duration of the fallback (the exact
+    /// "attenuation, never a widening" property this task's DoD asks
+    /// `enforce` to hold would then have a real, if narrow, outage-shaped
+    /// hole).
+    pat_verify_cache: common::StaleWhileErrorCache<String, (String, crate::pat::AgentScope)>,
     /// How long a cached PAT verification may be served without a fresh
     /// Postgres answer before the fallback stops trusting it — see
     /// [`DEFAULT_PAT_CACHE_MAX_STALENESS`]. Without this, a PAT that
@@ -696,16 +728,23 @@ impl IdentityProvider for PlatformIdentityProvider {
         // in advance — see this field's own doc for the second time this
         // happened, one classification layer down).
         let cache_key = pat_cache_key(&creds.secret);
-        match pat::verify(&self.db_pool, &creds.secret).await {
-            Ok(subject) => {
-                self.pat_verify_cache.insert(cache_key, subject.clone());
-                Ok(Claims::from_subject(subject))
+        // NF-20: `verify_with_kind`, not `verify` — this path now also
+        // needs the real `AgentScope` a scoped agent PAT (e.g.
+        // `crates/agentgw`'s own ephemeral, repo-scoped sandbox
+        // credential) carries, so `Authorizer::enforce`'s attenuation
+        // actually takes effect for git-HTTP clone/push, not only for
+        // MCP tool calls. `kind` itself is discarded here — nothing on
+        // this path currently distinguishes human from agent.
+        match pat::verify_with_kind(&self.db_pool, &creds.secret).await {
+            Ok((subject, _kind, scope)) => {
+                self.pat_verify_cache.insert(cache_key, (subject.clone(), scope.clone()));
+                Ok(Claims::from_subject_scoped(subject, scope))
             }
             Err(e @ Error::Unavailable(_)) => {
                 match self.pat_verify_cache.get_stale_within(&cache_key, self.pat_cache_max_staleness) {
-                    Some(subject) => {
+                    Some((subject, scope)) => {
                         tracing::warn!("PAT verification failed to reach Postgres; serving the last known-good answer");
-                        Ok(Claims::from_subject(subject))
+                        Ok(Claims::from_subject_scoped(subject, scope))
                     }
                     None => Err(e),
                 }

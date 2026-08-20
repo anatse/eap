@@ -201,6 +201,20 @@ struct ProvenanceMeta {
     prompt_hash: Option<String>,
 }
 
+/// NF-20: the same deliberately-minimal glob
+/// `metadata::BranchProtection::matches` already established for branch
+/// patterns — exact match, or a single trailing `*` as a prefix
+/// wildcard. Not a general glob engine (no `**`, no mid-string `*`) —
+/// this codebase's own existing precedent, kept consistent rather than
+/// pulling in a new dependency for a richer one this task's DoD doesn't
+/// ask for.
+fn path_glob_matches(path: &str, glob: &str) -> bool {
+    match glob.strip_suffix('*') {
+        Some(prefix) => path.starts_with(prefix),
+        None => path == glob,
+    }
+}
+
 /// The MCP server state — cheap to clone (all `Arc`/pool handles), which
 /// matters because `StreamableHttpService`'s `service_factory` clones one
 /// per session (see `service` below).
@@ -298,28 +312,61 @@ impl AgentGateway {
         }
     }
 
-    /// Checked once per tool call, same as every other tool here — never
-    /// cached across calls, since a revoked grant must stop working on
-    /// the very next call, not eventually.
-    async fn authorize_read(&self, claims: &Claims, repo_id: RepoId) -> Result<(), McpError> {
-        self.authorizer
-            .enforce(claims, Resource::Repository(repo_id), Action::Read)
-            .await
-            .map(|_decision| ())
-            .map_err(|_| McpError::invalid_request("not authorized to read this repository", None))
+    /// NF-20: checks a token's own `tool_allowlist` scope in isolation —
+    /// the one piece every real tool call needs, including the two
+    /// (`list_repositories`, `search_commits`) that filter access
+    /// per-repo internally rather than through the single `repo_id`
+    /// [`Self::authorize_tool`] below needs. `None` (no allowlist on this
+    /// token) means every tool is reachable, same as every pre-NF-20
+    /// token — an attenuation, never a widening.
+    fn check_tool_allowed(&self, claims: &Claims, tool: &str) -> Result<(), McpError> {
+        if let Some(allowlist) = &claims.agent_scope.tool_allowlist {
+            if !allowlist.iter().any(|t| t == tool) {
+                return Err(McpError::invalid_request("this token's tool allowlist does not include this tool", None));
+            }
+        }
+        Ok(())
     }
 
-    /// `Action::Write` — the same standing `git push` itself requires
-    /// (`Role::Developer` and above). `propose_file_change` is the one
-    /// tool that needs this rather than `authorize_read`: it creates a
-    /// real commit, even though — see that tool's own doc — it can never
-    /// touch an existing ref, protected or not.
-    async fn authorize_write(&self, claims: &Claims, repo_id: RepoId) -> Result<(), McpError> {
+    /// NF-20: the one real authorization chokepoint every repo-scoped
+    /// tool call goes through — replaces the separately-copied
+    /// `authorize_read`/`authorize_write` this crate had before, so a
+    /// future tool can't quietly skip a check the way a copy-pasted call
+    /// site could. Checked once per tool call, same as those two were —
+    /// never cached across calls, since a revoked grant must stop
+    /// working on the very next call, not eventually. Three real,
+    /// independent gates, all of which must pass:
+    ///
+    /// 1. The subject's own real casbin standing on `(repo_id, action)`,
+    ///    attenuated by the token's `repo_ids` scope if it has one —
+    ///    `Authorizer::enforce` itself reads that half (see its own doc
+    ///    for why: the repo/action decision genuinely belongs there, not
+    ///    duplicated here).
+    /// 2. `tool`'s own name against the token's `tool_allowlist`, via
+    ///    [`Self::check_tool_allowed`] — invisible to `enforce`, which
+    ///    only ever sees a `Resource`/`Action`, never a tool name.
+    /// 3. `path`, if this call carries one, against the token's
+    ///    `path_globs`, also invisible to `enforce`. A tool call with no
+    ///    path (most of them) is unaffected by a path-glob scope — that
+    ///    axis only ever narrows the path-bearing tools
+    ///    (`get_file_content`, `get_repo_tree`, `propose_file_change`).
+    ///    A real, named limit, not an oversight: an operator who wants a
+    ///    path-scoped grant to also block pathless tools should pair it
+    ///    with a `tool_allowlist`.
+    async fn authorize_tool(&self, claims: &Claims, repo_id: RepoId, action: Action, tool: &str, path: Option<&str>) -> Result<(), McpError> {
         self.authorizer
-            .enforce(claims, Resource::Repository(repo_id), Action::Write)
+            .enforce(claims, Resource::Repository(repo_id), action)
             .await
-            .map(|_decision| ())
-            .map_err(|_| McpError::invalid_request("not authorized to write to this repository", None))
+            .map_err(|_| McpError::invalid_request(format!("not authorized to {} this repository", action.as_str()), None))?;
+
+        self.check_tool_allowed(claims, tool)?;
+
+        if let (Some(globs), Some(p)) = (&claims.agent_scope.path_globs, path) {
+            if !globs.iter().any(|g| path_glob_matches(p, g)) {
+                return Err(McpError::invalid_request("this token's path scope does not include this path", None));
+            }
+        }
+        Ok(())
     }
 
     /// A branch/tag short name, a full `refs/heads/...` name, or a raw
@@ -378,10 +425,10 @@ impl AgentGateway {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| McpError::invalid_request("Authorization header must be a Bearer token", None))?;
-        let (subject, kind) = auth::pat::verify_with_kind(&self.db_pool, token)
+        let (subject, kind, scope) = auth::pat::verify_with_kind(&self.db_pool, token)
             .await
             .map_err(|_| McpError::invalid_request("invalid or expired token", None))?;
-        Ok((Claims::from_subject(subject), kind))
+        Ok((Claims::from_subject_scoped(subject, scope), kind))
     }
 
     /// NF-4: the `Mcp-Session-Id` header rmcp's own streamable-HTTP
@@ -658,6 +705,32 @@ impl AgentGateway {
 
         Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs })
     }
+
+    /// NF-20: a real, macro-maintained enumeration of every registered
+    /// MCP tool — `Self::tool_router()` (generated by
+    /// `#[tool_router(server_handler)]` below, one entry per `#[tool(...)]`
+    /// method) is the actual source of truth `rmcp`'s own `tools/list`
+    /// answers from; this just exposes the same list as a plain,
+    /// `apps/server`-friendly type instead of leaking `rmcp::model::Tool`
+    /// across the crate boundary. `apps/server`'s `GET /agent-tools`
+    /// route is the one real caller — the web SPA needs this enumerable
+    /// over plain REST (`tools/list` only exists behind the MCP protocol
+    /// itself, at `/mcp`), and a hand-maintained array here would go
+    /// stale the moment a tool is added or renamed, exactly the failure
+    /// mode this task's own DoD calls "a silent allowlist gap, i.e. a
+    /// security bug, not a cosmetic one." Callable with no live instance
+    /// (an associated function, not a method) since the tool set itself
+    /// is static, known at compile time.
+    pub fn registered_tool_names() -> Vec<AgentToolInfo> {
+        Self::tool_router().list_all().into_iter().map(|t| AgentToolInfo { name: t.name.to_string(), description: t.description.map(|d| d.to_string()) }).collect()
+    }
+}
+
+/// NF-20: one entry in [`AgentGateway::registered_tool_names`]'s answer.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentToolInfo {
+    pub name: String,
+    pub description: Option<String>,
 }
 
 /// Real, minimal shell-quoting for the caller's own `command` -- each
@@ -1290,6 +1363,7 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListRepositoriesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "list_repositories")?;
 
         let ids = self
             .metadata
@@ -1324,7 +1398,7 @@ impl AgentGateway {
     ) -> Result<Json<GetRepoTreeOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_repo_tree", Some(&params.path)).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.list_tree(repo_id, oid, &params.path).await {
@@ -1347,7 +1421,7 @@ impl AgentGateway {
     ) -> Result<Json<GetFileContentOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_file_content", Some(&params.path)).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
@@ -1378,6 +1452,7 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SearchCommitsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "search_commits")?;
         if params.q.trim().is_empty() {
             return Err(McpError::invalid_request("q must not be empty", None));
         }
@@ -1434,7 +1509,7 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchCommitsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_commits", None).await?;
 
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
@@ -1491,7 +1566,7 @@ impl AgentGateway {
         // `Write` too) — the image allowlist and per-principal quota
         // below are what actually close the hole until a strict-mode
         // authorization flag (a later task) lands.
-        self.authorize_write(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
 
         if params.command.is_empty() {
             return Err(McpError::invalid_request("command must not be empty", None));
@@ -1518,12 +1593,18 @@ impl AgentGateway {
         // A fresh, minutes-lived credential for this one job -- never
         // the caller's own longer-lived PAT, which would otherwise sit
         // readable in the Job's own spec/env for as long as the cluster
-        // keeps the finished object around.
-        let job_pat = auth::pat::create_agent(
+        // keeps the finished object around. NF-20: scoped to exactly
+        // `repo_id` -- closes the over-grant a plain `create_agent` call
+        // had here before (an unscoped agent PAT `verify`s to the same
+        // subject as the caller's own real token, so it could reach
+        // every repo that subject can reach, not just the one this job
+        // is actually validating).
+        let job_pat = auth::pat::create_agent_scoped(
             &self.db_pool,
             &claims.subject,
             "validate_proposed_change (ephemeral)",
             Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None },
         )
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
@@ -1600,7 +1681,7 @@ impl AgentGateway {
     ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_write(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&params.path)).await?;
 
         if params.new_branch.is_empty() {
             return Err(McpError::invalid_request("new_branch must not be empty", None));
@@ -1651,7 +1732,7 @@ impl AgentGateway {
     ) -> Result<Json<OpenMergeRequestOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
@@ -1712,7 +1793,7 @@ impl AgentGateway {
     ) -> Result<Json<ListAgentActivityOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_activity", None).await?;
 
         let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
         let entries: Vec<AgentActivityEntry> = sqlx::query_as(
@@ -1753,7 +1834,7 @@ impl AgentGateway {
     ) -> Result<Json<IndexRepositoryOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "index_repository", None).await?;
 
         let commit = self.resolve_ref(repo_id, &params.r#ref).await?;
 
@@ -1802,7 +1883,7 @@ impl AgentGateway {
     ) -> Result<Json<FindCodeReferencesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "find_code_references", None).await?;
 
         let occurrences = self
             .code_intel
@@ -1841,7 +1922,7 @@ impl AgentGateway {
     ) -> Result<Json<ExplainCommitOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "explain_commit", None).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
         let bundle = self.rationale_graph.rationale_for_commit(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to resolve rationale: {e}"), None))?;
@@ -1881,7 +1962,7 @@ impl AgentGateway {
     ) -> Result<Json<ResolveTaskReferencesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "resolve_task_references", None).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
         let refs = self
@@ -1933,7 +2014,7 @@ impl AgentGateway {
     ) -> Result<Json<RecordDecisionOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_read(&claims, repo_id).await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));

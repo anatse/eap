@@ -10,6 +10,7 @@
 //! handler depends on the trait objects in [`state::AppState`], never a
 //! concrete type directly.
 
+mod agent_tools;
 mod audit;
 mod authn;
 mod backup;
@@ -644,6 +645,8 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
+        // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
+        .route("/agent-tools", get(agent_tools::list_agent_tools))
         // P1-14: webhook admin CRUD + delivery log (`webhooks.rs`).
         .route(
             "/repos/{id}/webhooks",
@@ -1045,6 +1048,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
+        RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
@@ -11213,6 +11217,167 @@ mod tests {
         assert_eq!(row.0["subject"], "mcp-audit-agent");
         assert_eq!(row.0["resource_ref"], mr_id);
         assert_eq!(row.0["repo_id"], repo_id.to_string());
+    }
+
+    /// NF-20's own named test: a token scoped to one repo is denied a
+    /// tool call against a different repo the underlying subject
+    /// genuinely has `Owner` standing on — proven end to end over the
+    /// real `/mcp` route, not just at `Authorizer::enforce`'s own unit
+    /// level (`crates/auth/tests/authz_matrix.rs`'s
+    /// `a_repo_scoped_token_is_denied_a_repo_its_own_subject_is_allowed`
+    /// already covers that half).
+    #[tokio::test]
+    async fn a_repo_scoped_agent_token_is_denied_a_repo_outside_its_scope_over_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF20 Scope Org", common::OrgSlug::new(format!("nf20_scope_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Owner at the org -- real, unscoped standing on *both* repos.
+        bind_and_invalidate(&state, org_id, "nf20-scoped-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+        let repo_a = RepoId::generate();
+        state.git_backend.create_repo(repo_a).await.unwrap();
+        state.metadata.create_repository(repo_a, common::RepoPath::new(format!("nf20-a-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_a)).await;
+
+        let repo_b = RepoId::generate();
+        state.git_backend.create_repo(repo_b).await.unwrap();
+        state.metadata.create_repository(repo_b, common::RepoPath::new(format!("nf20-b-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_b)).await;
+
+        let scoped_token = auth::pat::create_agent_scoped(
+            &pool,
+            "nf20-scoped-agent",
+            "repo-a-only",
+            None,
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None },
+        )
+        .await
+        .unwrap();
+        let bearer = format!("Bearer {}", scoped_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let allowed = mcp_call_tool(&app, &session_id, Some(&bearer), "get_repo_tree", serde_json::json!({ "repo_id": repo_a.as_uuid(), "path": "" })).await;
+        let allowed_is_error = allowed["error"].is_object() || allowed["result"]["isError"] == serde_json::json!(true);
+        assert!(!allowed_is_error, "the in-scope repo must still work, got {allowed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "get_repo_tree", serde_json::json!({ "repo_id": repo_b.as_uuid(), "path": "" })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "the out-of-scope repo must be denied even though the real subject is Owner there too, got {denied}");
+    }
+
+    /// NF-20: a token's `tool_allowlist` is checked independently of the
+    /// repo/action decision — a tool absent from the allowlist is denied
+    /// even against a repo the token's own `repo_ids` scope (and the
+    /// underlying subject) genuinely covers.
+    #[tokio::test]
+    async fn a_tool_scoped_agent_token_is_denied_a_tool_outside_its_allowlist_over_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF20 Tool Org", common::OrgSlug::new(format!("nf20_tool_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf20-tool-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf20-tool-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let scoped_token = auth::pat::create_agent_scoped(
+            &pool,
+            "nf20-tool-agent",
+            "tree-only",
+            None,
+            auth::pat::AgentScope { repo_ids: None, path_globs: None, tool_allowlist: Some(vec!["get_repo_tree".to_string()]) },
+        )
+        .await
+        .unwrap();
+        let bearer = format!("Bearer {}", scoped_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let allowed = mcp_call_tool(&app, &session_id, Some(&bearer), "get_repo_tree", serde_json::json!({ "repo_id": repo_id.as_uuid(), "path": "" })).await;
+        let allowed_is_error = allowed["error"].is_object() || allowed["result"]["isError"] == serde_json::json!(true);
+        assert!(!allowed_is_error, "the allowlisted tool must still work, got {allowed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "path": "f.txt" })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "a tool absent from the allowlist must be denied even on an in-scope repo, got {denied}");
+    }
+
+    /// NF-20: `POST /pats`'s new scope fields, over real HTTP —
+    /// accepted (and genuinely attenuating, over `/mcp`) for `kind:
+    /// "agent"`, rejected outright for a human token rather than
+    /// silently ignored.
+    #[tokio::test]
+    async fn post_pats_mints_a_real_scoped_agent_token_and_rejects_scope_on_a_human_one() {
+        let token = fetch_test_keycloak_token().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = build_state(
+            repo_root.path(),
+            test_support::ephemeral_db_pool().await,
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            "http://127.0.0.1:0".to_string(),
+            internal_tls::HookClientPaths::unused(),
+            real_test_jwt_verifier().await,
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        let app = build_app(state);
+        let bearer = format!("Bearer {token}");
+        let repo_id = RepoId::generate();
+
+        let (status, body) =
+            post_json_as(&app, Some(&bearer), "/pats", serde_json::json!({ "name": "human-with-scope", "kind": "human", "repo_ids": [repo_id.as_uuid()] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a human token must not accept a repo scope, got {body}");
+
+        let (status, created) = post_json_as(
+            &app,
+            Some(&bearer),
+            "/pats",
+            serde_json::json!({ "name": "scoped-agent", "kind": "agent", "repo_ids": [repo_id.as_uuid()], "tool_allowlist": ["get_repo_tree"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert!(created["token"].as_str().unwrap().starts_with("pat_"));
+    }
+
+    /// NF-20's own named REST route: `GET /agent-tools` is a real,
+    /// macro-maintained enumeration, not a stub -- at least the 14 tools
+    /// known to exist at the time this task was written, including one
+    /// checked by name so a totally-empty-list regression can't slip by
+    /// unnoticed.
+    #[tokio::test]
+    async fn get_agent_tools_lists_every_real_registered_tool() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "nf20-tools-alice").await;
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/agent-tools").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tools = body.as_array().unwrap();
+        assert!(tools.len() >= 14, "expected at least 14 registered tools, got {}: {body}", tools.len());
+        assert!(tools.iter().any(|t| t["name"] == "open_merge_request"), "expected open_merge_request to be listed, got {body}");
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's

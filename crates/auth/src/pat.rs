@@ -25,7 +25,7 @@
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use chrono::{DateTime, Utc};
-use common::{Error, Result};
+use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -73,6 +73,27 @@ impl TokenKind {
     }
 }
 
+/// NF-20 (`tasks/new_features_plan.md` §3.1): a capability-scoped agent
+/// grant's own scope — an **attenuation of the subject's existing casbin
+/// standing, never a widening** (`auth::authz::CasbinAuthorizer::enforce`'s
+/// own doc, which reads `repo_ids`; `crates/agentgw::AgentGateway::
+/// authorize_tool` reads `path_globs`/`tool_allowlist` one layer up,
+/// since `enforce` only ever sees a `Resource`/`Action`, never a tool
+/// name or a file path).
+///
+/// Each field `None` means "no restriction on this axis" — the honest
+/// "genuinely unset, not narrowed to empty" convention this module's
+/// `expires_at`/`revoked_at` already use — so `AgentScope::default()`
+/// (every pre-NF-20 `create`/`create_agent` call) is byte-for-byte
+/// today's unscoped behavior. `Some(vec![])`, by contrast, is a real
+/// scope that matches nothing on that axis, not collapsed into `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentScope {
+    pub repo_ids: Option<Vec<RepoId>>,
+    pub path_globs: Option<Vec<String>>,
+    pub tool_allowlist: Option<Vec<String>>,
+}
+
 /// A freshly minted token: `id` for bookkeeping (revocation, listing),
 /// `token` is the full secret string — shown to the caller **exactly
 /// once**. Nothing that could reconstruct `token` is ever persisted;
@@ -107,19 +128,32 @@ pub struct PatSummary {
 /// caller authenticated this already; this function trusts its input) and
 /// stores only an argon2 hash of the secret half.
 pub async fn create(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>) -> Result<IssuedToken> {
-    insert(pool, subject, name, expires_at, "human").await
+    insert(pool, subject, name, expires_at, "human", &AgentScope::default()).await
 }
 
 /// Mints an agent-kind PAT (Phase 7, 7A) — identical mechanism to
 /// [`create`] (same secret generation, same argon2 hash-at-rest), the
-/// only difference is the stored `kind`. This is deliberately the *only*
-/// new minting surface 7A's agent identity needs — see [`TokenKind`]'s
-/// own doc for why nothing else about PAT auth changes.
+/// only difference is the stored `kind`. Unscoped (`AgentScope::default()`)
+/// — see [`create_agent_scoped`] (NF-20) for the capability-scoped grant
+/// this same mechanism now also supports.
 pub async fn create_agent(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>) -> Result<IssuedToken> {
-    insert(pool, subject, name, expires_at, "agent").await
+    insert(pool, subject, name, expires_at, "agent", &AgentScope::default()).await
 }
 
-async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>, kind: &str) -> Result<IssuedToken> {
+/// NF-20: mints an agent-kind PAT with a real capability scope — the
+/// **only** minting surface this task adds; `create`/`create_agent`
+/// above are unchanged (both still just call this module's own
+/// `insert` with `AgentScope::default()`), so every pre-NF-20 caller
+/// keeps its exact existing behavior. The one real production caller,
+/// `crates/agentgw::AgentGateway::validate_proposed_change`'s own
+/// ephemeral sandbox PAT, now scopes `repo_ids` to just the repo it's
+/// validating — closing the "entire subject rights" over-grant this
+/// task's own DoD names.
+pub async fn create_agent_scoped(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>, scope: AgentScope) -> Result<IssuedToken> {
+    insert(pool, subject, name, expires_at, "agent", &scope).await
+}
+
+async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>, kind: &str, scope: &AgentScope) -> Result<IssuedToken> {
     let id = Uuid::new_v4();
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
@@ -129,16 +163,23 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
         .map_err(|e| Error::Other(format!("failed to hash PAT secret: {e}")))?
         .to_string();
 
-    sqlx::query("INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind) VALUES ($1, $2, $3, $4, $5, $6)")
-        .bind(id)
-        .bind(subject)
-        .bind(name)
-        .bind(&hash)
-        .bind(expires_at)
-        .bind(kind)
-        .execute(pool)
-        .await
-        .map_err(|e| Error::Other(format!("failed to store PAT: {e}")))?;
+    let scope_repo_ids = scope.repo_ids.as_ref().map(|ids| ids.iter().map(RepoId::as_uuid).collect::<Vec<_>>());
+    sqlx::query(
+        "INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(subject)
+    .bind(name)
+    .bind(&hash)
+    .bind(expires_at)
+    .bind(kind)
+    .bind(&scope_repo_ids)
+    .bind(&scope.path_globs)
+    .bind(&scope.tool_allowlist)
+    .execute(pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to store PAT: {e}")))?;
 
     Ok(IssuedToken { id, token: format!("{TOKEN_PREFIX}_{id}_{secret}") })
 }
@@ -218,32 +259,36 @@ fn lookup_error(e: sqlx::Error) -> Error {
 /// Returns the owning `subject` on success — the caller maps that onto
 /// `Claims`, matching every other identity path's shape.
 pub async fn verify(pool: &PgPool, presented: &str) -> Result<String> {
-    verify_row(pool, presented).await.map(|(subject, _kind)| subject)
+    verify_row(pool, presented).await.map(|(subject, _kind, _scope)| subject)
 }
 
-/// Same as [`verify`], but also returns the token's [`TokenKind`] — the
-/// Agent Gateway's own auth path (`crates/agentgw`) needs to know
-/// whether a caller is agent-kind; every pre-existing caller keeps using
-/// [`verify`] and is unaffected by this addition.
-pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String, TokenKind)> {
+/// Same as [`verify`], but also returns the token's [`TokenKind`] and
+/// (NF-20) its real [`AgentScope`] — the Agent Gateway's own auth path
+/// (`crates/agentgw`) needs both: `kind` to know whether a caller is
+/// agent-kind, `scope` to build a `Claims` that `Authorizer::enforce`
+/// (the `repo_ids` half) and `AgentGateway::authorize_tool` (the
+/// `path_globs`/`tool_allowlist` half) can attenuate against. Every
+/// pre-existing caller keeps using [`verify`] and is unaffected.
+pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String, TokenKind, AgentScope)> {
     verify_row(pool, presented).await
 }
 
-/// `(subject, token_hash, expires_at, revoked_at, kind)`.
-type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String);
+/// `(subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist)`.
+type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>);
 
-async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind)> {
+async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind, AgentScope)> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
     let row: Option<PatRow> = sqlx::query_as(
-        "SELECT subject, token_hash, expires_at, revoked_at, kind FROM personal_access_token WHERE id = $1",
+        "SELECT subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist \
+         FROM personal_access_token WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await
     .map_err(lookup_error)?;
 
-    let (subject, token_hash, expires_at, revoked_at, kind) =
+    let (subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;
 
     if revoked_at.is_some() {
@@ -260,7 +305,12 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
         .verify_password(secret.as_bytes(), &hash)
         .map_err(|_| Error::InvalidInput("PAT rejected".to_string()))?;
 
-    Ok((subject, TokenKind::from_db_str(&kind)))
+    let scope = AgentScope {
+        repo_ids: scope_repo_ids.map(|ids| ids.into_iter().map(RepoId::new).collect()),
+        path_globs: scope_path_globs,
+        tool_allowlist: scope_tool_allowlist,
+    };
+    Ok((subject, TokenKind::from_db_str(&kind), scope))
 }
 
 /// Revokes a PAT immediately — `verify` above rejects it on the very next
@@ -332,12 +382,12 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
 
         let human = create(&pool, &unique_subject(), "human token", None).await.unwrap();
-        let (_, human_kind) = verify_with_kind(&pool, &human.token).await.unwrap();
+        let (_, human_kind, _) = verify_with_kind(&pool, &human.token).await.unwrap();
         assert_eq!(human_kind, TokenKind::Human);
 
         let agent_subject = unique_subject();
         let agent = create_agent(&pool, &agent_subject, "agent token", None).await.unwrap();
-        let (verified_subject, agent_kind) = verify_with_kind(&pool, &agent.token).await.unwrap();
+        let (verified_subject, agent_kind, _) = verify_with_kind(&pool, &agent.token).await.unwrap();
         assert_eq!(verified_subject, agent_subject);
         assert_eq!(agent_kind, TokenKind::Agent);
     }

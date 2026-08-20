@@ -36,6 +36,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use common::RepoId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -49,6 +50,19 @@ pub struct CreatePatRequest {
     /// a silent fallback to `human`.
     #[serde(default)]
     pub kind: Option<String>,
+    /// NF-20 (`tasks/new_features_plan.md` §3.1): a capability-scoped
+    /// agent grant — see `auth::pat::AgentScope`'s own doc for what each
+    /// field means (`None`/omitted = no restriction on that axis).
+    /// **Only valid alongside `kind: "agent"`** — a `Human` token being
+    /// "scoped" isn't this task's concept (`Block I`'s own name is
+    /// "Agent scope"), so any of the three present on a human request is
+    /// a 400, not silently ignored or silently applied anyway.
+    #[serde(default)]
+    pub repo_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub path_globs: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,8 +115,20 @@ pub async fn create_pat(State(state): State<AppState>, headers: HeaderMap, Json(
         Ok(kind) => kind.unwrap_or(auth::pat::TokenKind::Human),
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    let scope_requested = req.repo_ids.is_some() || req.path_globs.is_some() || req.tool_allowlist.is_some();
+    if scope_requested && kind == auth::pat::TokenKind::Human {
+        return (StatusCode::BAD_REQUEST, "repo_ids/path_globs/tool_allowlist are only valid alongside kind: \"agent\"").into_response();
+    }
     let mint = match kind {
         auth::pat::TokenKind::Human => auth::pat::create(&state.db_pool, &claims.subject, &req.name, req.expires_at).await,
+        auth::pat::TokenKind::Agent if scope_requested => {
+            let scope = auth::pat::AgentScope {
+                repo_ids: req.repo_ids.map(|ids| ids.into_iter().map(RepoId::new).collect()),
+                path_globs: req.path_globs,
+                tool_allowlist: req.tool_allowlist,
+            };
+            auth::pat::create_agent_scoped(&state.db_pool, &claims.subject, &req.name, req.expires_at, scope).await
+        }
         auth::pat::TokenKind::Agent => auth::pat::create_agent(&state.db_pool, &claims.subject, &req.name, req.expires_at).await,
     };
 

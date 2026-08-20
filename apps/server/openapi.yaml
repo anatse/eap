@@ -1252,6 +1252,30 @@ paths:
                   $ref: "#/components/schemas/AuditEventResponse"
         "401":
           description: Missing or invalid credentials.
+  /agent-tools:
+    get:
+      operationId: listAgentTools
+      summary: Enumerate every registered MCP tool (NF-20).
+      description: >
+        A real, macro-maintained enumeration read off the same
+        `ToolRouter` `rmcp`'s own `tools/list` (behind `/mcp`) answers
+        from — not a hand-maintained list. Requires authentication only,
+        same posture as `GET /audit-events`: tool names aren't a
+        resource with an ACL of their own.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: Every registered tool, name-sorted.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AgentToolResponse"
+        "401":
+          description: Missing or invalid credentials.
   /repos/{id}/webhooks:
     get:
       operationId: listWebhooks
@@ -2783,6 +2807,29 @@ components:
           description: >
             NF-10. Defaults to `human` when omitted. An unrecognized value
             is a 400, not a silent fallback.
+        repo_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          nullable: true
+          description: >
+            NF-20. A capability-scoped agent grant's repo set — only valid
+            alongside `kind: "agent"` (a 400 otherwise). Omitted/null
+            means no restriction on this axis, matching every pre-NF-20
+            token's behavior.
+        path_globs:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: NF-20. Same "only valid alongside agent, null = unrestricted" shape as `repo_ids`.
+        tool_allowlist:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: NF-20. Same "only valid alongside agent, null = unrestricted" shape as `repo_ids`.
     PatResponse:
       type: object
       required: [id, token]
@@ -3454,6 +3501,15 @@ components:
         occurred_at:
           type: string
           format: date-time
+    AgentToolResponse:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
     CreateWebhookRequest:
       type: object
       required: [url, secret]

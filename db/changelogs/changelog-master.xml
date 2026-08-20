@@ -49,4 +49,5 @@
     <include file="0035-webhook-delivery-response.sql" relativeToChangelogFile="true"/>
     <include file="0036-branch-metadata-single-default.sql" relativeToChangelogFile="true"/>
     <include file="0037-outbox-generalize.sql" relativeToChangelogFile="true"/>
+    <include file="0038-pat-agent-scope.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
