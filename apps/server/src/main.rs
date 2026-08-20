@@ -2583,6 +2583,145 @@ mod tests {
         );
     }
 
+    /// NF-14: the same rejection matrix as the test just above, re-pointed
+    /// directly at the extracted `branch_protection::evaluate_ref_updates`
+    /// — the DoD's own real evidence that the extraction preserved the
+    /// exact decision logic, not just "still compiles." Every ref update
+    /// lands a real commit via a real local `git push` straight to a real
+    /// bare repo, so `merge_base` has real objects to reason about — but
+    /// the repo is built by hand (`git init --bare`, no hook install),
+    /// deliberately **not** through `create_repo`/`create_repo_as_fork`,
+    /// so a local push here never invokes the real `pre-receive` hook (no
+    /// mTLS listener needed at all): only the *decision*
+    /// `evaluate_ref_updates` itself makes is under test, not the hook
+    /// plumbing the test right above this one already covers end to end.
+    #[tokio::test]
+    async fn evaluate_ref_updates_matches_the_real_push_rejection_matrix() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        let dir = state.storage.repo_dir(repo_id);
+        run_git(&["init", "--bare", "--initial-branch=main", dir.to_str().unwrap()], ".").await;
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("nf14-{suffix}")).unwrap(), Some(org_id.as_uuid()), &dir.to_string_lossy())
+            .await
+            .unwrap();
+
+        bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", dir.to_str().unwrap(), work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c1\n").unwrap();
+        run_git(&["add", "-A"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "main"], work_dir).await;
+
+        async fn head_oid(work_dir: &str) -> String {
+            let out = tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(work_dir).output().await.unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+        const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+        use branch_protection::{evaluate_ref_updates, RefUpdate, RefUpdateDecision};
+        async fn decide(state: &AppState, repo_id: RepoId, subject: &str, old: &str, new: &str, refname: &str) -> RefUpdateDecision {
+            evaluate_ref_updates(
+                state,
+                repo_id,
+                subject,
+                &[RefUpdate { old: old.to_string(), new: new.to_string(), refname: refname.to_string() }],
+                None,
+            )
+            .await
+            .unwrap()
+        }
+
+        // --- main: fully locked -- even an ordinary fast-forward needs admin ---
+        let c1 = head_oid(work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work_dir).await;
+        let c2 = head_oid(work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "main"], work_dir).await;
+
+        assert!(
+            matches!(decide(&state, repo_id, "dev", &c1, &c2, "refs/heads/main").await, RefUpdateDecision::Denied(_)),
+            "dev holds write but not admin, and main blocks direct pushes entirely -- must be denied \
+             (if this incorrectly allows, every other assertion below proves nothing)"
+        );
+        assert!(
+            matches!(decide(&state, repo_id, "admin-alice", &c1, &c2, "refs/heads/main").await, RefUpdateDecision::Allowed),
+            "an admin-holder's push must be allowed even though main blocks direct pushes -- the documented override"
+        );
+
+        // --- feature/*: only force-pushes/deletes are blocked ---
+        run_git(&["checkout", "-b", "feature/x"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c3\n").unwrap();
+        run_git(&["commit", "-am", "c3"], work_dir).await;
+        let c3 = head_oid(work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "feature/x"], work_dir).await;
+        assert!(
+            matches!(decide(&state, repo_id, "dev", ZERO_OID, &c3, "refs/heads/feature/x").await, RefUpdateDecision::Allowed),
+            "creating a new branch is not a force-push -- feature/* only blocks force-pushes, so dev's creation must be allowed"
+        );
+
+        // Finding 1 (2026-07-30 review)'s own regression, re-verified at the
+        // extracted-function level: an ordinary fast-forward (not a
+        // creation, not a force) to a branch protected only by
+        // `block_force_push` must not need admin.
+        std::fs::write(work.join("seed.txt"), b"c3-ff\n").unwrap();
+        run_git(&["commit", "-am", "c3-ff"], work_dir).await;
+        let c3_ff = head_oid(work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "feature/x"], work_dir).await;
+        assert!(
+            matches!(decide(&state, repo_id, "dev", &c3, &c3_ff, "refs/heads/feature/x").await, RefUpdateDecision::Allowed),
+            "an ordinary fast-forward push to a force-push-only-protected branch must be allowed for a non-admin -- \
+             the exact matrix cell Finding 1 (2026-07-30 review) found broken"
+        );
+
+        run_git(&["commit", "--amend", "-m", "c3-amended"], work_dir).await;
+        let c3_amended = head_oid(work_dir).await;
+        run_git(&["push", "-q", "-f", dir.to_str().unwrap(), "feature/x"], work_dir).await;
+        assert!(
+            matches!(decide(&state, repo_id, "dev", &c3_ff, &c3_amended, "refs/heads/feature/x").await, RefUpdateDecision::Denied(_)),
+            "an amended commit is not a fast-forward of what's already on the remote -- dev holds no admin, must be denied"
+        );
+        assert!(
+            matches!(decide(&state, repo_id, "admin-alice", &c3_ff, &c3_amended, "refs/heads/feature/x").await, RefUpdateDecision::Allowed),
+            "the same force-push must be allowed for an admin-holder -- the documented override"
+        );
+
+        // --- scratch: no matching rule at all ---
+        run_git(&["checkout", "-b", "scratch"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c4\n").unwrap();
+        run_git(&["commit", "-am", "c4"], work_dir).await;
+        let c4 = head_oid(work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "scratch"], work_dir).await;
+        assert!(
+            matches!(decide(&state, repo_id, "dev", ZERO_OID, &c4, "refs/heads/scratch").await, RefUpdateDecision::Allowed),
+            "no protection rule matches scratch -- an ordinary push must be allowed"
+        );
+        run_git(&["commit", "--amend", "-m", "c4-amended"], work_dir).await;
+        let c4_amended = head_oid(work_dir).await;
+        run_git(&["push", "-q", "-f", dir.to_str().unwrap(), "scratch"], work_dir).await;
+        assert!(
+            matches!(decide(&state, repo_id, "dev", &c4, &c4_amended, "refs/heads/scratch").await, RefUpdateDecision::Allowed),
+            "no protection rule matches scratch -- even a force-push must be allowed"
+        );
+    }
+
     /// The `branch_protection.rs` admin API round-trips over the real REST
     /// routes, and — same shape as `a_maintainer_may_administer_an_org_but_may_not_grant_roles_in_it` —
     /// a subject with no standing on the repository at all is refused every

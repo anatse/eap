@@ -3,10 +3,10 @@
 //! branch name within one repository and can block direct pushes and/or
 //! non-fast-forward pushes (force-push, deletion) to any ref that matches
 //! it. Enforcement (the actual rejection matrix, and the `admin`-holder
-//! override) lives in `apps/server::hooks::branch_protection_check`, called
-//! from the `pre-receive` hook — this crate only owns the rules and the
-//! pattern matcher, the same split `role_binding.rs` uses for policy rows
-//! versus enforcement.
+//! override) lives in `apps/server::branch_protection::evaluate_ref_updates`
+//! (NF-14 — shared between the `pre-receive` hook and any future REST
+//! ref-mutator) — this crate only owns the rules and the pattern matcher,
+//! the same split `role_binding.rs` uses for policy rows versus enforcement.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

@@ -10,10 +10,15 @@
 //! `admin` (not `write`) for all three, matching the role ladder's own
 //! definition — "structural changes ... inside an org" already covers
 //! creating/moving/renaming; a repo's branch-protection policy is the same
-//! class of structural change, one level down. The actual rejection matrix
-//! this configures (direct push / force push / the `admin`-holder override)
-//! is enforced separately, in `hooks::branch_protection_check`, called from
-//! the `pre-receive` hook — this module is only the CRUD surface.
+//! class of structural change, one level down.
+//!
+//! **The actual rejection matrix** (direct push / force push / the
+//! `admin`-holder override) is [`evaluate_ref_updates`] below — NF-14,
+//! extracted out of `hooks::branch_protection_check`'s own handler body
+//! (where it used to live inline, the only place it could ever be called
+//! from) so a future REST ref-mutator (branch create/delete, `NF-16`)
+//! enforces this *same* function rather than a second hand-written copy
+//! that could silently drift from what a real `git push` actually allows.
 //!
 //! Rules are **not** editable in place, same reasoning as role bindings
 //! (`role_bindings.rs`): change one by deleting and re-creating it.
@@ -27,7 +32,8 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use common::{Error, RepoId};
+use common::{Error, Oid, RepoId};
+use git::QuarantineObjectDirs;
 use metadata::BranchProtection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -227,4 +233,113 @@ pub async fn delete_rule(
         }
         Err(e) => error_response(e),
     }
+}
+
+// ---------------------------------------------------------------------
+// Enforcement (NF-14): the shared rejection matrix
+// ---------------------------------------------------------------------
+
+/// One `<old> <new> <ref>` update -- the same three fields a real
+/// `pre-receive` push reports on its own stdin, one line per updated
+/// ref. Generalized so a future REST ref-mutator (a branch delete, say)
+/// can describe its own single synthetic update in the identical shape
+/// and run it through the identical policy in [`evaluate_ref_updates`].
+#[derive(Debug, Clone)]
+pub struct RefUpdate {
+    pub old: String,
+    pub new: String,
+    pub refname: String,
+}
+
+/// A rejected update -- carries exactly what a caller needs to build its
+/// own error response (the hook's `403` body today; a future REST
+/// ref-mutator's own `403` tomorrow).
+#[derive(Debug, Clone)]
+pub struct RefUpdateRejection {
+    pub refname: String,
+    pub pattern: String,
+    pub fast_forward: bool,
+}
+
+#[derive(Debug)]
+pub enum RefUpdateDecision {
+    Allowed,
+    Denied(RefUpdateRejection),
+}
+
+/// The branch-protection rejection matrix, verbatim from what used to be
+/// `hooks::branch_protection_check`'s own inline handler body:
+///
+/// - No rules at all -- always allowed, no rule lookup wasted on the
+///   common case.
+/// - The matching rule (longest-pattern-wins, [`metadata::matching_rule`])
+///   for each update, if any -- no match means this update is ungoverned.
+/// - **Fast-forward detection**: a ref creation (`old` is all-zero) or a
+///   no-op (`old == new`) is trivially a fast-forward; otherwise proven
+///   via [`GitBackend::merge_base`](git::GitBackend::merge_base) —
+///   `quarantine` (only ever meaningful for a real `pre-receive`
+///   invocation, `None` for anything else) is what lets this see a real
+///   push's own not-yet-permanent incoming objects.
+/// - **The matrix itself**: a fast-forward needs `admin` only if
+///   `block_direct_push` is set; anything else (force-push, deletion, or
+///   two histories with no common ancestor) needs `admin` if *either*
+///   `block_direct_push` or `block_force_push` is set.
+/// - **The `admin`-holder override**: if the governing flag(s) require
+///   `admin` and `pusher_subject` doesn't hold it on this repo, the
+///   *whole* check returns the first rejection found — matching the
+///   hook's own "reject the whole push on the first violation" behavior,
+///   not a partial-apply.
+pub async fn evaluate_ref_updates(
+    state: &AppState,
+    repo_id: RepoId,
+    pusher_subject: &str,
+    updates: &[RefUpdate],
+    quarantine: Option<QuarantineObjectDirs>,
+) -> common::Result<RefUpdateDecision> {
+    let rules = state.branch_protection.list_rules(repo_id).await?;
+    if rules.is_empty() {
+        return Ok(RefUpdateDecision::Allowed);
+    }
+
+    for update in updates {
+        let Some(rule) = metadata::matching_rule(&rules, &update.refname) else {
+            continue;
+        };
+
+        let is_all_zero = |oid: &str| !oid.is_empty() && oid.chars().all(|c| c == '0');
+        let is_creation = is_all_zero(&update.old);
+        let is_fast_forward = if is_creation || update.old == update.new {
+            true
+        } else {
+            match (Oid::new(update.old.clone()), Oid::new(update.new.clone())) {
+                (Ok(old_oid), Ok(new_oid)) => {
+                    match state.git_backend.merge_base(repo_id, old_oid.clone(), new_oid, quarantine.clone()).await {
+                        Ok(base) => base == old_oid,
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        let requires_admin =
+            if is_fast_forward { rule.block_direct_push } else { rule.block_direct_push || rule.block_force_push };
+        if !requires_admin {
+            continue;
+        }
+
+        let claims = auth::Claims::from_subject(pusher_subject.to_string());
+        let is_admin = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Admin).await.is_ok();
+        if is_admin {
+            continue;
+        }
+
+        return Ok(RefUpdateDecision::Denied(RefUpdateRejection {
+            refname: update.refname.clone(),
+            pattern: rule.pattern.clone(),
+            fast_forward: is_fast_forward,
+        }));
+    }
+
+    Ok(RefUpdateDecision::Allowed)
 }
