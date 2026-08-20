@@ -47,4 +47,5 @@
     <include file="0033-repository-visibility-and-archived-at.sql" relativeToChangelogFile="true"/>
     <include file="0034-unclaimed-org-repo-backfill.sql" relativeToChangelogFile="true"/>
     <include file="0035-webhook-delivery-response.sql" relativeToChangelogFile="true"/>
+    <include file="0036-branch-metadata-single-default.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

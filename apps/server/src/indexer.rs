@@ -19,12 +19,21 @@
 //! `branch_metadata` row instead (a deleted branch has no metadata worth
 //! keeping).
 //!
-//! **`is_default` is resolved for real, per push, not left `false`.**
+//! **`is_default` is resolved for real, per push, via [`is_default_branch`]
+//! (NF-15) — not trusted from whatever a prior push last stored.**
 //! `GitBackend::resolve_head` answers "what branch does this repo's HEAD
-//! actually point to" — the same real check every push to a branch ref
-//! re-runs, so a repository's default branch changing (a feature no
-//! route exposes yet, but the read-model doesn't need to know that) would
-//! self-correct on the next push to either the old or new default.
+//! actually point to," freshly, every call. **A real bug this closes, not
+//! a hypothetical one**: the old code single-row-upserted `is_default` for
+//! only the pushed ref, so a push to `main` (default at the time) followed
+//! by HEAD moving to `other` followed by a push to `other` left *both*
+//! rows `true` — nothing ever revisited `main`'s own row once HEAD moved
+//! off it. `CommitIndexRepository::upsert_branch_metadata` now clears any
+//! other `true` row in the same transaction as its own upsert, and
+//! `db/changelogs/0036-branch-metadata-single-default.sql` backstops the
+//! invariant with a partial unique index (`WHERE is_default`) so no future
+//! writer can reintroduce it even by accident. `is_default_branch` itself
+//! goes further still: it never reads the stored column at all, so it
+//! can't drift even in the gap between two pushes.
 //!
 //! **P2-7: task-reference extraction rides the same pass, for the same
 //! commits.** Once a repo's org (if any — an org-less repo has no
@@ -90,6 +99,24 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
+/// NF-15: whether `ref_name` is this repo's *real, current* default
+/// branch — always resolved fresh from `GitBackend::resolve_head`, never
+/// from the `branch_metadata.is_default` column. The whole point: a
+/// stored value can only be as fresh as the last push that happened to
+/// touch it, so it can drift the moment HEAD changes with no push
+/// involved at all (nothing today changes HEAD out of band, but nothing
+/// about this function depends on that staying true) — a value derived
+/// here, on every call, cannot drift by construction. This is what the
+/// indexer's own write path already computed inline before NF-15;
+/// pulled out so `NF-16`'s future read route calls the identical,
+/// already-tested logic instead of a second copy.
+pub async fn is_default_branch(git_backend: &dyn GitBackend, repo_id: RepoId, ref_name: &str) -> common::Result<bool> {
+    match git_backend.resolve_head(repo_id).await? {
+        Some(head_branch) => Ok(ref_name == format!("refs/heads/{head_branch}")),
+        None => Ok(false),
+    }
+}
+
 async fn index(deps: &IndexerDeps, payload: &[u8]) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
@@ -141,9 +168,8 @@ async fn index(deps: &IndexerDeps, payload: &[u8]) -> HandlerOutcome {
 
     let mut is_default = false;
     if is_branch {
-        is_default = match deps.git_backend.resolve_head(repo_id).await {
-            Ok(Some(head_branch)) => event.r#ref == format!("refs/heads/{head_branch}"),
-            Ok(None) => false,
+        is_default = match is_default_branch(deps.git_backend.as_ref(), repo_id, &event.r#ref).await {
+            Ok(is_default) => is_default,
             Err(e) => return HandlerOutcome::Retry(format!("resolve_head failed for repo {repo_id}: {e}")),
         };
         if let Err(e) = deps.commit_index.upsert_branch_metadata(repo_id, &event.r#ref, is_default).await {
@@ -372,6 +398,106 @@ mod tests {
 
         assert!(deps.commit_index.get_branch_metadata(repo_id, &ref_name).await.unwrap().is_none(), "a deleted branch's metadata should be gone");
         assert!(deps.commit_index.get_commit(repo_id, &Oid::new(c2).unwrap()).await.unwrap().is_some(), "deleting the branch must not un-index its commits -- other branches or history may still reference them");
+    }
+
+    /// NF-15's own named regression, reproduced exactly: `main` is pushed
+    /// while it's the real default (its `branch_metadata` row stored
+    /// `true`); HEAD then moves to a brand-new branch `other` entirely
+    /// out of band, **before `other` is ever pushed** (the DoD's own
+    /// red-first scenario, "change HEAD without pushing that branch") --
+    /// `is_default_branch` (NF-15's read-time-derived answer) already
+    /// reflects this correctly with zero pushes involved in the change
+    /// itself, exactly the "can't drift by construction" property the
+    /// stored column never had. Only *then* is `other` pushed for real:
+    /// before this fix, that push touched only `other`'s own row,
+    /// leaving `main`'s `true` stuck forever -- both rows `true` at
+    /// once, the actual "two simultaneous defaults" bug.
+    #[tokio::test]
+    async fn a_push_to_a_new_default_clears_the_stale_default_left_on_the_old_one() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let root_path = repo_root.path().to_path_buf();
+        std::mem::forget(repo_root);
+        let storage = LocalFilesystemRepositoryStorage::new(&root_path);
+        let git_backend: Arc<dyn GitBackend> = Arc::new(git::GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(&root_path)));
+        let repo_id = RepoId::generate();
+        git_backend.create_repo(repo_id).await.unwrap();
+        let bare_path = storage.repo_dir(repo_id);
+
+        let pool = test_support::ephemeral_db_pool().await;
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(bare_path.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(metadata::PostgresCommitIndexRepository::new(pool.clone()));
+        let metadata_repo: Arc<dyn MetadataRepository> = Arc::new(metadata::PostgresMetadataRepository::new(pool.clone()));
+        let task_references: Arc<dyn TaskReferenceRepository> = Arc::new(metadata::PostgresTaskReferenceRepository::new(pool));
+        let deps = IndexerDeps { git_backend, commit_index, metadata: metadata_repo, task_references, task_tracker: Arc::new(UnreachableTaskTracker) };
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let main_c1 = rev_parse(w, "main").await;
+
+        let zero = "0".repeat(40);
+        let main_event =
+            RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: zero.clone(), new: main_c1.clone() };
+        let outcome = index(&deps, &serde_json::to_vec(&main_event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+        assert!(
+            deps.commit_index.get_branch_metadata(repo_id, "refs/heads/main").await.unwrap().unwrap().is_default,
+            "main should be the real default right after its own push"
+        );
+
+        // HEAD moves to `other`, entirely out of band -- `other` doesn't
+        // even exist as a ref in the bare repo yet, so this is genuinely
+        // "change HEAD without pushing that branch." `resolve_head`'s own
+        // established contract (a real prior bugfix, 2026-08-14) reports
+        // an unborn HEAD as `None`, not as its nominal target -- so the
+        // honest answer here is "no default at all yet," not "other is
+        // already default." The point being proven is still made: main's
+        // own stale `true` must not survive HEAD moving off it, with zero
+        // pushes involved in that move at all.
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/other"], &bare_path).await;
+        assert!(
+            !is_default_branch(deps.git_backend.as_ref(), repo_id, "refs/heads/main").await.unwrap(),
+            "main is no longer the real default the moment HEAD moves -- true even before anything is pushed, \
+             the whole point of never trusting the stored column"
+        );
+        assert!(
+            !is_default_branch(deps.git_backend.as_ref(), repo_id, "refs/heads/other").await.unwrap(),
+            "other has no commits yet -- an unborn HEAD target is honestly \"no default yet,\" not a phantom default"
+        );
+
+        // Now `other` is pushed for real -- the exact push that used to
+        // leave `main`'s own row stuck stale `true` forever, since only
+        // `other`'s row was ever touched.
+        run_git(&["checkout", "-b", "other"], w).await;
+        std::fs::write(w.join("f.txt"), b"two\n").unwrap();
+        run_git(&["commit", "-am", "c2"], w).await;
+        let other_c1 = rev_parse(w, "other").await;
+        run_git(&["push", bare_path.to_str().unwrap(), "other"], w).await;
+        let other_event =
+            RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/other".to_string(), old: zero, new: other_c1 };
+        let outcome = index(&deps, &serde_json::to_vec(&other_event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let main_row = deps.commit_index.get_branch_metadata(repo_id, "refs/heads/main").await.unwrap().unwrap();
+        let other_row = deps.commit_index.get_branch_metadata(repo_id, "refs/heads/other").await.unwrap().unwrap();
+        assert!(
+            !main_row.is_default,
+            "main's stale `true` must be cleared once a different ref becomes the real default -- \
+             the exact two-simultaneous-defaults bug this task closes"
+        );
+        assert!(other_row.is_default, "other should now be the stored default");
     }
 
     #[tokio::test]

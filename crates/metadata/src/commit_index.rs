@@ -199,6 +199,26 @@ impl CommitIndexRepository for PostgresCommitIndexRepository {
     }
 
     async fn upsert_branch_metadata(&self, repo_id: RepoId, ref_name: &str, is_default: bool) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        if is_default {
+            // NF-15: a push writing `ref_name` as the new default must
+            // also clear any other row this repo still has marked
+            // default -- otherwise two rows can end up simultaneously
+            // `true` (a stale one left over from before HEAD moved, plus
+            // this freshly-pushed ref's own `true`), the exact "two
+            // simultaneous defaults" bug this migration's own partial
+            // unique index (`branch_metadata_one_default_per_repo`) now
+            // also backstops at the DB level. Same transaction as the
+            // upsert below, not a separate call -- that index would
+            // otherwise reject this upsert outright on a repo that still
+            // has a stale `true` row on a different ref.
+            sqlx::query("UPDATE branch_metadata SET is_default = false, updated_at = now() WHERE repo_id = $1 AND ref_name <> $2 AND is_default")
+                .bind(repo_id.as_uuid())
+                .bind(ref_name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+        }
         sqlx::query(
             "INSERT INTO branch_metadata (repo_id, ref_name, is_default) VALUES ($1, $2, $3) \
              ON CONFLICT (repo_id, ref_name) DO UPDATE SET is_default = EXCLUDED.is_default, updated_at = now()",
@@ -206,9 +226,10 @@ impl CommitIndexRepository for PostgresCommitIndexRepository {
         .bind(repo_id.as_uuid())
         .bind(ref_name)
         .bind(is_default)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         Ok(())
     }
 
