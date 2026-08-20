@@ -18,6 +18,7 @@ make that work.
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | The target architecture — the compass. C4 levels, component design, technology choices, decision records (e.g. the git-engine two-layer split in §6). |
 | [`DELIVERY_PLAN.md`](DELIVERY_PLAN.md) | The phase map (0 through 7) at a high level. |
 | [`tasks/`](tasks/) | Where the real work is tracked: one `phase-<n>-<name>.md` (task table) + `phase-<n>-context.md` (append-only decisions/gotchas log) per phase, detailed just before that phase starts. |
+| [`docs/ru/`](docs/ru/) | Russian-language business docs: verified feature inventory, product-vision one-pager, board presentation. |
 
 ## Current status
 
@@ -58,6 +59,8 @@ The three setup scripts (after `migrate.sh`) are required, not optional — the 
 Alternatively, `./demo/run-demo.sh up` brings up an equivalent stand (reusing an already-running root stack on the same ports if there is one) and starts a real `--release` server against it — `./demo/run-demo.sh down` tears it down. Its own data lives under `demo/data/`, isolated from the root stack.
 
 A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs the identical seven services as real Kubernetes pods on a real cluster instead of `podman-compose` — useful if you're also validating the Kata Containers `RuntimeClass` (`k8s/kata-runtimeclass.yaml`, see that directory's own README for what's proven versus still open) and want everything on one real control plane. `hostNetwork: true` throughout, so it's a drop-in replacement on the same ports — no code or script changes needed either way.
+
+**Just want to try it, not develop against it?** See [`DEMO.md`](DEMO.md) — a self-contained, one-command Docker Compose bundle (`docker-compose.demo.yml`) that packages the application itself as two real container images and pre-seeds an org and two repositories, distinct from the contributor stack above (where the app runs from source via `cargo run`).
 
 **Optional env vars** (`APP_`-prefixed, layered over the defaults in `apps/server/src/config.rs`):
 
