@@ -50,6 +50,7 @@ mod role_bindings;
 mod search_api;
 mod search_indexer;
 mod semantic_indexer;
+mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
@@ -533,6 +534,44 @@ async fn main() {
     // own doc for why, unlike `search_indexer`'s in-memory index,
     // `commit_embedding` is real, shared Postgres.
     semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
+    // NF-24: automatic `validate_proposed_change` triggering on a real
+    // `merge-request-opened`/`-updated` event, driven by a repo-supplied
+    // `.platform/verify.yaml` -- shares the exact same `AgentGateway`
+    // construction the `/mcp` route below uses, so this consumer's own
+    // job-running call goes through the identical image-allowlist
+    // enforcement, not a second one. See `verify_trigger.rs`'s own
+    // module doc for the trigger-identity and target-vs-source trust
+    // boundary decisions.
+    verify_trigger::spawn_consumer(
+        &cfg.kafka_brokers,
+        "verify-trigger",
+        state.git_backend.clone(),
+        state.merge_requests.clone(),
+        state.check_runs.clone(),
+        agentgw::AgentGateway::new(
+            state.db_pool.clone(),
+            state.authorizer.clone(),
+            state.metadata.clone(),
+            state.git_backend.clone(),
+            state.search_index.clone(),
+            state.merge_requests.clone(),
+            state.mr_reviews.clone(),
+            state.commit_comments.clone(),
+            state.code_intel.clone(),
+            state.rationale_graph.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+            state.organizations.clone(),
+            state.git_clone_base_url.clone(),
+            state.kata_runtime_class.clone(),
+            state.task_references.clone(),
+            state.task_tracker.clone(),
+            state.validation_image_allowlist.clone(),
+            state.check_runs.clone(),
+            Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
+            state.mcp_gateway_enabled.clone(),
+        ),
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -11740,6 +11779,239 @@ mod tests {
 
         let binary_readback = tokio::process::Command::new("git").args(["--git-dir", ".", "show", &format!("{commit_sha}:image.bin")]).current_dir(&bare_path).output().await.unwrap();
         assert_eq!(binary_readback.stdout, binary_bytes, "the binary content should round-trip exactly through content_base64");
+    }
+
+    /// NF-24's own named test: a real `.platform/verify.yaml` on the
+    /// target branch, naming an image outside `validation_image_allowlist`,
+    /// automatically fails the check run -- proven end to end through the
+    /// real pipeline this task wires together (a real `POST .../merge-requests`
+    /// publishes `merge-request-opened` through the real outbox;
+    /// `verify_trigger::spawn_consumer` picks it up; it reads the real
+    /// config off the real target tip; `AgentGateway::run_validation`'s
+    /// own NF-1 allowlist check refuses it) -- never a fabricated Kafka
+    /// message or a directly-called handler function.
+    #[tokio::test]
+    async fn a_disallowed_image_in_verify_yaml_automatically_fails_the_check_run() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+        let pool = state.db_pool.clone();
+        let event_producer = state.event_producer.clone();
+        let git_backend = state.git_backend.clone();
+        let check_runs = state.check_runs.clone();
+        let merge_requests = state.merge_requests.clone();
+        let kafka_brokers = "127.0.0.1:9092";
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF24 Org", common::OrgSlug::new(format!("nf24_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf24-author", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf24-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare_path).await;
+
+        // A second, real commit on `main` adding a real
+        // `.platform/verify.yaml` naming an image outside the allowlist.
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().to_str().unwrap();
+        run_git(&["clone", bare_path.to_str().unwrap(), work_dir], "/tmp").await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::create_dir_all(work.path().join(".platform")).unwrap();
+        std::fs::write(work.path().join(".platform/verify.yaml"), "image: docker.io/not-on-the-allowlist:latest\ncommand: [\"echo\", \"hi\"]\n").unwrap();
+        run_git(&["add", ".platform/verify.yaml"], work_dir).await;
+        run_git(&["commit", "-m", "add verify.yaml"], work_dir).await;
+        run_git(&["push", "origin", "main"], work_dir).await;
+
+        // A real source branch, one commit ahead of `main`.
+        run_git(&["checkout", "-b", "nf24-feature"], work_dir).await;
+        std::fs::write(work.path().join("feature.txt"), b"a real proposed change\n").unwrap();
+        run_git(&["add", "feature.txt"], work_dir).await;
+        run_git(&["commit", "-m", "feature"], work_dir).await;
+        run_git(&["push", "origin", "nf24-feature"], work_dir).await;
+        let source_sha = rev_parse(work_dir, "nf24-feature").await;
+
+        let author_bearer = authenticated_as(&pool, "nf24-author").await;
+        let app = build_app(state.clone());
+
+        // The consumer this task adds -- spawned exactly the way `main()`
+        // itself wires it, sharing the same real `AgentGateway`
+        // construction (so the same allowlist applies).
+        verify_trigger::spawn_consumer(
+            kafka_brokers,
+            &format!("verify-trigger-test-{}", Uuid::new_v4().simple()),
+            git_backend.clone(),
+            merge_requests.clone(),
+            check_runs.clone(),
+            agentgw::AgentGateway::new(
+                pool.clone(),
+                state.authorizer.clone(),
+                state.metadata.clone(),
+                git_backend.clone(),
+                state.search_index.clone(),
+                merge_requests.clone(),
+                state.mr_reviews.clone(),
+                state.commit_comments.clone(),
+                state.code_intel.clone(),
+                state.rationale_graph.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+                state.organizations.clone(),
+                state.git_clone_base_url.clone(),
+                state.kata_runtime_class.clone(),
+                state.task_references.clone(),
+                state.task_tracker.clone(),
+                state.validation_image_allowlist.clone(),
+                check_runs.clone(),
+                Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
+                state.mcp_gateway_enabled.clone(),
+            ),
+        );
+
+        let (status, created) = post_json_as(
+            &app,
+            Some(&author_bearer),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "nf24-feature", "target_branch": "main", "title": "NF-24 test", "draft": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+
+        // The real outbox relay, drained directly (same pattern every
+        // other outbox-driven test in this file uses) -- no need to wait
+        // out `spawn_relay`'s own poll interval.
+        outbox::drain_once(&pool, &event_producer, 100).await.unwrap();
+
+        let sha = common::Oid::new(source_sha).unwrap();
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        let check = loop {
+            let runs = check_runs.list_check_runs(repo_id, &sha).await.unwrap();
+            if let Some(run) = runs.iter().find(|r| r.context == "agent/validate") {
+                break run.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("verify_trigger never posted an agent/validate check run for the source tip");
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        };
+        assert_eq!(check.status, metadata::CheckStatus::Completed);
+        assert_eq!(check.conclusion, Some(metadata::CheckConclusion::Failure));
+        assert!(
+            check.details["error"].as_str().unwrap_or_default().contains("not on the configured validation image allowlist"),
+            "expected the real allowlist-rejection message, got {:?}",
+            check.details
+        );
+    }
+
+    /// NF-24: a draft MR must never trigger automatic verification --
+    /// even against a repo whose target branch really does carry a
+    /// `.platform/verify.yaml` (if drafts weren't skipped, this exact
+    /// fixture would produce a real check run, same as the sibling test
+    /// above). A bounded wait, then assert absence: the real, honest
+    /// trade-off any "prove nothing happened" test over an async
+    /// consumer has to make.
+    #[tokio::test]
+    async fn a_draft_mr_never_triggers_automatic_verification() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.validation_image_allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+        let pool = state.db_pool.clone();
+        let event_producer = state.event_producer.clone();
+        let git_backend = state.git_backend.clone();
+        let check_runs = state.check_runs.clone();
+        let merge_requests = state.merge_requests.clone();
+        let kafka_brokers = "127.0.0.1:9092";
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "NF24 Draft Org", common::OrgSlug::new(format!("nf24_draft_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "nf24-draft-author", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("nf24-draft-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+        seed_bare_repo(&bare_path).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let work_dir = work.path().to_str().unwrap();
+        run_git(&["clone", bare_path.to_str().unwrap(), work_dir], "/tmp").await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::create_dir_all(work.path().join(".platform")).unwrap();
+        std::fs::write(work.path().join(".platform/verify.yaml"), "image: docker.io/not-on-the-allowlist:latest\ncommand: [\"echo\", \"hi\"]\n").unwrap();
+        run_git(&["add", ".platform/verify.yaml"], work_dir).await;
+        run_git(&["commit", "-m", "add verify.yaml"], work_dir).await;
+        run_git(&["push", "origin", "main"], work_dir).await;
+
+        run_git(&["checkout", "-b", "nf24-draft-feature"], work_dir).await;
+        std::fs::write(work.path().join("feature.txt"), b"a real proposed change\n").unwrap();
+        run_git(&["add", "feature.txt"], work_dir).await;
+        run_git(&["commit", "-m", "feature"], work_dir).await;
+        run_git(&["push", "origin", "nf24-draft-feature"], work_dir).await;
+        let source_sha = rev_parse(work_dir, "nf24-draft-feature").await;
+
+        let author_bearer = authenticated_as(&pool, "nf24-draft-author").await;
+        let app = build_app(state.clone());
+
+        verify_trigger::spawn_consumer(
+            kafka_brokers,
+            &format!("verify-trigger-test-{}", Uuid::new_v4().simple()),
+            git_backend.clone(),
+            merge_requests.clone(),
+            check_runs.clone(),
+            agentgw::AgentGateway::new(
+                pool.clone(),
+                state.authorizer.clone(),
+                state.metadata.clone(),
+                git_backend.clone(),
+                state.search_index.clone(),
+                merge_requests.clone(),
+                state.mr_reviews.clone(),
+                state.commit_comments.clone(),
+                state.code_intel.clone(),
+                state.rationale_graph.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+                state.organizations.clone(),
+                state.git_clone_base_url.clone(),
+                state.kata_runtime_class.clone(),
+                state.task_references.clone(),
+                state.task_tracker.clone(),
+                state.validation_image_allowlist.clone(),
+                check_runs.clone(),
+                Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
+                state.mcp_gateway_enabled.clone(),
+            ),
+        );
+
+        // `draft: true` -- the one thing this test is really about.
+        let (status, created) = post_json_as(
+            &app,
+            Some(&author_bearer),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "nf24-draft-feature", "target_branch": "main", "title": "NF-24 draft test", "draft": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+
+        outbox::drain_once(&pool, &event_producer, 100).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+
+        let sha = common::Oid::new(source_sha).unwrap();
+        let runs = check_runs.list_check_runs(repo_id, &sha).await.unwrap();
+        assert!(runs.iter().all(|r| r.context != "agent/validate"), "a draft MR must never trigger automatic verification, got {runs:?}");
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's

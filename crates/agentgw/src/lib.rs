@@ -197,7 +197,7 @@ use uuid::Uuid;
 /// *not* caller-asserted -- read server-side from the real transport
 /// header (see `AgentGateway::session_id_header`).
 #[derive(Debug, Default)]
-struct ProvenanceMeta {
+pub struct ProvenanceMeta {
     model_id: Option<String>,
     session_id: Option<String>,
     prompt_hash: Option<String>,
@@ -2081,7 +2081,37 @@ impl AgentGateway {
         // authorization flag (a later task) lands.
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
 
-        if params.command.is_empty() {
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
+    }
+
+    /// NF-24: the real allowlist-enforcement + job-running +
+    /// outcome-recording logic `validate_proposed_change` itself uses,
+    /// factored out so `apps/server`'s own automatic-trigger consumer
+    /// (a real `merge-request-opened`/`merge-request-updated` event,
+    /// wired to a repo-supplied `.platform/verify.yaml`) shares the
+    /// *exact* same image-allowlist enforcement — never a second,
+    /// hand-copied check that could drift from NF-1's own fail-closed
+    /// one. `subject`/`kind`/`action` are explicit params rather than
+    /// pulled from `Claims` — an automatically-triggered run has no
+    /// caller to authenticate; `apps/server`'s own consumer decides
+    /// whose (attenuated) standing the ephemeral sandbox credential
+    /// should carry (its own doc names the real choice made there).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_validation(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        command: &[String],
+        timeout_seconds: Option<u64>,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        meta: &ProvenanceMeta,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        if command.is_empty() {
             return Err(McpError::invalid_request("command must not be empty", None));
         }
         // NF-1: fail closed. An empty allowlist refuses every call
@@ -2089,18 +2119,17 @@ impl AgentGateway {
         // configured `image_allowlist` yet gets a validation tool that
         // visibly does nothing, never one that silently runs anything a
         // caller names.
-        if !self.image_allowlist.iter().any(|allowed| allowed == &params.image) {
-            return Err(McpError::invalid_request(format!("image {:?} is not on the configured validation image allowlist", params.image), None));
+        if !self.image_allowlist.iter().any(|allowed| allowed == image) {
+            return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
         // NF-1: refuse a second concurrent validation for this same
-        // principal before doing any real work (minting a credential,
-        // resolving a ref) — held for the rest of this call via RAII, so
-        // it releases on every exit path, including an early `?` below.
-        let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, &claims.subject)
+        // principal before doing any real work (minting a credential) —
+        // held for the rest of this call via RAII, so it releases on
+        // every exit path, including an early `?` below.
+        let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
             .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
-        let timeout_secs = params.timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
+        let timeout_secs = timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
 
-        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
         let clone_url = self.git_clone_url(repo_id).await?;
 
         // A fresh, minutes-lived credential for this one job -- never
@@ -2114,7 +2143,7 @@ impl AgentGateway {
         // is actually validating).
         let job_pat = auth::pat::create_agent_scoped(
             &self.db_pool,
-            &claims.subject,
+            subject,
             "validate_proposed_change (ephemeral)",
             Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
             auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None },
@@ -2122,9 +2151,9 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), &params.image, &params.command, timeout_secs).await;
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, timeout_secs).await;
 
-        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, &claims.subject).await {
+        if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
         }
 
@@ -2137,8 +2166,7 @@ impl AgentGateway {
             Ok(output) => output.outcome.clone(),
             Err(e) => format!("error: {e}"),
         };
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
-        self.record_provenance(repo_id, &claims.subject, kind, "validate_proposed_change", sha.as_str(), Some(&outcome), &meta).await;
+        self.record_provenance(repo_id, subject, kind, action, sha.as_str(), Some(&outcome), meta).await;
 
         // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
         // row `apps/server::check_runs::report_check_run`'s own inbound
@@ -2158,7 +2186,7 @@ impl AgentGateway {
             tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
         }
 
-        result.map(Json)
+        result
     }
 
     /// The Agent Gateway's first write-capable tool — "propose a change"

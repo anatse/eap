@@ -102,7 +102,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
-use git::{MergeStrategy, Signature};
+use git::{GitBackend, MergeStrategy, Signature};
 use metadata::{MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -183,9 +183,14 @@ pub struct CreateMergeRequestRequest {
 /// Resolves `branch_name`'s tip commit inside `repo_id`, or a clear
 /// `InvalidInput` naming the branch — shared by creation (both branches
 /// must exist to open a real MR against them) and the merge handler
-/// below.
-async fn resolve_branch_tip(state: &AppState, repo_id: RepoId, branch_name: &str) -> Result<Oid, Error> {
-    let refs = state.git_backend.list_refs(repo_id).await?;
+/// below. `pub(crate)`: NF-24's own automatic-trigger consumer
+/// (`apps/server::verify_trigger`) needs the identical real resolution
+/// this module already has, not a fourth hand-copied version (this
+/// crate already carries one necessary duplicate of this exact shape in
+/// `crates/agentgw`, across the crate boundary that one can't avoid —
+/// no reason to add a second, avoidable one inside this same crate).
+pub(crate) async fn resolve_branch_tip(git_backend: &dyn GitBackend, repo_id: RepoId, branch_name: &str) -> Result<Oid, Error> {
+    let refs = git_backend.list_refs(repo_id).await?;
     let ref_name = format!("refs/heads/{branch_name}");
     refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| Error::InvalidInput(format!("branch {branch_name:?} does not exist in repository {repo_id}")))
 }
@@ -258,10 +263,10 @@ pub async fn create_merge_request(
         return error_response(Error::InvalidInput("source and target cannot be the same branch of the same repository".to_string()));
     }
 
-    if let Err(e) = resolve_branch_tip(&state, target_repo_id, &req.target_branch).await {
+    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &req.target_branch).await {
         return error_response(e);
     }
-    if let Err(e) = resolve_branch_tip(&state, source_repo_id, &req.source_branch).await {
+    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), source_repo_id, &req.source_branch).await {
         return error_response(e);
     }
 
@@ -455,7 +460,7 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     // A real merge conflict (the gate's third dimension) is checked
     // further down, by the merge attempt itself -- see merge_gate's own
     // module doc for why this isn't a separate dry run.
-    let source_tip_for_gate = match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
+    let source_tip_for_gate = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
         Ok(oid) => oid,
         Err(e) => return error_response(e),
     };
@@ -483,13 +488,13 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     }
 
     let target_ref_name = format!("refs/heads/{}", mr.target_branch);
-    let target_tip = match resolve_branch_tip(&state, target_repo_id, &mr.target_branch).await {
+    let target_tip = match resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await {
         Ok(oid) => oid,
         Err(e) => return error_response(e),
     };
 
     let source_tip = if mr.source_repo_id == target_repo_id {
-        match resolve_branch_tip(&state, mr.source_repo_id, &mr.source_branch).await {
+        match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
             Ok(oid) => oid,
             Err(e) => return error_response(e),
         }
@@ -691,9 +696,9 @@ async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &Mer
         }
     }
 
-    let target_tip = resolve_branch_tip(state, target_repo_id, &mr.target_branch).await?;
+    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await?;
     let source_tip = if mr.source_repo_id == target_repo_id {
-        resolve_branch_tip(state, mr.source_repo_id, &mr.source_branch).await?
+        resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?
     } else {
         let source_ref_name = format!("refs/heads/{}", mr.source_branch);
         let dest_ref = format!("refs/mr-source/{mr_id}");

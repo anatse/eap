@@ -99,6 +99,11 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 uuid = { version = "1.24.0", features = ["serde", "v4"] }
+# NF-24: parses a repo-supplied `.platform/verify.yaml` for real
+# automatic-triggering config -- moved here from `[dev-dependencies]`
+# (where it previously only served the openapi.yaml spec test) now that
+# `verify_trigger.rs` needs it in real, non-test code too.
+serde_yaml = "0.9.34"
 
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["test"] }
@@ -111,6 +116,5 @@ k8s-openapi = { version = "0.28", features = ["latest"] }
 kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
 openapiv3 = "2.2.0"
 serde_json = "1.0.151"
-serde_yaml = "0.9.34"
 test-support = { workspace = true }
 tower = { version = "0.5.3", features = ["util"] }
