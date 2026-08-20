@@ -238,7 +238,10 @@ pub trait GitBackend: Send + Sync {
     /// ref," reused here rather than inventing a second convention
     /// (Phase 7's `propose_file_change` is this branch's first real
     /// caller; every prior caller only ever CAS-updates a ref it already
-    /// knows the current tip of).
+    /// knows the current tip of). **`new` all-zeros means "delete `name`,
+    /// CAS'd against `old`"** — the symmetric other half of that same
+    /// wire-protocol convention (NF-16, `branches::delete_branch` this
+    /// half's first real caller).
     async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
 
     /// Not yet implemented — real protocol-v2 negotiation, tracked under
@@ -319,6 +322,20 @@ pub trait GitBackend: Send + Sync {
     /// `BRANCH_METADATA`'s "default-branch flag" for real, rather than
     /// leaving it permanently `false`.
     async fn resolve_head(&self, id: RepoId) -> Result<Option<String>>;
+    /// NF-16: repoints `HEAD` at `refs/heads/<branch>` (`branch` is the
+    /// short name, matching `resolve_head`'s own convention) — the write
+    /// half `resolve_head`'s own doc names as "a feature no route exposes
+    /// yet." Deliberately does **not** require `branch` to already exist:
+    /// a real `git symbolic-ref HEAD <ref>` never has, and `resolve_head`
+    /// itself already treats a symbolic HEAD naming a not-yet-existing
+    /// branch as a normal, real state (`Ok(None)`, "unborn," not an
+    /// error) — repeating that same validation here would just be a
+    /// second copy of a rule this trait already enforces at the read
+    /// side. `apps/server`'s own REST handler is where "the caller-chosen
+    /// default branch must already exist" is actually decided and
+    /// enforced, the same layering `evaluate_ref_updates` (`NF-14`) keeps
+    /// business policy in `apps/server`, not in this trait.
+    async fn set_head(&self, id: RepoId, branch: &str) -> Result<()>;
     /// The best common ancestor of `a` and `b`. Implemented for P1-7
     /// (branch protection's fast-forward detection needs it sooner than
     /// Phase 2 review-service, its originally-guessed first owner); errors,

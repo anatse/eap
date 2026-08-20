@@ -643,6 +643,38 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             .try_into()
             .map_err(|e| Error::InvalidInput(format!("invalid ref name {name}: {e}")))?;
 
+        // NF-16: the symmetric half of the "old all-zero means create"
+        // convention just below — real git's own wire protocol
+        // (`<old> <new> <ref>`, the exact shape `hooks::post_receive`
+        // parses) means a deletion by `new` being all-zero, and this
+        // trait method had genuinely never had a real caller needing
+        // that before `branches::delete_branch` — every prior caller
+        // only ever created or CAS-updated a ref to a real object.
+        // `Change::Update` has no concept of "delete"; writing the
+        // literal all-zero sha as a ref's *target* (what this used to do
+        // before this fix, found live) is not a deletion at all, just a
+        // ref pointing at a nonexistent object.
+        if new.as_str().chars().all(|c| c == '0') {
+            // Idempotent: already gone is success, not a conflict — the
+            // same reasoning the create/update path's own duplicate-
+            // delivery check just below already applies to itself.
+            if repo.find_reference(name).is_err() {
+                return Ok(());
+            }
+            let old_oid = gix::ObjectId::from_hex(old.as_str().as_bytes())
+                .map_err(|e| Error::InvalidInput(format!("invalid old oid {old}: {e}")))?;
+            repo.edit_reference(gix::refs::transaction::RefEdit {
+                change: gix::refs::transaction::Change::Delete {
+                    expected: gix::refs::transaction::PreviousValue::ExistingMustMatch(gix::refs::Target::Object(old_oid)),
+                    log: gix::refs::transaction::RefLog::AndReference,
+                },
+                name: full_name,
+                deref: false,
+            })
+            .map_err(|e| Error::Other(format!("ref CAS delete failed for {name}: {e}")))?;
+            return Ok(());
+        }
+
         // Idempotent: a duplicate delivery that already landed is success,
         // not a conflict (§4.3) — checked before the CAS attempt below.
         if let Ok(current) = repo.find_reference(name) {
@@ -973,6 +1005,26 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let Some(referent_name) = head.referent_name() else { return Ok(None) }; // detached HEAD
 
         Ok(referent_name.as_bstr().to_string().strip_prefix("refs/heads/").map(str::to_string))
+    }
+
+    /// NF-16. Shells out to the real `git symbolic-ref` rather than
+    /// fighting gix's own reference-transaction API for a one-off symbolic
+    /// (not object) update — the same "real `git` subprocess when a write
+    /// is rare enough that gix's in-process performance edge doesn't
+    /// matter" fallback this backend already uses for `blame`/
+    /// `merge_trees`/`rebase`.
+    async fn set_head(&self, id: RepoId, branch: &str) -> Result<()> {
+        let dir = self.storage.repo_dir(id);
+        let full_ref = format!("refs/heads/{branch}");
+        let status = tokio::process::Command::new("git")
+            .args(["--git-dir", ".", "symbolic-ref", "HEAD", &full_ref])
+            .current_dir(&dir)
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(Error::Other(format!("git symbolic-ref HEAD {full_ref} failed for {}", dir.display())));
+        }
+        Ok(())
     }
 
     /// Implemented ahead of its originally-guessed Phase 2 owner: P1-7
@@ -1674,6 +1726,66 @@ mod tests {
         // leans on to never clobber an existing branch, protected or not.
         let err = backend.update_ref(id, "refs/heads/proposed", zero, second_commit).await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "creating a ref that already exists should be rejected, got {err:?}");
+    }
+
+    /// NF-16's own real, found-live bug: `new` all-zero used to write the
+    /// literal all-zero sha as the ref's own *target* (a real `Change::
+    /// Update`, since nothing distinguished this case before) rather
+    /// than actually deleting it — this trait method had simply never
+    /// had a real caller needing deletion before `branches::
+    /// delete_branch`. Proves the real, fixed behavior: the ref is
+    /// genuinely gone from `list_refs`, not left pointing at a
+    /// nonexistent object; a stale `old` is CAS-rejected exactly like a
+    /// stale update would be; deleting an already-gone ref is a harmless
+    /// idempotent no-op, matching `update_ref`'s own established
+    /// "duplicate delivery is success" contract for creates/updates.
+    #[tokio::test]
+    async fn update_ref_with_all_zero_new_deletes_the_ref_for_real() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c1"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        run_git(&["checkout", "-q", "-b", "doomed"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "doomed"], work.path()).await;
+        let stale_commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/doomed").unwrap().target.clone();
+
+        // A genuinely different, real commit on `doomed` itself -- so the
+        // "stale old" used below is a real oid this ref itself once was
+        // at, not just a different branch's own unrelated tip (which
+        // `main` still happens to share with `doomed`'s first commit
+        // here, and would prove nothing about CAS).
+        std::fs::write(work.path().join("g.txt"), b"second\n").unwrap();
+        run_git(&["add", "g.txt"], work.path()).await;
+        run_git(&["commit", "-m", "c2"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "doomed"], work.path()).await;
+        let commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/doomed").unwrap().target.clone();
+        let zero = Oid::new("0".repeat(40)).unwrap();
+
+        // A stale `old` must be CAS-rejected, not silently accepted.
+        let err = backend.update_ref(id, "refs/heads/doomed", stale_commit, zero.clone()).await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "a stale old value must reject the delete, got {err:?}");
+        assert!(backend.list_refs(id).await.unwrap().iter().any(|r| r.name == "refs/heads/doomed"), "the rejected delete must not have touched the ref");
+
+        backend.update_ref(id, "refs/heads/doomed", commit, zero.clone()).await.expect("a real, CAS-matched delete should succeed");
+        let refs_after = backend.list_refs(id).await.unwrap();
+        assert!(
+            refs_after.iter().all(|r| r.name != "refs/heads/doomed"),
+            "the ref must be genuinely gone, not left pointing at the literal all-zero sha: {refs_after:?}"
+        );
+
+        // Idempotent: deleting an already-gone ref is success, not an error.
+        backend.update_ref(id, "refs/heads/doomed", zero.clone(), zero).await.expect("deleting an already-deleted ref should be a harmless no-op");
     }
 
     /// P1-7's actual use of `merge_base`: three real relationships, all
@@ -3374,6 +3486,55 @@ mod tests {
 
         let head = backend.resolve_head(id).await.unwrap();
         assert_eq!(head, Some("main".to_string()), "pushing a second branch must not change what HEAD symbolically points to");
+    }
+
+    /// NF-16: `set_head`'s own real proof, symmetric to `resolve_head`'s
+    /// own two tests above -- moves HEAD from a real, existing branch to
+    /// a second real, existing branch, and confirms `resolve_head` sees
+    /// exactly that change, immediately, with no push involved in the
+    /// move itself.
+    #[tokio::test]
+    async fn set_head_moves_resolve_heads_own_answer_to_the_new_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"hi\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        run_git(&["checkout", "-q", "-b", "feature"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], w).await;
+
+        assert_eq!(backend.resolve_head(id).await.unwrap(), Some("main".to_string()), "main should still be the real default before set_head");
+
+        backend.set_head(id, "feature").await.unwrap();
+        assert_eq!(backend.resolve_head(id).await.unwrap(), Some("feature".to_string()), "set_head should move HEAD, visible to resolve_head immediately");
+    }
+
+    /// NF-16's own explicit design choice: `set_head` doesn't require its
+    /// target to already exist as a real ref -- the same "unborn HEAD is
+    /// a real, ordinary state" contract `resolve_head` already
+    /// established (`resolve_head_returns_none_for_a_freshly_created_repo_with_no_commits_yet`).
+    /// Enforcing "must already exist" is `apps/server`'s own REST-layer
+    /// business rule, not this trait's.
+    #[tokio::test]
+    async fn set_head_to_a_not_yet_existing_branch_leaves_resolve_head_reporting_unborn() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+
+        backend.set_head(id, "not-yet-real").await.unwrap();
+        assert_eq!(backend.resolve_head(id).await.unwrap(), None, "an unborn HEAD target must report None, the same as a freshly created repo");
     }
 
     // ------------------------------------------------------------------

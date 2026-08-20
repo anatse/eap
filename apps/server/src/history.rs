@@ -113,6 +113,13 @@ pub struct CommitLogResponse {
 pub struct RefResponse {
     pub name: String,
     pub target: String,
+    /// NF-16: whether this ref is the repository's real, current default
+    /// branch — resolved fresh from `GitBackend::resolve_head` for this
+    /// one response (`indexer::is_default_branch`'s own read-time-derived
+    /// contract, NF-15), not read from the `branch_metadata` read-model,
+    /// so it can never be stale. `false` for every tag (only a
+    /// `refs/heads/*` entry can ever be the default).
+    pub is_default: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -193,16 +200,32 @@ pub async fn get_refs(State(state): State<AppState>, headers: HeaderMap, Path(id
     if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
         return authn::forbidden(e);
     }
-    match state.git_backend.list_refs(repo_id).await {
-        Ok(refs) => {
-            let refs: Vec<RefResponse> = refs.into_iter().map(|r| RefResponse { name: r.name, target: r.target.to_string() }).collect();
-            Json(refs).into_response()
-        }
+    let refs = match state.git_backend.list_refs(repo_id).await {
+        Ok(refs) => refs,
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, "list_refs failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list refs").into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to list refs").into_response();
         }
-    }
+    };
+    // Resolved once for the whole response, not per ref -- `resolve_head`
+    // opens the repo and walks HEAD's own reference chain, real work this
+    // response has no reason to repeat once per entry.
+    let default_branch_ref = match state.git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => Some(format!("refs/heads/{branch}")),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "resolve_head failed while listing refs");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to resolve the default branch").into_response();
+        }
+    };
+    let refs: Vec<RefResponse> = refs
+        .into_iter()
+        .map(|r| {
+            let is_default = default_branch_ref.as_deref() == Some(r.name.as_str());
+            RefResponse { name: r.name, target: r.target.to_string(), is_default }
+        })
+        .collect();
+    Json(refs).into_response()
 }
 
 /// `GET /repos/{id}/blame` — full-file blame of `path` at `ref` (or the

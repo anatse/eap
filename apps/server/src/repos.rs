@@ -107,6 +107,14 @@ pub struct PatchRepoRequest {
     pub visibility: Option<String>,
     #[serde(default)]
     pub archived: Option<bool>,
+    /// NF-16: the branch's short name (`"main"`, not `"refs/heads/main"`)
+    /// to make this repository's real default. Must already exist as a
+    /// real branch — `GitBackend::set_head` itself doesn't enforce that
+    /// (a real `git symbolic-ref` never has), so this route is where
+    /// "the caller-chosen default must already exist" is actually
+    /// decided, per that trait method's own doc.
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -185,8 +193,13 @@ pub async fn create_repo(
     }
 }
 
-/// `PATCH /repos/{id}` (NF-9/NF-9b): flips visibility and/or archive
-/// state. Requires `admin` on the repo — the same standing branch
+/// `PATCH /repos/{id}` (NF-9/NF-9b, `default_branch` NF-16): flips
+/// visibility and/or archive state, and/or moves the repository's real
+/// default branch (`GitBackend::set_head`, validated against the real
+/// ref list first — that trait method itself permits a not-yet-existing
+/// target, but a REST caller choosing one that doesn't exist is a real
+/// mistake worth a `400`, not a silently-accepted unborn HEAD). Requires
+/// `admin` on the repo — the same standing branch
 /// protection and mirror config already require (`branch_protection::authorize`,
 /// `mirrors::authorize`), and the same "org-less repos have no admin
 /// distinct from any other authenticated caller" restriction those two
@@ -236,6 +249,20 @@ pub async fn patch_repo(
             Ok(r) => r,
             Err(e) => return error_response(e),
         };
+    }
+
+    if let Some(default_branch) = &req.default_branch {
+        let refs = match state.git_backend.list_refs(repo_id).await {
+            Ok(refs) => refs,
+            Err(e) => return error_response(e),
+        };
+        let refname = format!("refs/heads/{default_branch}");
+        if !refs.iter().any(|r| r.name == refname) {
+            return error_response(Error::InvalidInput(format!("branch {default_branch:?} does not exist")));
+        }
+        if let Err(e) = state.git_backend.set_head(repo_id, default_branch).await {
+            return error_response(e);
+        }
     }
 
     // P1-6: both fields ride in `CasbinAuthorizer`'s `resource_facts_of`

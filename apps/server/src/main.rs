@@ -14,6 +14,7 @@ mod audit;
 mod authn;
 mod backup;
 mod branch_protection;
+mod branches;
 mod browse;
 mod commit_comments;
 mod config;
@@ -611,6 +612,11 @@ fn build_app(state: AppState) -> Router {
             get(branch_protection::list_rules).post(branch_protection::create_rule),
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
+        // NF-16: branch management (`branches.rs`) -- create/delete route
+        // through the exact same `branch_protection::evaluate_ref_updates`
+        // (NF-14) a real `git push` does.
+        .route("/repos/{id}/branches", get(branches::list_branches).post(branches::create_branch))
+        .route("/repos/{id}/branches/{name}", axum::routing::delete(branches::delete_branch))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
         // Phase 7, 7E: the Agent Gateway's own provenance ledger, over
@@ -1030,6 +1036,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/branches", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/branches", body: Some(r#"{"name":"x","from":"main"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/branches/{name}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
@@ -1102,6 +1111,10 @@ mod tests {
             // unauthenticated request gets, well before any handler
             // would parse this as a real commit sha.
             .replace("{sha}", &id.simple().to_string())
+            // NF-16: a branch name, not a Uuid shape at all -- same
+            // reasoning as `{sha}` above, a placeholder value is fine
+            // since this sweep never reaches the handler body.
+            .replace("{name}", "main")
     }
 
     #[tokio::test]
@@ -2720,6 +2733,244 @@ mod tests {
             matches!(decide(&state, repo_id, "dev", &c4, &c4_amended, "refs/heads/scratch").await, RefUpdateDecision::Allowed),
             "no protection rule matches scratch -- even a force-push must be allowed"
         );
+    }
+
+    /// NF-16's own branch-management fixture: a real org-scoped repo, one
+    /// real commit on `main` (pushed straight to the bare repo's own disk
+    /// path). Uses `prepare_hook_listener`'s own real, valid mTLS client
+    /// certs (never bound to an actual listener here) rather than
+    /// `test_state_real_db`'s `HookClientPaths::unused()` dummy paths —
+    /// found by hand: a local push against a repo whose hook is
+    /// configured with genuinely nonexistent cert files errors loudly
+    /// instead of failing open the way an unreachable-but-real listener
+    /// does, breaking every fixture push in this whole file's own
+    /// established "seed via local push before ever starting the
+    /// listener" shape (`branch_protection_rejects_direct_and_force_pushes_unless_the_pusher_is_admin`
+    /// relies on the identical property).
+    async fn branches_fixture() -> (AppState, RepoId, String, String, String) {
+        let repo_root = tempfile::tempdir().unwrap();
+        // This is a helper *function*, not the test body itself -- unlike
+        // every inline fixture elsewhere in this file, `repo_root` would
+        // otherwise be dropped (deleting the repo on disk) the moment this
+        // function returns, before the caller ever gets to use it. Same
+        // "outlives this fn" reasoning `indexer.rs`'s own `setup()` helper
+        // already documents for the identical shape.
+        let repo_root_path = repo_root.path().to_path_buf();
+        std::mem::forget(repo_root);
+        let (_hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            &repo_root_path,
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    )
+        .await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+        bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let dev = authenticated_as(&state.db_pool, "dev").await;
+        let admin = authenticated_as(&state.db_pool, "admin-alice").await;
+        (state, repo_id, bare_repo_path.to_string_lossy().to_string(), dev, admin)
+    }
+
+    #[tokio::test]
+    async fn create_branch_creates_a_real_ref_from_the_named_base() {
+        let (state, repo_id, _bare_path, dev, _admin) = branches_fixture().await;
+        let app = build_app(state.clone());
+
+        let (status, refs) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/refs")).await;
+        assert_eq!(status, StatusCode::OK);
+        let main_target = refs.as_array().unwrap().iter().find(|r| r["name"] == "refs/heads/main").unwrap()["target"].as_str().unwrap().to_string();
+
+        let (status, created) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], "refs/heads/feature");
+        assert_eq!(created["target"], main_target);
+
+        let (_, refs) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/refs")).await;
+        let feature = refs.as_array().unwrap().iter().find(|r| r["name"] == "refs/heads/feature").expect("the new branch should be a real ref now");
+        assert_eq!(feature["target"], main_target);
+        assert_eq!(feature["is_default"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn create_branch_rejects_a_name_that_already_exists() {
+        let (state, repo_id, _bare_path, dev, _admin) = branches_fixture().await;
+        let app = build_app(state.clone());
+
+        let (status, _) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "main", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn create_branch_matching_a_fully_locked_pattern_is_refused_by_the_same_rule_the_hook_enforces() {
+        let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0).await.unwrap();
+        let app = build_app(state.clone());
+
+        let (status, body) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "locked/x", "from": "main" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "dev holds write but not admin, and locked/* blocks direct pushes entirely: {body}");
+
+        let (status, _) =
+            post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "locked/x", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CREATED, "an admin-holder's creation must be allowed even though locked/* blocks direct pushes");
+    }
+
+    #[tokio::test]
+    async fn delete_branch_deletes_a_real_ref() {
+        let (state, repo_id, _bare_path, dev, _admin) = branches_fixture().await;
+        let app = build_app(state.clone());
+        let (_, _) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "scratch", "from": "main" })).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/repos/{repo_id}/branches/scratch"))
+                    .header("authorization", &dev)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (_, refs) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/refs")).await;
+        assert!(refs.as_array().unwrap().iter().all(|r| r["name"] != "refs/heads/scratch"), "the deleted branch must be gone: {refs}");
+    }
+
+    /// **NF-16's own named test, verbatim**: the divergence this whole
+    /// `NF-14`/`NF-15`/`NF-16` ordering exists to prevent. `feature/*` is
+    /// protected against force-pushes/deletes only (`block_force_push`,
+    /// not `block_direct_push`) -- deleting a branch is never a
+    /// fast-forward, so it's governed by that same flag, identical to
+    /// what a real `git push --delete` would hit going through the
+    /// `pre-receive` hook. Proven by asserting the *identical* rejection
+    /// this file's own `branch_protection_rejects_direct_and_force_pushes_unless_the_pusher_is_admin`
+    /// test already gets for a real push against the same rule shape --
+    /// this route must refuse for the same reason, not a second,
+    /// potentially-diverging copy of the rule.
+    #[tokio::test]
+    async fn deleting_a_protected_branch_through_the_rest_route_is_refused_by_the_same_rule_the_hook_enforces() {
+        let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
+        let app = build_app(state.clone());
+        let (status, _) =
+            post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature/x", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CREATED, "admin should be able to create the fixture branch (creation alone isn't force-push-governed)");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/repos/{repo_id}/branches/feature%2Fx"))
+                    .header("authorization", &dev)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "dev holds write but not admin, and feature/* blocks force-pushes/deletes -- must be refused, \
+             the same rule a real `git push --delete` would hit"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/repos/{repo_id}/branches/feature%2Fx"))
+                    .header("authorization", &admin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "the same delete must succeed for an admin-holder -- the documented override");
+    }
+
+    #[tokio::test]
+    async fn list_branches_reports_real_ahead_behind_relative_to_the_default_branch() {
+        let (state, repo_id, bare_path, dev, _admin) = branches_fixture().await;
+        let app = build_app(state.clone());
+
+        // `feature` branches off main's current tip (1 commit so far),
+        // then main and feature diverge for real: 2 more commits land on
+        // main, 1 more lands on feature -- feature ends up 1 ahead, 2
+        // behind.
+        let (status, _) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &bare_path, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        run_git(&["checkout", "main"], work_dir).await;
+        for i in 0..2 {
+            std::fs::write(work.join(format!("main-{i}.txt")), b"x\n").unwrap();
+            run_git(&["add", "-A"], work_dir).await;
+            run_git(&["commit", "-m", &format!("main commit {i}")], work_dir).await;
+        }
+        run_git(&["push", "-q", &bare_path, "main"], work_dir).await;
+
+        run_git(&["checkout", "feature"], work_dir).await;
+        std::fs::write(work.join("feature-0.txt"), b"x\n").unwrap();
+        run_git(&["add", "-A"], work_dir).await;
+        run_git(&["commit", "-m", "feature commit"], work_dir).await;
+        run_git(&["push", "-q", &bare_path, "feature"], work_dir).await;
+
+        let (status, branches) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches")).await;
+        assert_eq!(status, StatusCode::OK);
+        let branches = branches.as_array().unwrap();
+        let main = branches.iter().find(|b| b["name"] == "refs/heads/main").unwrap();
+        assert_eq!(main["is_default"], serde_json::json!(true));
+        assert_eq!(main["ahead"], serde_json::json!(0), "the default branch is never ahead/behind itself: {main}");
+        assert_eq!(main["behind"], serde_json::json!(0));
+
+        let feature = branches.iter().find(|b| b["name"] == "refs/heads/feature").unwrap();
+        assert_eq!(feature["is_default"], serde_json::json!(false));
+        assert_eq!(feature["ahead"], serde_json::json!(1), "feature has its own one commit main doesn't: {feature}");
+        assert_eq!(feature["behind"], serde_json::json!(2), "feature is missing main's own two new commits: {feature}");
+    }
+
+    #[tokio::test]
+    async fn patching_default_branch_moves_it_and_rejects_a_nonexistent_target() {
+        let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
+        let app = build_app(state.clone());
+        let (status, _) =
+            post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature", "from": "main" })).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, _) = patch_json_as(&app, Some(&admin), &format!("/repos/{repo_id}"), serde_json::json!({ "default_branch": "does-not-exist" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a nonexistent target branch must be refused, not silently accepted as an unborn HEAD");
+
+        let (status, _) = patch_json_as(&app, Some(&admin), &format!("/repos/{repo_id}"), serde_json::json!({ "default_branch": "feature" })).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, refs) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/refs")).await;
+        let refs = refs.as_array().unwrap();
+        assert_eq!(refs.iter().find(|r| r["name"] == "refs/heads/feature").unwrap()["is_default"], serde_json::json!(true));
+        assert_eq!(refs.iter().find(|r| r["name"] == "refs/heads/main").unwrap()["is_default"], serde_json::json!(false));
     }
 
     /// The `branch_protection.rs` admin API round-trips over the real REST

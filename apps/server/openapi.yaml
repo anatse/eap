@@ -528,6 +528,105 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such rule on this repository.
+  /repos/{id}/branches:
+    get:
+      operationId: listBranches
+      summary: List every branch with real ahead/behind counts against the repository's real default (NF-16).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Every branch (never tags).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BranchResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+    post:
+      operationId: createBranch
+      summary: Create a branch (NF-16).
+      description: >
+        Requires write on the repository, then routes through the same
+        branch_protection::evaluate_ref_updates (NF-14) a real git push
+        does — creating a branch matching a fully-locked protection rule
+        is refused identically to creating it via git push.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBranchRequest"
+      responses:
+        "201":
+          description: Branch created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BranchResponse"
+        "400":
+          description: Empty name, or `from` is not a known ref or a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository, or the target pattern is protected against direct pushes.
+        "409":
+          description: A branch with this name already exists.
+  /repos/{id}/branches/{name}:
+    delete:
+      operationId: deleteBranch
+      summary: Delete a branch (NF-16).
+      description: >
+        Requires write on the repository, then routes through the same
+        branch_protection::evaluate_ref_updates (NF-14) a real git push
+        --delete does — deleting a branch matching a force-push-protected
+        rule is refused identically to deleting it via git push.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository, or the branch is protected against force-pushes/deletes.
+        "404":
+          description: No such branch on this repository.
   /repos/{id}/mirrors:
     get:
       operationId: listMirrors
@@ -2521,15 +2620,21 @@ components:
     PatchRepoRequest:
       type: object
       description: >
-        NF-9/NF-9b. Both fields optional and independently applicable — a
-        caller may flip visibility, archive state, or both in one request;
-        an absent field leaves it untouched.
+        NF-9/NF-9b (visibility/archived), NF-16 (default_branch). All
+        fields optional and independently applicable — a caller may flip
+        any subset in one request; an absent field leaves it untouched.
       properties:
         visibility:
           type: string
           enum: [private, internal]
         archived:
           type: boolean
+        default_branch:
+          type: string
+          description: >-
+            The branch's short name (e.g. "main", not "refs/heads/main")
+            to make this repository's real default. Must already exist —
+            a 400 otherwise.
     TreeEntryResponse:
       type: object
       required: [name, oid, is_dir]
@@ -2600,7 +2705,7 @@ components:
           description: Pass back as `cursor` to fetch the next page. Absent when this page reached a root commit.
     RefResponse:
       type: object
-      required: [name, target]
+      required: [name, target, is_default]
       properties:
         name:
           type: string
@@ -2608,6 +2713,40 @@ components:
         target:
           type: string
           description: The commit sha this ref currently points to.
+        is_default:
+          type: boolean
+          description: >-
+            NF-16. Whether this ref is the repository's real, current
+            default branch — resolved fresh on every call, never stale.
+            Always false for a tag.
+    BranchResponse:
+      type: object
+      required: [name, target, is_default, ahead, behind]
+      properties:
+        name:
+          type: string
+          description: The full ref name, e.g. refs/heads/main.
+        target:
+          type: string
+          description: The commit sha this branch currently points to.
+        is_default:
+          type: boolean
+        ahead:
+          type: integer
+          description: Commits this branch has that the repository's real default doesn't. 0 for the default branch itself.
+        behind:
+          type: integer
+          description: Commits the repository's real default has that this branch doesn't. 0 for the default branch itself.
+    CreateBranchRequest:
+      type: object
+      required: [name, from]
+      properties:
+        name:
+          type: string
+          description: The new branch's short name (no refs/heads/ prefix).
+        from:
+          type: string
+          description: A ref name or a raw commit sha to branch from.
     BlameLineResponse:
       type: object
       required: [oid, author, author_time, summary, line_number, content]
