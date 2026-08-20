@@ -183,6 +183,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -212,6 +213,52 @@ fn path_glob_matches(path: &str, glob: &str) -> bool {
     match glob.strip_suffix('*') {
         Some(prefix) => path.starts_with(prefix),
         None => path == glob,
+    }
+}
+
+/// NF-21 (`tasks/new_features_plan.md` §3.1, closing 7A's own "full
+/// audit, rate-limit, kill-switch" exit clause, `DELIVERY_PLAN.md:209`):
+/// a real, if deliberately simple, per-subject token bucket — 30 calls of
+/// burst headroom (generous enough for an ordinary agent session:
+/// browsing a tree, reading a handful of files, opening an MR), then a
+/// deliberately slow sustained trickle (one call per ~50 seconds) once
+/// that burst is spent — the point of a rate limit here is catching a
+/// runaway or broken agent loop, not comfortably serving sustained
+/// high-frequency traffic no real workflow in this codebase generates
+/// yet. Both numbers are a judgment call, not measured against real
+/// agent traffic (none exists yet); named here as one, not hidden as if
+/// derived from data that doesn't exist. Checked (and consumed) inside
+/// `AgentGateway::authenticate_with_kind` — the one function every tool
+/// call already passes through — so no new tool can bypass it the way a
+/// per-tool check could be forgotten on.
+const MCP_RATE_LIMIT_BURST: f64 = 30.0;
+const MCP_RATE_LIMIT_REFILL_PER_SEC: f64 = 0.02;
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: std::time::Instant,
+}
+
+impl TokenBucket {
+    fn full() -> Self {
+        Self { tokens: MCP_RATE_LIMIT_BURST, last_refill: std::time::Instant::now() }
+    }
+
+    /// Refills for the elapsed time (capped at full), then consumes one
+    /// token if available. `&mut self` behind the caller's own mutex —
+    /// see `AgentGateway::rate_limits`'s doc for why a plain
+    /// `std::sync::Mutex` is the right tool here, not an async one.
+    fn try_consume(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * MCP_RATE_LIMIT_REFILL_PER_SEC).min(MCP_RATE_LIMIT_BURST);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -265,6 +312,24 @@ pub struct AgentGateway {
     /// (`crates/metadata::mcp_audit`) for why it's a trait here rather
     /// than a direct `apps/server`-owned publisher.
     mcp_audit: Arc<dyn McpAuditPublisher>,
+    /// NF-21: a real, live-toggleable kill-switch — `true` (every
+    /// pre-NF-21 clone's exact existing behavior) unless something turns
+    /// it off. **Owned by `apps/server`'s own `AppState`** (constructed
+    /// there, handed in via [`Self::new`]) rather than built fresh
+    /// inside this constructor the way `rate_limits`/`validation_in_flight`
+    /// are — this flag needs a live handle something *outside* this one
+    /// cloned gateway instance can flip, which only `apps/server`'s own
+    /// composition root can provide; a `Arc<AtomicBool>` built in here
+    /// would never be reachable from anywhere else. Checked first, in
+    /// `authenticate_with_kind`, before even parsing the Authorization
+    /// header — a kill-switch refuses everyone, not only already-
+    /// authenticated callers.
+    mcp_gateway_enabled: Arc<AtomicBool>,
+    /// NF-21: per-subject token buckets — process-wide shared state
+    /// (`Arc`, same "every clone sees the same map" reasoning
+    /// `validation_in_flight` already documents), built fresh here since
+    /// nothing outside this crate ever needs to reach it directly.
+    rate_limits: Arc<Mutex<HashMap<String, TokenBucket>>>,
 }
 
 impl AgentGateway {
@@ -288,6 +353,7 @@ impl AgentGateway {
         image_allowlist: Vec<String>,
         check_runs: Arc<dyn CheckRunRepository>,
         mcp_audit: Arc<dyn McpAuditPublisher>,
+        mcp_gateway_enabled: Arc<AtomicBool>,
     ) -> Self {
         Self {
             db_pool,
@@ -308,8 +374,26 @@ impl AgentGateway {
             image_allowlist,
             check_runs,
             mcp_audit,
+            mcp_gateway_enabled,
+            rate_limits: Arc::new(Mutex::new(HashMap::new())),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// NF-21: flips the kill-switch — `false` refuses every subsequent
+    /// tool call (checked in `authenticate_with_kind`, before anything
+    /// else) on **every** clone of this gateway, live, no restart:
+    /// `mcp_gateway_enabled` is an `Arc`, so every session's own cloned
+    /// `AgentGateway` (and `apps/server`'s own `AppState`, which holds
+    /// the same `Arc`) observes the flip immediately. Same shape as
+    /// `auth::authz::Authorizer::set_strict_org_scoping`.
+    pub fn set_mcp_gateway_enabled(&self, enabled: bool) {
+        self.mcp_gateway_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The complement read of [`Self::set_mcp_gateway_enabled`].
+    pub fn is_mcp_gateway_enabled(&self) -> bool {
+        self.mcp_gateway_enabled.load(Ordering::Relaxed)
     }
 
     /// NF-20: checks a token's own `tool_allowlist` scope in isolation —
@@ -417,6 +501,13 @@ impl AgentGateway {
     /// authorize; every read-only tool keeps using the plain
     /// `authenticate` and stays unaware this even exists.
     async fn authenticate_with_kind(&self, parts: &http::request::Parts) -> Result<(Claims, auth::pat::TokenKind), McpError> {
+        // NF-21: the kill-switch, first -- before parsing the header, let
+        // alone touching Postgres. A disabled gateway refuses everyone,
+        // not only already-authenticated callers.
+        if !self.is_mcp_gateway_enabled() {
+            return Err(McpError::invalid_request("the agent gateway is currently disabled", None));
+        }
+
         let header = parts
             .headers
             .get(http::header::AUTHORIZATION)
@@ -428,7 +519,26 @@ impl AgentGateway {
         let (subject, kind, scope) = auth::pat::verify_with_kind(&self.db_pool, token)
             .await
             .map_err(|_| McpError::invalid_request("invalid or expired token", None))?;
+
+        // NF-21: per-subject rate limit, checked (and consumed) only
+        // once identity is real -- rate-limiting an unauthenticated
+        // caller by IP/token isn't this task's DoD ("per-subject").
+        if !self.check_rate_limit(&subject) {
+            return Err(McpError::invalid_request("rate limit exceeded for this subject; slow down", None));
+        }
+
         Ok((Claims::from_subject_scoped(subject, scope), kind))
+    }
+
+    /// NF-21: `true` if `subject` has a token left in its bucket (and
+    /// consumes it), `false` if not. A plain `std::sync::Mutex`, not
+    /// `tokio::sync::Mutex` — the critical section is a few arithmetic
+    /// ops on an in-memory map, never an `.await` point, so there's
+    /// nothing async about it (same reasoning `validation_in_flight`'s
+    /// own mutex already uses).
+    fn check_rate_limit(&self, subject: &str) -> bool {
+        let mut limits = self.rate_limits.lock().expect("rate_limits mutex poisoned");
+        limits.entry(subject.to_string()).or_insert_with(TokenBucket::full).try_consume()
     }
 
     /// NF-4: the `Mcp-Session-Id` header rmcp's own streamable-HTTP

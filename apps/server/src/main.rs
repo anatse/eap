@@ -254,6 +254,7 @@ async fn build_state(
         commit_comments,
         task_references,
         task_tracker,
+        mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         authorizer,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
         // an unsized coercion — no new allocation, the same Arc this
@@ -737,6 +738,7 @@ fn build_app(state: AppState) -> Router {
                 state.validation_image_allowlist.clone(),
                 state.check_runs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
+                state.mcp_gateway_enabled.clone(),
             )),
         )
         .route(
@@ -11378,6 +11380,72 @@ mod tests {
         let tools = body.as_array().unwrap();
         assert!(tools.len() >= 14, "expected at least 14 registered tools, got {}: {body}", tools.len());
         assert!(tools.iter().any(|t| t["name"] == "open_merge_request"), "expected open_merge_request to be listed, got {body}");
+    }
+
+    /// NF-21's own kill-switch: flipping `AppState::mcp_gateway_enabled`
+    /// takes effect on the very next tool call, with no restart -- the
+    /// same live `Arc<AtomicBool>` `AppState` and the one real `/mcp`
+    /// route's `AgentGateway` both hold, proven by flipping it on an
+    /// already-built `app` (this test never rebuilds the router).
+    #[tokio::test]
+    async fn the_mcp_kill_switch_takes_effect_without_a_restart() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let gateway_flag = state.mcp_gateway_enabled.clone();
+        let alice_token = auth::pat::create_agent(&state.db_pool, "nf21-kill-switch-alice", "test", None).await.unwrap();
+        let alice = format!("Bearer {}", alice_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let before = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
+        let before_is_error = before["error"].is_object() || before["result"]["isError"] == serde_json::json!(true);
+        assert!(!before_is_error, "the gateway should work before the kill-switch is flipped, got {before}");
+
+        gateway_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        let session_id = mcp_initialize(&app).await;
+        let during = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
+        let during_is_error = during["error"].is_object() || during["result"]["isError"] == serde_json::json!(true);
+        assert!(during_is_error, "a disabled gateway must refuse the very next call, no restart, got {during}");
+
+        gateway_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let session_id = mcp_initialize(&app).await;
+        let after = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
+        let after_is_error = after["error"].is_object() || after["result"]["isError"] == serde_json::json!(true);
+        assert!(!after_is_error, "re-enabling must also take effect immediately, got {after}");
+    }
+
+    /// NF-21's own named test: a per-subject token bucket, real and
+    /// enforced -- burst up to the configured capacity succeeds, the
+    /// next call from the *same* subject is denied, and a different
+    /// subject is entirely unaffected (its own, separate bucket).
+    #[tokio::test]
+    async fn the_mcp_rate_limit_is_per_subject_and_denies_past_its_burst() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice_token = auth::pat::create_agent(&state.db_pool, "nf21-rate-limit-alice", "test", None).await.unwrap();
+        let alice = format!("Bearer {}", alice_token.token);
+        let bob_token = auth::pat::create_agent(&state.db_pool, "nf21-rate-limit-bob", "test", None).await.unwrap();
+        let bob = format!("Bearer {}", bob_token.token);
+        let app = build_app(state);
+
+        // 30 (the configured burst) must all succeed for alice.
+        for i in 0..30 {
+            let session_id = mcp_initialize(&app).await;
+            let response = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
+            let is_error = response["error"].is_object() || response["result"]["isError"] == serde_json::json!(true);
+            assert!(!is_error, "call {i} of 30 should still be within alice's burst, got {response}");
+        }
+        // The 31st, immediately after, must be denied.
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "the 31st rapid call must be denied, got {denied}");
+
+        // A different subject has its own, untouched bucket.
+        let session_id = mcp_initialize(&app).await;
+        let bobs_call = mcp_call_tool(&app, &session_id, Some(&bob), "list_repositories", serde_json::json!({})).await;
+        let bobs_call_is_error = bobs_call["error"].is_object() || bobs_call["result"]["isError"] == serde_json::json!(true);
+        assert!(!bobs_call_is_error, "a different subject's own bucket must be unaffected by alice's, got {bobs_call}");
     }
 
     /// 7E, first slice (2026-08-16): the Provenance & Outcome Ledger's

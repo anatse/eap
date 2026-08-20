@@ -75,6 +75,15 @@ pub struct AppState {
     /// A real `TaskTrackerConnector` (P2-7) — see that module's own doc
     /// for the dev-target decision. Consumed by `indexer::spawn_consumer`.
     pub task_tracker: Arc<dyn TaskTrackerConnector>,
+    /// NF-21: the Agent Gateway's own kill-switch, `true` by default. The
+    /// *same* `Arc` is handed to the `AgentGateway` instance the `/mcp`
+    /// route builds (`main.rs`), so flipping it here takes effect on the
+    /// very next tool call, live, no restart — see
+    /// `agentgw::AgentGateway::set_mcp_gateway_enabled`'s own doc for why
+    /// this has to be owned here (by the one composition root that can
+    /// hand the same live handle to both a REST caller and the gateway
+    /// itself) rather than built fresh inside `AgentGateway::new`.
+    pub mcp_gateway_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,
