@@ -597,6 +597,26 @@ export async function deleteRoleBinding(orgId: string, bindingId: string): Promi
   await expectOk(res, "DELETE role binding");
 }
 
+/// UI-17: one real Keycloak user (`GET /users`, NF-26). `sub` is the
+/// stable join key `createRoleBinding`'s own `subject` param needs --
+/// `username`/`email`/`display_name` exist only to make the picker
+/// legible to a human, never sent anywhere.
+export interface UserInfo {
+  sub: string;
+  username: string;
+  email?: string;
+  display_name?: string;
+}
+
+/// `GET /users` -- any authenticated caller (identity lookup, not a
+/// capability grant, `users.rs`'s own doc). `search` is Keycloak's own
+/// fuzzy match; omitted lists every user.
+export async function listUsers(search?: string): Promise<UserInfo[]> {
+  const qs = search ? `?${new URLSearchParams({ search }).toString()}` : "";
+  const res = await expectOk(await apiFetch(`/users${qs}`), "GET users");
+  return (await res.json()) as UserInfo[];
+}
+
 /// `GET /orgs/{id}/task-reference-patterns` (UI-8c) -- requires `admin`
 /// on the org, same as role bindings.
 export async function listTaskReferencePatterns(orgId: string): Promise<TaskReferencePatternInfo[]> {

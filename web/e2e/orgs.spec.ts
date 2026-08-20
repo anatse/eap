@@ -50,14 +50,22 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await expect(ownerRow).toBeVisible();
   await expect(ownerRow.getByText("allow", { exact: true })).toBeVisible();
 
-  const fakeSubject = `e2e-subject-${suffix}`;
-  await page.getByPlaceholder("Subject (Keycloak sub)").fill(fakeSubject);
+  // UI-17: a real Keycloak user, picked through the real search picker
+  // (NF-26's own `GET /users`) -- `demo` already holds the auto-granted
+  // `owner`/`allow` binding above, so a second `reader`/`allow` binding
+  // for the same subject is a real, distinct row (the unique constraint
+  // is `(org_id, subject, role)`), not a duplicate.
+  await page.getByRole("button", { name: "Select a user…" }).click();
+  await page.getByPlaceholder("Search users by name or email…").fill("demo");
+  await page.getByLabel("Suggestions").getByText("Demo User").click();
   await page.getByRole("button", { name: "Add", exact: true }).click();
-  await expect(page.getByText(fakeSubject)).toBeVisible();
 
-  const bindingRow = page.locator("li", { hasText: fakeSubject });
-  await bindingRow.getByTitle("Remove binding").click();
-  await expect(page.getByText(fakeSubject)).not.toBeVisible();
+  const readerRow = page.locator("li", { hasText: "reader" });
+  await expect(readerRow).toBeVisible();
+  await expect(readerRow.getByText("Demo User")).toBeVisible();
+
+  await readerRow.getByTitle("Remove binding").click();
+  await expect(page.locator("li", { hasText: "reader" })).toHaveCount(0);
 
   // --- UI-8c: task reference patterns, a real add/delete round trip,
   // url_template included so it's real, not just the bare pattern. ---

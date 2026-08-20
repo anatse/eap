@@ -1,23 +1,41 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, Trash2, UserPlus } from "lucide-react";
-import { createRoleBinding, deleteRoleBinding, listRoleBindings, type RoleBindingInfo } from "@/api";
+import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, ChevronsUpDown, Trash2, UserPlus } from "lucide-react";
+import { createRoleBinding, deleteRoleBinding, listRoleBindings, listUsers, type RoleBindingInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const ROLES = ["reader", "developer", "maintainer", "owner"];
 
-/// Who can do what in this org -- `GET/POST/DELETE
+function userLabel(u: UserInfo): string {
+  return u.display_name ?? u.username;
+}
+
+/// UI-17: who can do what in this org -- `GET/POST/DELETE
 /// /orgs/{id}/role-bindings` (P1-5). Listing needs `admin`; changing the
 /// list needs `grant` (only `Owner` carries it) -- a 403 from either is a
 /// real, expected outcome for a caller without that standing, surfaced
 /// as a real error, not silently hidden.
+///
+/// The subject picker (NF-26's `GET /users`, real Keycloak search)
+/// replaces the old free-text "paste a Keycloak sub" `Input` -- a real
+/// user is picked by name/email, never typed as an opaque UUID. Still
+/// has an escape hatch: typing a query no real user matches offers "use
+/// this as a raw subject" directly, so administering a binding never
+/// hard-depends on Keycloak's Admin API being reachable, and a subject
+/// with no matching Keycloak user (a stale PAT identity, say) is still
+/// enterable.
 export function RoleBindingsPanel({ orgId }: { orgId: string }) {
   const [bindings, setBindings] = useState<RoleBindingInfo[] | null>(null);
+  const [users, setUsers] = useState<UserInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [subject, setSubject] = useState("");
+  const [selectedUser, setSelectedUser] = useState<UserInfo | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [role, setRole] = useState("reader");
   const [effect, setEffect] = useState<"allow" | "deny">("allow");
   const [submitting, setSubmitting] = useState(false);
@@ -32,8 +50,17 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
 
   useEffect(() => {
     void load();
+    // Best-effort: a failure here degrades the picker to its own raw-
+    // subject escape hatch (see this component's own doc), not a fatal
+    // panel error -- role administration must not hard-depend on
+    // Keycloak's Admin API being reachable.
+    void listUsers()
+      .then(setUsers)
+      .catch(() => setUsers([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
+
+  const usersBySub = useMemo(() => new Map((users ?? []).map((u) => [u.sub, u])), [users]);
 
   async function submit() {
     setSubmitting(true);
@@ -41,6 +68,8 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
     try {
       await createRoleBinding(orgId, subject.trim(), role, effect);
       setSubject("");
+      setSelectedUser(null);
+      setQuery("");
       await load();
     } catch (e) {
       setError(String(e));
@@ -80,22 +109,81 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
 
       {bindings && (
         <ul className="mb-3 divide-y rounded-lg border">
-          {bindings.map((b) => (
-            <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-              <span className="min-w-0 flex-1 truncate font-mono">{b.subject}</span>
-              <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{b.role}</span>
-              <span className="text-xs text-muted-foreground">{b.effect}</span>
-              <Button variant="ghost" size="sm" title="Remove binding" onClick={() => void remove(b.id)}>
-                <Trash2 className="size-3.5" />
-              </Button>
-            </li>
-          ))}
+          {bindings.map((b) => {
+            const resolved = usersBySub.get(b.subject);
+            return (
+              <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-mono">{b.subject}</div>
+                  {resolved && <div className="truncate text-xs text-muted-foreground">{userLabel(resolved)}</div>}
+                </div>
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{b.role}</span>
+                <span className="text-xs text-muted-foreground">{b.effect}</span>
+                <Button variant="ghost" size="sm" title="Remove binding" onClick={() => void remove(b.id)}>
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </li>
+            );
+          })}
           {bindings.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">No role bindings on this org.</li>}
         </ul>
       )}
 
       <div className="flex items-center gap-2">
-        <Input placeholder="Subject (Keycloak sub)" value={subject} onChange={(e) => setSubject(e.target.value)} className="flex-1" />
+        <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+          <PopoverTrigger asChild>
+            <Button variant="outline" size="sm" className="flex-1 justify-between font-normal">
+              <span className="truncate">
+                {selectedUser ? userLabel(selectedUser) : subject || "Select a user…"}
+              </span>
+              <ChevronsUpDown className="size-3.5 shrink-0 opacity-50" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent className="w-80 p-0">
+            <Command shouldFilter>
+              <CommandInput placeholder="Search users by name or email…" value={query} onValueChange={setQuery} />
+              <CommandList>
+                {users === null && <div className="px-3 py-6 text-center text-sm text-muted-foreground">Loading…</div>}
+                <CommandEmpty>No matching users.</CommandEmpty>
+                <CommandGroup>
+                  {users?.map((u) => (
+                    <CommandItem
+                      key={u.sub}
+                      value={`${u.username} ${u.display_name ?? ""} ${u.email ?? ""}`}
+                      onSelect={() => {
+                        setSelectedUser(u);
+                        setSubject(u.sub);
+                        setPickerOpen(false);
+                      }}
+                    >
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate">{userLabel(u)}</span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {u.username}
+                          {u.email ? ` · ${u.email}` : ""}
+                        </span>
+                      </div>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+                {query.trim() && (
+                  <CommandGroup>
+                    <CommandItem
+                      value={`raw-subject-${query}`}
+                      onSelect={() => {
+                        setSelectedUser(null);
+                        setSubject(query.trim());
+                        setPickerOpen(false);
+                      }}
+                    >
+                      Use <span className="mx-1 font-mono">{query.trim()}</span> as a raw subject
+                    </CommandItem>
+                  </CommandGroup>
+                )}
+              </CommandList>
+            </Command>
+          </PopoverContent>
+        </Popover>
         <Select value={role} onValueChange={setRole}>
           <SelectTrigger size="sm" className="w-32">
             <SelectValue />
