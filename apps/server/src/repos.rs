@@ -330,6 +330,111 @@ pub async fn patch_repo(
     Json(RepoResponse::from(repository)).into_response()
 }
 
+/// `DELETE /repos/{id}` (NF-37: "repository delete — refuse rather than
+/// corrupt"). Requires `admin`, and refuses an org-less repository the
+/// same way `patch_repo` already does — deleting one is *more*
+/// consequential than flipping its visibility, not less, so the same
+/// "no admin distinct from any other authenticated caller" restriction
+/// applies at least as strongly.
+///
+/// **Refuses outright rather than repacking** if this repository is a
+/// fork-network root any live fork still depends on
+/// (`MetadataRepository::is_fork_network_root_with_live_forks`) — forks
+/// share objects via `objects/info/alternates` pointing directly at this
+/// repository's own `objects/` directory; deleting it out from under a
+/// live fork would leave that fork's own history unreadable. A real
+/// repack-and-reparent onto a surviving fork is real, separate future
+/// scope (this task's own DoD title is "refuse rather than corrupt," not
+/// "never blocked") — the caller detaches/deletes the forks first.
+///
+/// Order of operations, each a real, separate failure mode: (1) the
+/// Postgres row, and everything `ON DELETE CASCADE` reaches from it
+/// (`delete_repository`'s own doc) (2) the `RepositoryDeleted` event, so
+/// `search_indexer`/`code_search_indexer` clean up the one thing a
+/// Postgres cascade can never reach (3) the on-disk git directory. (1)
+/// and (2)/(3) are **not** one atomic transaction — the same accepted
+/// gap `NF-18`'s own domain events already have (that row's own doc: the
+/// metadata trait exposes no transaction across the crate boundary). If
+/// (3) fails after (1)/(2) succeed, the repository is gone from every
+/// API and search result but its bytes linger on disk — a real, named,
+/// bounded gap (a disk-reclaim sweep is real future scope), logged
+/// loudly rather than silently, and strictly safer than the reverse
+/// ordering would be (deleting bytes out from under a still-registered
+/// repository's own routes, which would then 500 trying to read them).
+pub async fn delete_repo(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Admin).await {
+        return authn::forbidden(e);
+    }
+
+    let repository = match state.metadata.get_repository(repo_id).await {
+        Ok(repository) => repository,
+        Err(e) => return error_response(e),
+    };
+    let Some(org_id) = repository.org_id else {
+        return error_response(Error::InvalidInput(
+            "a repository with no organization cannot be deleted through this route -- \
+             org-less repositories have no admin distinct from any other authenticated caller"
+                .to_string(),
+        ));
+    };
+
+    match state.metadata.is_fork_network_root_with_live_forks(repo_id).await {
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                "this repository is a fork-network root with real, live forks -- detach or delete them first",
+            )
+                .into_response();
+        }
+        Ok(false) => {}
+        Err(e) => return error_response(e),
+    }
+
+    if let Err(e) = state.metadata.delete_repository(repo_id).await {
+        return error_response(e);
+    }
+
+    // P1-6/NF-9's own trap, now for delete too: `CasbinAuthorizer`'s
+    // `resource_facts_of` cache (`Finding 3`) deliberately serves a stale
+    // answer instead of erroring when a refresh fails -- built for a
+    // real Postgres *outage*, but a deleted repository's refresh also
+    // fails (a real `NotFound`), so without this invalidation a request
+    // already holding this repository's facts cached would keep sailing
+    // straight through `enforce` after the row is gone, all the way to
+    // `GitBackend` trying to open a now-missing directory (found live:
+    // that path 500s, not 404s). Same call `patch_repo` already makes
+    // after its own visibility/archive writes.
+    if let Ok(org) = state.organizations.get_organization(OrgId::new(org_id)).await {
+        crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org.path).await;
+    }
+
+    let event = crate::events::RepositoryDeleted { repo: repo_id.to_string() };
+    let payload = serde_json::to_value(&event).expect("RepositoryDeleted always serializes to a valid JSON value");
+    if let Err(e) =
+        crate::outbox::record_event(&state.db_pool, repo_id.as_uuid(), crate::events::REPOSITORY_DELETED_TOPIC, &repo_id.to_string(), &payload).await
+    {
+        tracing::error!(
+            error = %e, repo_id = %repo_id,
+            "failed to record the RepositoryDeleted outbox event -- search indexes will not clean up for this repository until manually reindexed"
+        );
+    }
+
+    let repo_dir = state.storage.repo_dir(repo_id);
+    if let Err(e) = tokio::fs::remove_dir_all(&repo_dir).await {
+        tracing::error!(
+            error = %e, repo_id = %repo_id, path = %repo_dir.display(),
+            "failed to remove the repository's on-disk directory after deleting its metadata row -- its bytes remain on disk"
+        );
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub async fn fork_repo(
     State(state): State<AppState>,
     headers: HeaderMap,

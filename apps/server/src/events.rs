@@ -69,6 +69,13 @@ pub const CHECK_RUN_COMPLETED_TOPIC: &str = "check-run-completed";
 /// reasoning `SECRET_DECRYPTED_TOPIC` already gives), but a per-resource
 /// key still gives a human something to grep an audit UI for.
 pub const MCP_TOOL_CALL_TOPIC: &str = "mcp-tool-call";
+/// `NF-37`. Published once a repository's `repository` row (and every
+/// row that cascades from it via `ON DELETE CASCADE`) is gone from
+/// Postgres — the signal `search_indexer`/`code_search_indexer` need to
+/// delete that repo's own tantivy documents, since neither index is a
+/// Postgres table a `DELETE` cascade can ever reach. Keyed by `repo_id`,
+/// same reasoning as every other per-repository topic above.
+pub const REPOSITORY_DELETED_TOPIC: &str = "repository-deleted";
 
 /// P1-13: the single source of truth for "every domain event topic that
 /// exists" — used both by [`EventProducer::new`] (topic provisioning) and
@@ -92,6 +99,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     REVIEW_SUBMITTED_TOPIC,
     CHECK_RUN_COMPLETED_TOPIC,
     MCP_TOOL_CALL_TOPIC,
+    REPOSITORY_DELETED_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -200,6 +208,17 @@ pub struct McpToolCall {
     pub tool: String,
     pub resource_ref: String,
     pub outcome: Option<String>,
+}
+
+/// `NF-37`, published from `apps/server::repos::delete_repo` immediately
+/// after the real `repository` row (and everything that cascades from it)
+/// is gone. Deliberately just the id — a deleted repository's own
+/// `search_indexer`/`code_search_indexer` consumers only ever need it to
+/// call `delete_repo` on their own tantivy index; there is no other field
+/// to carry once the row itself no longer exists to read one from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepositoryDeleted {
+    pub repo: String,
 }
 
 #[derive(Clone)]

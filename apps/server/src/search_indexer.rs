@@ -73,7 +73,7 @@
 //! deliberately deferred scope limit rather than silently accepted.
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
-use crate::events::{self, RepositoryUpdated};
+use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::RepoId;
 use git::GitBackend;
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -97,17 +97,52 @@ pub fn spawn_consumer(
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the search-indexer consumer: {e}"));
-    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC]).expect("failed to subscribe to the repository-updated topic");
+    // NF-37: subscribed alongside `REPOSITORY_UPDATED_TOPIC` on the same
+    // consumer/group id, not a second one -- one node-local index, one
+    // writer, one real place to serialize every mutation against it
+    // (`run_with_dlq`'s own single-message-at-a-time loop already gives
+    // that for free across both topics).
+    consumer
+        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::REPOSITORY_DELETED_TOPIC])
+        .expect("failed to subscribe to the repository-updated/repository-deleted topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, SEARCH_INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+        run_with_dlq(consumer, &brokers, SEARCH_INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let git_backend = git_backend.clone();
             let search_index = search_index.clone();
-            async move { index(git_backend.as_ref(), search_index.as_ref(), &payload).await }
+            async move {
+                if topic == events::REPOSITORY_DELETED_TOPIC {
+                    delete(search_index.as_ref(), &payload)
+                } else {
+                    index(git_backend.as_ref(), search_index.as_ref(), &payload).await
+                }
+            }
         })
         .await;
     })
+}
+
+/// The `RepositoryDeleted` handler -- deliberately synchronous (no
+/// `.await` in its own body), unlike `index` above: `CommitSearchIndex::delete_repo`
+/// is a plain, already-fast tantivy call, no `GitBackend` round trip
+/// needed the way indexing a push's real commits requires.
+// `pub(crate)`: `apps/server`'s own top-level test module calls this
+// directly with a synthetic `RepositoryDeleted` payload, the same "skip
+// the Kafka hop, call the handler directly" pattern `code_search_indexer::index`
+// already established for NF-35's own real end-to-end test.
+pub(crate) fn delete(search_index: &CommitSearchIndex, payload: &[u8]) -> HandlerOutcome {
+    let event: RepositoryDeleted = match serde_json::from_slice(payload) {
+        Ok(e) => e,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryDeleted payload: {e}")),
+    };
+    let Ok(repo_uuid) = Uuid::parse_str(&event.repo) else {
+        return HandlerOutcome::Poison(format!("RepositoryDeleted.repo is not a UUID: {}", event.repo));
+    };
+    match search_index.delete_repo(RepoId::new(repo_uuid)) {
+        Ok(()) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to delete repo {repo_uuid} from the search index: {e}")),
+    }
 }
 
 /// Cold-start backfill: walks `commit_index` (P2-6's own persistent

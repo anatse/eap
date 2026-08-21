@@ -826,7 +826,8 @@ fn build_app(state: AppState) -> Router {
         // own registration rather than fitting under an existing one.
         .route("/repos/import", post(repos::import_repo))
         // NF-9/NF-9b: visibility + archive state (`repos::patch_repo`).
-        .route("/repos/{id}", axum::routing::patch(repos::patch_repo))
+        // NF-37: real deletion, refuse-rather-than-corrupt (`repos::delete_repo`).
+        .route("/repos/{id}", axum::routing::patch(repos::patch_repo).delete(repos::delete_repo))
         .route("/repos/{id}/fork", post(repos::fork_repo))
         .route("/repos/{id}/tree", get(browse::get_tree))
         .route("/repos/{id}/blob", get(browse::get_blob))
@@ -1279,6 +1280,7 @@ mod tests {
             body: Some(r#"{"path":"x","org_id":"00000000-0000-0000-0000-000000000000","remote_url":"https://example.invalid/x.git"}"#),
         },
         RouteSpec { method: "PATCH", path: "/repos/{id}", body: Some(r#"{"visibility":"internal"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob/raw", body: None },
@@ -4397,6 +4399,125 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "Write should be restored the moment the repository is unarchived");
     }
 
+    // ------------------------------------------------------------------
+    // NF-37 — repository delete: refuse rather than corrupt.
+    // ------------------------------------------------------------------
+
+    /// The real, successful path: `DELETE /repos/{id}` removes the
+    /// Postgres row, publishes a real `RepositoryDeleted` outbox row (the
+    /// signal `search_indexer`/`code_search_indexer` need — asserted here
+    /// the same way NF-18's own `merge_request_lifecycle_events_land_real_outbox_rows_on_their_own_topics`
+    /// asserts its events, not by waiting out a live Kafka round trip),
+    /// and removes the real on-disk git directory.
+    #[tokio::test]
+    async fn delete_repo_removes_the_row_the_disk_directory_and_publishes_a_real_repository_deleted_event() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (org_id, bare_repo_path, repo_address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&repo_address).await.unwrap();
+        assert!(tokio::fs::metadata(&bare_repo_path).await.is_ok(), "sanity: the repo's own directory must exist before deletion");
+
+        let app = build_app(state);
+
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        // The Postgres row is genuinely gone, not just hidden from list/read.
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree?ref=main")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the repository's own routes must 404 once it's deleted");
+
+        // The real `RepositoryDeleted` outbox row -- the signal
+        // `search_indexer`/`code_search_indexer` need, asserted the same
+        // way NF-18's own MR-lifecycle test asserts its events.
+        let deleted: (serde_json::Value,) = sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'repository-deleted' AND event_key = $1")
+            .bind(repo_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("a real RepositoryDeleted outbox row must exist");
+        assert_eq!(deleted.0["repo"], repo_id.to_string());
+
+        // The real on-disk directory is gone, not just the metadata row.
+        assert!(tokio::fs::metadata(&bare_repo_path).await.is_err(), "the repository's own on-disk directory must be removed");
+    }
+
+    /// Same restriction `patch_repo` already establishes for visibility/
+    /// archive state, now for delete — an org-less repository has no
+    /// `admin` distinct from any other authenticated caller, so deleting
+    /// one through this route (rather than, say, direct DB access by an
+    /// operator) is refused outright, not silently allowed for whichever
+    /// authenticated caller happens to ask first.
+    #[tokio::test]
+    async fn delete_repo_refuses_an_org_less_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let (repo_id, _bare_repo_path) = create_test_repo(&state, &format!("orgless-delete-{}", Uuid::new_v4().simple())).await;
+
+        let app = build_app(state);
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Genuinely untouched -- a harmless no-op PATCH (`patch_repo`
+        // itself 404s on a real `get_repository` miss) confirms the row
+        // is still there. The repo itself has no commits yet, so its own
+        // `/tree` route would 404 on an unborn HEAD regardless of
+        // deletion state and isn't the right signal here.
+        let (status, body) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({})).await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "a refused delete must not have removed the repository, got {body}");
+    }
+
+    /// The headline NF-37 proof, "refuse rather than corrupt": a
+    /// fork-network root with a real, live fork cannot be deleted (409),
+    /// exactly the case that would otherwise leave the fork's own
+    /// `objects/info/alternates` pointing at a directory that no longer
+    /// exists. Deleting the fork *first* (itself a real, successful
+    /// delete — nothing else depends on it) clears the way, and the
+    /// former root then deletes cleanly.
+    #[tokio::test]
+    async fn delete_repo_refuses_a_fork_network_root_with_live_forks_but_succeeds_once_they_are_gone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (org_id, bare_repo_path, repo_address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let root_id = state.metadata.resolve_org_qualified_path(&repo_address).await.unwrap();
+
+        let app = build_app(state);
+
+        let (status, forked) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{root_id}/fork"),
+            serde_json::json!({ "path": format!("fork-{}", Uuid::new_v4().simple()), "org_id": org_id.as_uuid() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{forked}");
+        let fork_id = forked["id"].as_str().unwrap();
+
+        // The root cannot be deleted while its real fork lives.
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{root_id}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{root_id}/tree")).await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "a refused delete must not have removed the network root");
+
+        // The fork itself has no forks of its own -- it deletes cleanly.
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{fork_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        // With its only fork gone, the former root now deletes cleanly too.
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{root_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
     /// Finding 5 (2026-07-30 review), user's call: forbid at the edge, same
     /// call as Finding 4. Forking an org-scoped repo with no destination
     /// `org_id` would land the fork -- a real ref/object share, not an
@@ -7218,6 +7339,22 @@ mod tests {
         // a parse that was never going to succeed for those.
         let json = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
+    /// `get_json_as`'s `DELETE` counterpart -- NF-37's own `DELETE
+    /// /repos/{id}` is the first route this file's own test suite needs
+    /// a dedicated DELETE helper for (every earlier delete-shaped test
+    /// built its `Request` by hand at the one call site that needed it).
+    async fn delete_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("DELETE").uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, json)
     }
 
@@ -11080,6 +11217,54 @@ mod tests {
         let hits = state.file_content_index.search(&term, Some(repo_id), 10).unwrap();
         assert_eq!(hits.len(), 1, "the backfill must have indexed this repository's pre-existing content");
         assert_eq!(hits[0].path, "pre_existing.rs");
+    }
+
+    /// NF-37's own consumer-side proof: `search_indexer::delete`/
+    /// `code_search_indexer::delete`, called directly with a synthetic
+    /// `RepositoryDeleted` payload (skipping the Kafka hop, the same
+    /// pattern `code_search_indexer::index`'s own real end-to-end test
+    /// already established) — both real tantivy indexes actually lose
+    /// that repository's documents, and a sibling repository's
+    /// identically-worded content survives untouched.
+    #[tokio::test]
+    async fn repository_deleted_handlers_remove_that_repos_own_documents_from_both_search_indexes() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+
+        let repo_a = RepoId::generate();
+        let repo_b = RepoId::generate();
+        let marker = format!("uniqueTermDeleteXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        state
+            .search_index
+            .index_commits(&[
+                search::IndexedCommit { repo_id: repo_a, sha: "a".repeat(40), message: marker.clone(), author_name: "A".to_string(), author_email: "a@example.com".to_string(), author_time: chrono::Utc::now() },
+                search::IndexedCommit { repo_id: repo_b, sha: "b".repeat(40), message: marker.clone(), author_name: "B".to_string(), author_email: "b@example.com".to_string(), author_time: chrono::Utc::now() },
+            ])
+            .unwrap();
+        state
+            .file_content_index
+            .index_files(&[
+                search::IndexedFile { repo_id: repo_a, path: "a.rs".to_string(), blob_oid: "a1".to_string(), content: marker.clone() },
+                search::IndexedFile { repo_id: repo_b, path: "b.rs".to_string(), blob_oid: "b1".to_string(), content: marker.clone() },
+            ])
+            .unwrap();
+        assert_eq!(state.search_index.search(&marker, None, 10).unwrap().len(), 2);
+        assert_eq!(state.file_content_index.search(&marker, None, 10).unwrap().len(), 2);
+
+        let event = events::RepositoryDeleted { repo: repo_a.as_uuid().to_string() };
+        let payload = serde_json::to_vec(&event).unwrap();
+        assert!(matches!(search_indexer::delete(&state.search_index, &payload), dlq::HandlerOutcome::Handled));
+        assert!(matches!(code_search_indexer::delete(&state.file_content_index, &payload), dlq::HandlerOutcome::Handled));
+
+        let remaining_commits = state.search_index.search(&marker, None, 10).unwrap();
+        assert_eq!(remaining_commits.len(), 1, "only repo_a's commit should be gone, got {remaining_commits:?}");
+        assert_eq!(remaining_commits[0].repo_id, repo_b);
+
+        let remaining_files = state.file_content_index.search(&marker, None, 10).unwrap();
+        assert_eq!(remaining_files.len(), 1, "only repo_a's file should be gone, got {remaining_files:?}");
+        assert_eq!(remaining_files[0].repo_id, repo_b);
     }
 
     /// `GET /search/code` — `search_commits_route_requires_auth_and_hides_repos_the_caller_cannot_read`'s

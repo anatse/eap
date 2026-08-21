@@ -45,7 +45,7 @@
 //! background task catches up.
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
-use crate::events::{self, RepositoryUpdated};
+use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
 use git::{ChangeKind, GitBackend};
 use metadata::MetadataRepository;
@@ -99,17 +99,46 @@ pub fn spawn_consumer(
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the code-search-indexer consumer: {e}"));
-    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC]).expect("failed to subscribe to the repository-updated topic");
+    // NF-37: same reasoning as `search_indexer::spawn_consumer`'s
+    // identical change -- one node-local index, one writer, subscribed on
+    // the same consumer/group id rather than a second one.
+    consumer
+        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::REPOSITORY_DELETED_TOPIC])
+        .expect("failed to subscribe to the repository-updated/repository-deleted topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, CODE_SEARCH_INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+        run_with_dlq(consumer, &brokers, CODE_SEARCH_INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let git_backend = git_backend.clone();
             let file_content_index = file_content_index.clone();
-            async move { index(git_backend.as_ref(), file_content_index.as_ref(), &payload).await }
+            async move {
+                if topic == events::REPOSITORY_DELETED_TOPIC {
+                    delete(file_content_index.as_ref(), &payload)
+                } else {
+                    index(git_backend.as_ref(), file_content_index.as_ref(), &payload).await
+                }
+            }
         })
         .await;
     })
+}
+
+/// The `RepositoryDeleted` handler -- deliberately synchronous, same
+/// reasoning as `search_indexer::delete`'s identical sibling.
+// `pub(crate)`: same reasoning as `search_indexer::delete`'s identical
+// visibility change.
+pub(crate) fn delete(file_content_index: &FileContentIndex, payload: &[u8]) -> HandlerOutcome {
+    let event: RepositoryDeleted = match serde_json::from_slice(payload) {
+        Ok(e) => e,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryDeleted payload: {e}")),
+    };
+    let Ok(repo_uuid) = Uuid::parse_str(&event.repo) else {
+        return HandlerOutcome::Poison(format!("RepositoryDeleted.repo is not a UUID: {}", event.repo));
+    };
+    match file_content_index.delete_repo(RepoId::new(repo_uuid)) {
+        Ok(()) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to delete repo {repo_uuid} from the file-content search index: {e}")),
+    }
 }
 
 /// Reads and filters one push's net changed file set into indexable

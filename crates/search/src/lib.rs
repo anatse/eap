@@ -186,6 +186,24 @@ impl CommitSearchIndex {
         Ok(())
     }
 
+    /// NF-37: deletes every document for `repo_id` -- the real gap this
+    /// crate's own module doc used to name ("no delete-by-repo method at
+    /// all"), closed now that a repository can actually be deleted.
+    /// `delete_term` matches tantivy's own exact-match semantics for a
+    /// `STRING` field (no tokenization to worry about, unlike `message`),
+    /// so this can never delete a different repository's documents by
+    /// partial match. A repository with zero indexed commits (never
+    /// pushed to, or created and deleted before its first push landed) is
+    /// a harmless no-op -- `delete_term` on a term matching nothing is not
+    /// an error.
+    pub fn delete_repo(&self, repo_id: RepoId) -> Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        writer.delete_term(Term::from_field_text(self.fields.repo_id, &repo_id.to_string()));
+        writer.commit().map_err(|e| Error::Other(format!("failed to commit the search index after a delete: {e}")))?;
+        self.reader.reload().map_err(|e| Error::Other(format!("failed to reload the search index reader: {e}")))?;
+        Ok(())
+    }
+
     /// Full-text search over `message`/`author_name`, optionally scoped to
     /// one repository (a hard `TermQuery` filter, `Occur::Must`-combined
     /// with the parsed text query — proven correct against a real
@@ -364,5 +382,35 @@ mod tests {
         let index = CommitSearchIndex::create_in_ram();
         index.index_commits(&[]).unwrap();
         assert!(index.search("anything", None, 10).unwrap().is_empty());
+    }
+
+    /// NF-37: `delete_repo` removes exactly that repository's own
+    /// documents -- a sibling repo's identically-worded commit must
+    /// survive untouched, the same "exact match, not a partial one"
+    /// property `delete_term` on a `STRING` field is supposed to give.
+    #[test]
+    fn delete_repo_removes_only_that_repositorys_own_documents() {
+        let repo_a = RepoId::generate();
+        let repo_b = RepoId::generate();
+        let index = CommitSearchIndex::create_in_ram();
+        index
+            .index_commits(&[
+                commit(repo_a, "a1", "fix the real bug", "A", "a@example.com", 1),
+                commit(repo_b, "b1", "fix the real bug", "B", "b@example.com", 2),
+            ])
+            .unwrap();
+        assert_eq!(index.search("real bug", None, 10).unwrap().len(), 2);
+
+        index.delete_repo(repo_a).unwrap();
+
+        let remaining = index.search("real bug", None, 10).unwrap();
+        assert_eq!(remaining.len(), 1, "only repo_a's document should be gone, got {remaining:?}");
+        assert_eq!(remaining[0].repo_id, repo_b, "repo_b's own commit must survive untouched");
+    }
+
+    #[test]
+    fn deleting_a_repo_with_nothing_indexed_is_a_harmless_no_op() {
+        let index = CommitSearchIndex::create_in_ram();
+        index.delete_repo(RepoId::generate()).unwrap();
     }
 }

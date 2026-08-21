@@ -276,6 +276,35 @@ pub trait MetadataRepository: Send + Sync {
     /// caller-supplied, so the timestamp always reflects when the write
     /// actually happened, not a client's clock.
     async fn set_repository_archived(&self, id: RepoId, archived: bool) -> Result<Repository>;
+
+    /// NF-37: whether any *other* repository's `fork_network_id` points
+    /// at `id` — the one fact `repos::delete_repo` needs to refuse
+    /// deleting a repository forks still depend on. `fork_network_id` is
+    /// always the *transitive* root (`repos::fork_repo`'s own
+    /// `source.fork_network_id.unwrap_or(source_id)`), never an immediate
+    /// parent, so this single check is complete: a repository that is
+    /// itself a fork but that nothing has ever forked *from* is always
+    /// safe to delete, regardless of its own `fork_parent_id`.
+    async fn is_fork_network_root_with_live_forks(&self, id: RepoId) -> Result<bool>;
+
+    /// NF-37: deletes the `repository` row outright. Every table with a
+    /// real `repo_id` foreign key (`commit_index`, `commit_embedding`,
+    /// `merge_request`, `branch_metadata`, `code_symbol_occurrence`,
+    /// `decision_record`, `agent_provenance`, `commit_comment`, `secret`,
+    /// `webhook_config`, `task_reference`, `mr_status_check`, `lfs_object_meta`,
+    /// `organization.repo_id`) is `ON DELETE CASCADE` (or `SET NULL` for
+    /// `fork_parent_id`/`fork_network_id` themselves) already — Postgres
+    /// does that relational cleanup for free, this call is the one thing
+    /// that triggers it. What this does **not** clean up: the on-disk git
+    /// directory, the search indexes (neither is a Postgres table a
+    /// cascade can reach — `RepositoryDeleted`, published by the caller
+    /// after this succeeds, is what closes those, `search_indexer`/
+    /// `code_search_indexer`'s own new consumers), or blob-store (LFS)
+    /// objects (a real, deliberately named scope cut — see `repos::delete_repo`'s
+    /// own doc). `Ok(())` even if `id` was already gone (delete is
+    /// naturally idempotent; the caller already confirmed existence via
+    /// its own `get_repository` before reaching here).
+    async fn delete_repository(&self, id: RepoId) -> Result<()>;
 }
 
 pub struct PostgresMetadataRepository {
@@ -526,6 +555,20 @@ impl MetadataRepository for PostgresMetadataRepository {
 
         row_to_repository(row.ok_or_else(|| Error::NotFound(format!("repository {id}")))?)
     }
+
+    async fn is_fork_network_root_with_live_forks(&self, id: RepoId) -> Result<bool> {
+        let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM repository WHERE fork_network_id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(exists)
+    }
+
+    async fn delete_repository(&self, id: RepoId) -> Result<()> {
+        sqlx::query("DELETE FROM repository WHERE id = $1").bind(id.as_uuid()).execute(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +597,48 @@ mod tests {
         assert_eq!(fetched.disk_path, created.disk_path);
         assert_eq!(fetched.fork_parent_id, None, "a normal repository must not carry fork lineage");
         assert_eq!(fetched.fork_network_id, None);
+    }
+
+    /// NF-37: `is_fork_network_root_with_live_forks` is the one real fact
+    /// `repos::delete_repo` refuses a deletion on -- a network root with a
+    /// real, live fork reports `true`; the fork itself (whose own
+    /// `fork_network_id` points at a *different* row, the root) reports
+    /// `false`, since nothing's `fork_network_id` points at the fork
+    /// itself. An ordinary, never-forked repository also reports `false`.
+    #[tokio::test]
+    async fn is_fork_network_root_with_live_forks_is_true_only_for_a_root_with_a_real_fork() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+
+        let root_id = RepoId::generate();
+        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git").await.unwrap();
+        let fork_id = RepoId::generate();
+        repo.create_fork_repository(fork_id, unique_path("fork"), None, "/data/repos/fork.git", root_id, root_id).await.unwrap();
+
+        assert!(repo.is_fork_network_root_with_live_forks(root_id).await.unwrap(), "the network root has a real, live fork");
+        assert!(!repo.is_fork_network_root_with_live_forks(fork_id).await.unwrap(), "the fork itself has no forks of its own");
+
+        let never_forked_id = RepoId::generate();
+        repo.create_repository(never_forked_id, unique_path("standalone"), None, "/data/repos/standalone.git").await.unwrap();
+        assert!(!repo.is_fork_network_root_with_live_forks(never_forked_id).await.unwrap(), "an ordinary repository has no forks");
+    }
+
+    /// NF-37: `delete_repository` actually removes the row, and does so
+    /// idempotently -- a second delete of an already-gone repository must
+    /// not error (`repos::delete_repo`'s own doc: the caller already
+    /// confirmed existence before reaching here, so idempotency here is a
+    /// safety margin, not something normal operation relies on).
+    #[tokio::test]
+    async fn delete_repository_removes_the_row_and_is_idempotent() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool);
+        let id = RepoId::generate();
+        repo.create_repository(id, unique_path("todelete"), None, "/data/repos/todelete.git").await.unwrap();
+
+        repo.delete_repository(id).await.unwrap();
+        assert!(matches!(repo.get_repository(id).await, Err(Error::NotFound(_))), "the row must actually be gone");
+
+        repo.delete_repository(id).await.unwrap();
     }
 
     /// NF-11 (`tasks/new_features_plan.md` §3.1): the DoD's own test, "no

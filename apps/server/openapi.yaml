@@ -187,6 +187,46 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such repository.
+    delete:
+      operationId: deleteRepo
+      summary: Delete a repository — refuse rather than corrupt (NF-37).
+      description: >
+        Requires `admin`; refused (400) on an org-less repository, same
+        restriction as PATCH /repos/{id}. Refused (409) if this
+        repository is a fork-network root with real, live forks —
+        forks share objects via `objects/info/alternates` pointing
+        directly at this repository's own object store, so deleting it
+        would leave those forks' history unreadable; detach or delete
+        them first. On success, deletes the Postgres row (every real
+        `repo_id` foreign key cascades from it), publishes a
+        `RepositoryDeleted` event so the commit/file-content search
+        indexes clean up their own documents (neither is a Postgres
+        table a cascade can reach), and removes the on-disk git
+        directory. Does not clean up blob-store (LFS) objects — a real,
+        named scope cut, not attempted here.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "400":
+          description: The repository has no organization.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such repository.
+        "409":
+          description: This repository is a fork-network root with real, live forks.
   /repos/{id}/fork:
     post:
       operationId: forkRepo

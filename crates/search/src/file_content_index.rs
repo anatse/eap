@@ -166,6 +166,17 @@ impl FileContentIndex {
         Ok(())
     }
 
+    /// NF-37: `CommitSearchIndex::delete_repo`'s sibling -- see that
+    /// method's own doc for the exact-match/no-op-on-nothing-indexed
+    /// reasoning, identical here.
+    pub fn delete_repo(&self, repo_id: RepoId) -> Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        writer.delete_term(Term::from_field_text(self.fields.repo_id, &repo_id.to_string()));
+        writer.commit().map_err(|e| Error::Other(format!("failed to commit the file-content search index after a delete: {e}")))?;
+        self.reader.reload().map_err(|e| Error::Other(format!("failed to reload the file-content search index reader: {e}")))?;
+        Ok(())
+    }
+
     /// Full-text search over `content`, optionally scoped to one
     /// repository -- identical shape to `CommitSearchIndex::search`.
     pub fn search(&self, query: &str, repo_id: Option<RepoId>, limit: usize) -> Result<Vec<FileHit>> {
@@ -300,6 +311,32 @@ mod tests {
         let index = FileContentIndex::create_in_ram();
         index.index_files(&[]).unwrap();
         assert!(index.search("anything", None, 10).unwrap().is_empty());
+    }
+
+    /// NF-37: `CommitSearchIndex`'s identical `delete_repo` proof, for
+    /// this index -- a sibling repo's identically-worded file must
+    /// survive untouched.
+    #[test]
+    fn delete_repo_removes_only_that_repositorys_own_documents() {
+        let repo_a = RepoId::generate();
+        let repo_b = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        index
+            .index_files(&[file(repo_a, "a.rs", "a1", "fn shared_marker() {}"), file(repo_b, "b.rs", "b1", "fn shared_marker() {}")])
+            .unwrap();
+        assert_eq!(index.search("shared_marker", None, 10).unwrap().len(), 2);
+
+        index.delete_repo(repo_a).unwrap();
+
+        let remaining = index.search("shared_marker", None, 10).unwrap();
+        assert_eq!(remaining.len(), 1, "only repo_a's document should be gone, got {remaining:?}");
+        assert_eq!(remaining[0].repo_id, repo_b, "repo_b's own file must survive untouched");
+    }
+
+    #[test]
+    fn deleting_a_repo_with_nothing_indexed_is_a_harmless_no_op() {
+        let index = FileContentIndex::create_in_ram();
+        index.delete_repo(RepoId::generate()).unwrap();
     }
 
     /// A real user request ("in the list of found files, highlight the
