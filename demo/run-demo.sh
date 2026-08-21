@@ -129,6 +129,23 @@ cmd_up() {
     echo "server already running (pid $(cat "$DEMO_DIR/server.pid")), leaving it up."
   else
     echo "== starting the server =="
+    # NF-32 (found live, scenario_agent_gateway.sh's own 7F step): the
+    # real isolated-Job validate_proposed_change path needs an image on
+    # the allowlist (NF-1's own fail-closed default is empty) and a
+    # `git_clone_base_url` the Job's own pod -- on the cluster network,
+    # not sharing this host's -- can actually reach; `127.0.0.1` only
+    # ever works when the pod shares this host's network namespace (see
+    # `git_clone_base_url`'s own doc in `config.rs`), which this
+    # project's real dev cluster doesn't set up for these Jobs. Detected
+    # via `hostname -I`'s first real address, not hardcoded, since this
+    # is genuinely different per machine -- a real deployment still needs
+    # to override `APP_GIT_CLONE_BASE_URL` itself if this guess is wrong
+    # (multiple NICs, a cluster on a different host entirely).
+    LAN_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    if [ -z "$LAN_ADDR" ]; then
+      echo "warning: could not auto-detect a LAN address; validate_proposed_change's real k8s Job path (7F) may not reach this server -- set APP_GIT_CLONE_BASE_URL yourself if so." >&2
+      LAN_ADDR="127.0.0.1"
+    fi
     # P3-6: APP_SSH_HOST_KEY_PATH pinned under demo/data/ explicitly, same
     # reasoning as APP_REPO_ROOT below it -- AppConfig's own default
     # ("./data/ssh_host_key") is relative to wherever this script itself
@@ -136,6 +153,8 @@ cmd_up() {
     # stray host-key file outside the demo stand's own scoped data dir.
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
       APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
+      APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest}" \
+      APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-http://$LAN_ADDR:8080}" \
       "$ROOT_DIR/target/release/server" >"$DEMO_DIR/server.log" 2>&1 &
     echo $! >"$DEMO_DIR/server.pid"
     echo "server pid $(cat "$DEMO_DIR/server.pid"), logging to $DEMO_DIR/server.log"

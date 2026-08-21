@@ -153,7 +153,7 @@ echo "$SEARCH" | jq -e '.hits | length >= 1' >/dev/null \
 echo "== 5. 7A write path -- propose_file_change -> open_merge_request =="
 BRANCH="agent/demo-$SUFFIX"
 PROPOSE="$(mcp_call propose_file_change "$(jq -n --arg id "$REPO_ID" --arg branch "$BRANCH" \
-  '{repo_id:$id, new_branch:$branch, base_ref:"main", path:"NOTES.md", content:"proposed by the agent gateway demo\n", message:"agent: propose a new file", author_name:"Demo Agent", author_email:"agent@example.com"}')")"
+  '{repo_id:$id, new_branch:$branch, base_ref:"main", files:[{path:"NOTES.md", content:"proposed by the agent gateway demo\n"}], message:"agent: propose a new file", author_name:"Demo Agent", author_email:"agent@example.com"}')")"
 NEW_SHA="$(echo "$PROPOSE" | jq -r '.commit')"
 [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != "null" ] && ok "propose_file_change created a real commit on a real new branch: $NEW_SHA" || { bad "propose_file_change failed: $PROPOSE"; exit 1; }
 
@@ -184,18 +184,26 @@ echo "$REFS" | jq -e '.occurrences | length >= 1' >/dev/null \
   && ok "find_code_references found the real seeded add() function" || bad "no occurrences from find_code_references: $REFS"
 
 echo "== 8. 7C -- semantic_search_commits (real pgvector nearest-neighbor) =="
+# NF-21's own real per-subject rate limit (30-call burst, ~1 token/50s
+# refill) is shared across this whole script's one identity -- a
+# once-per-second poll here would burn up to 30 more calls on top of
+# the ~15 this script already made by this point, real enough to starve
+# a later step (found live: step 9 failing with a real "rate limit
+# exceeded" after this loop ran its full 30 attempts). 10 attempts,
+# 3s apart, keeps the same real ~30s worst-case wait while spending a
+# third as much of the shared budget.
 FOUND=0
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 10 ]; do
   SEMANTIC="$(mcp_call semantic_search_commits "$(jq -n --arg id "$REPO_ID" '{repo_id:$id, query:"a starter project with an addition helper", limit:5}')" 2>/dev/null || echo '{}')"
   if echo "$SEMANTIC" | jq -e '.hits | length >= 1' >/dev/null 2>&1; then
     FOUND=1
     break
   fi
   i=$((i + 1))
-  sleep 1
+  sleep 3
 done
-[ "$FOUND" = "1" ] && ok "semantic_search_commits found a real nearest-neighbor match (embedding pipeline caught up after $i s)" || bad "semantic_search_commits never returned a hit within the deadline"
+[ "$FOUND" = "1" ] && ok "semantic_search_commits found a real nearest-neighbor match (embedding pipeline caught up after $((i * 3)) s)" || bad "semantic_search_commits never returned a hit within the deadline"
 
 echo "== 9. 7F -- validate_proposed_change (a real, isolated Kubernetes Job) =="
 if kubectl get nodes >/dev/null 2>&1; then
