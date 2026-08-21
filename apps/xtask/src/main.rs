@@ -44,6 +44,11 @@
 //!   reports the real blast radius (how many repos are org-less today)
 //!   against a real Postgres before the migration ever applies — see
 //!   `nf11_backfill_report.rs`.
+//! - `capability-matrix` (`tasks/new_features_plan.md` NF-31): "a live
+//!   capability matrix page is structurally impossible" — generates the
+//!   same thing offline instead, from `GATED_ROUTES`, `openapi.yaml`,
+//!   real test names, and real `demo/scenario_*.sh` scripts — see
+//!   `capability_matrix.rs`.
 //!
 //! Run via `cargo run -p xtask -- <subcommand>` (see also `.github/workflows/ci.yml`).
 
@@ -51,6 +56,7 @@ mod bench_merge;
 mod bench_search;
 mod bench_storage;
 mod build_report;
+mod capability_matrix;
 mod clippy_report;
 mod load_test;
 mod nf11_backfill_report;
@@ -74,10 +80,11 @@ fn main() -> ExitCode {
         Some("weblint-report") => weblint_report::run(&args[1..]),
         Some("build-report") => build_report::run(&args[1..]),
         Some("nf11-backfill-report") => nf11_backfill_report::run(&args[1..]),
+        Some("capability-matrix") => capability_matrix::run(&args[1..]),
         Some("lint-deps") | None => lint_deps(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, or `nf11-backfill-report`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
             );
             ExitCode::FAILURE
         }

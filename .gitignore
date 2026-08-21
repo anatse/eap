@@ -32,4 +32,5 @@ tasks/common
 # for the PR's check-run -- never committed
 /build-summary.txt
 /build-annotations.json
+/capability-matrix.md
 /build-step-*.log

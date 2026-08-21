@@ -25,6 +25,11 @@ auth = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 common = { workspace = true }
 search = { workspace = true }
+# NF-31: `capability-matrix` parses the real `apps/server/openapi.yaml`
+# the exact same typed way `apps/server`'s own `openapi_contract` test
+# already does -- reusing that, not a second hand-rolled YAML reader.
+openapiv3 = "2.2.0"
+serde_yaml = "0.9.34"
 # clippy-report (2026-08-17): parses `cargo clippy --message-format=json`
 # to turn real warnings into a PR-visible summary + check-run annotations
 # -- see ARCHITECTURE.md §4.2a and IMPLEMENTATION_PRINCIPLES.md §4a.
