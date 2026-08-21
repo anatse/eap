@@ -4,6 +4,7 @@
 //! |---|---|
 //! | `POST /repos/{id}/mirrors` | `admin` on the repo |
 //! | `GET /repos/{id}/mirrors` | `admin` on the repo |
+//! | `DELETE /repos/{id}/mirrors/{mirror_id}` | `admin` on the repo |
 //!
 //! `admin`, matching `branch_protection.rs`'s own reasoning: configuring
 //! a pull-mirror is a structural change to the repository (an external
@@ -11,7 +12,8 @@
 //! doesn't control moment-to-moment), the same class of decision
 //! `Action::Admin` already covers -- and `branch_protection.rs`'s own
 //! `list_rules` gates its list route the same way its create route does,
-//! the direct precedent followed here for `list_mirrors` too.
+//! the direct precedent followed here for `list_mirrors`/`delete_mirror`
+//! too.
 //!
 //! **UI-6's own real gap, closed here**: `GET` didn't exist at all until
 //! now -- `MirrorRepository::list_all_mirrors` (unscoped/global, used by
@@ -19,8 +21,14 @@
 //! the only way a caller ever saw a mirror's row, with no way to see it
 //! again afterward, let alone its `last_sync_status`/`last_synced_at`
 //! (real fields, populated by `mirror_scheduler.rs`, but with no route
-//! that ever returned them back out). Delete is still real, deliberately
-//! deferred scope -- not this task's own DoD ("mirror sync status").
+//! that ever returned them back out).
+//!
+//! **NF-33 closes `DELETE`, this module's own previously-deferred gap**
+//! — the "detach" half of "import via mirror-then-detach"
+//! (`repos::import_repo`): once a mirrored-in repository has fully
+//! synced, removing its mirror config turns it into an ordinary,
+//! independently-owned repository that no longer takes scheduled
+//! updates from the external remote.
 
 use crate::authn;
 use crate::state::AppState;
@@ -172,6 +180,21 @@ pub async fn list_mirrors(State(state): State<AppState>, headers: HeaderMap, Pat
     }
     match state.mirrors.list_mirrors_for_repo(repo_id).await {
         Ok(mirrors) => Json(mirrors.into_iter().map(MirrorResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// NF-33's own "detach" — see `MirrorRepository::delete_mirror`'s own
+/// doc for what this actually means for a mirror-imported repository.
+/// Same `admin`-on-the-repo gate `create_mirror`/`list_mirrors` already
+/// require.
+pub async fn delete_mirror(State(state): State<AppState>, headers: HeaderMap, Path((id, mirror_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    match state.mirrors.delete_mirror(repo_id, mirror_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
 }

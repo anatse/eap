@@ -94,6 +94,18 @@ pub trait MirrorRepository: Send + Sync {
     /// closed enum: this is operator-facing bookkeeping, not something any
     /// code branches on.
     async fn record_sync_result(&self, id: Uuid, status: &str, synced_at: DateTime<Utc>) -> Result<()>;
+
+    /// NF-33's own "detach" half of "import via mirror-then-detach": once
+    /// an operator is satisfied a mirrored-in repository has fully
+    /// synced, this removes the pull-mirror config so the repository
+    /// stops taking scheduled updates from the external remote and
+    /// becomes an ordinary, independently-owned repository — the same
+    /// real gap this module's own doc used to name ("delete is still
+    /// real, deliberately deferred scope"). Scoped to `repo_id` in the
+    /// query itself, not just checked after the fact, matching
+    /// `BranchProtectionRepository::delete_rule`'s own precedent for
+    /// "not deletable through a mismatched repo id."
+    async fn delete_mirror(&self, repo_id: RepoId, id: Uuid) -> Result<()>;
 }
 
 pub struct PostgresMirrorRepository {
@@ -186,6 +198,19 @@ impl MirrorRepository for PostgresMirrorRepository {
         }
         Ok(())
     }
+
+    async fn delete_mirror(&self, repo_id: RepoId, id: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM mirror_config WHERE repo_id = $1 AND id = $2")
+            .bind(repo_id.as_uuid())
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete mirror config: {e}")))?;
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("mirror config {id}")));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +298,48 @@ mod tests {
         let for_a = mirrors.list_mirrors_for_repo(repo_a).await.unwrap();
         assert_eq!(for_a.len(), 1, "repo_b's own mirror must not leak into repo_a's list");
         assert_eq!(for_a[0].id, a_mirror.id);
+    }
+
+    #[tokio::test]
+    async fn delete_mirror_removes_it_from_the_real_list() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/upstream.git", None).await.unwrap();
+
+        mirrors.delete_mirror(repo_id, id).await.unwrap();
+
+        let remaining = mirrors.list_mirrors_for_repo(repo_id).await.unwrap();
+        assert!(remaining.is_empty(), "the deleted mirror must be gone from its own repo's list");
+    }
+
+    #[tokio::test]
+    async fn delete_mirror_on_an_unknown_id_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let err = mirrors.delete_mirror(repo_id, Uuid::new_v4()).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_mirror_through_a_mismatched_repo_id_is_refused() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_a = a_repo(&pool).await;
+        let repo_b = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_a, MirrorDirection::Pull, "https://example.invalid/upstream.git", None).await.unwrap();
+
+        // repo_b's own admin must not be able to delete repo_a's mirror
+        // just by guessing its id -- same "not reachable through a
+        // mismatched repo id" property this codebase checks everywhere
+        // else a resource is scoped to a repo.
+        let err = mirrors.delete_mirror(repo_b, id).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+
+        let still_there = mirrors.list_mirrors_for_repo(repo_a).await.unwrap();
+        assert_eq!(still_there.len(), 1, "the mismatched-repo delete attempt must not have removed it");
     }
 }

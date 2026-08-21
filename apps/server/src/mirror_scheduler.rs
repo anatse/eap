@@ -35,8 +35,9 @@
 
 use crate::lease;
 use crate::outbox;
-use git::{GitBackend, RemoteCredentials};
-use metadata::{MirrorDirection, MirrorRepository};
+use common::Result;
+use git::{FetchReport, GitBackend, RemoteCredentials};
+use metadata::{MirrorConfig, MirrorDirection, MirrorRepository};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -79,6 +80,55 @@ async fn resolve_credentials(secret_store: &dyn SecretStore, secret_id: Option<c
     }
 }
 
+/// NF-33: the real fetch-then-publish-then-record body, extracted so
+/// `POST /repos/import` can run a mirror's *first* sync immediately,
+/// synchronously, inline with the request that creates it — an import
+/// must feel synchronous ("I imported this repo" means the content is
+/// there when the request returns), not wait up to this scheduler's own
+/// `interval` for the periodic sweep to get to it. Same real
+/// fetch/publish/record sequence `run_once` always ran inline before
+/// this extraction; behavior is unchanged, only reused now. Secondary
+/// bookkeeping failures (the outbox write, `record_sync_result` itself)
+/// are logged, not propagated — a real git fetch that actually
+/// succeeded must not be reported as a failure just because its own
+/// audit trail had trouble, the same "log, don't fail the real outcome"
+/// call `run_once` already made before this split.
+pub async fn sync_one(
+    pool: &PgPool,
+    git_backend: &dyn GitBackend,
+    mirrors: &dyn MirrorRepository,
+    secret_store: &dyn SecretStore,
+    mirror: &MirrorConfig,
+) -> Result<FetchReport> {
+    let creds = resolve_credentials(secret_store, mirror.credentials_secret_id).await;
+    match git_backend.fetch_from_remote(mirror.repo_id, &mirror.remote_url, creds).await {
+        Ok(report) => {
+            if !report.updated_refs.is_empty() {
+                let updates: Vec<(String, String, String)> = report
+                    .updated_refs
+                    .iter()
+                    .map(|u| (u.old.as_str().to_string(), u.new.as_str().to_string(), u.name.clone()))
+                    .collect();
+                if let Err(e) = outbox::record_push(pool, mirror.repo_id.as_uuid(), &updates).await {
+                    tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: failed to record outbox rows for a mirrored update");
+                }
+            }
+            tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), "mirror sync: synced");
+            if let Err(e) = mirrors.record_sync_result(mirror.id, "success", chrono::Utc::now()).await {
+                tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: fetch_from_remote failed");
+            if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
+                tracing::error!(error = %record_err, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
+            }
+            Err(e)
+        }
+    }
+}
+
 pub async fn run_once(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn MirrorRepository, secret_store: &dyn SecretStore, node_id: &str) {
     let configs = match mirrors.list_all_mirrors().await {
         Ok(c) => c,
@@ -96,31 +146,7 @@ pub async fn run_once(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn
         let job_kind = lease::mirror_job_kind(mirror.id);
         match lease::try_acquire(pool, mirror.repo_id.as_uuid(), &job_kind, node_id).await {
             Ok(Some(handle)) => {
-                let creds = resolve_credentials(secret_store, mirror.credentials_secret_id).await;
-                match git_backend.fetch_from_remote(mirror.repo_id, &mirror.remote_url, creds).await {
-                    Ok(report) => {
-                        if !report.updated_refs.is_empty() {
-                            let updates: Vec<(String, String, String)> = report
-                                .updated_refs
-                                .iter()
-                                .map(|u| (u.old.as_str().to_string(), u.new.as_str().to_string(), u.name.clone()))
-                                .collect();
-                            if let Err(e) = outbox::record_push(pool, mirror.repo_id.as_uuid(), &updates).await {
-                                tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to record outbox rows for a mirrored update");
-                            }
-                        }
-                        tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), "mirror scheduler: synced");
-                        if let Err(e) = mirrors.record_sync_result(mirror.id, "success", chrono::Utc::now()).await {
-                            tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to record sync result");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: fetch_from_remote failed");
-                        if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
-                            tracing::error!(error = %record_err, mirror_id = %mirror.id, "mirror scheduler: failed to record sync result");
-                        }
-                    }
-                }
+                let _ = sync_one(pool, git_backend, mirrors, secret_store, &mirror).await;
                 if let Err(e) = lease::release(pool, &handle).await {
                     tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to release the mirror lease");
                 }

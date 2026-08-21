@@ -756,6 +756,10 @@ fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
+        // NF-33: import via mirror-then-detach (`repos::import_repo`) --
+        // a real static route, not `/repos/{id}`-shaped, so it needs its
+        // own registration rather than fitting under an existing one.
+        .route("/repos/import", post(repos::import_repo))
         // NF-9/NF-9b: visibility + archive state (`repos::patch_repo`).
         .route("/repos/{id}", axum::routing::patch(repos::patch_repo))
         .route("/repos/{id}/fork", post(repos::fork_repo))
@@ -781,6 +785,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/branches/{name}", axum::routing::delete(branches::delete_branch))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
+        // NF-33: "detach" -- see `mirrors::delete_mirror`'s own doc.
+        .route("/repos/{id}/mirrors/{mirror_id}", axum::routing::delete(mirrors::delete_mirror))
         // Phase 7, 7E: the Agent Gateway's own provenance ledger, over
         // REST (`agent_activity.rs`) — the same `agent_provenance` rows
         // `list_agent_activity` (MCP) reads, now visible from the web UI.
@@ -1183,6 +1189,11 @@ mod tests {
     const GATED_ROUTES: &[RouteSpec] = &[
         RouteSpec { method: "GET", path: "/repos", body: None },
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/import",
+            body: Some(r#"{"path":"x","org_id":"00000000-0000-0000-0000-000000000000","remote_url":"https://example.invalid/x.git"}"#),
+        },
         RouteSpec { method: "PATCH", path: "/repos/{id}", body: Some(r#"{"visibility":"internal"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blob", body: None },
@@ -1228,6 +1239,7 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/repos/{id}/branches/{name}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
@@ -1295,6 +1307,7 @@ mod tests {
             .replace("{mr_id}", &id.to_string())
             .replace("{pattern_id}", &id.to_string())
             .replace("{delivery_id}", &id.to_string())
+            .replace("{mirror_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -3483,6 +3496,173 @@ mod tests {
         let mirrors = mirrors.as_array().unwrap();
         assert_eq!(mirrors.len(), 1);
         assert_eq!(mirrors[0]["remote_url"], "https://example.invalid/upstream.git");
+    }
+
+    /// NF-33's own real, end-to-end proof of "import via mirror-then-
+    /// detach": `POST /repos/import` against a real, independent
+    /// upstream bare repo (local disk, same "any git server, local or
+    /// not" shape `crates/git`'s own `fetch_from_remote` test already
+    /// established) must create the repository, a real working
+    /// `mirror_config` row, and -- the actual point of this task, not
+    /// just wiring a route -- bring the upstream's real content over
+    /// **synchronously**, before this request ever returns, not after
+    /// `mirror_scheduler`'s own next periodic tick.
+    #[tokio::test]
+    async fn import_repo_creates_a_repository_and_syncs_its_content_synchronously() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        // A real, independent upstream -- just another bare repo on
+        // local disk, real git seeing it as a genuine remote.
+        let upstream_root = tempfile::tempdir().unwrap();
+        let upstream_dir = upstream_root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", "upstream.git"], upstream_root.path().to_str().unwrap()).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path();
+        run_git(&["init", "--initial-branch=main"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], work.to_str().unwrap()).await;
+        std::fs::write(work.join("f.txt"), b"imported upstream content\n").unwrap();
+        run_git(&["add", "f.txt"], work.to_str().unwrap()).await;
+        run_git(&["commit", "-m", "upstream commit"], work.to_str().unwrap()).await;
+        run_git(&["push", upstream_dir.to_str().unwrap(), "main"], work.to_str().unwrap()).await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+
+        let (status, imported) = post_json_as(
+            &app,
+            Some(&alice),
+            "/repos/import",
+            serde_json::json!({
+                "path": format!("imported-{suffix}"),
+                "org_id": org_id,
+                "remote_url": upstream_dir.to_str().unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        assert_eq!(imported["org_id"], org_id);
+        assert!(imported["mirror_id"].as_str().is_some(), "the response must carry the real mirror id needed to detach later");
+        assert_eq!(imported["updated_refs"], 1, "the real synchronous first sync must have brought over the one real upstream ref");
+        let repo_id = imported["id"].as_str().unwrap().to_string();
+
+        // The real content, not just a ref pointer -- readable through
+        // the ordinary browse API, exactly as if it had been pushed
+        // directly.
+        let (status, blob) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=f.txt")).await;
+        assert_eq!(status, StatusCode::OK, "{blob}");
+        assert_eq!(blob["content"], "imported upstream content\n");
+
+        // The mirror is real, ordinary mirror_config machinery -- listed
+        // back exactly like one created through the plain admin API.
+        let (status, mirrors) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/mirrors")).await;
+        assert_eq!(status, StatusCode::OK);
+        let mirrors = mirrors.as_array().unwrap();
+        assert_eq!(mirrors.len(), 1);
+        assert_eq!(mirrors[0]["remote_url"], upstream_dir.to_str().unwrap());
+        assert_eq!(mirrors[0]["id"], imported["mirror_id"]);
+    }
+
+    /// NF-33: import is "may I create a repo here", not a separate
+    /// privilege level -- same real gate `create_repo` already applies
+    /// to an org-scoped target.
+    #[tokio::test]
+    async fn import_repo_requires_admin_on_the_target_org() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+
+        let (status, body) = post_json_as(
+            &app,
+            Some(&mallory),
+            "/repos/import",
+            serde_json::json!({
+                "path": format!("imported-{suffix}"),
+                "org_id": org_id,
+                "remote_url": "https://example.invalid/upstream.git",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this org: {body}");
+    }
+
+    /// NF-33's "detach" half: removing the mirror config turns a
+    /// mirror-imported repository into an ordinary, independently-owned
+    /// one -- the repository and its already-synced content must
+    /// survive detach untouched, only the mirror config itself is gone.
+    #[tokio::test]
+    async fn detach_removes_the_mirror_but_leaves_the_repository_and_its_content_intact() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/mirrors"),
+            serde_json::json!({ "remote_url": "https://example.invalid/upstream.git" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mirror_id = created["id"].as_str().unwrap().to_string();
+
+        async fn delete_mirror_as(app: &Router, auth: &str, repo_id: &str, mirror_id: &str) -> StatusCode {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/repos/{repo_id}/mirrors/{mirror_id}"))
+                        .header("authorization", auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+
+        let status = delete_mirror_as(&app, &mallory, &repo_id, &mirror_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+
+        let status = delete_mirror_as(&app, &alice, &repo_id, &mirror_id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, mirrors) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/mirrors")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(mirrors.as_array().unwrap().is_empty(), "the detached mirror must be gone");
+
+        // The repository itself is untouched -- detach is real deletion
+        // of the mirror config only, never the repository it pointed at.
+        // No `GET /repos/{id}` route exists (only PATCH), so this checks
+        // through the real list instead.
+        let (status, repos) = get_json_as(&app, Some(&alice), "/repos").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            repos.as_array().unwrap().iter().any(|r| r["id"] == repo_id),
+            "the repository must still exist after detaching its mirror"
+        );
     }
 
     /// Phase 5, P5-3: the real end-to-end proof that a `direction: "push"`

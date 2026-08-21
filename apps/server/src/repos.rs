@@ -33,6 +33,7 @@
 //! shape `create_repo` already has for the non-fork case.
 
 use crate::authn;
+use crate::mirror_scheduler;
 use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
@@ -58,6 +59,43 @@ pub struct ForkRepoRequest {
     pub path: String,
     #[serde(default)]
     pub org_id: Option<Uuid>,
+}
+
+/// `POST /repos/import` (NF-33: "import via mirror-then-detach").
+/// `org_id` is required, not optional like `CreateRepoRequest`'s own —
+/// `mirrors::create_mirror` already refuses a mirror on an org-less
+/// repository (no `admin` distinct from any other authenticated
+/// caller), and an import that can never get a working mirror is a
+/// contradiction in terms.
+#[derive(Debug, Deserialize)]
+pub struct ImportRepoRequest {
+    pub path: String,
+    pub org_id: Uuid,
+    pub remote_url: String,
+    /// An already-resolved `SecretId` handle, same "resolve, don't
+    /// mint" split `mirrors::CreateMirrorRequest`'s own field follows.
+    #[serde(default)]
+    pub credentials_secret_id: Option<Uuid>,
+}
+
+/// `RepoResponse` plus the one thing a caller needs to actually
+/// complete "import via mirror-then-detach" later: the mirror's own id,
+/// for the eventual `DELETE /repos/{id}/mirrors/{mirror_id}` "detach"
+/// call. Without this, a caller would have to make a second
+/// `GET /repos/{id}/mirrors` round trip just to learn the id this
+/// response already has in hand.
+#[derive(Debug, Serialize)]
+pub struct ImportRepoResponse {
+    #[serde(flatten)]
+    pub repo: RepoResponse,
+    pub mirror_id: Uuid,
+    /// How many refs the real, synchronous first sync actually updated
+    /// — `0` is a legitimate, real outcome (an empty upstream, or one
+    /// with a default branch this fetch didn't need to move), not an
+    /// error; a caller wanting to distinguish "synced, nothing to bring
+    /// over" from "hasn't synced yet" reads this rather than guessing
+    /// from `last_synced_at` alone.
+    pub updated_refs: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -389,6 +427,125 @@ pub async fn fork_repo(
             tracing::error!(error = %e, fork_id = %fork_id, path = %repo_path, "failed to insert fork repository row");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to record fork repository").into_response()
         }
+    }
+}
+
+/// `POST /repos/import` (NF-33 — §3.9's "import via mirror-then-detach"):
+/// creates a repository, configures a real pull-mirror on it, and runs
+/// that mirror's *first* sync **synchronously**, inline with this
+/// request, rather than creating an empty shell and waiting on
+/// `mirror_scheduler`'s own periodic sweep to get to it — an import
+/// must feel synchronous ("I imported this repo" means the content is
+/// there when the request returns). Reuses
+/// `mirror_scheduler::sync_one`, the exact same fetch → publish-through-
+/// `outbox::record_push` → `record_sync_result` sequence a real
+/// scheduled sync already runs, so an imported repository's history is
+/// indistinguishable, downstream (indexer, webhooks, search), from one
+/// that arrived via `git push` — this module's own doc for why that
+/// matters. The mirror config this leaves behind is real, ordinary
+/// `mirror_config` machinery: it keeps syncing on `mirror_scheduler`'s
+/// normal interval until an operator calls
+/// `DELETE /repos/{id}/mirrors/{mirror_id}` to "detach" it (`mirrors.rs`).
+pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ImportRepoRequest>) -> impl IntoResponse {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    // Same "may I create a repo here" check `create_repo` makes for an
+    // org-scoped target -- an import is a repo creation with an extra
+    // step, not a different privilege level.
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(req.org_id)), Action::Admin).await {
+        return authn::forbidden(e);
+    }
+
+    if req.remote_url.is_empty() {
+        return (StatusCode::BAD_REQUEST, "remote_url must not be empty").into_response();
+    }
+    let repo_path = match RepoPath::new(req.path) {
+        Ok(path) => path,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let repo_id = RepoId::generate();
+
+    if let Err(e) = state.git_backend.create_repo(repo_id).await {
+        tracing::error!(error = %e, repo_id = %repo_id, path = %repo_path, "import: failed to create repo on disk");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to initialize repository").into_response();
+    }
+
+    let disk_path = state.storage.repo_dir(repo_id).to_string_lossy().to_string();
+    let repository = match state.metadata.create_repository(repo_id, repo_path.clone(), Some(req.org_id), &disk_path).await {
+        Ok(repository) => repository,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, path = %repo_path, "import: failed to insert repository row");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to record repository").into_response();
+        }
+    };
+
+    let mirror_id = Uuid::new_v4();
+    let mirror = match state
+        .mirrors
+        .create_mirror(mirror_id, repo_id, metadata::MirrorDirection::Pull, &req.remote_url, req.credentials_secret_id.map(common::SecretId::new))
+        .await
+    {
+        Ok(mirror) => mirror,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: repository was created but recording its mirror config failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "repository created, but failed to record its mirror config").into_response();
+        }
+    };
+
+    // The real, synchronous first sync -- same lease-then-sync shape
+    // `mirror_scheduler::run_once` uses, so a scheduler tick racing this
+    // request can't double-fetch the mirror this handler just created.
+    let job_kind = crate::lease::mirror_job_kind(mirror_id);
+    let lease_handle = match crate::lease::try_acquire(&state.db_pool, repo_id.as_uuid(), &job_kind, &state.node_id).await {
+        Ok(Some(handle)) => Some(handle),
+        Ok(None) => {
+            // A vanishingly unlikely race (the scheduler's own sweep
+            // claimed this brand-new mirror before this request got to
+            // it) -- not an error: the scheduler's own sync is real and
+            // will complete this import just as correctly.
+            tracing::info!(repo_id = %repo_id, mirror_id = %mirror_id, "import: the periodic mirror scheduler already claimed the first sync; letting it complete");
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to acquire the mirror lease for the first sync");
+            None
+        }
+    };
+    let sync_result = if lease_handle.is_some() {
+        Some(mirror_scheduler::sync_one(&state.db_pool, state.git_backend.as_ref(), state.mirrors.as_ref(), state.secret_store.as_ref(), &mirror).await)
+    } else {
+        None
+    };
+    if let Some(handle) = &lease_handle {
+        if let Err(e) = crate::lease::release(&state.db_pool, handle).await {
+            tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to release the mirror lease after the first sync");
+        }
+    }
+
+    match sync_result {
+        Some(Ok(report)) => (
+            StatusCode::CREATED,
+            Json(ImportRepoResponse { repo: RepoResponse::from(repository), mirror_id, updated_refs: report.updated_refs.len() }),
+        )
+            .into_response(),
+        Some(Err(e)) => {
+            tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: the initial mirror sync failed -- repository and mirror config were still created; the periodic scheduler will retry");
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("repository and mirror config created, but the initial sync from the remote failed: {e} -- the periodic mirror scheduler will retry automatically"),
+            )
+                .into_response()
+        }
+        // The scheduler's own sweep won the race for the first sync --
+        // still a real success from this caller's point of view: the
+        // repository and mirror both exist and will sync momentarily.
+        None => (
+            StatusCode::CREATED,
+            Json(ImportRepoResponse { repo: RepoResponse::from(repository), mirror_id, updated_refs: 0 }),
+        )
+            .into_response(),
     }
 }
 

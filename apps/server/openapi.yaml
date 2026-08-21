@@ -95,6 +95,53 @@ paths:
           description: >
             Repo creation or the metadata insert failed (e.g. the path is
             already taken in this org's scope).
+  /repos/import:
+    post:
+      operationId: importRepo
+      summary: Import via mirror-then-detach (NF-33).
+      description: >
+        Creates a repository, configures a real pull-mirror on it, and
+        runs that mirror's first sync synchronously — the imported
+        history is present when this request returns, not after
+        mirror_scheduler.rs's next periodic tick. Leaves a real,
+        ordinary mirror_config behind that keeps syncing on the normal
+        interval; DELETE /repos/{id}/mirrors/{mirror_id} "detaches" it
+        once an operator is satisfied, turning the import into an
+        ordinary, independently-owned repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportRepoRequest"
+      responses:
+        "201":
+          description: >
+            Repository and mirror config created; the response's
+            updated_refs reflects the real, synchronous first sync
+            (0 is a legitimate outcome, not an error).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportRepoResponse"
+        "400":
+          description: The requested path is not a valid RepoPath, or remote_url is empty.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but not permitted to create a repository in the requested org.
+        "404":
+          description: The requested org does not exist.
+        "500":
+          description: Repo creation or the metadata insert failed.
+        "502":
+          description: >
+            Repository and mirror config were created, but the initial
+            sync from the remote failed — the periodic mirror scheduler
+            will retry automatically.
   /repos/{id}:
     patch:
       operationId: patchRepo
@@ -746,6 +793,39 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/mirrors/{mirror_id}:
+    delete:
+      operationId: deleteMirror
+      summary: Remove a mirror config — the "detach" half of import via mirror-then-detach (NF-33).
+      description: >
+        Turns a mirrored-in repository into an ordinary,
+        independently-owned one: mirror_scheduler.rs stops taking
+        scheduled updates from the external remote for it.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mirror_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "404":
+          description: No such mirror config on this repository.
   /repos/{id}/agent-activity:
     get:
       operationId: listAgentActivity
@@ -2807,6 +2887,65 @@ components:
             (`admin` on that node is required); `null` means the one
             global, org-less path space, which stays open to any
             authenticated caller.
+    ImportRepoRequest:
+      type: object
+      required: [path, org_id, remote_url]
+      properties:
+        path:
+          type: string
+          description: The new repository's own human-facing path.
+        org_id:
+          type: string
+          format: uuid
+          description: >
+            The owning org node — required, unlike CreateRepoRequest's
+            own optional org_id: a mirror cannot be configured on an
+            org-less repository (no admin distinct from any other
+            authenticated caller), and an import that can never get a
+            working mirror is a contradiction in terms.
+        remote_url:
+          type: string
+          description: The upstream repository this import pulls from.
+        credentials_secret_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: An already-resolved SecretStore handle; null means an anonymous remote.
+    ImportRepoResponse:
+      type: object
+      required: [id, path, disk_path, visibility, mirror_id, updated_refs]
+      properties:
+        id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        disk_path:
+          type: string
+        org_id:
+          type: string
+          format: uuid
+          nullable: true
+        visibility:
+          type: string
+          enum: [private, internal]
+        archived_at:
+          type: string
+          format: date-time
+          nullable: true
+        mirror_id:
+          type: string
+          format: uuid
+          description: >
+            The real pull-mirror this import created — pass this to
+            DELETE /repos/{id}/mirrors/{mirror_id} to "detach" once
+            satisfied the import is complete.
+        updated_refs:
+          type: integer
+          description: >
+            How many refs the real, synchronous first sync actually
+            updated. 0 is a legitimate outcome (an empty or
+            already-current upstream), not an error.
     ForkRepoRequest:
       type: object
       required: [path]
