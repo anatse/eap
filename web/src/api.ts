@@ -254,6 +254,13 @@ export interface FileHit {
   path: string;
   blob_oid: string;
   content: string;
+  /// A short excerpt of `content` around the best match.
+  snippet: string;
+  /// `[start, end)` byte offset pairs *into `snippet`* (not `content`),
+  /// one per matched term -- plain data, not pre-rendered HTML, so the
+  /// caller builds its own highlight markup (see `SearchPage`'s own
+  /// `HighlightedSnippet`).
+  highlighted_ranges: [number, number][];
   score: number;
 }
 

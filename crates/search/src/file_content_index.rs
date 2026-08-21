@@ -14,7 +14,13 @@ use std::sync::Mutex;
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TantivyDocument, Value as _, STORED, STRING, TEXT};
+use tantivy::snippet::SnippetGenerator;
 use tantivy::{doc, Index, IndexWriter, Term};
+
+/// How much surrounding context a highlighted snippet carries — tantivy's
+/// own default (150) trims mid-identifier more often than not on real
+/// source lines; a little more room reads better for code.
+const SNIPPET_MAX_CHARS: usize = 220;
 
 /// A file's content as it goes *into* the index, at whatever commit the
 /// indexer read it at. `blob_oid` is the git blob sha — a natural,
@@ -33,12 +39,31 @@ pub struct IndexedFile {
 
 /// A single search result — a file plus tantivy's own relevance score
 /// (BM25), highest first.
+///
+/// **`snippet`/`highlighted_ranges`, not pre-rendered HTML.** A caller
+/// wanting to show *where* the query matched (real user request: "in the
+/// list of found files, highlight the matches, if possible") needs more
+/// than the raw match location -- it needs a short, readable excerpt
+/// around it, since `content` can be an entire file. `snippet` is that
+/// excerpt (tantivy's own `SnippetGenerator`, which picks the highest-
+/// scoring window of real text, not just the first N characters);
+/// `highlighted_ranges` are byte offsets *into `snippet`* (not `content`)
+/// marking each matched term. Deliberately not tantivy's own `to_html()`
+/// (which would return a pre-built `<mark>`-wrapped HTML string): this
+/// codebase's own established posture for untrusted repo content
+/// (`new_features.md` §3.11: "don't let repo content run in the app's
+/// own DOM/CSS/JS context") is to never hand a raw HTML string to
+/// `dangerouslySetInnerHTML` — the caller builds its own highlight
+/// markup (e.g. React `<mark>` elements) directly from the plain text and
+/// these ranges, so no HTML string ever needs to be trusted at all.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileHit {
     pub repo_id: RepoId,
     pub path: String,
     pub blob_oid: String,
     pub content: String,
+    pub snippet: String,
+    pub highlighted_ranges: Vec<(usize, usize)>,
     pub score: f32,
 }
 
@@ -155,6 +180,16 @@ impl FileContentIndex {
         };
 
         let searcher = self.reader.searcher();
+        // Built once per query, reused per hit below -- `create` extracts
+        // the query's own real terms (correctly ignoring the `repo_id`
+        // filter term above: it only keeps terms on `self.fields.content`)
+        // and their real corpus document frequencies, both of which
+        // `snippet_from_doc` needs to pick the highest-scoring window of
+        // real text, not just the first N characters.
+        let mut snippet_generator = SnippetGenerator::create(&searcher, query.as_ref(), self.fields.content)
+            .map_err(|e| Error::Other(format!("failed to build a snippet generator: {e}")))?;
+        snippet_generator.set_max_num_chars(SNIPPET_MAX_CHARS);
+
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(limit).order_by_score())
             .map_err(|e| Error::Other(format!("search failed: {e}")))?;
@@ -162,12 +197,13 @@ impl FileContentIndex {
         let mut hits = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(addr).map_err(|e| Error::Other(format!("failed to fetch a search result document: {e}")))?;
-            hits.push(self.doc_to_hit(&doc, score)?);
+            let snippet = snippet_generator.snippet_from_doc(&doc);
+            hits.push(self.doc_to_hit(&doc, score, snippet)?);
         }
         Ok(hits)
     }
 
-    fn doc_to_hit(&self, doc: &TantivyDocument, score: f32) -> Result<FileHit> {
+    fn doc_to_hit(&self, doc: &TantivyDocument, score: f32, snippet: tantivy::snippet::Snippet) -> Result<FileHit> {
         let text = |field: Field| -> Result<String> {
             doc.get_first(field)
                 .and_then(|v| v.as_str())
@@ -176,7 +212,16 @@ impl FileContentIndex {
         };
         let repo_uuid: uuid::Uuid =
             text(self.fields.repo_id)?.parse().map_err(|e| Error::Other(format!("stored repo_id is not a valid UUID: {e}")))?;
-        Ok(FileHit { repo_id: RepoId::new(repo_uuid), path: text(self.fields.path)?, blob_oid: text(self.fields.blob_oid)?, content: text(self.fields.content)?, score })
+        let highlighted_ranges = snippet.highlighted().iter().map(|r| (r.start, r.end)).collect();
+        Ok(FileHit {
+            repo_id: RepoId::new(repo_uuid),
+            path: text(self.fields.path)?,
+            blob_oid: text(self.fields.blob_oid)?,
+            content: text(self.fields.content)?,
+            snippet: snippet.fragment().to_string(),
+            highlighted_ranges,
+            score,
+        })
     }
 }
 
@@ -255,5 +300,39 @@ mod tests {
         let index = FileContentIndex::create_in_ram();
         index.index_files(&[]).unwrap();
         assert!(index.search("anything", None, 10).unwrap().is_empty());
+    }
+
+    /// A real user request ("in the list of found files, highlight the
+    /// matches, if possible"): `highlighted_ranges` must point at the
+    /// *actual* matched term inside `snippet`, not just be non-empty --
+    /// slicing `snippet` at each range must reproduce the query term
+    /// (case-insensitively, tantivy's own default tokenizer lowercases).
+    /// `snippet` itself must be a real excerpt around the match, not the
+    /// whole file crammed into one field.
+    #[test]
+    fn search_returns_a_real_snippet_with_ranges_that_point_at_the_actual_match() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        let long_preamble = "// padding line above the match\n".repeat(5);
+        let content = format!("{long_preamble}fn authenticate(token: &str) -> bool {{ validate(token) }}\n");
+        index.index_files(&[file(repo, "src/auth.rs", "a1", &content)]).unwrap();
+
+        let hits = index.search("authenticate", Some(repo), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+
+        assert!(!hit.snippet.is_empty(), "snippet must be non-empty for a real match");
+        assert!(hit.snippet.len() < content.len(), "snippet must be a real excerpt, not the whole file");
+        assert!(!hit.highlighted_ranges.is_empty(), "a real match must produce at least one highlighted range");
+
+        for (start, end) in &hit.highlighted_ranges {
+            let matched_text = &hit.snippet[*start..*end];
+            assert_eq!(
+                matched_text.to_ascii_lowercase(),
+                "authenticate",
+                "each highlighted range must slice out the real matched term from the snippet, got {matched_text:?} in {:?}",
+                hit.snippet
+            );
+        }
     }
 }

@@ -130,12 +130,29 @@ pub struct FileHitResponse {
     pub path: String,
     pub blob_oid: String,
     pub content: String,
+    /// A real, on-disk-user-requested addition: "in the list of found
+    /// files, highlight the matches, if possible" — a short excerpt
+    /// around the best match (`search::FileHit`'s own doc has the full
+    /// "why not pre-rendered HTML" reasoning).
+    pub snippet: String,
+    /// Byte offsets *into `snippet`* (not `content`) — `[start, end)`
+    /// pairs, one per matched term, for the frontend to wrap in its own
+    /// highlight markup.
+    pub highlighted_ranges: Vec<(usize, usize)>,
     pub score: f32,
 }
 
 impl From<search::FileHit> for FileHitResponse {
     fn from(hit: search::FileHit) -> Self {
-        Self { repo_id: hit.repo_id.as_uuid(), path: hit.path, blob_oid: hit.blob_oid, content: hit.content, score: hit.score }
+        Self {
+            repo_id: hit.repo_id.as_uuid(),
+            path: hit.path,
+            blob_oid: hit.blob_oid,
+            content: hit.content,
+            snippet: hit.snippet,
+            highlighted_ranges: hit.highlighted_ranges,
+            score: hit.score,
+        }
     }
 }
 

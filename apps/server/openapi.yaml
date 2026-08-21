@@ -4156,7 +4156,7 @@ components:
           description: tantivy's own BM25 relevance score.
     FileHitResponse:
       type: object
-      required: [repo_id, path, blob_oid, content, score]
+      required: [repo_id, path, blob_oid, content, snippet, highlighted_ranges, score]
       properties:
         repo_id:
           type: string
@@ -4167,6 +4167,26 @@ components:
           type: string
         content:
           type: string
+        snippet:
+          type: string
+          description: >
+            A short excerpt of `content` around the best match (tantivy's
+            own SnippetGenerator), for showing where the query matched
+            without rendering the whole file.
+        highlighted_ranges:
+          type: array
+          description: >
+            `[start, end)` byte offset pairs *into `snippet`* (not
+            `content`), one per matched term — deliberately not
+            pre-rendered HTML, so the caller builds its own highlight
+            markup from plain text rather than trusting a raw HTML
+            string.
+          items:
+            type: array
+            items:
+              type: integer
+            minItems: 2
+            maxItems: 2
         score:
           type: number
           format: float

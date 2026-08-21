@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertCircle, FolderGit2, Search as SearchIcon } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { listRepos, searchCode, searchCommits, type CommitHit, type FileHit, type RepoSummary } from "@/api";
@@ -9,6 +9,41 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 type Mode = "commits" | "code";
+
+/// Renders `snippet` with each `highlighted_ranges` pair wrapped in a
+/// real `<mark>` element -- never a raw HTML string handed to
+/// `dangerouslySetInnerHTML` (`FileHit`'s own doc: this codebase's
+/// established posture for untrusted repo content is to never trust the
+/// backend's HTML, only its plain text + ranges).
+///
+/// **Byte offsets, not JS string indices.** `highlighted_ranges` are
+/// UTF-8 *byte* offsets (Rust's own native string indexing) into
+/// `snippet` -- a real source file's comments/strings routinely carry
+/// non-ASCII text (this very codebase's own Russian-language comments,
+/// found live), where a byte offset and a JS UTF-16 code-unit index
+/// diverge for every character past the first multi-byte one. Slicing
+/// with plain `snippet.slice(start, end)` would silently misalign every
+/// highlight after the first non-ASCII character. `TextEncoder`/
+/// `TextDecoder` round-trip through the real UTF-8 bytes instead.
+function HighlightedSnippet({ snippet, ranges }: { snippet: string; ranges: [number, number][] }) {
+  if (ranges.length === 0) return <>{snippet}</>;
+  const bytes = new TextEncoder().encode(snippet);
+  const decoder = new TextDecoder();
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  sorted.forEach(([start, end], i) => {
+    if (start > cursor) parts.push(<span key={`t${i}`}>{decoder.decode(bytes.slice(cursor, start))}</span>);
+    parts.push(
+      <mark key={`m${i}`} className="rounded-sm bg-yellow-200 px-0.5 text-foreground dark:bg-yellow-500/40">
+        {decoder.decode(bytes.slice(start, end))}
+      </mark>
+    );
+    cursor = end;
+  });
+  if (cursor < bytes.length) parts.push(<span key="tail">{decoder.decode(bytes.slice(cursor))}</span>);
+  return <>{parts}</>;
+}
 
 /// NF-35: this page's own name has promised "code search" since UI-6,
 /// but only ever searched commit *messages* (`GET /search/commits`) --
@@ -153,7 +188,9 @@ export function SearchPage() {
                 </Link>
                 <span className="font-mono">{hit.path}</span>
               </div>
-              <pre className="max-h-48 overflow-auto px-4 py-3 text-xs whitespace-pre-wrap">{hit.content}</pre>
+              <pre className="max-h-48 overflow-auto px-4 py-3 text-xs whitespace-pre-wrap">
+                <HighlightedSnippet snippet={hit.snippet} ranges={hit.highlighted_ranges} />
+              </pre>
             </Card>
           ))}
           {fileHits.length === 0 && (
