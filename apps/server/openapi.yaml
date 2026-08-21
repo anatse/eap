@@ -888,6 +888,52 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such mirror config on this repository.
+  /repos/{id}/import/gitlab-metadata:
+    post:
+      operationId: importGitlabMetadata
+      summary: Import a GitLab project's issues, merge requests, and their comments (NF-39).
+      description: >
+        Unrelated to POST /repos/import (NF-33, which imports git history):
+        this fetches from GitLab's own REST v4 API and writes
+        external_issue/external_issue_comment rows — inert historical
+        records, never folded into this platform's native
+        merge_request/mr_review tables. Idempotent on
+        (repo_id, source_platform, kind, external_id): a re-run updates
+        existing rows rather than duplicating them. credentials_secret_id
+        is an already-registered SecretStore handle (resolve, don't mint,
+        the same split CreateMirrorRequest uses) — omit it for a public
+        GitLab project.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportGitlabMetadataRequest"
+      responses:
+        "200":
+          description: Import completed; counts of what was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportGitlabMetadataResponse"
+        "400":
+          description: Empty gitlab_base_url or project_path.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+        "502":
+          description: GitLab could not be reached, or returned an error response.
   /repos/{id}/agent-activity:
     get:
       operationId: listAgentActivity
@@ -3646,6 +3692,31 @@ components:
           type: string
           format: date-time
           nullable: true
+    ImportGitlabMetadataRequest:
+      type: object
+      required: [gitlab_base_url, project_path]
+      properties:
+        gitlab_base_url:
+          type: string
+          description: 'The GitLab instance''s own base URL, e.g. "https://gitlab.com" — self-managed installs are a real, common case.'
+        project_path:
+          type: string
+          description: 'The project''s namespaced path, e.g. "group/subgroup/project" — the same identifier GitLab''s own web UI and clone URL use.'
+        credentials_secret_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: An already-resolved SecretStore handle for a GitLab personal access token; null means an anonymous request (a public project's issues).
+    ImportGitlabMetadataResponse:
+      type: object
+      required: [issues_imported, merge_requests_imported, comments_imported]
+      properties:
+        issues_imported:
+          type: integer
+        merge_requests_imported:
+          type: integer
+        comments_imported:
+          type: integer
     AgentActivityEntry:
       type: object
       required: [subject, token_kind, action, resource_ref, created_at]

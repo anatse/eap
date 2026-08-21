@@ -27,6 +27,7 @@ mod codeowners;
 mod failure_summary;
 mod gc;
 mod git_http;
+mod gitlab_import;
 mod agent_activity;
 mod history;
 mod hooks;
@@ -246,6 +247,7 @@ async fn build_state(
         .expect("failed to construct the default dev blob store"),
     );
     let lfs: Arc<dyn metadata::LfsObjectMetaRepository> = Arc::new(metadata::PostgresLfsObjectMetaRepository::new(db_pool.clone()));
+    let external_issues: Arc<dyn metadata::ExternalIssueRepository> = Arc::new(metadata::PostgresExternalIssueRepository::new(db_pool.clone()));
     // P3-5 / NF-29: real, on-disk, at `search_index_dir` -- **not** a path
     // under `repo_root`. `repo_root` is routinely *shared* across multiple
     // simulated (or, in a real deployment, real) nodes (`shared_fs_repo_root`'s
@@ -404,6 +406,7 @@ async fn build_state(
         primary_base_url: None,
         blob_store,
         lfs,
+        external_issues,
     }
 }
 
@@ -853,6 +856,11 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
         // NF-33: "detach" -- see `mirrors::delete_mirror`'s own doc.
         .route("/repos/{id}/mirrors/{mirror_id}", axum::routing::delete(mirrors::delete_mirror))
+        // NF-39: GitLab issue/MR/comment metadata import (`gitlab_import.rs`)
+        // -- deliberately its own route, not folded into `/repos/import`
+        // (NF-33): an unrelated data source (GitLab's REST API, not a git
+        // remote), see that module's own doc.
+        .route("/repos/{id}/import/gitlab-metadata", post(gitlab_import::import_gitlab_metadata))
         // Phase 7, 7E: the Agent Gateway's own provenance ledger, over
         // REST (`agent_activity.rs`) — the same `agent_provenance` rows
         // `list_agent_activity` (MCP) reads, now visible from the web UI.
@@ -1326,6 +1334,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/import/gitlab-metadata", body: Some(r#"{"gitlab_base_url":"https://gitlab.example","project_path":"group/project"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
@@ -3826,6 +3835,96 @@ mod tests {
             repos.as_array().unwrap().iter().any(|r| r["id"] == repo_id),
             "the repository must still exist after detaching its mirror"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // POST /repos/{id}/import/gitlab-metadata -- end to end over real HTTP.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn import_gitlab_metadata_writes_real_rows_including_comments() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let admin = authenticated_as(&state.db_pool, "gitlab-import-admin").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("gitlab-import-repo-{}", Uuid::new_v4().simple())).await;
+
+        let issue_notes = std::collections::HashMap::from([(1, vec![gitlab_import::tests::FakeNote { id: 100, body: "a real comment".to_string(), author: Some("carol".to_string()), created_at: chrono::Utc::now(), system: false }])]);
+        let gitlab = gitlab_import::tests::spawn_reference_gitlab(vec![gitlab_import::tests::an_issuable(1, "a real imported bug")], vec![gitlab_import::tests::an_issuable(7, "a real imported mr")], issue_notes, std::collections::HashMap::new(), Some("s3cr3t-token".to_string()));
+
+        let secret_id = state.secret_store.put_secret(b"s3cr3t-token").await.unwrap();
+        let app = build_app(state.clone());
+
+        let (status, body) = post_json_as(
+            &app,
+            Some(&admin),
+            &format!("/repos/{repo_id}/import/gitlab-metadata"),
+            serde_json::json!({ "gitlab_base_url": gitlab.base_url, "project_path": "group/project", "credentials_secret_id": secret_id.as_uuid() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["issues_imported"], 1, "{body}");
+        assert_eq!(body["merge_requests_imported"], 1, "{body}");
+        assert_eq!(body["comments_imported"], 1, "{body}");
+
+        let imported = state.external_issues.list_issues(repo_id).await.unwrap();
+        assert_eq!(imported.len(), 2, "got {imported:?}");
+        let issue = imported.iter().find(|i| i.kind == metadata::ExternalIssueKind::Issue).unwrap();
+        assert_eq!(issue.title, "a real imported bug");
+        assert_eq!(issue.author.as_deref(), Some("alice"));
+
+        let comments = state.external_issues.list_comments(issue.id).await.unwrap();
+        assert_eq!(comments.len(), 1, "got {comments:?}");
+        assert_eq!(comments[0].body, "a real comment");
+    }
+
+    #[tokio::test]
+    async fn import_gitlab_metadata_requires_admin_on_the_repo() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "GL Org", common::OrgSlug::new(format!("gl_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("gl-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let non_admin_token = auth::pat::create(&pool, "gl-non-admin", "test", None).await.unwrap();
+        let non_admin = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", non_admin_token.token)));
+        let app = build_app(state);
+
+        let (status, _) = post_json_as(&app, Some(&non_admin), &format!("/repos/{repo_id}/import/gitlab-metadata"), serde_json::json!({ "gitlab_base_url": "https://gitlab.example", "project_path": "group/project" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a caller with no binding at all on this org must not be able to trigger an import");
+    }
+
+    #[tokio::test]
+    async fn import_gitlab_metadata_rejects_an_empty_project_path() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let admin = authenticated_as(&state.db_pool, "gitlab-import-admin2").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("gitlab-import-repo2-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state);
+
+        let (status, _) = post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/import/gitlab-metadata"), serde_json::json!({ "gitlab_base_url": "https://gitlab.example", "project_path": "" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn import_gitlab_metadata_is_idempotent_on_a_re_import() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let admin = authenticated_as(&state.db_pool, "gitlab-import-admin3").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("gitlab-import-repo3-{}", Uuid::new_v4().simple())).await;
+
+        let gitlab = gitlab_import::tests::spawn_reference_gitlab(vec![gitlab_import::tests::an_issuable(1, "a real bug")], vec![], std::collections::HashMap::new(), std::collections::HashMap::new(), None);
+        let app = build_app(state.clone());
+
+        for _ in 0..2 {
+            let (status, _) = post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/import/gitlab-metadata"), serde_json::json!({ "gitlab_base_url": gitlab.base_url, "project_path": "group/project" })).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        let imported = state.external_issues.list_issues(repo_id).await.unwrap();
+        assert_eq!(imported.len(), 1, "a re-import must update the existing row, not duplicate it: {imported:?}");
     }
 
     /// NF-34 (`tasks/new_features_plan.md` §3.9): Git LFS, end to end,

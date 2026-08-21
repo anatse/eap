@@ -266,6 +266,10 @@ pub struct AppState {
     /// is written only by the real Batch API's "verify" step, never by
     /// the presigned-upload response itself.
     pub lfs: Arc<dyn metadata::LfsObjectMetaRepository>,
+    /// `EXTERNAL_ISSUE`/`EXTERNAL_ISSUE_COMMENT` (NF-39) — populated by
+    /// `gitlab_import`'s real GitLab REST v4 client, never written
+    /// directly by a route handler the way most other fields here are.
+    pub external_issues: Arc<dyn metadata::ExternalIssueRepository>,
 }
 
 /// Phase 5, P5-4 (`ARCHITECTURE.md` §4.7's own geo-replication sketch —

@@ -54,4 +54,5 @@
     <include file="0040-lfs-object-meta.sql" relativeToChangelogFile="true"/>
     <include file="0041-repository-public-visibility.sql" relativeToChangelogFile="true"/>
     <include file="0042-review-author-kind-and-required-human-approvals.sql" relativeToChangelogFile="true"/>
+    <include file="0043-external-issue-and-comment.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
