@@ -1939,10 +1939,12 @@ impl AgentGateway {
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
             Ok(Some(bytes)) => {
-                // Same NUL-byte heuristic `browse.rs`'s own `get_blob`
-                // uses, kept in step deliberately -- a file's "binary"
-                // classification must never disagree between the two.
-                let looks_binary = bytes.contains(&0);
+                // Same heuristic `browse.rs`'s own `get_blob` uses (NUL
+                // byte, OR a known binary/preview-only extension via
+                // `git::has_binary_extension`), kept in step deliberately
+                // -- a file's "binary" classification must never disagree
+                // between the two.
+                let looks_binary = git::has_binary_extension(&params.path) || bytes.contains(&0);
                 let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
                 let is_binary = looks_binary || content.is_none();
                 Ok(Json(GetFileContentOutput { path: params.path, size: bytes.len(), is_binary, content }))

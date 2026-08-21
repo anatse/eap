@@ -388,10 +388,26 @@ fn resolve_to_tree<'repo>(repo: &'repo gix::Repository, oid: &Oid) -> Result<gix
 /// A path is treated as binary using the same heuristic `git` itself uses
 /// by default (`core.autocrlf`/`.gitattributes` binary markers aside,
 /// which this doesn't consult): the presence of a NUL byte anywhere in
-/// the content. Line-level hunks make no sense for binary content, so
-/// `diff_tree` skips generating them and marks `is_binary` instead.
-fn looks_binary(data: &[u8]) -> bool {
-    data.contains(&0)
+/// the content, OR a known binary/preview-only extension regardless of
+/// content. The NUL check alone misses real files -- an uncompressed,
+/// mostly-ASCII PDF or a tiny PNG can be simultaneously free of NUL bytes
+/// and valid UTF-8, so content-sniffing alone would call them text. Line-
+/// level hunks make no sense for binary content, so `diff_tree` skips
+/// generating them and marks `is_binary` instead.
+fn looks_binary(path: &str, data: &[u8]) -> bool {
+    has_binary_extension(path) || data.contains(&0)
+}
+
+/// Extensions that are always treated as binary/preview-only regardless
+/// of what their raw bytes look like -- the same set the frontend's
+/// preview registry (`web/src/lib/previewRegistry.ts`) and the server's
+/// own raw-bytes `Content-Type` table (`apps/server/src/browse.rs`'s
+/// `content_type_for_path`) already know how to render, kept in step so
+/// a file's "binary" classification never disagrees between the diff
+/// view, the blob view, and the raw-bytes route.
+pub fn has_binary_extension(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" | "pdf" | "docx" | "xlsx" | "pptx")
 }
 
 /// Reads a blob's raw bytes by id — used for both sides of a text diff.
@@ -502,23 +518,26 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
         // whole content as removed lines.
         ChangeDetached::Addition { location, id, .. } => {
             let data = blob_data(repo, id)?;
-            let is_binary = looks_binary(&data);
+            let path = location.to_str_lossy().into_owned();
+            let is_binary = looks_binary(&path, &data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&[], &data) };
-            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
+            Ok(Some(FileChange { path, kind: ChangeKind::Added, old_oid: None, new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
         }
         ChangeDetached::Deletion { location, id, .. } => {
             let data = blob_data(repo, id)?;
-            let is_binary = looks_binary(&data);
+            let path = location.to_str_lossy().into_owned();
+            let is_binary = looks_binary(&path, &data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&data, &[]) };
-            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks }))
+            Ok(Some(FileChange { path, kind: ChangeKind::Deleted, old_oid: Some(Oid::new(id.to_string())?), new_oid: None, is_binary, hunks }))
         }
         ChangeDetached::Modification { location, previous_id, id, .. } => {
             let old_data = blob_data(repo, previous_id)?;
             let new_data = blob_data(repo, id)?;
-            let is_binary = looks_binary(&old_data) || looks_binary(&new_data);
+            let path = location.to_str_lossy().into_owned();
+            let is_binary = looks_binary(&path, &old_data) || looks_binary(&path, &new_data);
             let hunks = if is_binary { Vec::new() } else { text_hunks(&old_data, &new_data) };
             Ok(Some(FileChange {
-                path: location.to_str_lossy().into_owned(),
+                path,
                 kind: ChangeKind::Modified,
                 old_oid: Some(Oid::new(previous_id.to_string())?),
                 new_oid: Some(Oid::new(id.to_string())?),
@@ -529,15 +548,16 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
         ChangeDetached::Rewrite { source_location, source_id, id, location, diff, copy, .. } => {
             let old_data = blob_data(repo, source_id)?;
             let new_data = blob_data(repo, id)?;
-            let is_binary = looks_binary(&old_data) || looks_binary(&new_data);
+            let path = location.to_str_lossy().into_owned();
+            let from = source_location.to_str_lossy().into_owned();
+            let is_binary = looks_binary(&from, &old_data) || looks_binary(&path, &new_data);
             let hunks = if is_binary || source_id == id { Vec::new() } else { text_hunks(&old_data, &new_data) };
             // `diff` is `None` exactly when source_id == id (identical
             // content, §"gix-diff"'s own doc) -- that is a 100% match by
             // definition, not "unknown."
             let similarity_percent = diff.map(|d| (d.similarity * 100.0).round() as u8).unwrap_or(100);
-            let from = source_location.to_str_lossy().into_owned();
             let kind = if copy { ChangeKind::Copied { from, similarity_percent } } else { ChangeKind::Renamed { from, similarity_percent } };
-            Ok(Some(FileChange { path: location.to_str_lossy().into_owned(), kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
+            Ok(Some(FileChange { path, kind, old_oid: Some(Oid::new(source_id.to_string())?), new_oid: Some(Oid::new(id.to_string())?), is_binary, hunks }))
         }
     }
 }

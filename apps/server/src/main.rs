@@ -13686,6 +13686,12 @@ mod tests {
         std::fs::write(work.path().join("src").join("main.rs"), b"fn main() {}\n").unwrap();
         std::fs::write(work.path().join("logo.bin"), [0u8, 1, 2, 3]).unwrap();
         std::fs::write(work.path().join("pic.png"), [0x89, 0x50, 0x4e, 0x47]).unwrap();
+        // A real bug, found live against a user-reported repo: an
+        // uncompressed, ASCII-only PDF has no NUL byte and decodes as
+        // valid UTF-8, so the old NUL-byte/UTF-8-validity heuristic alone
+        // called it text -- the preview registry never saw it, and the
+        // browser rendered raw PDF syntax as plain text.
+        std::fs::write(work.path().join("notes.pdf"), b"%PDF-1.4\n1 0 obj<< >>endobj\n%%EOF\n").unwrap();
         run_git(&["add", "-A"], w).await;
         run_git(&["commit", "-m", "c1"], w).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
@@ -13719,6 +13725,13 @@ mod tests {
         let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=logo.bin")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["is_binary"], true);
+        assert!(body.get("content").is_none(), "a binary blob must not ship a content field, got {body}");
+
+        // A real, NUL-free, valid-UTF-8 PDF -- content-sniffing alone
+        // would call this text; the extension must force `is_binary`.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=notes.pdf")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["is_binary"], true, "an uncompressed, ASCII-only .pdf must still classify as binary, got {body}");
         assert!(body.get("content").is_none(), "a binary blob must not ship a content field, got {body}");
 
         // A path that doesn't exist -> 404, not an error.

@@ -17,7 +17,7 @@ mod git_binary;
 pub mod smart_http;
 pub mod ssh_transport;
 
-pub use git_binary::GitBinaryBackend;
+pub use git_binary::{GitBinaryBackend, has_binary_extension};
 
 use async_trait::async_trait;
 use common::{Oid, RepoId, Result};

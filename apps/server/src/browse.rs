@@ -150,12 +150,15 @@ pub async fn get_blob(State(state): State<AppState>, headers: HeaderMap, Path(id
     };
     match state.git_backend.read_blob_at_path(repo_id, oid, &query.path).await {
         Ok(Some(bytes)) => {
-            // Same heuristic `crates/git`'s own `TreeDiff::is_binary` uses
-            // (a NUL byte anywhere) -- kept independent rather than
-            // exported from that crate for one boolean, but deliberately
-            // the identical rule so a file's "binary" classification
-            // never disagrees between the diff view and this one.
-            let looks_binary = bytes.contains(&0);
+            // Same heuristic `crates/git`'s own diff engine uses (a NUL
+            // byte anywhere, OR a known binary/preview-only extension --
+            // `git::has_binary_extension`, see its own doc for why content
+            // sniffing alone isn't enough: an uncompressed, mostly-ASCII
+            // PDF or a tiny PNG can pass both the NUL and UTF-8-validity
+            // checks) -- deliberately the identical rule so a file's
+            // "binary" classification never disagrees between the diff
+            // view and this one.
+            let looks_binary = git::has_binary_extension(&query.path) || bytes.contains(&0);
             let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
             let is_binary = looks_binary || content.is_none();
             Json(BlobResponse { path: query.path.clone(), size: bytes.len(), is_binary, content }).into_response()
