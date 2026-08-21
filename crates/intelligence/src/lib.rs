@@ -412,16 +412,27 @@ pub trait Embedder: Send + Sync {
 /// `pub`, not just crate-private: NF-27's `LazyEmbedder` (`apps/server`)
 /// needs these exact values for its own `dimensions()`/`model_id()` (real
 /// answers with no model access), and duplicating the literals there
-/// instead would risk silent drift the day NF-38 swaps the model.
-pub const BGE_SMALL_DIMENSIONS: usize = 384;
-pub const BGE_SMALL_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
+/// instead would risk silent drift.
+///
+/// NF-38 (§5.1, "which multilingual model" -- product-owner answer:
+/// `MultilingualE5Small`): still `384`, the *same* dimension the original
+/// `BAAI/bge-small-en-v1.5` produced -- the whole reason NF-3's migration
+/// never needed a second column/index for this swap, per NF-38's own
+/// spike finding. Named generically now (not `BGE_SMALL_*`), since that
+/// name described the *previous* model, not this crate's own concept.
+pub const EMBEDDING_DIMENSIONS: usize = 384;
+pub const EMBEDDING_MODEL_ID: &str = "intfloat/multilingual-e5-small";
 
-/// `BAAI/bge-small-en-v1.5` via `fastembed` -- confirmed real/published
-/// (`cargo search`), then spiked live (a throwaway `cargo run` against
-/// `EmbeddingModel::BGESmallENV15`, a real ~130 MB model download on
-/// first run) before writing any of this struct's own code: two real
-/// sentences in, two real 384-dim vectors out, the same "spike before
-/// committing" discipline 7B's own SCIP work already used.
+/// `intfloat/multilingual-e5-small` via `fastembed` (`EmbeddingModel::
+/// MultilingualE5Small`) -- NF-38's real product-owner-decided swap off
+/// the original `BAAI/bge-small-en-v1.5`: 100+ languages including
+/// Russian (§5.1's own RU/CIS market focus), at the identical 384-dim
+/// output the previous model produced (confirmed directly against
+/// `fastembed 5.17.4`'s own `ModelInfo` table before this swap, matching
+/// NF-38's own already-run spike). Real/published, spiked live the same
+/// way the original model was (a throwaway `cargo run`, a real ONNX
+/// download on first use, two real sentences in, two real 384-dim
+/// vectors out) before this struct's own model selection changed.
 pub struct FastEmbedEmbedder {
     // `fastembed::TextEmbedding::embed` takes `&mut self` (an ONNX
     // session isn't safely `Sync` for concurrent inference calls) and
@@ -434,7 +445,7 @@ pub struct FastEmbedEmbedder {
 impl FastEmbedEmbedder {
     /// `cache_dir`: where the model + tokenizer land on first run.
     pub fn new(cache_dir: std::path::PathBuf) -> Result<Self> {
-        let options = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallENV15).with_cache_dir(cache_dir);
+        let options = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small).with_cache_dir(cache_dir);
         let model = fastembed::TextEmbedding::try_new(options).map_err(|e| Error::Other(format!("failed to load the embedding model: {e}")))?;
         Ok(Self { model: Arc::new(std::sync::Mutex::new(model)) })
     }
@@ -459,11 +470,11 @@ impl Embedder for FastEmbedEmbedder {
     }
 
     fn dimensions(&self) -> usize {
-        BGE_SMALL_DIMENSIONS
+        EMBEDDING_DIMENSIONS
     }
 
     fn model_id(&self) -> &str {
-        BGE_SMALL_MODEL_ID
+        EMBEDDING_MODEL_ID
     }
 }
 
@@ -843,6 +854,36 @@ mod tests {
             assert_eq!(vectors[0].len(), 384);
             assert_eq!(vectors[1].len(), 384);
             assert_ne!(vectors[0], vectors[1], "two unrelated sentences must not embed to the same vector");
+        }
+
+        /// NF-38's own named red-first test: confirmed failing against the
+        /// original `BAAI/bge-small-en-v1.5` model (an English-only model
+        /// has no real basis to place a Russian query nearer a Russian
+        /// commit message than an unrelated English one -- Russian text is
+        /// mostly out-of-vocabulary noise to it), now green against
+        /// `intfloat/multilingual-e5-small` (NF-38's real §5.1-decided
+        /// swap, 100+ languages including Russian). Real model, real
+        /// inference -- not a synthetic vector, unlike
+        /// `pg_vector_index_upsert_then_search_finds_the_real_nearest_neighbor_first`
+        /// below, which deliberately stays decoupled from any real model's
+        /// output; this test is exactly about what a real model produces.
+        #[tokio::test]
+        async fn a_russian_query_is_nearer_its_own_russian_commit_message_than_an_unrelated_english_one() {
+            let embedder = FastEmbedEmbedder::new(test_cache_dir()).unwrap();
+
+            let russian_query = "исправление ошибки авторизации".to_string();
+            let russian_commit_message = "исправлена ошибка null pointer в middleware авторизации".to_string();
+            let unrelated_english_commit_message = "add support for exporting reports as PDF".to_string();
+
+            let vectors = embedder.embed(&[russian_query, russian_commit_message, unrelated_english_commit_message]).await.unwrap();
+            let (query_vec, russian_vec, english_vec) = (&vectors[0], &vectors[1], &vectors[2]);
+
+            let distance_to_russian = cosine_distance(query_vec, russian_vec);
+            let distance_to_english = cosine_distance(query_vec, english_vec);
+            assert!(
+                distance_to_russian < distance_to_english,
+                "a Russian query should be a nearer neighbor to its own-language, on-topic commit message than to an unrelated English one: distance_to_russian={distance_to_russian}, distance_to_english={distance_to_english}"
+            );
         }
 
         fn cosine_distance(a: &[f32], b: &[f32]) -> f64 {

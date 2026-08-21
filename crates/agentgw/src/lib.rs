@@ -105,7 +105,8 @@
 //!
 //! **Semantic search (7C) as of the ninth slice (2026-08-16)** —
 //! `semantic_search_commits`. Embeds the query with the same local ONNX
-//! model (`fastembed`, `BAAI/bge-small-en-v1.5`) every indexed commit
+//! model (`fastembed`, `intfloat/multilingual-e5-small` since NF-38's
+//! real §5.1-decided swap) every indexed commit
 //! message went through (`apps/server::semantic_indexer`'s own
 //! `RepositoryUpdated` consumer), then finds real nearest neighbors via
 //! pgvector — real vector similarity, not the keyword matching

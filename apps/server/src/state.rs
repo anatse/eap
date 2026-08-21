@@ -209,8 +209,10 @@ pub struct AppState {
     /// `record_decision` tools.
     pub rationale_graph: Arc<intelligence::RationaleGraph>,
     /// Phase 7, 7C (`ARCHITECTURE.md` §4.13's Semantic Index). A real
-    /// local ONNX model (`BAAI/bge-small-en-v1.5` via `fastembed`) --
-    /// decided directly with the user over an external-API-key
+    /// local ONNX model (`intfloat/multilingual-e5-small` via `fastembed`,
+    /// NF-38's real §5.1-decided swap off the original
+    /// `BAAI/bge-small-en-v1.5`) -- decided directly with the user over an
+    /// external-API-key
     /// alternative. One process-wide instance, same "construction cost
     /// isn't per-request" reasoning `search_index`/`wasm_host` already
     /// established -- loading the ONNX session isn't free, and nothing

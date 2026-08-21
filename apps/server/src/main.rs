@@ -144,11 +144,11 @@ impl intelligence::Embedder for LazyEmbedder {
     }
 
     fn dimensions(&self) -> usize {
-        intelligence::BGE_SMALL_DIMENSIONS
+        intelligence::EMBEDDING_DIMENSIONS
     }
 
     fn model_id(&self) -> &str {
-        intelligence::BGE_SMALL_MODEL_ID
+        intelligence::EMBEDDING_MODEL_ID
     }
 }
 
