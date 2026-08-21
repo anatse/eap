@@ -409,8 +409,12 @@ pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
 }
 
-const BGE_SMALL_DIMENSIONS: usize = 384;
-const BGE_SMALL_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
+/// `pub`, not just crate-private: NF-27's `LazyEmbedder` (`apps/server`)
+/// needs these exact values for its own `dimensions()`/`model_id()` (real
+/// answers with no model access), and duplicating the literals there
+/// instead would risk silent drift the day NF-38 swaps the model.
+pub const BGE_SMALL_DIMENSIONS: usize = 384;
+pub const BGE_SMALL_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
 
 /// `BAAI/bge-small-en-v1.5` via `fastembed` -- confirmed real/published
 /// (`cargo search`), then spiked live (a throwaway `cargo run` against

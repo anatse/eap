@@ -113,6 +113,43 @@ fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
         .clone()
 }
 
+/// NF-27: `AppState.embedder` is *this*, not `shared_embedder()`'s own
+/// `Arc<dyn Embedder>` directly — `shared_embedder()` was already lazy in
+/// the narrow sense that its `OnceLock` only runs its closure once, but
+/// [`build_state`] used to call it *unconditionally* at construction,
+/// which forced the real ~200MB ONNX load (`NF-7`'s own measured number)
+/// the instant *any* `AppState` was built — including every one of this
+/// binary's ~250 test call sites, the overwhelming majority of which
+/// never call `.embed()` at all. `LazyEmbedder` defers that real load to
+/// the first *actual* `embed()` call, whoever makes it (a real
+/// `semantic_indexer` consumer event, or a test exercising
+/// `semantic_search_commits` directly) — `dimensions()`/`model_id()` are
+/// real, fixed constants that need no model access, so only `embed()`
+/// itself ever reaches `shared_embedder()`'s own real, still-process-
+/// singleton load. Combined with `main()`'s own `cfg.intelligence_enabled`
+/// gate on `semantic_indexer::spawn_consumer` (the only thing that would
+/// otherwise call `embed()` automatically, off the back of ordinary push
+/// traffic), a real deployment with the intelligence layer switched off
+/// never loads the model at all — the "disable-able" half of this task;
+/// this struct is the "lazy" half, and benefits every caller, disabled or
+/// not.
+struct LazyEmbedder;
+
+#[async_trait::async_trait]
+impl intelligence::Embedder for LazyEmbedder {
+    async fn embed(&self, texts: &[String]) -> common::Result<Vec<Vec<f32>>> {
+        shared_embedder().embed(texts).await
+    }
+
+    fn dimensions(&self) -> usize {
+        intelligence::BGE_SMALL_DIMENSIONS
+    }
+
+    fn model_id(&self) -> &str {
+        intelligence::BGE_SMALL_MODEL_ID
+    }
+}
+
 /// Wires the five target trait crates' concrete implementations into an
 /// [`AppState`] — the one place `apps/server` actually depends on
 /// concrete types, per its composition-root role.
@@ -246,7 +283,17 @@ async fn build_state(
     // later call (test or real boot) gets a clone of the same `Arc` --
     // also just the correct shape for a real server regardless: the
     // model itself never changes per request.
-    let embedder = shared_embedder();
+    //
+    // NF-27: `LazyEmbedder`, not `shared_embedder()` directly -- this
+    // used to force the real ~200MB ONNX load unconditionally, on every
+    // `build_state` call (test or real), since `shared_embedder()`'s own
+    // `OnceLock` laziness only stops it from loading *twice*, not from
+    // loading at all. `LazyEmbedder` defers that to the first real
+    // `.embed()` call, so the ~250 test call sites that never call it pay
+    // nothing, and a real deployment with `intelligence_enabled = false`
+    // (see `main()`'s own gate on `semantic_indexer::spawn_consumer`
+    // below) never triggers it in the background either.
+    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder);
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
 
     AppState {
@@ -569,7 +616,19 @@ async fn main() {
     // Phase 7, 7C: shared group.id (not per-node) -- see this module's
     // own doc for why, unlike `search_indexer`'s in-memory index,
     // `commit_embedding` is real, shared Postgres.
-    semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
+    //
+    // NF-27: gated on `intelligence_enabled` -- this consumer is the one
+    // thing that would otherwise call `.embed()` automatically off the
+    // back of ordinary push traffic, forcing `LazyEmbedder`'s real
+    // ~200MB ONNX load the moment any repo was pushed to, even on a
+    // deployment that opted out. Disabled, this real background task
+    // simply never runs -- semantic search over already-indexed history
+    // still works if any exists, but nothing new gets embedded.
+    if cfg.intelligence_enabled {
+        semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
+    } else {
+        tracing::info!("intelligence layer disabled (APP_INTELLIGENCE_ENABLED=false): semantic_indexer consumer not started, embedding model will not load");
+    }
     // NF-24: automatic `validate_proposed_change` triggering on a real
     // `merge-request-opened`/`-updated` event, driven by a repo-supplied
     // `.platform/verify.yaml` -- shares the exact same `AgentGateway`

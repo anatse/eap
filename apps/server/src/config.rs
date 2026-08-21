@@ -186,6 +186,20 @@ pub struct AppConfig {
     /// still has org-less repositories (this migration not yet applied)
     /// should set this `false` explicitly until it has.
     pub strict_org_scoping: bool,
+    /// NF-27 (`tasks/new_features_plan.md`): the "disable-able" half of
+    /// the lazy/disable-able intelligence layer — when `false`, `main()`
+    /// never spawns `semantic_indexer::spawn_consumer`, so nothing in a
+    /// normal deployment's background operation ever calls `.embed()`
+    /// and the real ~200MB ONNX model (`NF-7`'s own measured
+    /// `RssAnon`/`VmRSS` numbers) never loads. Defaults `true` —
+    /// preserving every existing deployment's current behavior; an
+    /// operator selling/running a smaller footprint (the "turn off the
+    /// intelligence layer" framing this DoD names, not "we optimized")
+    /// opts out explicitly. Semantic search itself (the MCP tool) is
+    /// unaffected either way — a direct call still lazily loads the model
+    /// on its own first use (`build_state`'s `LazyEmbedder`), same as
+    /// today; this flag only stops the *automatic* background path.
+    pub intelligence_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -222,6 +236,7 @@ impl Default for AppConfig {
             region_role: "primary".to_string(),
             primary_base_url: None,
             strict_org_scoping: true,
+            intelligence_enabled: true,
         }
     }
 }
