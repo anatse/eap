@@ -165,6 +165,14 @@ impl intelligence::Embedder for LazyEmbedder {
 #[allow(clippy::too_many_arguments)]
 async fn build_state(
     repo_root: &Path,
+    // NF-29: a real, required, independent construction input, matching
+    // `vault_config`/`task_tracker_url`'s own precedent for "this affects
+    // what gets built, not just a field stored after the fact" — see the
+    // real `search_index` construction below for why this can't be a
+    // `git_clone_base_url`-style post-construction override instead
+    // (the index is already opened, and its own cold-start backfill
+    // already ran, well before `main()` would get a chance to swap it).
+    search_index_dir: &Path,
     db_pool: sqlx::PgPool,
     event_producer: EventProducer,
     callback_base_url: String,
@@ -220,16 +228,16 @@ async fn build_state(
         vault_config,
         Arc::new(secrets_audit::KafkaAuditSink::new(event_producer.clone())),
     ));
-    // P3-5: in-memory, deliberately -- **not** a path under `repo_root`.
-    // `repo_root` is routinely *shared* across multiple simulated (or, in
-    // a real deployment, real) nodes (`shared_fs_repo_root`'s own multi-
-    // node chaos tests, and the cluster's own shared-filesystem model,
-    // `ARCHITECTURE.md` §4.3) -- a `repo_root`-relative on-disk tantivy
-    // index would mean a second node's `IndexWriter` fails outright with
-    // `Error::FileAlreadyExists` the moment it opens the same directory a
-    // first node already holds tantivy's own write lock on (confirmed
-    // against `tantivy::indexer::index_writer`'s own doc before writing
-    // this). The correct shape for a per-node structure under a
+    // P3-5 / NF-29: real, on-disk, at `search_index_dir` -- **not** a path
+    // under `repo_root`. `repo_root` is routinely *shared* across multiple
+    // simulated (or, in a real deployment, real) nodes (`shared_fs_repo_root`'s
+    // own multi-node chaos tests, and the cluster's own shared-filesystem
+    // model, `ARCHITECTURE.md` §4.3) -- a `repo_root`-relative on-disk
+    // tantivy index would mean a second node's `IndexWriter` fails outright
+    // with `Error::FileAlreadyExists` the moment it opens the same
+    // directory a first node already holds tantivy's own write lock on
+    // (confirmed against `tantivy::indexer::index_writer`'s own doc before
+    // writing this). The correct shape for a per-node structure under a
     // "no sticky routing" cluster model isn't shared storage at all: each
     // node needs its *own*, independently-replicated full copy so any
     // node can answer any query — exactly `policy_relay`'s own in-memory,
@@ -253,7 +261,21 @@ async fn build_state(
     // restart for an unrelated fix left a search for a common
     // commit-message word turning up only the handful of commits pushed
     // since that restart.
-    let search_index = Arc::new(search::CommitSearchIndex::create_in_ram());
+    //
+    // NF-29: `open_or_create(search_index_dir)`, not `create_in_ram()` --
+    // `new_features.md` §2's own real measured RSS finding named the
+    // in-RAM index as "metadata-sized today ... but a real, separate
+    // [growth] problem" once repo count scales, and code search (a
+    // deliberately deferred future scope, `crates/search`'s own module
+    // doc) can't be built on an index that vanishes every restart either.
+    // `open_or_create` already existed, already tested, just never wired
+    // into the real startup path -- `search_index_dir` above is what
+    // makes wiring it in here safe against the shared-`repo_root`
+    // collision the in-RAM choice was originally made to dodge.
+    let search_index = Arc::new(
+        search::CommitSearchIndex::open_or_create(search_index_dir)
+            .expect("failed to open/create the on-disk commit search index"),
+    );
     let backfilled = search_indexer::backfill_from_commit_index(commit_index.as_ref(), &search_index)
         .await
         .expect("failed to backfill the search index from commit_index");
@@ -461,8 +483,10 @@ async fn main() {
     let internal_addr = internal_std_listener.local_addr().unwrap();
     tracing::info!(addr = %internal_addr, "internal hooks listener (mTLS) up");
 
+    let search_index_dir = PathBuf::from(&cfg.search_index_dir);
     let mut state = build_state(
         &repo_root,
+        &search_index_dir,
         db_pool,
         event_producer,
         format!("https://{internal_addr}"),
@@ -1339,6 +1363,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         build_state(
             repo_root,
+            &repo_root.join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -2058,6 +2083,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
@@ -2159,6 +2185,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
@@ -2207,6 +2234,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
@@ -2270,6 +2298,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
@@ -2300,6 +2329,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
@@ -2528,6 +2558,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
@@ -2610,6 +2641,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_base_url.clone(),
@@ -2702,6 +2734,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_base_url.clone(),
@@ -2809,6 +2842,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_base_url,
@@ -3092,6 +3126,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             &repo_root_path,
+            &repo_root_path.join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_base_url,
@@ -3471,6 +3506,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -3947,6 +3983,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_base_url,
@@ -4017,6 +4054,7 @@ mod tests {
         let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -4098,6 +4136,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
@@ -4259,6 +4298,15 @@ mod tests {
     struct TestNode {
         state: AppState,
         addr: std::net::SocketAddr,
+        /// NF-29: kept alive for exactly as long as `state` is — `state`'s
+        /// own `search_index` has real open file handles into this
+        /// directory (tantivy's mmap'd segments), so dropping this early
+        /// (deleting the directory out from under a still-live index)
+        /// would be the wrong lifetime, the same reasoning `SharedFsRoot`'s
+        /// own doc gives for its identical Drop-based cleanup shape. Never
+        /// read directly — its only job is outliving `state`.
+        #[allow(dead_code)]
+        search_index_dir: tempfile::TempDir,
     }
 
     async fn rev_parse(cwd: &str, rev: &str) -> String {
@@ -4274,14 +4322,24 @@ mod tests {
     async fn spawn_test_node(repo_root: &std::path::Path, pool: sqlx::PgPool) -> TestNode {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // NF-29: a real, independent, node-local directory -- **not**
+        // nested under `repo_root`, which every caller of this helper
+        // deliberately shares across simulated nodes (`shared_fs_repo_root`)
+        // to exercise exactly the collision this on-disk index must not
+        // hit. This is the real two-node proof for that: if this ever
+        // regressed back to a `repo_root`-relative path, every multi-node
+        // test using this helper would start failing with a real tantivy
+        // `Error::FileAlreadyExists` the moment a second node started up.
+        let search_index_dir = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root,
+            search_index_dir.path(),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             format!("http://127.0.0.1:{}", addr.port()),
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        
+
         test_vault_config(),
         test_task_tracker_url(),
     )
@@ -4291,7 +4349,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        TestNode { state: returned_state, addr }
+        TestNode { state: returned_state, addr, search_index_dir }
     }
 
     /// **(a): the write lease genuinely serialises concurrent pushes to the
@@ -4651,8 +4709,13 @@ mod tests {
         let (hook_listener_a, hook_tls_a, callback_a) = prepare_hook_listener();
         let client_paths_a = hook_tls_a.client_paths.clone();
         let pool = test_support::ephemeral_db_pool().await;
+        // NF-29: a real, independent, node-local dir -- `repo_root` here is
+        // the *shared* multi-node mount (`shared_fs_repo_root()`), exactly
+        // the case a repo_root-relative search index path must not share.
+        let search_index_dir_a = tempfile::tempdir().unwrap();
         let state_a = build_state(
             &repo_root,
+            search_index_dir_a.path(),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             callback_a.clone(),
@@ -4864,6 +4927,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),
@@ -4951,6 +5015,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
@@ -5108,6 +5173,7 @@ mod tests {
         let token = fetch_test_keycloak_token().await;
         let app = build_app(build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
@@ -5265,6 +5331,7 @@ mod tests {
         let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
@@ -5431,6 +5498,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             "https://127.0.0.1:0".to_string(),
@@ -5536,6 +5604,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -5885,6 +5954,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -5991,6 +6061,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -6224,6 +6295,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -6501,6 +6573,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092")
                 .await
@@ -6606,6 +6679,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         build_state(
             repo_root,
+            &repo_root.join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092")
                 .expect("failed to construct event producer"),
@@ -6652,6 +6726,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         build_state(
             repo_root,
+            &repo_root.join(".search-index"),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
@@ -8781,6 +8856,7 @@ mod tests {
             let db_pool = test_support::ephemeral_db_pool().await;
             let app = build_app(build_state(
                 repo_root.path(),
+                &repo_root.path().join(".search-index"),
                 db_pool.clone(),
                 EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
                 "http://127.0.0.1:0".to_string(),
@@ -9011,6 +9087,7 @@ mod tests {
         let http_addr = http_listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", http_addr.port()),
@@ -9106,6 +9183,7 @@ mod tests {
         let http_addr = http_listener.local_addr().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", http_addr.port()),
@@ -9529,8 +9607,10 @@ mod tests {
     async fn spawn_test_node_with_fetch_counter(repo_root: &std::path::Path, pool: sqlx::PgPool) -> (TestNode, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let search_index_dir = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root,
+            search_index_dir.path(),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             format!("http://127.0.0.1:{}", addr.port()),
@@ -9556,7 +9636,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (TestNode { state: returned_state, addr }, counter)
+        (TestNode { state: returned_state, addr, search_index_dir }, counter)
     }
 
     /// **P3-7's own chaos test.** Three simulated node replicas
@@ -9694,6 +9774,7 @@ mod tests {
         let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -9794,6 +9875,7 @@ mod tests {
         let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -9922,8 +10004,13 @@ mod tests {
         // -- the literal "kill a node" step.
         let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_a = listener_a.local_addr().unwrap();
+        // NF-29: real, independent, node-local -- `repo_root` here is the
+        // shared multi-node mount, same reasoning as `spawn_test_node`'s
+        // own doc.
+        let search_index_dir_a = tempfile::tempdir().unwrap();
         let state_a = build_state(
             &repo_root,
+            search_index_dir_a.path(),
             pool.clone(),
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             format!("http://127.0.0.1:{}", addr_a.port()),
@@ -10056,6 +10143,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url,
@@ -10152,6 +10240,127 @@ mod tests {
         println!("P3-5 search index freshness lag baseline: {freshness_lag:?} (push landed -> commit searchable)");
     }
 
+    /// **NF-29's own mandatory real two-node proof** — "a real two-node
+    /// test on the existing shared-FS chaos fixture is mandatory, or the
+    /// fix is a regression wearing an optimization's clothes." Two real
+    /// nodes, over a real `shared_fs_repo_root()` — the same *shared*
+    /// mount every other multi-node chaos test in this file uses,
+    /// deliberately, to prove `repo_root` sharing is exactly what a
+    /// `repo_root`-relative on-disk tantivy directory can't survive.
+    /// `spawn_test_node` gives each node its own, real, node-local
+    /// `search_index_dir` (a fresh `tempfile::tempdir()`, never nested
+    /// under the shared `repo_root`) — this test's job is proving that
+    /// choice actually works end to end, not just that it compiles:
+    /// both nodes' real on-disk `CommitSearchIndex::open_or_create` calls
+    /// must succeed side by side (the actual regression this guards --
+    /// before NF-29, colliding on one `repo_root`-relative path would
+    /// have failed the *second* one outright with a real tantivy
+    /// `Error::FileAlreadyExists`), and each node's own independent index
+    /// must go on to correctly, independently index the same real push
+    /// traffic (each runs its own real `search_indexer::spawn_consumer`,
+    /// per-node `group.id`, exactly `main()`'s own production shape).
+    #[tokio::test]
+    async fn two_real_nodes_each_keep_their_own_node_local_on_disk_search_index_over_a_real_shared_fs_repo_root() {
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        let repo_root = shared_fs_repo_root();
+        let pool = test_support::ephemeral_db_pool().await;
+
+        // Node A is built by hand, not via `spawn_test_node` -- it's the
+        // one that actually pushes, and `spawn_test_node`'s own
+        // `HookClientPaths::unused()` means its nodes have no real
+        // internal hooks listener wired up (fine for the many chaos tests
+        // that never assert on hook side effects, wrong here: this test
+        // needs a real `RepositoryUpdated` event on the bus). Same real
+        // listener setup `search_index_freshness_lag_is_measured_for_real`
+        // already uses.
+        let (hook_listener_a, hook_tls_a, callback_a) = prepare_hook_listener();
+        let search_index_dir_a = tempfile::tempdir().unwrap();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let state_a = build_state(
+            &repo_root,
+            search_index_dir_a.path(),
+            pool.clone(),
+            EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
+            callback_a.clone(),
+            hook_tls_a.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+            test_vault_config(),
+            test_task_tracker_url(),
+        )
+        .await;
+        spawn_hook_listener(hook_listener_a, hook_tls_a, state_a.clone());
+        let app_a = build_app(state_a.clone());
+        tokio::spawn(async move {
+            axum::serve(listener_a, app_a).await.unwrap();
+        });
+
+        // Node B is a passive second node -- it never receives a push
+        // directly, only independently consumes the same real broadcast
+        // `RepositoryUpdated` event via its own per-node consumer group,
+        // so `spawn_test_node`'s lighter-weight construction is fine here.
+        let node_b = spawn_test_node(&repo_root, pool.clone()).await;
+
+        // The actual regression this guards against: before NF-29, both
+        // nodes' search indices would have collided on the same
+        // `repo_root`-relative path. They must be real, distinct,
+        // node-local directories.
+        assert_ne!(
+            search_index_dir_a.path(),
+            node_b.search_index_dir.path(),
+            "each node's on-disk search index must live at its own node-local path, not a shared one"
+        );
+
+        let repo_path = format!("nf29-{}", Uuid::new_v4().simple());
+        let (repo_id, bare_repo_path) = create_test_repo(&state_a, &repo_path).await;
+        seed_bare_repo(&bare_repo_path).await;
+
+        // Each node runs its own real consumer, per-node `group.id` --
+        // exactly `main()`'s own production shape, not a test shortcut.
+        search_indexer::spawn_consumer(&cfg_kafka_brokers(), &state_a.node_id, state_a.git_backend.clone(), state_a.search_index.clone());
+        search_indexer::spawn_consumer(&cfg_kafka_brokers(), &node_b.state.node_id, node_b.state.git_backend.clone(), node_b.state.search_index.clone());
+        // `auto.offset.reset = "latest"` -- same join-race precedent
+        // `search_index_freshness_lag_is_measured_for_real` already
+        // documents for this exact consumer shape.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let unique_term = format!("xyzzynf29{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let remote_url = pat_remote_url(&pool, "alice", addr_a, &repo_path).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("f.txt"), b"nf-29 two-node on-disk search index fixture\n").unwrap();
+        run_git(&["add", "f.txt"], work_dir).await;
+        run_git(&["commit", "-m", &format!("{unique_term} marks this commit")], work_dir).await;
+        assert!(try_git_push(work_dir, &remote_url, "main", false).await, "the fixture push must succeed");
+
+        drain_until_repo_sent(&state_a.db_pool, &state_a.event_producer, repo_id.as_uuid()).await;
+
+        // Both nodes' independent real on-disk indices must each,
+        // independently, become able to find the same real push --
+        // proof this is a genuinely functioning per-node replica, not
+        // just a directory that happened to open without error.
+        for (label, state) in [("node A", &state_a), ("node B", &node_b.state)] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let hits = state.search_index.search(&unique_term, None, 10).expect("search must not error");
+                if !hits.is_empty() {
+                    assert_eq!(hits.len(), 1, "{label} should find exactly one match");
+                    assert_eq!(hits[0].repo_id, repo_id);
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("{label}'s own on-disk search index never found the pushed commit within the deadline");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
     /// **The cold-start backfill gap, closed for real.** Found live
     /// against the running demo server: a restart for an unrelated fix
     /// left a search for a common commit-message word turning up only
@@ -10174,6 +10383,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url.clone(),
@@ -10217,6 +10427,7 @@ mod tests {
         let (hook_listener2, hook_tls2, callback_base_url2) = prepare_hook_listener();
         let state2 = build_state(
             repo_root2.path(),
+            &repo_root2.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             callback_base_url2,
@@ -11680,6 +11891,7 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             test_support::ephemeral_db_pool().await,
             EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
             "http://127.0.0.1:0".to_string(),
@@ -12896,6 +13108,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let state = build_state(
             repo_root.path(),
+            &repo_root.path().join(".search-index"),
             pool.clone(),
             EventProducer::new("127.0.0.1:9092").await.expect("failed to construct event producer"),
             format!("http://127.0.0.1:{}", addr.port()),

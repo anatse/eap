@@ -161,9 +161,13 @@ pub struct AppState {
     /// P3-5 (`ARCHITECTURE.md` §3/§7/§11) — the real tantivy commit-search
     /// index. Written by `search_indexer::spawn_consumer` (its own
     /// `RepositoryUpdated` subscriber), read by `search_api::search_commits`.
-    /// One index per process, at `<repo_root>/.search-index` — see
-    /// `build_state`'s own comment for why that path, not a new
-    /// `AppConfig` field.
+    /// One real, on-disk index per process, at `AppConfig::search_index_dir`
+    /// (NF-29) — **not** a path under `repo_root`, which is routinely
+    /// shared across a real cluster's nodes; see that config field's own
+    /// doc, and `build_state`'s own comment, for why a node-local path is
+    /// the correct shape here. Was an in-RAM index until NF-29 (real
+    /// measured memory cost, unbounded growth) moved it onto tantivy's
+    /// already-written, already-tested `open_or_create`.
     pub search_index: Arc<search::CommitSearchIndex>,
     /// P4-2 (`ARCHITECTURE.md` §4.5) — the `wasmtime`-backed WASM plugin
     /// host (`crates/plugin`). One `Engine`/`Linker` per process, shared

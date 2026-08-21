@@ -200,6 +200,26 @@ pub struct AppConfig {
     /// on its own first use (`build_state`'s `LazyEmbedder`), same as
     /// today; this flag only stops the *automatic* background path.
     pub intelligence_enabled: bool,
+    /// NF-29 (`tasks/new_features_plan.md`): where the real, node-local,
+    /// on-disk tantivy commit-search index lives — **deliberately not
+    /// under `repo_root`**. `repo_root` is routinely a *shared*
+    /// filesystem across a real cluster's nodes (`ARCHITECTURE.md` §4.3;
+    /// `shared_fs_repo_root`'s own chaos tests exercise exactly this), and
+    /// tantivy's `IndexWriter` isn't multi-writer-safe — a second node
+    /// opening the same on-disk index directory fails outright with
+    /// `Error::FileAlreadyExists` the moment it tries to take tantivy's
+    /// own write lock a first node already holds (confirmed against
+    /// `tantivy::indexer::index_writer`'s own doc). Each node needs its
+    /// *own* independent on-disk copy, at its own local path — the
+    /// correct shape for a per-node structure under this platform's
+    /// "no sticky routing" cluster model (`search_index`'s own doc in
+    /// `state.rs` has the fuller reasoning, matching `policy_relay`'s
+    /// identical per-node precedent). Default assumes local disk under
+    /// the same working directory `repo_root`'s own default lives under —
+    /// fine for this sandbox's single-node/dev-stack setup, wrong for a
+    /// real multi-node deployment sharing `repo_root` over NFS/sshfs,
+    /// which must point this at genuinely node-local storage instead.
+    pub search_index_dir: String,
 }
 
 impl Default for AppConfig {
@@ -237,6 +257,7 @@ impl Default for AppConfig {
             primary_base_url: None,
             strict_org_scoping: true,
             intelligence_enabled: true,
+            search_index_dir: "./data/search-index".to_string(),
         }
     }
 }
