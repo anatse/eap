@@ -1,21 +1,29 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, FolderGit2, Search as SearchIcon } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
-import { listRepos, searchCommits, type CommitHit, type RepoSummary } from "@/api";
+import { listRepos, searchCode, searchCommits, type CommitHit, type FileHit, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-/// UI-6: code search over `GET /search/commits` -- real tantivy-backed
-/// commit search, ACL-filtered per-hit server-side (`search_api.rs`'s
-/// own doc), so every row shown here is already something this caller
-/// could `git clone` and read for themselves.
+type Mode = "commits" | "code";
+
+/// NF-35: this page's own name has promised "code search" since UI-6,
+/// but only ever searched commit *messages* (`GET /search/commits`) --
+/// real file-content search (`GET /search/code`) is what actually
+/// closes that gap. Both share one page, one query box, one query
+/// param (`q`), switched by a `type=commits|code` tab (default
+/// `commits`, matching this page's pre-existing behavior for anyone
+/// with an old link/bookmark still around).
 export function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const q = searchParams.get("q") ?? "";
+  const mode: Mode = searchParams.get("type") === "code" ? "code" : "commits";
   const [input, setInput] = useState(q);
-  const [hits, setHits] = useState<CommitHit[] | null>(null);
+  const [commitHits, setCommitHits] = useState<CommitHit[] | null>(null);
+  const [fileHits, setFileHits] = useState<FileHit[] | null>(null);
   const [repos, setRepos] = useState<Map<string, string>>(new Map());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -32,15 +40,19 @@ export function SearchPage() {
   useEffect(() => {
     setInput(q);
     if (!q.trim()) {
-      setHits(null);
+      setCommitHits(null);
+      setFileHits(null);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    searchCommits(q)
+    const search = mode === "code" ? searchCode(q) : searchCommits(q);
+    search
       .then((results) => {
-        if (!cancelled) setHits(results);
+        if (cancelled) return;
+        if (mode === "code") setFileHits(results as FileHit[]);
+        else setCommitHits(results as CommitHit[]);
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(String(e));
@@ -51,15 +63,24 @@ export function SearchPage() {
     return () => {
       cancelled = true;
     };
-  }, [q]);
+  }, [q, mode]);
 
-  function submit() {
-    setSearchParams(input.trim() ? { q: input.trim() } : {});
+  function submit(nextMode: Mode = mode) {
+    setSearchParams(input.trim() ? { q: input.trim(), type: nextMode } : {});
   }
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
       <h1 className="mb-4 font-heading text-lg font-medium">Code search</h1>
+
+      <div className="mb-3">
+        <Tabs value={mode} onValueChange={(value) => submit(value as Mode)}>
+          <TabsList>
+            <TabsTrigger value="commits">Commits</TabsTrigger>
+            <TabsTrigger value="code">Code</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </div>
 
       <div className="mb-4 flex gap-2">
         <div className="relative flex-1">
@@ -68,7 +89,7 @@ export function SearchPage() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && submit()}
-            placeholder="Search commit messages…"
+            placeholder={mode === "code" ? "Search file content…" : "Search commit messages…"}
             className="pl-8"
           />
         </div>
@@ -90,10 +111,10 @@ export function SearchPage() {
         </div>
       )}
 
-      {!loading && !error && q.trim() && hits && (
+      {!loading && !error && q.trim() && mode === "commits" && commitHits && (
         <Card className="p-0">
           <ul className="divide-y">
-            {hits.map((hit) => (
+            {commitHits.map((hit) => (
               <li key={`${hit.repo_id}:${hit.sha}`} className="px-4 py-3">
                 <p className="text-sm whitespace-pre-wrap">{hit.message.split("\n")[0]}</p>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -112,12 +133,42 @@ export function SearchPage() {
                 </div>
               </li>
             ))}
-            {hits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</li>}
+            {commitHits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</li>}
           </ul>
         </Card>
       )}
 
-      {!q.trim() && <p className="text-center text-sm text-muted-foreground">Search commit messages across every repository you can read.</p>}
+      {!loading && !error && q.trim() && mode === "code" && fileHits && (
+        <div className="flex flex-col gap-3">
+          {fileHits.map((hit) => (
+            <Card key={`${hit.repo_id}:${hit.path}:${hit.blob_oid}`} className="gap-0 overflow-hidden p-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
+                <Link
+                  to={`/repos/${hit.repo_id}/blob/${hit.path}`}
+                  state={{ repoPath: repos.get(hit.repo_id) }}
+                  className="inline-flex items-center gap-1 font-medium hover:text-foreground"
+                >
+                  <FolderGit2 className="size-3.5" />
+                  {repos.get(hit.repo_id) ?? `${hit.repo_id.slice(0, 8)}…`}
+                </Link>
+                <span className="font-mono">{hit.path}</span>
+              </div>
+              <pre className="max-h-48 overflow-auto px-4 py-3 text-xs whitespace-pre-wrap">{hit.content}</pre>
+            </Card>
+          ))}
+          {fileHits.length === 0 && (
+            <Card className="p-0">
+              <p className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</p>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {!q.trim() && (
+        <p className="text-center text-sm text-muted-foreground">
+          {mode === "code" ? "Search file content across every repository you can read." : "Search commit messages across every repository you can read."}
+        </p>
+      )}
     </div>
   );
 }

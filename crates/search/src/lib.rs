@@ -19,19 +19,21 @@
 //! `apps/server::backup`/`gc` stayed concrete rather than growing a
 //! trait) — [`CommitSearchIndex`] is a plain struct.
 //!
-//! **Scope: commit metadata, not file/blob content.** P2-6's own
+//! **This module: commit metadata, not file/blob content.** P2-6's own
 //! `commit_index` read-model — the data this crate's caller
 //! (`apps/server::search_indexer`) walks via `GitBackend::commit_log`,
 //! the same call `apps/server::indexer` already makes for the identical
 //! `RepositoryUpdated` event — carries `sha`/`message`/`author`/
 //! `committer`/timestamps, never diffs or file contents (see that
 //! module's own doc: "`COMMIT` is a read-model ... so search ... [has]
-//! something to join against without opening packfiles"). Indexing file
-//! contents ("code search," the other half of §3's "Code, issue, and
-//! commit search index" line) would mean walking trees/blobs per commit,
-//! a real, substantially larger indexing job with its own storage-growth
-//! question — named here as a deliberately deferred future scope, not
-//! silently dropped.
+//! something to join against without opening packfiles"). File/blob
+//! content ("code search," the other half of §3's "Code, issue, and
+//! commit search index" line) is [`file_content_index::FileContentIndex`]
+//! — NF-35, its own module rather than folded in here, since a commit and
+//! a file share no schema fields.
+
+mod file_content_index;
+pub use file_content_index::{FileContentIndex, FileHit, IndexedFile};
 
 use common::{Error, RepoId, Result};
 use std::path::Path;

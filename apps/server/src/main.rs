@@ -49,6 +49,7 @@ mod region_forwarding;
 mod repos;
 mod repo_role_bindings;
 mod role_bindings;
+mod code_search_indexer;
 mod search_api;
 mod search_indexer;
 mod semantic_indexer;
@@ -297,6 +298,18 @@ async fn build_state(
         .await
         .expect("failed to backfill the search index from commit_index");
     tracing::info!(commits = backfilled, "search index backfilled from commit_index");
+    // NF-35: `search_index`'s sibling, a separate on-disk tantivy `Index`
+    // in its own subdirectory -- two independent `Index`es can't share
+    // one directory (each opens its own writer lock). Construction here
+    // is just `open_or_create` (cheap, matches `search_index` above); the
+    // real, potentially large backfill walk is `main()`'s job to
+    // `tokio::spawn` (not `.await`) -- see `code_search_indexer`'s own
+    // module doc for why this one deliberately must not block startup
+    // the way the commit backfill just above does.
+    let file_content_index = Arc::new(
+        search::FileContentIndex::open_or_create(&search_index_dir.join("file-content"))
+            .expect("failed to open/create the on-disk file-content search index"),
+    );
     // P4-2: one `WasmHost` (Engine + empty Linker) per process, matching
     // `search_index`'s own "construction cost isn't per-request" reasoning.
     let wasm_host = Arc::new(plugin::WasmHost::new().expect("failed to construct the WASM plugin host"));
@@ -374,6 +387,7 @@ async fn build_state(
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
         secret_store,
         search_index,
+        file_content_index,
         wasm_host,
         http_client: reqwest::Client::new(),
         code_intel,
@@ -680,6 +694,14 @@ async fn main() {
     // for why this is per-node, not shared/deduped like `indexer`'s own
     // consumer.
     search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.search_index.clone());
+    // NF-35: `search_indexer`'s file-content sibling -- same per-node
+    // `group.id`/`"latest"`-offset reasoning, diffing each push instead
+    // of walking its commit list (`code_search_indexer`'s own module
+    // doc). The cold-start backfill is spawned separately, right below,
+    // deliberately not awaited -- it must not delay the server from
+    // serving `/healthz`/every other route.
+    code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone());
+    tokio::spawn(code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone()));
     // Phase 7, 7C: shared group.id (not per-node) -- see this module's
     // own doc for why, unlike `search_indexer`'s in-memory index,
     // `commit_embedding` is real, shared Postgres.
@@ -927,6 +949,8 @@ fn build_app(state: AppState) -> Router {
         .route("/cluster/nodes", get(cluster_membership::list_nodes))
         // P3-5: commit search (`search_api.rs`).
         .route("/search/commits", get(search_api::search_commits))
+        // NF-35: file-content search, `search_commits`'s sibling (`search_api.rs`).
+        .route("/search/code", get(search_api::search_code))
         // 7A: the Agent Gateway MCP server (`crates/agentgw`) — a real
         // `tower::Service`, not an axum `Handler`, so it's mounted with
         // `route_service` rather than `get`/`post`. Its own auth (a PAT
@@ -1338,6 +1362,7 @@ mod tests {
         // a real gap this task found and closed rather than repeating.
         RouteSpec { method: "GET", path: "/cluster/nodes", body: None },
         RouteSpec { method: "GET", path: "/search/commits", body: None },
+        RouteSpec { method: "GET", path: "/search/code", body: None },
     ];
 
     /// Substitutes a real uuid for every `{id}`/`{binding_id}` placeholder
@@ -10841,6 +10866,187 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let hits = body.as_array().expect("response should be a JSON array");
         assert_eq!(hits.len(), 1, "alice must see only the commit in the repo she can read, got {body}");
+        assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
+    }
+
+    // ------------------------------------------------------------------
+    // NF-35 — code search over file content.
+    // ------------------------------------------------------------------
+
+    /// The real end-to-end proof of this task's own DoD line ("incremental
+    /// indexing off each push's own diff, not a full-tree walk") and its
+    /// exclusion policy, driven by two real git pushes (`code_search_indexer::index`
+    /// called directly against each push's own real `diff_tree`, skipping
+    /// only the Kafka delivery hop — the `RepositoryUpdated` production/
+    /// delivery mechanism itself is already proven elsewhere, e.g.
+    /// `indexer.rs`'s own tests).
+    ///
+    /// Push 1 (branch creation, `old` = the all-zero oid) exercises the
+    /// `git::EMPTY_TREE_OID` cold-start path: a real, indexable source
+    /// file alongside a binary (by extension), a vendored path, and an
+    /// over-the-ceiling file, proving all three exclusion axes for real,
+    /// not just against `code_search_indexer::excluded_from_code_search`
+    /// in isolation.
+    ///
+    /// Push 2 adds one new file and leaves the first push's own file
+    /// completely untouched, then re-searches for the first push's own
+    /// unique term and asserts **exactly one** hit, not two — the
+    /// decisive proof that `diff_tree(push1_oid, push2_oid)` reported only
+    /// the genuinely new file, so the unchanged file was never re-read or
+    /// re-indexed as a side effect of the second push. A full-tree walk on
+    /// every push would have silently re-added it, and this assertion
+    /// would fail exactly the way a full-tree-walk regression should.
+    #[tokio::test]
+    async fn code_search_indexer_indexes_a_pushs_own_diff_not_a_full_tree_walk_and_respects_the_exclusion_policy() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("codesearch-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        let term_a = format!("uniqueTermAuthXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let term_binary = format!("uniqueTermBinaryXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let term_vendored = format!("uniqueTermVendoredXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let term_huge = format!("uniqueTermHugeXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let term_b = format!("uniqueTermSecondPushXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+
+        std::fs::create_dir_all(std::path::Path::new(w).join("src")).unwrap();
+        std::fs::write(std::path::Path::new(w).join("src").join("auth.rs"), format!("fn authenticate() {{ /* {term_a} */ }}\n")).unwrap();
+        std::fs::write(std::path::Path::new(w).join("logo.png"), format!("PNG marker {term_binary}\n")).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(w).join("node_modules").join("dep")).unwrap();
+        std::fs::write(std::path::Path::new(w).join("node_modules").join("dep").join("index.js"), format!("// {term_vendored}\n")).unwrap();
+        // Over the real 512 KiB ceiling.
+        let huge_content = format!("// {term_huge}\n{}\n", "x".repeat(600_000));
+        std::fs::write(std::path::Path::new(w).join("huge.rs"), huge_content).unwrap();
+
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        let push1_event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: c1.clone() };
+        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, &serde_json::to_vec(&push1_event).unwrap()).await;
+        assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "expected Handled, got {outcome:?}");
+
+        let search_for = |term: &str| state.file_content_index.search(term, Some(repo_id), 10).unwrap();
+        assert_eq!(search_for(&term_a).len(), 1, "the real, indexable source file must be found");
+        assert_eq!(search_for(&term_binary).len(), 0, "a binary extension must be excluded even though its content is valid UTF-8 text");
+        assert_eq!(search_for(&term_vendored).len(), 0, "a file under node_modules/ must be excluded");
+        assert_eq!(search_for(&term_huge).len(), 0, "a file over the size ceiling must be excluded");
+
+        // Push 2: one new file, `src/auth.rs` from push 1 left untouched.
+        std::fs::write(std::path::Path::new(w).join("src").join("new_file.rs"), format!("fn helper() {{ /* {term_b} */ }}\n")).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c2"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let push2_event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: c1, new: c2 };
+        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, &serde_json::to_vec(&push2_event).unwrap()).await;
+        assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "expected Handled, got {outcome:?}");
+
+        assert_eq!(search_for(&term_b).len(), 1, "the new file added in push 2 must be found");
+        assert_eq!(search_for(&term_a).len(), 1, "push 2's own diff must not have re-indexed push 1's unchanged file a second time -- a full-tree walk would have");
+    }
+
+    /// The cold-start backfill: a repository with real content that
+    /// existed *before* the backfill ever ran (simulating a node booting
+    /// against pre-existing history, not merely receiving a live push)
+    /// must have that content indexed and searchable afterward.
+    #[tokio::test]
+    async fn code_search_backfill_indexes_every_existing_repositorys_current_file_tree() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("codesearch-backfill-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        let term = format!("uniqueTermBackfillXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        std::fs::write(std::path::Path::new(w).join("pre_existing.rs"), format!("// {term}\n")).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "pre-existing content, never delivered through the consumer"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+
+        // Nothing indexed yet -- this repo's content predates the backfill.
+        assert!(state.file_content_index.search(&term, Some(repo_id), 10).unwrap().is_empty());
+
+        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone()).await;
+        assert!(indexed >= 1, "expected the backfill to index at least the one real file just pushed, got {indexed}");
+
+        let hits = state.file_content_index.search(&term, Some(repo_id), 10).unwrap();
+        assert_eq!(hits.len(), 1, "the backfill must have indexed this repository's pre-existing content");
+        assert_eq!(hits[0].path, "pre_existing.rs");
+    }
+
+    /// `GET /search/code` — `search_commits_route_requires_auth_and_hides_repos_the_caller_cannot_read`'s
+    /// exact sibling test, same structure, proving the identical
+    /// unauthenticated-401 and per-hit-ACL-recheck behavior for file
+    /// content.
+    #[tokio::test]
+    async fn search_code_route_requires_auth_and_hides_repos_the_caller_cannot_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let (readable_org, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, readable_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let readable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(readable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(readable_repo_id, common::RepoPath::new(format!("readable-code-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "Other Org", common::OrgSlug::new(format!("other_code_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("unreadable-code-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unique_term = format!("xyzzycodeacl{}", &Uuid::new_v4().simple().to_string()[..10]);
+        state
+            .file_content_index
+            .index_files(&[
+                search::IndexedFile { repo_id: readable_repo_id, path: "a.rs".to_string(), blob_oid: "a".repeat(40), content: format!("{unique_term} in a repo alice can read") },
+                search::IndexedFile { repo_id: unreadable_repo_id, path: "b.rs".to_string(), blob_oid: "b".repeat(40), content: format!("{unique_term} in a repo alice cannot read") },
+            ])
+            .unwrap();
+
+        let app = build_app(state);
+
+        let (status, _) = get_json_as(&app, None, &format!("/search/code?q={unique_term}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential at all must be refused");
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/search/code?q={unique_term}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let hits = body.as_array().expect("response should be a JSON array");
+        assert_eq!(hits.len(), 1, "alice must see only the file in the repo she can read, got {body}");
         assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
     }
 

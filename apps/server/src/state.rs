@@ -169,6 +169,15 @@ pub struct AppState {
     /// measured memory cost, unbounded growth) moved it onto tantivy's
     /// already-written, already-tested `open_or_create`.
     pub search_index: Arc<search::CommitSearchIndex>,
+    /// NF-35 (`new_features.md` §3.7) — the real tantivy file-content
+    /// index, `search_index`'s sibling. Written by
+    /// `code_search_indexer::spawn_consumer`/`spawn_backfill`, read by
+    /// `search_api::search_code`. A separate on-disk directory from
+    /// `search_index` (`AppConfig::search_index_dir`'s own `file-content`
+    /// subdirectory, see `build_state`) — two independent tantivy
+    /// `Index`es, each with its own writer lock, can't share one
+    /// directory.
+    pub file_content_index: Arc<search::FileContentIndex>,
     /// P4-2 (`ARCHITECTURE.md` §4.5) — the `wasmtime`-backed WASM plugin
     /// host (`crates/plugin`). One `Engine`/`Linker` per process, shared
     /// across every request the same way `search_index` is: constructing

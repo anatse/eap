@@ -246,6 +246,17 @@ export interface CommitHit {
   score: number;
 }
 
+/// NF-35: `search::FileHit`, `CommitHit`'s file-content sibling -- same
+/// per-hit casbin re-check as `search_api::search_commits` before it's
+/// ever returned.
+export interface FileHit {
+  repo_id: string;
+  path: string;
+  blob_oid: string;
+  content: string;
+  score: number;
+}
+
 /// A live `cluster_node` row (`GET /cluster/nodes`) -- only ever
 /// includes nodes whose heartbeat is still fresh (`cluster_membership.rs`'s
 /// own `STALE_AFTER`), so every row here is a real, currently-live node,
@@ -857,6 +868,16 @@ export async function searchCommits(q: string, opts?: { repoId?: string; limit?:
   if (opts?.limit) qs.set("limit", String(opts.limit));
   const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
   return (await res.json()) as CommitHit[];
+}
+
+/// `GET /search/code?q=&repo_id=&limit=` (NF-35) -- same shape as
+/// `searchCommits`.
+export async function searchCode(q: string, opts?: { repoId?: string; limit?: number }): Promise<FileHit[]> {
+  const qs = new URLSearchParams({ q });
+  if (opts?.repoId) qs.set("repo_id", opts.repoId);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  const res = await expectOk(await apiFetch(`/search/code?${qs.toString()}`), "GET search code");
+  return (await res.json()) as FileHit[];
 }
 
 /// `GET /cluster/nodes` (P3-4) -- every node whose heartbeat is still

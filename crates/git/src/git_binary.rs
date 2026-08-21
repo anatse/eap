@@ -16,6 +16,20 @@ use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE};
 
+/// `git`'s own well-known empty-tree object id — the hash of a tree with
+/// zero entries, content-addressed so it's identical in every git
+/// repository ever created, and every real git implementation (canonical
+/// `git`, `gitoxide`) special-cases it as always resolvable without ever
+/// having to be written to a repo's own object database (confirmed live:
+/// `git cat-file -t <this oid>` in a completely fresh `git init --bare`
+/// returns `tree`, not "not found" — see this module's own test).
+/// `NF-35`'s code-search indexer diffs a brand-new branch's first push
+/// against this instead of writing a bespoke recursive tree walker:
+/// `diff_tree` against the empty tree reports every file in the new tree
+/// as `Added`, exactly the file set a from-scratch index needs, using the
+/// exact same call this module already makes for every later push.
+pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /// Installed into every new bare repo's `hooks/pre-receive` (cross-
 /// architecture review Finding 4, 2026-07-29 — the fencing half of the
 /// write-lease renewal fix; see `apps/server/src/lease.rs::is_held_by`'s
@@ -2980,6 +2994,38 @@ mod tests {
         assert_eq!(removed, vec!["three"]);
         assert_eq!(added, vec!["THREE-CHANGED"]);
         assert!(context.contains(&"two") && context.contains(&"four"), "should carry real surrounding context: {context:?}");
+    }
+
+    /// Proves `EMPTY_TREE_OID` is real, not an assumed-safe magic
+    /// constant: `diff_tree` from it to a repo's first real commit must
+    /// report every file in that commit as newly `Added`, the exact
+    /// mechanism `NF-35`'s cold-start indexing path depends on.
+    #[tokio::test]
+    async fn diff_tree_from_the_well_known_empty_tree_reports_every_file_in_a_repos_first_commit_as_added() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("a.txt"), b"hello\n").unwrap();
+        std::fs::create_dir_all(w.join("src")).unwrap();
+        std::fs::write(w.join("src").join("b.txt"), b"world\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "first commit, no parent"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(EMPTY_TREE_OID.to_string()).unwrap(), Oid::new(c1).unwrap()).await.unwrap();
+        let paths: std::collections::BTreeSet<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "src/b.txt"].into_iter().collect(), "got: {:#?}", diff.files);
+        assert!(diff.files.iter().all(|f| matches!(f.kind, ChangeKind::Added)), "every file in a root commit's own tree must diff as Added: {:#?}", diff.files);
     }
 
     /// A real bug, found 2026-08-14 via UI-4b's own diff viewer: an

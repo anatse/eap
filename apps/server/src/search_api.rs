@@ -110,3 +110,65 @@ pub async fn search_commits(State(state): State<AppState>, headers: HeaderMap, Q
 
     Json(results).into_response()
 }
+
+/// `GET /search/code` (NF-35) — `search_commits`'s file-content sibling,
+/// identical shape end to end: same query params, same over-fetch/
+/// per-hit-ACL-recheck pattern (this module's own doc's warning about
+/// permission-leaking retrieval applies exactly as much to a line of a
+/// private repo's source file as to a commit message).
+#[derive(Debug, Deserialize)]
+pub struct SearchCodeQuery {
+    #[serde(default)]
+    pub q: String,
+    pub repo_id: Option<Uuid>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileHitResponse {
+    pub repo_id: Uuid,
+    pub path: String,
+    pub blob_oid: String,
+    pub content: String,
+    pub score: f32,
+}
+
+impl From<search::FileHit> for FileHitResponse {
+    fn from(hit: search::FileHit) -> Self {
+        Self { repo_id: hit.repo_id.as_uuid(), path: hit.path, blob_oid: hit.blob_oid, content: hit.content, score: hit.score }
+    }
+}
+
+pub async fn search_code(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<SearchCodeQuery>) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if query.q.trim().is_empty() {
+        return (axum::http::StatusCode::BAD_REQUEST, "q must not be empty").into_response();
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let repo_id = query.repo_id.map(common::RepoId::new);
+
+    let candidates = match state.file_content_index.search(&query.q, repo_id, limit * OVERFETCH_FACTOR) {
+        Ok(hits) => hits,
+        Err(common::Error::InvalidInput(msg)) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, query = %query.q, "code search query failed");
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "search query failed").into_response();
+        }
+    };
+
+    let mut results = Vec::with_capacity(limit);
+    for hit in candidates {
+        if results.len() >= limit {
+            break;
+        }
+        match state.authorizer.enforce(&claims, Resource::Repository(hit.repo_id), Action::Read).await {
+            Ok(_) => results.push(FileHitResponse::from(hit)),
+            Err(_) => continue,
+        }
+    }
+
+    Json(results).into_response()
+}

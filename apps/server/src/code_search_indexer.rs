@@ -1,0 +1,329 @@
+//! Code search indexer (NF-35, `new_features.md` §3.7 — "code search over
+//! file content", `crates/search`'s own doc names this the deliberately
+//! deferred future scope this task closes). Mirrors `search_indexer.rs`'s
+//! own shape closely — same `RepositoryUpdated` subscription, same
+//! per-node `group.id`/`"latest"`-offset reasoning (see that module's own
+//! doc for the full "why," identical here), same at-least-once/no-dedupe
+//! acceptance — but walks a push's own **diff**, not its commit list:
+//! `new_features.md` §3.7's own DoD is "incremental indexing off each
+//! push's own diff, not a full-tree walk." A commit-by-commit walk
+//! (mirroring `search_indexer`'s own `commit_log` walk) would re-read and
+//! re-index the same file's content once per commit that happens to touch
+//! it within one push; diffing directly from the push's `old` tip to its
+//! `new` tip yields the *net* file set that actually changed, read and
+//! indexed exactly once regardless of how many commits it took to get
+//! there.
+//!
+//! **Branch creation (`old` is the all-zero oid) diffs from
+//! `git::EMPTY_TREE_OID` instead of skipping** — unlike commit-metadata
+//! indexing, where a fresh branch's commits are already reachable and
+//! `commit_log`'s own `exclude: None` walks them, a tree diff has no
+//! equivalent "walk everything" mode of its own. Diffing from the real,
+//! well-known empty-tree object (see that constant's own doc, and the
+//! `crates/git` test proving it against a real repo's actual first
+//! commit) reports every file in the new branch's tree as `Added` through
+//! the exact same `diff_tree` call this module already makes for every
+//! later push — the one real mechanism, not a second code path.
+//!
+//! **Exclusion policy** ([`excluded_from_code_search`]) — binaries (by
+//! extension, `git::has_binary_extension`, the same table the blob-preview
+//! fix made the single source of truth for "this isn't text"), vendored/
+//! generated subtrees, and a size ceiling. A pure function, no I/O, unit-
+//! tested directly (this module's own tests) rather than only provable
+//! through an end-to-end fixture.
+//!
+//! **Cold-start backfill does not block server startup** — a named,
+//! deliberate difference from `search_indexer::backfill_from_commit_index`
+//! (that module's own doc: "out of scope for this pass" to fix), which
+//! `main()` `.await`s before the server starts serving. Indexing every
+//! repository's *current* file tree (via the same `EMPTY_TREE_OID` diff
+//! trick, at each repo's own `resolve_head` tip) is a real, unbounded-by-
+//! repo-count job — `main()` `tokio::spawn`s [`backfill_all_repositories`] instead of
+//! awaiting it, so the server answers `/healthz` and every other route
+//! immediately, with code search results simply incomplete (an ordinary,
+//! self-healing "not yet backfilled" state, not an error) until the
+//! background task catches up.
+
+use crate::dlq::{run_with_dlq, HandlerOutcome};
+use crate::events::{self, RepositoryUpdated};
+use common::{Oid, RepoId};
+use git::{ChangeKind, GitBackend};
+use metadata::MetadataRepository;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use search::{FileContentIndex, IndexedFile};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const MAX_RETRIES: u32 = 5;
+const CODE_SEARCH_INDEXER_DLQ_TOPIC: &str = "code-search-indexer.dlq";
+
+/// A file this large is excluded outright, regardless of type — a named
+/// judgment call (matches `git::has_binary_extension`'s own "the finite
+/// set that actually matters" scoping discipline: a size ceiling is the
+/// equivalent guard for search, not measured against a real corpus that
+/// doesn't exist yet).
+const MAX_INDEXABLE_FILE_SIZE: usize = 512 * 1024;
+
+/// Path segments that mark a subtree as vendored/generated — never
+/// hand-authored source worth full-text search, and often enormous on
+/// their own (`node_modules` alone can dwarf the rest of a real repo).
+const VENDORED_PATH_SEGMENTS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", ".git"];
+
+fn is_vendored_path(path: &str) -> bool {
+    path.split('/').any(|segment| VENDORED_PATH_SEGMENTS.contains(&segment))
+}
+
+/// The real exclusion policy `new_features.md` §3.7's own DoD names:
+/// binaries, vendored paths, a size ceiling. Pure, no I/O — the indexer
+/// still separately drops content that fails UTF-8 decoding even after
+/// passing this check (a real, if rare, residual case: an extension this
+/// table doesn't recognize on a file that turns out to be binary anyway).
+fn excluded_from_code_search(path: &str, size: usize) -> bool {
+    git::has_binary_extension(path) || size > MAX_INDEXABLE_FILE_SIZE || is_vendored_path(path)
+}
+
+fn is_deletion(oid: &str) -> bool {
+    oid.chars().all(|c| c == '0')
+}
+
+pub fn spawn_consumer(
+    brokers: &str,
+    node_id: &str,
+    git_backend: Arc<dyn GitBackend>,
+    file_content_index: Arc<FileContentIndex>,
+) -> tokio::task::JoinHandle<()> {
+    let consumer: StreamConsumer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set("group.id", format!("code-search-indexer-{node_id}"))
+        .set("auto.offset.reset", "latest")
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap_or_else(|e| panic!("failed to create the code-search-indexer consumer: {e}"));
+    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC]).expect("failed to subscribe to the repository-updated topic");
+
+    let brokers = brokers.to_string();
+    tokio::spawn(async move {
+        run_with_dlq(consumer, &brokers, CODE_SEARCH_INDEXER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+            let git_backend = git_backend.clone();
+            let file_content_index = file_content_index.clone();
+            async move { index(git_backend.as_ref(), file_content_index.as_ref(), &payload).await }
+        })
+        .await;
+    })
+}
+
+/// Reads and filters one push's net changed file set into indexable
+/// documents. `at` is the tree to read each surviving path's *current*
+/// content from — always the push's `new` tip, so a file touched by
+/// several commits within the same push is read exactly once, at its
+/// final state, never once per intermediate commit.
+async fn files_to_index(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git::TreeDiff, at: Oid) -> Vec<IndexedFile> {
+    let mut files = Vec::new();
+    for change in diff.files {
+        // Nothing to (re-)index for a deletion. The resulting stale
+        // index entry for the file's old content is a real, named,
+        // deferred gap -- `crates/search` has no delete-by-path method
+        // any more than `CommitSearchIndex` has delete-by-repo (`NF-37`'s
+        // own row names that exact absence), and closing it needs a
+        // real design (delete-then-re-add per path, or a periodic full
+        // reindex), not a rushed addition here.
+        if matches!(change.kind, ChangeKind::Deleted) {
+            continue;
+        }
+        let bytes = match git_backend.read_blob_at_path(repo_id, at.clone(), &change.path).await {
+            Ok(Some(bytes)) => bytes,
+            // Raced with a later push that already moved this path again
+            // -- not worth failing the whole batch over one now-stale
+            // entry, the same "ordinary race" acceptance
+            // `repos.rs::list_repos` already documents for a comparable
+            // race.
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, repo_id = %repo_id, path = %change.path, "failed to read blob content for code search indexing, skipping this file");
+                continue;
+            }
+        };
+        if excluded_from_code_search(&change.path, bytes.len()) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            // Passed the extension/size/vendored checks but isn't real
+            // text after all -- an unrecognized binary extension. Skip
+            // rather than index garbage into a text field.
+            continue;
+        };
+        let blob_oid = change.new_oid.map(|oid| oid.to_string()).unwrap_or_default();
+        files.push(IndexedFile { repo_id, path: change.path, blob_oid, content });
+    }
+    files
+}
+
+// `pub(crate)`, not private: `apps/server`'s own top-level test module
+// calls this directly (mirroring `RepositoryUpdated`'s real production
+// shape without the Kafka delivery hop) to get a real end-to-end proof of
+// the diff-based incremental indexing this module's own doc promises --
+// `search_indexer::index` stays private only because no analogous direct
+// test exists for it yet, not because of a deliberate convention against
+// this.
+pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &FileContentIndex, payload: &[u8]) -> HandlerOutcome {
+    let event: RepositoryUpdated = match serde_json::from_slice(payload) {
+        Ok(e) => e,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
+    };
+    if is_deletion(&event.new) {
+        // A branch deletion has no new tree to diff against -- same
+        // "nothing to walk" shortcut `search_indexer::index` already
+        // takes for the identical case.
+        return HandlerOutcome::Handled;
+    }
+    let Ok(repo_uuid) = Uuid::parse_str(&event.repo) else {
+        return HandlerOutcome::Poison(format!("RepositoryUpdated.repo is not a UUID: {}", event.repo));
+    };
+    let repo_id = RepoId::new(repo_uuid);
+
+    let Ok(new_oid) = Oid::new(event.new.clone()) else {
+        return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a real oid: {}", event.new));
+    };
+    // A brand-new branch has no real prior tree to diff from -- the
+    // well-known empty tree stands in (this module's own doc has the
+    // full reasoning, proven against a real repo in `crates/git`).
+    let old_oid = if is_deletion(&event.old) {
+        match Oid::new(git::EMPTY_TREE_OID.to_string()) {
+            Ok(oid) => oid,
+            Err(e) => return HandlerOutcome::Poison(format!("EMPTY_TREE_OID is not a valid oid: {e}")),
+        }
+    } else {
+        match Oid::new(event.old.clone()) {
+            Ok(oid) => oid,
+            Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
+        }
+    };
+
+    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone()).await {
+        Ok(diff) => diff,
+        Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for repo {repo_id}: {e}")),
+    };
+    if diff.files.is_empty() {
+        return HandlerOutcome::Handled;
+    }
+
+    let docs = files_to_index(git_backend, repo_id, diff, new_oid).await;
+    if docs.is_empty() {
+        return HandlerOutcome::Handled;
+    }
+
+    match file_content_index.index_files(&docs) {
+        Ok(()) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to index {} file(s) for repo {repo_id}: {e}", docs.len())),
+    }
+}
+
+/// Cold-start backfill: indexes every repository's *current* file tree
+/// (its `resolve_head` branch tip, diffed from `git::EMPTY_TREE_OID` —
+/// the same "every file in the tree reports as `Added`" trick
+/// `index`/this module's own doc use for a brand-new branch, reused here
+/// because a from-scratch backfill needs the identical "everything in
+/// this tree" result). **Meant to be `tokio::spawn`ed by the caller, not
+/// awaited** — this module's own doc names why: unlike
+/// `search_indexer::backfill_from_commit_index`, this must not block
+/// server startup. A repository with no commits yet (`resolve_head`
+/// returns `None`) or with a HEAD branch missing from `list_refs` (a
+/// real, if rare, race against a concurrent branch delete) is skipped,
+/// not treated as an error — the same "ordinary, not exceptional" stance
+/// `browse::resolve_ref` already takes for an unborn HEAD.
+pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>) -> usize {
+    let repo_ids = match metadata.list_all_repository_ids().await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(error = %e, "code-search backfill: failed to list repositories, skipping backfill entirely");
+            return 0;
+        }
+    };
+
+    let mut total = 0usize;
+    for repo_id in repo_ids {
+        let branch = match git_backend.resolve_head(repo_id).await {
+            Ok(Some(branch)) => branch,
+            Ok(None) => continue, // no commits yet -- nothing to index
+            Err(e) => {
+                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: resolve_head failed, skipping this repository");
+                continue;
+            }
+        };
+        let refs = match git_backend.list_refs(repo_id).await {
+            Ok(refs) => refs,
+            Err(e) => {
+                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: list_refs failed, skipping this repository");
+                continue;
+            }
+        };
+        let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone()) else {
+            continue; // raced with a concurrent branch delete -- ordinary, not an error
+        };
+        let Ok(empty_tree) = Oid::new(git::EMPTY_TREE_OID.to_string()) else {
+            unreachable!("EMPTY_TREE_OID is a hardcoded, always-valid constant");
+        };
+        let diff = match git_backend.diff_tree(repo_id, empty_tree, tip.clone()).await {
+            Ok(diff) => diff,
+            Err(e) => {
+                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: diff_tree failed, skipping this repository");
+                continue;
+            }
+        };
+        let docs = files_to_index(git_backend.as_ref(), repo_id, diff, tip).await;
+        if docs.is_empty() {
+            continue;
+        }
+        total += docs.len();
+        if let Err(e) = file_content_index.index_files(&docs) {
+            tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to index this repository's files");
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_deletion_recognizes_the_all_zero_oid_and_nothing_else() {
+        assert!(is_deletion(&"0".repeat(40)));
+        assert!(!is_deletion("1234567890123456789012345678901234567890"));
+    }
+
+    #[test]
+    fn excludes_a_known_binary_extension_regardless_of_size() {
+        assert!(excluded_from_code_search("logo.png", 10), "a tiny PNG must still be excluded by extension");
+        assert!(excluded_from_code_search("notes.pdf", 10), "a tiny PDF must still be excluded by extension");
+    }
+
+    #[test]
+    fn excludes_anything_over_the_size_ceiling_regardless_of_extension() {
+        assert!(excluded_from_code_search("huge.rs", MAX_INDEXABLE_FILE_SIZE + 1), "a real source file over the size ceiling must still be excluded");
+        assert!(!excluded_from_code_search("small.rs", MAX_INDEXABLE_FILE_SIZE), "exactly at the ceiling must not be excluded");
+    }
+
+    #[test]
+    fn excludes_a_vendored_subtree_at_any_depth() {
+        assert!(excluded_from_code_search("node_modules/left-pad/index.js", 10));
+        assert!(excluded_from_code_search("web/node_modules/react/index.js", 10), "a vendored segment nested deep in the path must still be caught");
+        assert!(excluded_from_code_search("vendor/github.com/pkg/errors/errors.go", 10));
+        assert!(excluded_from_code_search("target/debug/build/foo.rs", 10));
+    }
+
+    #[test]
+    fn does_not_exclude_a_real_small_source_file_outside_any_vendored_path() {
+        assert!(!excluded_from_code_search("src/main.rs", 1024));
+        assert!(!excluded_from_code_search("apps/server/src/main.rs", 1024), "a path segment that merely contains a vendored word as a substring (none here) must not false-positive");
+    }
+
+    #[test]
+    fn a_path_segment_must_match_exactly_not_as_a_substring() {
+        // "vendor" must match the whole segment, not any path that merely
+        // contains it as a substring (e.g. a real directory named
+        // "vendorized-assets" is not the vendored-dependency convention
+        // this policy exists for).
+        assert!(!excluded_from_code_search("vendorized-assets/notes.txt", 10));
+    }
+}
