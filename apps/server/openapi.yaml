@@ -2742,6 +2742,9 @@ paths:
         repository. Every candidate hit is re-checked against casbin
         (Action::Read) before being returned — a repo the caller cannot
         read never surfaces in results, even if its commits matched.
+        `offset` pages through results *after* that ACL filter (a "Load
+        more" boundary, not a raw relevance-rank position) — `has_more`
+        tells the caller whether a further page exists.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -2764,15 +2767,28 @@ paths:
             type: integer
             default: 20
             maximum: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            maximum: 2000
       responses:
         "200":
-          description: Matching commits, highest relevance first.
+          description: One page of matching commits, highest relevance first.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/CommitHitResponse"
+                type: object
+                required: [results, has_more]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CommitHitResponse"
+                  has_more:
+                    type: boolean
         "400":
           description: q is empty, or an invalid tantivy query.
         "401":
@@ -2790,7 +2806,8 @@ paths:
         binaries (by extension), vendored/generated subtrees, and files
         over a size ceiling — `code_search_indexer::excluded_from_code_search`.
         Every candidate hit is re-checked against casbin (Action::Read)
-        before being returned, identical to /search/commits.
+        before being returned, identical to /search/commits. `offset`/
+        `has_more` page the same way GET /search/commits does.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -2813,15 +2830,28 @@ paths:
             type: integer
             default: 20
             maximum: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            maximum: 2000
       responses:
         "200":
-          description: Matching files, highest relevance first.
+          description: One page of matching files, highest relevance first.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/FileHitResponse"
+                type: object
+                required: [results, has_more]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/FileHitResponse"
+                  has_more:
+                    type: boolean
         "400":
           description: q is empty, or an invalid tantivy query.
         "401":

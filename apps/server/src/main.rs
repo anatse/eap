@@ -10953,9 +10953,10 @@ mod tests {
         let alice = authenticated_as(&pool, "alice").await;
         let (status, body) = get_json_as(&app, Some(&alice), &format!("/search/commits?q={unique_term}")).await;
         assert_eq!(status, StatusCode::OK);
-        let hits = body.as_array().expect("response should be a JSON array");
+        let hits = body["results"].as_array().expect("response should carry a results array");
         assert_eq!(hits.len(), 1, "alice must see only the commit in the repo she can read, got {body}");
         assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
+        assert_eq!(body["has_more"], false, "one real result under the default limit must not report a further page");
     }
 
     // ------------------------------------------------------------------
@@ -11134,9 +11135,72 @@ mod tests {
         let alice = authenticated_as(&pool, "alice").await;
         let (status, body) = get_json_as(&app, Some(&alice), &format!("/search/code?q={unique_term}")).await;
         assert_eq!(status, StatusCode::OK);
-        let hits = body.as_array().expect("response should be a JSON array");
+        let hits = body["results"].as_array().expect("response should carry a results array");
         assert_eq!(hits.len(), 1, "alice must see only the file in the repo she can read, got {body}");
         assert_eq!(hits[0]["repo_id"], serde_json::json!(readable_repo_id.as_uuid()));
+        assert_eq!(body["has_more"], false, "one real result under the default limit must not report a further page");
+    }
+
+    /// A real user request ("all long outputs need paging"): `GET
+    /// /search/code?limit=&offset=` must produce real, non-overlapping
+    /// pages -- not just a non-empty `results` array. Indexes more files
+    /// than one page holds, walks every page via `offset`, and asserts
+    /// the *exact* set of paths seen across all pages matches the exact
+    /// set indexed, with no duplicate and no gap -- the same
+    /// "exact expected set, not just non-emptiness" discipline this
+    /// codebase's other relevance suites already hold themselves to.
+    #[tokio::test]
+    async fn search_code_pagination_walks_every_result_exactly_once_across_pages() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let (readable_org, _bare_repo_path, _address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, readable_org, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("paged-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unique_term = format!("xyzzypage{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let expected_paths: Vec<String> = (0..7).map(|i| format!("f{i}.rs")).collect();
+        let files: Vec<search::IndexedFile> = expected_paths
+            .iter()
+            .map(|path| search::IndexedFile { repo_id, path: path.clone(), blob_oid: Uuid::new_v4().simple().to_string(), content: format!("{unique_term} in {path}") })
+            .collect();
+        state.file_content_index.index_files(&files).unwrap();
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let mut seen_paths: Vec<String> = Vec::new();
+        let mut offset = 0usize;
+        let page_size = 3usize;
+        loop {
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/search/code?q={unique_term}&limit={page_size}&offset={offset}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let page = body["results"].as_array().expect("response should carry a results array");
+            assert!(page.len() <= page_size, "a page must never exceed the requested limit, got {}", page.len());
+            for hit in page {
+                seen_paths.push(hit["path"].as_str().unwrap().to_string());
+            }
+            let has_more = body["has_more"].as_bool().unwrap();
+            if !has_more {
+                break;
+            }
+            offset += page.len();
+            assert!(offset <= expected_paths.len(), "walked past the real result count without has_more ever going false, seen so far: {seen_paths:?}");
+        }
+
+        seen_paths.sort();
+        let mut expected_sorted = expected_paths.clone();
+        expected_sorted.sort();
+        assert_eq!(seen_paths, expected_sorted, "paging through every offset must see the exact indexed set exactly once, no duplicate, no gap");
     }
 
     // ------------------------------------------------------------------

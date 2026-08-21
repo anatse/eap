@@ -40,6 +40,15 @@ export function RepoListPage() {
   // Agent Gateway dogfood) was genuinely present in the API response but
   // effectively invisible in an unsorted 268-repo list.
   const [filter, setFilter] = useState("");
+  // A real user request ("all long outputs need paging, page by page or
+  // a button"): sorting/filtering has to run over the *whole* fetched
+  // set (a client-side sort of only the first N rows would be wrong the
+  // moment there's a 51st repo), but rendering all 568+ rows into the
+  // DOM at once is real, visible bloat with no matching benefit -- a
+  // reader scans a page at a time, not the whole list. `visibleCount`
+  // windows the *rendering* only, never the sort/filter itself.
+  const PAGE_SIZE = 50;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   function orgPath(repo: RepoSummary): string | undefined {
     return repo.org_id ? orgsById.get(repo.org_id)?.path : undefined;
@@ -72,6 +81,16 @@ export function RepoListPage() {
     return needle ? sorted.filter((r) => r.path.toLowerCase().includes(needle) || (orgPath(r) ?? "").toLowerCase().includes(needle)) : sorted;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repos, filter, sortKey, sortDir, orgsById]);
+
+  // A new filter/sort re-slices from the top -- a stale, larger
+  // `visibleCount` left over from a previous, longer result set would
+  // otherwise silently reveal everything at once instead of a real first
+  // page.
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [filter, sortKey, sortDir]);
+
+  const pagedRepos = useMemo(() => visibleRepos.slice(0, visibleCount), [visibleRepos, visibleCount]);
 
   function toggleSort(key: SortKey) {
     if (sortKey === key) {
@@ -191,7 +210,7 @@ export function RepoListPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {visibleRepos.map((repo) => {
+                {pagedRepos.map((repo) => {
                   const org = orgPath(repo);
                   return (
                     <TableRow key={repo.id} className="cursor-pointer" onClick={() => navigate(`/repos/${repo.id}/tree`, { state: { repoPath: repo.path, orgId: repo.org_id } })}>
@@ -232,6 +251,16 @@ export function RepoListPage() {
               </TableBody>
             </Table>
           </Card>
+          {visibleCount < visibleRepos.length && (
+            <div className="mt-4 flex flex-col items-center gap-1">
+              <Button variant="outline" onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}>
+                Load more
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Showing {pagedRepos.length} of {visibleRepos.length}
+              </p>
+            </div>
+          )}
         </>
       )}
 

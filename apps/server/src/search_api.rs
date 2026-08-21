@@ -27,6 +27,13 @@ use uuid::Uuid;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
+/// A real user request ("all long outputs need paging"): `offset`'s own
+/// ceiling. Bounds the worst-case overfetch below (`(offset + limit) *
+/// OVERFETCH_FACTOR` real tantivy candidates) rather than letting a
+/// caller ask for an arbitrarily deep page — nothing in this UI's own
+/// "Load more" flow ever needs to go this far, and a raw `q=`/`offset=`
+/// URL is otherwise an easy way to force an expensive query.
+const MAX_OFFSET: usize = 2_000;
 /// How many more candidates to pull from tantivy than the caller asked
 /// for, so ACL-filtering some away still leaves a full page when possible
 /// — a caller with access to most of the matched repos sees `limit` real
@@ -47,6 +54,71 @@ pub struct SearchCommitsQuery {
     pub q: String,
     pub repo_id: Option<Uuid>,
     pub limit: Option<usize>,
+    /// How many *already-ACL-filtered* results to skip — a "Load more"
+    /// page boundary, not a raw tantivy rank position (see
+    /// `paginate_after_acl_filter`'s own doc for why offset has to apply
+    /// after the ACL filter, not before it).
+    pub offset: Option<usize>,
+}
+
+/// One page of ACL-filtered search results, plus whether a real next page
+/// exists — the frontend's own "Load more" button needs this to know
+/// whether to keep showing itself, and `results.len() == limit` alone
+/// can't answer that (the true last page can legitimately be exactly
+/// `limit` items long too). Determined by asking for one extra result
+/// past `limit` and not shipping it, not by a separate count query.
+#[derive(Debug, Serialize)]
+pub struct SearchPage<T> {
+    pub results: Vec<T>,
+    pub has_more: bool,
+}
+
+/// The shared page-boundary logic both `/search/commits` and
+/// `/search/code` need: `search_index.search`'s own ACL-blind ranking has
+/// to be walked from position 0 every time (tantivy has no notion of
+/// "resume after this ACL-filtered result"), skipping `offset` real,
+/// already-permitted hits before collecting the next `limit` -- offset
+/// applied *after* the same per-hit `enforce` check every hit already
+/// goes through, never before it. Applying `offset` to the raw tantivy
+/// rank instead (i.e. pushing it into the query's own `and_offset`)
+/// would make page boundaries depend on which candidates happen to be
+/// ACL-denied for *this* caller, which shifts per caller and can skip or
+/// duplicate real results across pages -- exactly the kind of subtle,
+/// caller-dependent inconsistency `OVERFETCH_FACTOR`'s own doc already
+/// warns about for plain filtering, now for pagination too.
+async fn paginate_after_acl_filter<H, R>(
+    state: &AppState,
+    claims: &auth::Claims,
+    candidates: Vec<H>,
+    repo_of: impl Fn(&H) -> common::RepoId,
+    to_response: impl Fn(H) -> R,
+    offset: usize,
+    limit: usize,
+) -> SearchPage<R> {
+    let mut results = Vec::with_capacity(limit);
+    let mut skipped = 0usize;
+    let mut has_more = false;
+    for hit in candidates {
+        if state.authorizer.enforce(claims, Resource::Repository(repo_of(&hit)), Action::Read).await.is_err() {
+            // Not an error worth logging -- a caller without read access
+            // to a matched repo is the expected, common case for any
+            // broad query, not a failure.
+            continue;
+        }
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        if results.len() >= limit {
+            // A real, permitted result exists past this page -- the
+            // signal `has_more` exists for, never shipped as part of
+            // `results` itself.
+            has_more = true;
+            break;
+        }
+        results.push(to_response(hit));
+    }
+    SearchPage { results, has_more }
 }
 
 #[derive(Debug, Serialize)]
@@ -83,9 +155,11 @@ pub async fn search_commits(State(state): State<AppState>, headers: HeaderMap, Q
         return (axum::http::StatusCode::BAD_REQUEST, "q must not be empty").into_response();
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let offset = query.offset.unwrap_or(0).min(MAX_OFFSET);
     let repo_id = query.repo_id.map(common::RepoId::new);
 
-    let candidates = match state.search_index.search(&query.q, repo_id, limit * OVERFETCH_FACTOR) {
+    // `+ 1`: `paginate_after_acl_filter`'s own real `has_more` probe.
+    let candidates = match state.search_index.search(&query.q, repo_id, (offset + limit + 1) * OVERFETCH_FACTOR) {
         Ok(hits) => hits,
         Err(common::Error::InvalidInput(msg)) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
         Err(e) => {
@@ -94,21 +168,8 @@ pub async fn search_commits(State(state): State<AppState>, headers: HeaderMap, Q
         }
     };
 
-    let mut results = Vec::with_capacity(limit);
-    for hit in candidates {
-        if results.len() >= limit {
-            break;
-        }
-        match state.authorizer.enforce(&claims, Resource::Repository(hit.repo_id), Action::Read).await {
-            Ok(_) => results.push(CommitHitResponse::from(hit)),
-            // Not an error worth logging -- a caller without read access
-            // to a matched repo is the expected, common case for any
-            // broad query, not a failure.
-            Err(_) => continue,
-        }
-    }
-
-    Json(results).into_response()
+    let page = paginate_after_acl_filter(&state, &claims, candidates, |hit| hit.repo_id, CommitHitResponse::from, offset, limit).await;
+    Json(page).into_response()
 }
 
 /// `GET /search/code` (NF-35) — `search_commits`'s file-content sibling,
@@ -122,6 +183,8 @@ pub struct SearchCodeQuery {
     pub q: String,
     pub repo_id: Option<Uuid>,
     pub limit: Option<usize>,
+    /// Same "Load more" page boundary as `SearchCommitsQuery::offset`.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,9 +228,10 @@ pub async fn search_code(State(state): State<AppState>, headers: HeaderMap, Quer
         return (axum::http::StatusCode::BAD_REQUEST, "q must not be empty").into_response();
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let offset = query.offset.unwrap_or(0).min(MAX_OFFSET);
     let repo_id = query.repo_id.map(common::RepoId::new);
 
-    let candidates = match state.file_content_index.search(&query.q, repo_id, limit * OVERFETCH_FACTOR) {
+    let candidates = match state.file_content_index.search(&query.q, repo_id, (offset + limit + 1) * OVERFETCH_FACTOR) {
         Ok(hits) => hits,
         Err(common::Error::InvalidInput(msg)) => return (axum::http::StatusCode::BAD_REQUEST, msg).into_response(),
         Err(e) => {
@@ -176,16 +240,6 @@ pub async fn search_code(State(state): State<AppState>, headers: HeaderMap, Quer
         }
     };
 
-    let mut results = Vec::with_capacity(limit);
-    for hit in candidates {
-        if results.len() >= limit {
-            break;
-        }
-        match state.authorizer.enforce(&claims, Resource::Repository(hit.repo_id), Action::Read).await {
-            Ok(_) => results.push(FileHitResponse::from(hit)),
-            Err(_) => continue,
-        }
-    }
-
-    Json(results).into_response()
+    let page = paginate_after_acl_filter(&state, &claims, candidates, |hit| hit.repo_id, FileHitResponse::from, offset, limit).await;
+    Json(page).into_response()
 }

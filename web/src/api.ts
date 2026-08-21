@@ -866,25 +866,36 @@ export async function createComment(repoId: string, sha: string, body: string, f
   return (await res.json()) as CommitComment;
 }
 
-/// `GET /search/commits?q=&repo_id=&limit=` (UI-6) -- `repo_id` scopes
-/// to one repository, `q must not be empty` server-side (empty is
-/// treated as "no query yet" client-side instead, see `SearchPage`).
-export async function searchCommits(q: string, opts?: { repoId?: string; limit?: number }): Promise<CommitHit[]> {
-  const qs = new URLSearchParams({ q });
-  if (opts?.repoId) qs.set("repo_id", opts.repoId);
-  if (opts?.limit) qs.set("limit", String(opts.limit));
-  const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
-  return (await res.json()) as CommitHit[];
+/// One page of search results plus whether a real next page exists --
+/// `results.length === limit` alone can't tell (the true last page can
+/// legitimately be exactly `limit` items long too).
+export interface SearchResultPage<T> {
+  results: T[];
+  has_more: boolean;
 }
 
-/// `GET /search/code?q=&repo_id=&limit=` (NF-35) -- same shape as
-/// `searchCommits`.
-export async function searchCode(q: string, opts?: { repoId?: string; limit?: number }): Promise<FileHit[]> {
+/// `GET /search/commits?q=&repo_id=&limit=&offset=` (UI-6) -- `repo_id`
+/// scopes to one repository, `q must not be empty` server-side (empty is
+/// treated as "no query yet" client-side instead, see `SearchPage`).
+/// `offset` pages through already-ACL-filtered results ("Load more").
+export async function searchCommits(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<CommitHit>> {
   const qs = new URLSearchParams({ q });
   if (opts?.repoId) qs.set("repo_id", opts.repoId);
   if (opts?.limit) qs.set("limit", String(opts.limit));
+  if (opts?.offset) qs.set("offset", String(opts.offset));
+  const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
+  return (await res.json()) as SearchResultPage<CommitHit>;
+}
+
+/// `GET /search/code?q=&repo_id=&limit=&offset=` (NF-35) -- same shape as
+/// `searchCommits`.
+export async function searchCode(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<FileHit>> {
+  const qs = new URLSearchParams({ q });
+  if (opts?.repoId) qs.set("repo_id", opts.repoId);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  if (opts?.offset) qs.set("offset", String(opts.offset));
   const res = await expectOk(await apiFetch(`/search/code?${qs.toString()}`), "GET search code");
-  return (await res.json()) as FileHit[];
+  return (await res.json()) as SearchResultPage<FileHit>;
 }
 
 /// `GET /cluster/nodes` (P3-4) -- every node whose heartbeat is still

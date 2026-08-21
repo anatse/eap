@@ -3,6 +3,7 @@ import { AlertCircle, FolderGit2, Search as SearchIcon } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { listRepos, searchCode, searchCommits, type CommitHit, type FileHit, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -52,6 +53,14 @@ function HighlightedSnippet({ snippet, ranges }: { snippet: string; ranges: [num
 /// param (`q`), switched by a `type=commits|code` tab (default
 /// `commits`, matching this page's pre-existing behavior for anyone
 /// with an old link/bookmark still around).
+/// A real user request ("all long outputs need paging, page by page or a
+/// button"): a plain "Load more" button is the simpler, more correct fit
+/// here specifically -- these results are already sorted by relevance,
+/// not something a reader jumps into the middle of by page number, and
+/// appending keeps the reader's place instead of resetting scroll
+/// position the way swapping to a numbered page would.
+const PAGE_SIZE = 20;
+
 export function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const q = searchParams.get("q") ?? "";
@@ -59,8 +68,10 @@ export function SearchPage() {
   const [input, setInput] = useState(q);
   const [commitHits, setCommitHits] = useState<CommitHit[] | null>(null);
   const [fileHits, setFileHits] = useState<FileHit[] | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [repos, setRepos] = useState<Map<string, string>>(new Map());
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Repo paths aren't part of a search hit (just `repo_id`) -- fetched
@@ -77,17 +88,19 @@ export function SearchPage() {
     if (!q.trim()) {
       setCommitHits(null);
       setFileHits(null);
+      setHasMore(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    const search = mode === "code" ? searchCode(q) : searchCommits(q);
+    const search = mode === "code" ? searchCode(q, { limit: PAGE_SIZE }) : searchCommits(q, { limit: PAGE_SIZE });
     search
-      .then((results) => {
+      .then((page) => {
         if (cancelled) return;
-        if (mode === "code") setFileHits(results as FileHit[]);
-        else setCommitHits(results as CommitHit[]);
+        if (mode === "code") setFileHits(page.results as FileHit[]);
+        else setCommitHits(page.results as CommitHit[]);
+        setHasMore(page.has_more);
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(String(e));
@@ -102,6 +115,26 @@ export function SearchPage() {
 
   function submit(nextMode: Mode = mode) {
     setSearchParams(input.trim() ? { q: input.trim(), type: nextMode } : {});
+  }
+
+  async function loadMore() {
+    setLoadingMore(true);
+    setError(null);
+    try {
+      if (mode === "code") {
+        const page = await searchCode(q, { limit: PAGE_SIZE, offset: fileHits?.length ?? 0 });
+        setFileHits((prev) => [...(prev ?? []), ...(page.results as FileHit[])]);
+        setHasMore(page.has_more);
+      } else {
+        const page = await searchCommits(q, { limit: PAGE_SIZE, offset: commitHits?.length ?? 0 });
+        setCommitHits((prev) => [...(prev ?? []), ...(page.results as CommitHit[])]);
+        setHasMore(page.has_more);
+      }
+    } catch (e: unknown) {
+      setError(String(e));
+    } finally {
+      setLoadingMore(false);
+    }
   }
 
   return (
@@ -198,6 +231,14 @@ export function SearchPage() {
               <p className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</p>
             </Card>
           )}
+        </div>
+      )}
+
+      {!loading && !error && hasMore && (
+        <div className="mt-4 flex justify-center">
+          <Button variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
+            {loadingMore ? "Loading…" : "Load more"}
+          </Button>
         </div>
       )}
 
