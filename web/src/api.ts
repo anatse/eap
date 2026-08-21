@@ -383,6 +383,24 @@ export async function createRepo(path: string, orgId: string): Promise<RepoSumma
   return (await res.json()) as RepoSummary;
 }
 
+/// NF-33/UI-19: `POST /repos/import` -- "import via mirror-then-detach."
+/// `org_id` is required, unlike plain `createRepo`'s own optional one: a
+/// mirror can't be configured on an org-less repository, so an import
+/// that could never get a working mirror is a contradiction in terms
+/// (`repos::ImportRepoRequest`'s own doc). `mirror_id` in the response
+/// is what `ImportWizard` needs to point the caller at the real
+/// `RepoMirrorsPage` "detach" action afterward.
+export interface ImportedRepo extends RepoSummary {
+  mirror_id: string;
+  updated_refs: number;
+}
+
+export async function importRepo(path: string, orgId: string, remoteUrl: string): Promise<ImportedRepo> {
+  const res = await apiMutate("/repos/import", "POST", { path, org_id: orgId, remote_url: remoteUrl });
+  await expectOk(res, "POST /repos/import");
+  return (await res.json()) as ImportedRepo;
+}
+
 /// A 404 from `getTree`/`getBlob` -- carries the backend's own real
 /// reason text (`browse.rs` returns different bodies for "this repo has
 /// no commits yet" vs. "this specific path doesn't exist," and a UI
@@ -861,6 +879,16 @@ export async function createMirror(repoId: string, remoteUrl: string): Promise<M
   const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl });
   await expectOk(res, "POST mirror");
   return (await res.json()) as MirrorInfo;
+}
+
+/// NF-33's "detach" -- `DELETE /repos/{id}/mirrors/{mirror_id}`. Turns a
+/// mirror-imported repository into an ordinary, independently-owned one
+/// (`mirrors::delete_mirror`'s own doc); also the general "stop syncing
+/// this mirror" action for one created through the plain `createMirror`
+/// dialog above.
+export async function deleteMirror(repoId: string, mirrorId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}`, "DELETE");
+  await expectOk(res, "DELETE mirror");
 }
 
 /// `GET /repos/{id}/agent-activity` (Phase 7, 7E) -- every recorded

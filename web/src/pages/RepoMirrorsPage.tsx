@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, GitFork, Plus, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, GitFork, Plus, Unlink, XCircle } from "lucide-react";
 import { Link, useLocation, useParams } from "react-router";
-import { createMirror, listMirrors, type MirrorInfo } from "@/api";
+import { createMirror, deleteMirror, listMirrors, type MirrorInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -24,6 +24,7 @@ export function RepoMirrorsPage() {
   const [mirrors, setMirrors] = useState<MirrorInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [detaching, setDetaching] = useState<string | null>(null);
 
   async function load() {
     try {
@@ -37,6 +38,23 @@ export function RepoMirrorsPage() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId]);
+
+  /// NF-33's "detach" — same "no confirm dialog, admin-only access is
+  /// the real guard" convention `RepoBranchesPage`'s own delete already
+  /// established. Turns a mirror-imported repository into an ordinary,
+  /// independently-owned one; also stops a plain pull-mirror's schedule.
+  async function detach(mirrorId: string) {
+    setError(null);
+    setDetaching(mirrorId);
+    try {
+      await deleteMirror(repoId, mirrorId);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setDetaching(null);
+    }
+  }
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -97,6 +115,16 @@ export function RepoMirrorsPage() {
                   </p>
                 </div>
                 <SyncStatusBadge status={mirror.last_sync_status} />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void detach(mirror.id)}
+                  disabled={detaching === mirror.id}
+                  title="Stop syncing from the remote and make this an ordinary, independently-owned repository"
+                >
+                  <Unlink className="size-3.5" />
+                  {detaching === mirror.id ? "Detaching…" : "Detach"}
+                </Button>
               </li>
             ))}
             {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No mirrors configured.</li>}
