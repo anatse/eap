@@ -104,6 +104,21 @@ pub fn required_approvals_satisfied(reviews: &[MrReview], required: i32) -> bool
     approved >= required
 }
 
+/// NF-41/§5.3's real enforcement, once the product-owner answer landed:
+/// "configurable per repository" — `branch_protection.required_human_approvals`
+/// (default `0`) is that per-repo knob. At `0` this is vacuously
+/// satisfied regardless of any review's `author_kind`, i.e. an agent
+/// review counts fully toward [`required_approvals_satisfied`] exactly
+/// as before (today's actual behavior, since nothing has ever minted an
+/// `Agent`-kind review over REST — `NF-41`'s own note). A repo that
+/// wants a real human in the loop raises this above `0`, and then only
+/// `Human`-kind approvals count toward it, independent of (and in
+/// addition to) the plain `required_approvals` total.
+pub fn required_human_approvals_satisfied(reviews: &[MrReview], required_human: i32) -> bool {
+    let human_approved = reviews.iter().filter(|r| r.state == ReviewState::Approved && r.author_kind == ReviewAuthorKind::Human).count() as i32;
+    human_approved >= required_human
+}
+
 #[async_trait]
 pub trait MrReviewRepository: Send + Sync {
     /// `id` is caller-generated (used only if this is a genuinely new
@@ -280,5 +295,24 @@ mod tests {
         assert!(required_approvals_satisfied(&reviews, 0));
         assert!(required_approvals_satisfied(&reviews, 2), "exactly two approvals should satisfy a minimum of two");
         assert!(!required_approvals_satisfied(&reviews, 3), "a changes-requested review must not count toward the approval total");
+    }
+
+    #[test]
+    fn required_human_approvals_satisfied_counts_only_human_authored_approvals() {
+        let reviews = vec![
+            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "bob".to_string(), state: ReviewState::Approved, author_kind: ReviewAuthorKind::Human, submitted_at: Utc::now() },
+            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "release-bot".to_string(), state: ReviewState::Approved, author_kind: ReviewAuthorKind::Agent, submitted_at: Utc::now() },
+        ];
+
+        assert!(required_human_approvals_satisfied(&reviews, 0), "the default, agent-review-counts-fully posture");
+        assert!(required_human_approvals_satisfied(&reviews, 1), "exactly one human approval satisfies a minimum of one");
+        assert!(!required_human_approvals_satisfied(&reviews, 2), "an agent's own approval must not count toward the human-specific minimum");
+    }
+
+    #[test]
+    fn required_human_approvals_satisfied_with_zero_required_ignores_author_kind_entirely() {
+        let agent_only = vec![MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "release-bot".to_string(), state: ReviewState::Approved, author_kind: ReviewAuthorKind::Agent, submitted_at: Utc::now() }];
+        assert!(required_human_approvals_satisfied(&agent_only, 0));
+        assert!(required_human_approvals_satisfied(&[], 0), "no reviews at all still satisfies a zero minimum");
     }
 }

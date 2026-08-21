@@ -475,14 +475,17 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
         Err(e) => return error_response(e),
     };
     let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
-    let required_approvals = metadata::matching_rule(&rules, &target_ref_name_for_gate).map(|r| r.required_approvals).unwrap_or(0);
+    let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
+    let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
+    let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
     let reviews = match state.mr_reviews.list_reviews(mr.id).await {
         Ok(reviews) => reviews,
         Err(e) => return error_response(e),
     };
     let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
+    let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
 
-    let gate_decision = merge_gate::evaluate(check_state, approvals_satisfied, false);
+    let gate_decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
     if !gate_decision.allowed {
         return error_response(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
     }

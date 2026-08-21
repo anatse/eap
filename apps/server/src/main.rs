@@ -8309,6 +8309,48 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "two distinct reviewers' approvals should satisfy a minimum of two: {merged}");
         }
 
+        /// NF-41/§5.3's real enforcement, "configurable per repository": an
+        /// agent's own review satisfies the plain `required_approvals`
+        /// total but must never, by itself, satisfy a repo's stricter
+        /// `required_human_approvals` — only a real human-authored review
+        /// can. Drives an actual agent-kind review through the real `/mcp`
+        /// `submit_review` tool (the only path that can ever produce an
+        /// `agent`-kind review, per `NF-41`'s own note that REST cannot),
+        /// alongside a real REST review from a human, on the same MR.
+        #[tokio::test]
+        async fn merge_is_blocked_by_an_unsatisfied_required_human_approval_even_once_an_agent_has_approved() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let agent_token = auth::pat::create_agent(&pool, "nf41-gate-agent", "nf41 gate agent", None).await.unwrap();
+            let agent_bearer = format!("Bearer {}", agent_token.token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            // required_approvals=1 (an agent alone can satisfy this),
+            // required_human_approvals=1 (only a human review can).
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 1).await.unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let session_id = mcp_initialize(&app).await;
+            let reviewed = mcp_call_tool(&app, &session_id, Some(&agent_bearer), "submit_review", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id, "state": "approved" })).await;
+            assert_eq!(reviewed["result"]["structuredContent"]["author_kind"], "agent", "{reviewed}");
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "an agent-only approval must not satisfy required_human_approvals: {body}");
+            assert!(body.as_str().unwrap_or_default().contains("human approvals"), "the reason should name the unmet human-approval minimum: {body}");
+
+            let (_, alice_review) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            assert_eq!(alice_review["author_kind"], "human", "{alice_review}");
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "a real human approval alongside the agent's should now satisfy both minimums: {merged}");
+        }
+
         #[tokio::test]
         async fn merge_is_blocked_by_a_real_failing_check_and_allowed_once_it_passes() {
             let repo_root = tempfile::tempdir().unwrap();

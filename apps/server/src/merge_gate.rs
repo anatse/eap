@@ -7,10 +7,14 @@
 //! calls [`evaluate`].
 //!
 //! **The combinatorial matrix, precisely: check state × approval state ×
-//! conflict state.** [`evaluate`] takes all three as plain inputs and is
-//! exhaustively tested over every cell — 5 check states × 2 approval
-//! states × 2 conflict states, 20 cells, each asserted — the same rigor
-//! P1-7's own rejection matrix used.
+//! human-approval state × conflict state.** [`evaluate`] takes all four
+//! as plain inputs and is exhaustively tested over every cell — 5 check
+//! states × 2 approval states × 2 human-approval states × 2 conflict
+//! states, 40 cells, each asserted — the same rigor P1-7's own rejection
+//! matrix used. The human-approval dimension is NF-41/§5.3's real
+//! enforcement (`crates/metadata::required_human_approvals_satisfied`) —
+//! see [`evaluate`]'s own doc for why it's a separate parameter rather
+//! than folded into the plain approval one.
 //!
 //! **In the real server, `evaluate` is called twice in spirit but once
 //! in code, with `has_conflict` always `false`.** Approvals and checks
@@ -108,7 +112,18 @@ pub struct GateDecision {
 
 /// The whole decision table. See the module's own doc for the real
 /// server's two-phase, one-function-call use of this.
-pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, has_conflict: bool) -> GateDecision {
+///
+/// `human_approvals_satisfied` (NF-41/§5.3, "configurable per
+/// repository" the product-owner answer settled on): a repo's
+/// `branch_protection.required_human_approvals` at its default of `0`
+/// makes this vacuously `true` regardless of any review's `author_kind`
+/// — the pre-NF-41 posture, unchanged. Deliberately a *separate* boolean
+/// from `approvals_satisfied`, not folded into it: the two are
+/// independent knobs (`required_approvals` counts any approval,
+/// `required_human_approvals` counts only human-authored ones) that can
+/// fail independently, same reasoning as `has_conflict` staying its own
+/// parameter rather than collapsing into `approvals_satisfied`.
+pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approvals_satisfied: bool, has_conflict: bool) -> GateDecision {
     let mut reasons = Vec::new();
 
     if has_conflict {
@@ -116,6 +131,9 @@ pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, has_conflict
     }
     if !approvals_satisfied {
         reasons.push("required approvals are not yet satisfied".to_string());
+    }
+    if !human_approvals_satisfied {
+        reasons.push("required human approvals are not yet satisfied (an agent review does not count toward this repository's human-approval minimum)".to_string());
     }
     match check_state {
         CheckState::Passing | CheckState::NoChecks => {}
@@ -209,13 +227,14 @@ mod tests {
 
     // ------------------------------------------------------------------
     // evaluate -- the full combinatorial matrix: 5 check states x 2
-    // approval states x 2 conflict states = 20 cells, every one asserted.
+    // approval states x 2 human-approval states x 2 conflict states = 40
+    // cells, every one asserted.
     // ------------------------------------------------------------------
 
     #[test]
-    fn the_only_allowed_cell_is_passing_or_no_checks_with_approvals_satisfied_and_no_conflict() {
+    fn the_only_allowed_cell_is_passing_or_no_checks_with_both_approval_kinds_satisfied_and_no_conflict() {
         for check_state in [CheckState::Passing, CheckState::NoChecks] {
-            let decision = evaluate(check_state, true, false);
+            let decision = evaluate(check_state, true, true, false);
             assert!(decision.allowed, "{check_state:?} + satisfied + no conflict should be allowed: {decision:?}");
             assert!(decision.reasons.is_empty());
         }
@@ -227,26 +246,41 @@ mod tests {
         let mut checked = 0;
         for &check_state in &check_states {
             for &approvals_satisfied in &[true, false] {
-                for &has_conflict in &[true, false] {
-                    checked += 1;
-                    let allowed_cell = matches!(check_state, CheckState::Passing | CheckState::NoChecks) && approvals_satisfied && !has_conflict;
-                    let decision = evaluate(check_state, approvals_satisfied, has_conflict);
-                    assert_eq!(
-                        decision.allowed, allowed_cell,
-                        "check_state={check_state:?} approvals_satisfied={approvals_satisfied} has_conflict={has_conflict}: expected allowed={allowed_cell}, got {decision:?}"
-                    );
-                    if !allowed_cell {
-                        assert!(!decision.reasons.is_empty(), "a blocked cell must always name at least one reason: {decision:?}");
+                for &human_approvals_satisfied in &[true, false] {
+                    for &has_conflict in &[true, false] {
+                        checked += 1;
+                        let allowed_cell =
+                            matches!(check_state, CheckState::Passing | CheckState::NoChecks) && approvals_satisfied && human_approvals_satisfied && !has_conflict;
+                        let decision = evaluate(check_state, approvals_satisfied, human_approvals_satisfied, has_conflict);
+                        assert_eq!(
+                            decision.allowed, allowed_cell,
+                            "check_state={check_state:?} approvals_satisfied={approvals_satisfied} human_approvals_satisfied={human_approvals_satisfied} has_conflict={has_conflict}: expected allowed={allowed_cell}, got {decision:?}"
+                        );
+                        if !allowed_cell {
+                            assert!(!decision.reasons.is_empty(), "a blocked cell must always name at least one reason: {decision:?}");
+                        }
                     }
                 }
             }
         }
-        assert_eq!(checked, 20, "the full matrix is 5 check states x 2 approval states x 2 conflict states");
+        assert_eq!(checked, 40, "the full matrix is 5 check states x 2 approval states x 2 human-approval states x 2 conflict states");
     }
 
     #[test]
     fn a_blocked_decision_can_carry_more_than_one_simultaneous_reason() {
-        let decision = evaluate(CheckState::Failing, false, true);
-        assert_eq!(decision.reasons.len(), 3, "all three independent problems should be named at once, not just the first found: {decision:?}");
+        let decision = evaluate(CheckState::Failing, false, false, true);
+        assert_eq!(decision.reasons.len(), 4, "all four independent problems should be named at once, not just the first found: {decision:?}");
+    }
+
+    #[test]
+    fn human_approvals_unsatisfied_blocks_even_when_the_plain_approval_total_is_met() {
+        // NF-41/§5.3's actual scenario: required_approvals=1 is met by an
+        // agent's own review, but required_human_approvals=1 (the repo
+        // opted into the stricter per-repo knob) is not -- the two
+        // dimensions are independent, so this must still block.
+        let decision = evaluate(CheckState::Passing, true, false, false);
+        assert!(!decision.allowed);
+        assert_eq!(decision.reasons.len(), 1);
+        assert!(decision.reasons[0].contains("human approvals"));
     }
 }
