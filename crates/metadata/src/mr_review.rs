@@ -43,12 +43,54 @@ impl ReviewState {
     }
 }
 
+/// NF-41 (`tasks/new_features_plan.md` §5.3's own gate note: "ship the
+/// conservative schema now regardless of the policy answer"). Mirrors
+/// `auth::pat::TokenKind`'s own two values, deliberately *not* that same
+/// type reused — `crates/metadata` cannot depend on `crates/auth` (the
+/// reverse of the one real dependency direction between them today), so
+/// this is its own small enum with the identical vocabulary, recorded
+/// independently at review-submission time by whichever caller already
+/// knows its own token kind.
+///
+/// **Recorded, not yet enforced.** Nothing in this module (in particular
+/// [`required_approvals_satisfied`], deliberately untouched by this
+/// change) treats an `Agent` review any differently from a `Human` one
+/// yet — the real "does an agent's review count as approval" policy
+/// question stays open, gated on a product-owner decision this schema
+/// change does not make on anyone's behalf. What this closes is the
+/// narrower, real gap: once that decision lands, no migration blocks
+/// building the actual enforcement, because the data it needs already
+/// exists and has been recorded since this column shipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAuthorKind {
+    Human,
+    Agent,
+}
+
+impl ReviewAuthorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReviewAuthorKind::Human => "human",
+            ReviewAuthorKind::Agent => "agent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "human" => Ok(ReviewAuthorKind::Human),
+            "agent" => Ok(ReviewAuthorKind::Agent),
+            other => Err(Error::Other(format!("unknown mr_review.author_kind {other:?} in a stored row"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MrReview {
     pub id: Uuid,
     pub mr_id: Uuid,
     pub reviewer_subject: String,
     pub state: ReviewState,
+    pub author_kind: ReviewAuthorKind,
     pub submitted_at: DateTime<Utc>,
 }
 
@@ -67,8 +109,11 @@ pub trait MrReviewRepository: Send + Sync {
     /// `id` is caller-generated (used only if this is a genuinely new
     /// review — an upsert on `(mr_id, reviewer_subject)` keeps the
     /// existing row's own `id` on a resubmission, since it's the same
-    /// review, updated).
-    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState) -> Result<MrReview>;
+    /// review, updated). `author_kind` (NF-41) is likewise overwritten on
+    /// a resubmission, same as `state` — a reviewer's *current* token
+    /// kind describes their current review, not whatever kind their
+    /// first-ever review happened to carry.
+    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind) -> Result<MrReview>;
 
     async fn list_reviews(&self, mr_id: Uuid) -> Result<Vec<MrReview>>;
 }
@@ -86,29 +131,30 @@ impl PostgresMrReviewRepository {
 // sqlx 0.9 requires query strings to be `&'static str` — same note as
 // every other module here.
 
-type Row = (Uuid, Uuid, String, String, DateTime<Utc>);
+type Row = (Uuid, Uuid, String, String, DateTime<Utc>, String);
 
 fn row_to_review(row: Row) -> Result<MrReview> {
-    Ok(MrReview { id: row.0, mr_id: row.1, reviewer_subject: row.2, state: ReviewState::parse(&row.3)?, submitted_at: row.4 })
+    Ok(MrReview { id: row.0, mr_id: row.1, reviewer_subject: row.2, state: ReviewState::parse(&row.3)?, submitted_at: row.4, author_kind: ReviewAuthorKind::parse(&row.5)? })
 }
 
 #[async_trait]
 impl MrReviewRepository for PostgresMrReviewRepository {
-    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState) -> Result<MrReview> {
+    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind) -> Result<MrReview> {
         // ON CONFLICT deliberately does not touch `id` -- a resubmission
         // updates the existing row's state/timestamp in place, keeping
         // its original identity, not minting a second row for the same
         // (mr, reviewer) pair (the `UNIQUE(mr_id, reviewer_subject)`
         // constraint would reject a plain INSERT here anyway).
         let row: Row = sqlx::query_as(
-            "INSERT INTO mr_review (id, mr_id, reviewer_subject, state) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (mr_id, reviewer_subject) DO UPDATE SET state = EXCLUDED.state, submitted_at = now() \
-             RETURNING id, mr_id, reviewer_subject, state, submitted_at",
+            "INSERT INTO mr_review (id, mr_id, reviewer_subject, state, author_kind) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (mr_id, reviewer_subject) DO UPDATE SET state = EXCLUDED.state, author_kind = EXCLUDED.author_kind, submitted_at = now() \
+             RETURNING id, mr_id, reviewer_subject, state, submitted_at, author_kind",
         )
         .bind(id)
         .bind(mr_id)
         .bind(reviewer_subject)
         .bind(state.as_str())
+        .bind(author_kind.as_str())
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -118,7 +164,7 @@ impl MrReviewRepository for PostgresMrReviewRepository {
 
     async fn list_reviews(&self, mr_id: Uuid) -> Result<Vec<MrReview>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, mr_id, reviewer_subject, state, submitted_at FROM mr_review WHERE mr_id = $1 ORDER BY submitted_at",
+            "SELECT id, mr_id, reviewer_subject, state, submitted_at, author_kind FROM mr_review WHERE mr_id = $1 ORDER BY submitted_at",
         )
         .bind(mr_id)
         .fetch_all(&self.pool)
@@ -164,12 +210,33 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved).await.unwrap();
+        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
         assert_eq!(review.state, ReviewState::Approved);
         assert_eq!(review.reviewer_subject, "bob");
 
         let listed = repo.list_reviews(mr_id).await.unwrap();
         assert_eq!(listed, vec![review]);
+    }
+
+    /// NF-41: `author_kind` round-trips exactly like every other column,
+    /// and a resubmission overwrites it just like it already overwrites
+    /// `state` — a reviewer's *current* token kind describes their
+    /// current review, not whatever kind their first-ever review
+    /// happened to carry.
+    #[tokio::test]
+    async fn author_kind_round_trips_and_is_overwritten_on_resubmission() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let mr_id = make_mr(&pool).await;
+        let repo = PostgresMrReviewRepository::new(pool);
+
+        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Agent).await.unwrap();
+        assert_eq!(review.author_kind, ReviewAuthorKind::Agent);
+        let listed = repo.list_reviews(mr_id).await.unwrap();
+        assert_eq!(listed[0].author_kind, ReviewAuthorKind::Agent);
+
+        let resubmitted = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
+        assert_eq!(resubmitted.id, review.id, "sanity: still the same upserted row");
+        assert_eq!(resubmitted.author_kind, ReviewAuthorKind::Human, "a resubmission must overwrite author_kind, not keep the original");
     }
 
     #[tokio::test]
@@ -178,8 +245,8 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        let first = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::ChangesRequested).await.unwrap();
-        let second = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved).await.unwrap();
+        let first = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::ChangesRequested, ReviewAuthorKind::Human).await.unwrap();
+        let second = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
 
         assert_eq!(first.id, second.id, "a resubmission by the same reviewer must update the existing row, not create a new one");
         assert_eq!(second.state, ReviewState::Approved);
@@ -195,8 +262,8 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved).await.unwrap();
-        repo.submit_review(Uuid::new_v4(), mr_id, "carol", ReviewState::ChangesRequested).await.unwrap();
+        repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
+        repo.submit_review(Uuid::new_v4(), mr_id, "carol", ReviewState::ChangesRequested, ReviewAuthorKind::Human).await.unwrap();
 
         let listed = repo.list_reviews(mr_id).await.unwrap();
         assert_eq!(listed.len(), 2);
@@ -205,9 +272,9 @@ mod tests {
     #[test]
     fn required_approvals_satisfied_counts_only_currently_approved_reviews() {
         let reviews = vec![
-            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "bob".to_string(), state: ReviewState::Approved, submitted_at: Utc::now() },
-            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "carol".to_string(), state: ReviewState::Approved, submitted_at: Utc::now() },
-            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "dave".to_string(), state: ReviewState::ChangesRequested, submitted_at: Utc::now() },
+            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "bob".to_string(), state: ReviewState::Approved, author_kind: ReviewAuthorKind::Human, submitted_at: Utc::now() },
+            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "carol".to_string(), state: ReviewState::Approved, author_kind: ReviewAuthorKind::Human, submitted_at: Utc::now() },
+            MrReview { id: Uuid::new_v4(), mr_id: Uuid::new_v4(), reviewer_subject: "dave".to_string(), state: ReviewState::ChangesRequested, author_kind: ReviewAuthorKind::Human, submitted_at: Utc::now() },
         ];
 
         assert!(required_approvals_satisfied(&reviews, 0));

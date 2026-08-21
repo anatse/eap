@@ -3571,9 +3571,19 @@ components:
             P2-5: the minimum number of `approved` reviews an MR targeting a
             matching branch needs. Counted here; actually enforced by
             P2-9's Merge Gate, not this route.
+        required_human_approvals:
+          type: integer
+          default: 0
+          description: >
+            NF-41: required_approvals' own sibling, recorded but not yet
+            enforced by anything (the "does an agent review count as
+            approval" policy question is gated on a product-owner
+            decision, §5.3, not made here) — see
+            metadata::BranchProtection.required_human_approvals for the
+            full reasoning.
     BranchProtectionResponse:
       type: object
-      required: [id, repo_id, pattern, block_direct_push, block_force_push, required_approvals]
+      required: [id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals]
       properties:
         id:
           type: string
@@ -3588,6 +3598,8 @@ components:
         block_force_push:
           type: boolean
         required_approvals:
+          type: integer
+        required_human_approvals:
           type: integer
     CreateMirrorRequest:
       type: object
@@ -3755,7 +3767,7 @@ components:
           enum: [approved, changes_requested]
     MrReviewResponse:
       type: object
-      required: [id, mr_id, reviewer_subject, state, submitted_at]
+      required: [id, mr_id, reviewer_subject, state, author_kind, submitted_at]
       properties:
         id:
           type: string
@@ -3768,6 +3780,14 @@ components:
         state:
           type: string
           enum: [approved, changes_requested]
+        author_kind:
+          type: string
+          enum: [human, agent]
+          description: >
+            NF-41: recorded (REST always records `human` — this route has
+            no kind-aware auth path yet; the MCP `submit_review` tool
+            records the caller's real token kind), not yet consulted by
+            anything that decides whether an MR can merge.
         submitted_at:
           type: string
           format: date-time

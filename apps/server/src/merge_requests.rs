@@ -580,12 +580,16 @@ pub struct MrReviewResponse {
     pub mr_id: Uuid,
     pub reviewer_subject: String,
     pub state: &'static str,
+    /// NF-41: recorded, not yet consulted by anything that decides
+    /// whether an MR can merge — see
+    /// `metadata::ReviewAuthorKind`'s own doc.
+    pub author_kind: &'static str,
     pub submitted_at: DateTime<Utc>,
 }
 
 impl From<MrReview> for MrReviewResponse {
     fn from(r: MrReview) -> Self {
-        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), submitted_at: r.submitted_at }
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
     }
 }
 
@@ -614,7 +618,16 @@ pub async fn submit_review(
         Err(_) => return error_response(Error::InvalidInput(format!("unknown review state {:?} (expected approved or changes_requested)", req.state))),
     };
 
-    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state).await {
+    // NF-41: REST has no kind-aware auth path yet (unlike MCP's
+    // `authenticate_with_kind` -- `crates/agentgw`'s own `submit_review`
+    // has the real `TokenKind` in hand at this point; REST doesn't
+    // surface it to handlers at all today) -- a real, named, separate
+    // follow-up, not attempted here. `Human` is the honest value for
+    // every review this route can currently produce, not a guess: `POST
+    // /pats` never mints an `agent`-kind PAT yet either (`NF-4`'s own
+    // documented gap), so no REST-submitted review is actually
+    // agent-authored today.
+    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state, metadata::ReviewAuthorKind::Human).await {
         Ok(review) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, state = review.state.as_str(), "merge request review submitted");
             let payload = events::ReviewSubmitted {

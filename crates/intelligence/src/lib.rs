@@ -761,7 +761,7 @@ mod tests {
             let mr = mr_repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add widget", "desc", "alice", false).await.unwrap();
             let merge_sha = Oid::new("f".repeat(40)).unwrap();
             mr_repo.merge_into(mr.id, merge_sha.clone()).await.unwrap();
-            review_repo.submit_review(Uuid::new_v4(), mr.id, "bob", ReviewState::Approved).await.unwrap();
+            review_repo.submit_review(Uuid::new_v4(), mr.id, "bob", ReviewState::Approved, metadata::ReviewAuthorKind::Human).await.unwrap();
             task_repo.upsert_reference(Uuid::new_v4(), target, &merge_sha, "ACME-42", "acme").await.unwrap();
             g.create_decision_record(Uuid::new_v4(), target, "Commit-level rationale", "why this diff", "alice", Some(&merge_sha), None, "human", None)
                 .await

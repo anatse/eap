@@ -51,7 +51,7 @@ pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepos
 pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
-pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewState};
+pub use mr_review::{required_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,

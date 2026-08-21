@@ -3033,9 +3033,9 @@ mod tests {
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
         // `main`: fully locked -- even an ordinary fast-forward push needs admin.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap();
         // `feature/*`: only force-pushes/deletes are blocked.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3165,8 +3165,8 @@ mod tests {
         bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0).await.unwrap();
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
 
         let work_root = tempfile::tempdir().unwrap();
         let work = work_root.path().join("work");
@@ -3353,7 +3353,7 @@ mod tests {
     #[tokio::test]
     async fn create_branch_matching_a_fully_locked_pattern_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0, 0).await.unwrap();
         let app = build_app(state.clone());
 
         let (status, body) =
@@ -3404,7 +3404,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_protected_branch_through_the_rest_route_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
         let app = build_app(state.clone());
         let (status, _) =
             post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature/x", "from": "main" })).await;
@@ -3562,13 +3562,17 @@ mod tests {
             &app,
             Some(&alice),
             &format!("/repos/{repo_id}/branch-protection"),
-            serde_json::json!({ "pattern": "main", "block_direct_push": true }),
+            serde_json::json!({ "pattern": "main", "block_direct_push": true, "required_human_approvals": 1 }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "alice holds admin via the org's auto-granted Owner binding");
         assert_eq!(created["pattern"], "main");
         assert_eq!(created["block_direct_push"], true);
         assert_eq!(created["block_force_push"], true, "block_force_push defaults to true when omitted");
+        // NF-41: recorded and returned, independent of required_approvals
+        // (defaults to 0, unset here).
+        assert_eq!(created["required_human_approvals"], 1, "{created}");
+        assert_eq!(created["required_approvals"], 0, "{created}");
         let rule_id = created["id"].as_str().unwrap().to_string();
 
         let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
@@ -8189,7 +8193,7 @@ mod tests {
             // route's own org-scoping requirement, which isn't what this
             // test is about) the same way other fixtures here bypass the
             // thing under test when it isn't the point.
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -8211,7 +8215,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -8219,7 +8223,11 @@ mod tests {
             let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "should still be blocked with zero approvals");
 
-            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            let (_, alice_review) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            // NF-41: REST has no kind-aware auth path yet -- every review
+            // it can produce is honestly recorded as `human`.
+            assert_eq!(alice_review["author_kind"], "human", "{alice_review}");
             let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "one approval should still be short of the required two");
 
@@ -8305,7 +8313,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             let base_oid = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -13026,6 +13034,10 @@ mod tests {
         let reviewed_content = &reviewed["result"]["structuredContent"];
         assert_eq!(reviewed_content["state"], "approved", "{reviewed}");
         assert_eq!(reviewed_content["reviewer_subject"], "nf22-agent", "{reviewed}");
+        // NF-41: this caller authenticated with a real agent PAT
+        // (`auth::pat::create_agent` above) -- the review's own
+        // `author_kind` must reflect that real token kind, not a default.
+        assert_eq!(reviewed_content["author_kind"], "agent", "{reviewed}");
 
         // list_mr_reviews
         let session_id = mcp_initialize(&app).await;
@@ -13812,7 +13824,7 @@ mod tests {
         // touches git.
         let merge_commit_oid = common::Oid::new("a".repeat(40)).unwrap();
         merge_requests.merge_into(mr_id, merge_commit_oid.clone()).await.unwrap();
-        mr_reviews.submit_review(uuid::Uuid::new_v4(), mr_id, "bob", metadata::ReviewState::Approved).await.unwrap();
+        mr_reviews.submit_review(uuid::Uuid::new_v4(), mr_id, "bob", metadata::ReviewState::Approved, metadata::ReviewAuthorKind::Human).await.unwrap();
         task_references.upsert_reference(uuid::Uuid::new_v4(), repo_id, &merge_commit_oid, "ACME-7", "acme").await.unwrap();
 
         // Two decision records: one attached directly to the commit sha,

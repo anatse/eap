@@ -62,6 +62,13 @@ pub struct CreateBranchProtectionRequest {
     /// refusing to merge below it is P2-9's Merge Gate, not this route.
     #[serde(default)]
     pub required_approvals: i32,
+    /// NF-41 (§5.3's own gate note: "ship the conservative schema now").
+    /// `required_approvals`'s own sibling, same "add the field now,
+    /// enforce later" precedent. Defaults to `0`. **Inert**: recorded and
+    /// returned, not yet consulted by the Merge Gate — see
+    /// `metadata::BranchProtection::required_human_approvals`'s own doc.
+    #[serde(default)]
+    pub required_human_approvals: i32,
 }
 
 fn default_true() -> bool {
@@ -76,6 +83,7 @@ pub struct BranchProtectionResponse {
     pub block_direct_push: bool,
     pub block_force_push: bool,
     pub required_approvals: i32,
+    pub required_human_approvals: i32,
 }
 
 impl From<BranchProtection> for BranchProtectionResponse {
@@ -87,6 +95,7 @@ impl From<BranchProtection> for BranchProtectionResponse {
             block_direct_push: r.block_direct_push,
             block_force_push: r.block_force_push,
             required_approvals: r.required_approvals,
+            required_human_approvals: r.required_human_approvals,
         }
     }
 }
@@ -167,7 +176,7 @@ pub async fn create_rule(
 
     match state
         .branch_protection
-        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push, req.required_approvals)
+        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push, req.required_approvals, req.required_human_approvals)
         .await
     {
         Ok(rule) => {

@@ -1392,12 +1392,15 @@ pub struct MrReviewDetail {
     pub mr_id: Uuid,
     pub reviewer_subject: String,
     pub state: &'static str,
+    /// NF-41: recorded, not yet consulted by anything that decides
+    /// whether an MR can merge.
+    pub author_kind: &'static str,
     pub submitted_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<MrReview> for MrReviewDetail {
     fn from(r: MrReview) -> Self {
-        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), submitted_at: r.submitted_at }
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
     }
 }
 
@@ -2391,12 +2394,14 @@ impl AgentGateway {
     /// reasoning `list_mr_reviews` documents — upserts on `(mr_id,
     /// reviewer_subject)`, so a caller's later review supersedes their
     /// own earlier one, matching the REST route's exact semantics.
-    /// **Does not write `author_kind`** — `mr_review` has no such column
-    /// yet (`NF-41`, gated on the §5.3 policy answer, owns that schema
-    /// change and the "does an agent review count as approval" question
-    /// it unblocks); the caller's real `TokenKind` is still captured, in
-    /// `agent_provenance` via `record_provenance` below, the same place
-    /// every other write tool's provenance already goes.
+    /// **Writes the real `author_kind`** (`NF-41`'s own "ship the
+    /// conservative schema now" schema, recorded but not yet enforced —
+    /// the "does an agent review count as approval" policy question
+    /// stays open, gated on §5.3) — this tool already has the caller's
+    /// real `TokenKind` in hand for `record_provenance` below, so passing
+    /// it into `submit_review` too costs nothing extra, unlike the REST
+    /// route (`apps/server::merge_requests::submit_review`), which has no
+    /// kind-aware auth path at all yet and always records `Human`.
     #[tool(name = "submit_review", description = "Submit (or update) a review on a Merge Request -- approved or changes_requested")]
     async fn submit_review(&self, Parameters(params): Parameters<SubmitReviewParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MrReviewDetail>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
@@ -2405,9 +2410,13 @@ impl AgentGateway {
         self.owned_mr(repo_id, params.mr_id).await?;
         let review_state = ReviewState::parse(&params.state)
             .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
+        let author_kind = match kind {
+            auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human,
+            auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent,
+        };
         let review = self
             .mr_reviews
-            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state)
+            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state, author_kind)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
 
