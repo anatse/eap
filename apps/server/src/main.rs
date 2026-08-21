@@ -33,6 +33,7 @@ mod hooks;
 mod indexer;
 mod internal_tls;
 mod lease;
+mod lfs;
 mod mcp_audit;
 mod merge_gate;
 mod merge_requests;
@@ -228,6 +229,22 @@ async fn build_state(
         vault_config,
         Arc::new(secrets_audit::KafkaAuditSink::new(event_producer.clone())),
     ));
+    // NF-34: real dev MinIO default, same "no cfg/I/O to construct, only
+    // `main()`'s real boot path overrides it" shape `keycloak` above
+    // already uses -- `OpenDalBlobStore::new` only builds an
+    // `opendal::Operator` handle, no I/O of its own (this state.rs's own
+    // field doc has the fuller reasoning).
+    let blob_store: Arc<dyn storage::BlobStore> = Arc::new(
+        storage::OpenDalBlobStore::new(&storage::BlobStoreConfig::S3(storage::S3Config {
+            bucket: "blobtest".to_string(),
+            endpoint: "http://127.0.0.1:9000".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "platform".to_string(),
+            secret_access_key: "platform123".to_string(),
+        }))
+        .expect("failed to construct the default dev blob store"),
+    );
+    let lfs: Arc<dyn metadata::LfsObjectMetaRepository> = Arc::new(metadata::PostgresLfsObjectMetaRepository::new(db_pool.clone()));
     // P3-5 / NF-29: real, on-disk, at `search_index_dir` -- **not** a path
     // under `repo_root`. `repo_root` is routinely *shared* across multiple
     // simulated (or, in a real deployment, real) nodes (`shared_fs_repo_root`'s
@@ -371,6 +388,8 @@ async fn build_state(
         validation_image_allowlist: Vec::new(),
         region_role: state::RegionRole::Primary,
         primary_base_url: None,
+        blob_store,
+        lfs,
     }
 }
 
@@ -383,6 +402,23 @@ async fn build_state(
 /// bounds freshness, not the fallback-on-outage behavior that's the
 /// actual point.
 const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// NF-34: real backend selection from `AppConfig::blob_store_*`, matching
+/// `RegionRole::parse`'s own "free text, parsed once, an unrecognized
+/// value is a real loud startup failure" convention.
+fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
+    match cfg.blob_store_backend.as_str() {
+        "s3" => storage::BlobStoreConfig::S3(storage::S3Config {
+            bucket: cfg.blob_store_s3_bucket.clone(),
+            endpoint: cfg.blob_store_s3_endpoint.clone(),
+            region: cfg.blob_store_s3_region.clone(),
+            access_key_id: cfg.blob_store_s3_access_key_id.clone(),
+            secret_access_key: cfg.blob_store_s3_secret_access_key.clone(),
+        }),
+        "fs" => storage::BlobStoreConfig::Fs { root: cfg.blob_store_fs_root.clone() },
+        other => panic!("invalid APP_BLOB_STORE_BACKEND {other:?} (expected \"s3\" or \"fs\")"),
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -526,6 +562,13 @@ async fn main() {
         panic!("APP_REGION_ROLE=read_replica requires APP_PRIMARY_BASE_URL to be set");
     }
     state.primary_base_url = cfg.primary_base_url.clone();
+    // NF-34: same "narrow, explicit override after construction" shape --
+    // `build_state` hardcodes the real dev MinIO default (`state.rs`'s
+    // own field doc), only the real entry point rebuilds it from the
+    // real, possibly-production `AppConfig::blob_store_*` fields.
+    state.blob_store = Arc::new(
+        storage::OpenDalBlobStore::new(&blob_store_config_from(&cfg)).expect("failed to construct the configured blob store"),
+    );
     // NF-12: same "narrow, explicit override after construction" shape --
     // `authorizer` is an `Arc<dyn Authorizer>`, not a plain field, so the
     // override goes through the trait method `set_strict_org_scoping`
@@ -3663,6 +3706,96 @@ mod tests {
             repos.as_array().unwrap().iter().any(|r| r["id"] == repo_id),
             "the repository must still exist after detaching its mirror"
         );
+    }
+
+    /// NF-34 (`tasks/new_features_plan.md` §3.9): Git LFS, end to end,
+    /// against the real `git-lfs` client -- the same "spike before
+    /// committing, never trust an unverified wire protocol" discipline
+    /// this project always applies. A real binary file is tracked,
+    /// committed, and pushed through the real Smart HTTP transport; its
+    /// actual bytes go to the real dev MinIO via a real presigned PUT
+    /// this server process never proxies (`apps/server::lfs`'s own
+    /// module doc, and `ARCHITECTURE.md`'s "client <-> object store
+    /// directly" design); a fresh clone smudges the real pointer back
+    /// into the real original content, confirmed byte-for-byte; and the
+    /// real `lfs_object_meta` row only exists because the real "verify"
+    /// step actually ran (checked against an independently-computed
+    /// sha256, not read back from git-lfs's own pointer file, so this
+    /// can't accidentally just echo whatever the client claims).
+    #[tokio::test]
+    async fn git_lfs_push_and_clone_round_trips_real_binary_content_through_real_presigned_object_store_transfers() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The real batch response's own `verify.href` is built from
+        // `git_clone_base_url` (`lfs.rs`'s own doc) -- must match this
+        // test's own real bound address, not `build_state`'s hardcoded
+        // production default, or the real `git-lfs` client's own verify
+        // POST would go nowhere real.
+        state.git_clone_base_url = format!("http://{addr}");
+        let repo_path = format!("lfs-test-{}", Uuid::new_v4().simple());
+        let (repo_id, _) = create_test_repo(&state, &repo_path).await;
+        let lfs_repo = state.lfs.clone();
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let remote_url = pat_remote_url(&pool, "alice", addr, &repo_path).await;
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        run_git(&["lfs", "install", "--local"], work_dir).await;
+        run_git(&["lfs", "track", "*.bin"], work_dir).await;
+        run_git(&["add", ".gitattributes"], work_dir).await;
+
+        // A real binary payload, well past a few KB -- large enough that
+        // a pointer-file mixup (the real content accidentally landing in
+        // git itself instead of the object store) would be obvious from
+        // the pushed pack's own size, not just from a byte comparison
+        // that happens to pass on a trivially small fixture.
+        let content: Vec<u8> = (0..65536u32).map(|i| (i % 256) as u8).collect();
+        std::fs::write(work.join("asset.bin"), &content).unwrap();
+        run_git(&["add", "asset.bin"], work_dir).await;
+        run_git(&["commit", "-m", "add a real LFS-tracked binary asset"], work_dir).await;
+
+        let push_output = tokio::process::Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(work_dir)
+            .output()
+            .await
+            .expect("failed to spawn git push");
+        assert!(push_output.status.success(), "real git-lfs push failed: {}", String::from_utf8_lossy(&push_output.stderr));
+
+        let oid = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&content);
+            // `sha2` 0.11's own digest output doesn't implement
+            // `LowerHex` the way 0.10's did (this workspace carries
+            // both, pulled in transitively) -- hex-encoded by hand
+            // rather than adding a dependency for one call site.
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let recorded = lfs_repo.get_object(repo_id, &oid).await.unwrap();
+        assert!(recorded.is_some(), "the real verify step must have recorded lfs_object_meta for the real uploaded object");
+        assert_eq!(recorded.unwrap().size, content.len() as i64);
+
+        // The real round trip: a fresh clone must smudge the real
+        // pointer file back into the exact original bytes, fetched over
+        // a real presigned GET this process never proxied.
+        let clone_root = tempfile::tempdir().unwrap();
+        let clone_dir = clone_root.path().join("clone");
+        assert!(try_git_clone(&remote_url, &clone_dir).await, "the real clone must succeed");
+        let cloned_content = std::fs::read(clone_dir.join("asset.bin")).unwrap();
+        assert_eq!(cloned_content, content, "a fresh clone's smudged content must match the real original bytes exactly");
     }
 
     /// Phase 5, P5-3: the real end-to-end proof that a `direction: "push"`

@@ -239,6 +239,22 @@ pub struct AppState {
     /// middleware to do anything on a `ReadReplica` node (checked at
     /// startup in `main()`, not silently ignored).
     pub primary_base_url: Option<String>,
+    /// NF-34 (`tasks/new_features_plan.md` §3.9, Git LFS): the real
+    /// object store LFS blobs live in — `crates/storage::BlobStore`, real
+    /// and tested since P1-9 but, per that task's own doc, wired into
+    /// `AppState` with no real consumer until now. `build_state` defaults
+    /// this to the real dev MinIO (`AppConfig::blob_store_*`'s own
+    /// defaults), the same "sensible real default, only `main()`'s real
+    /// boot path overrides it" shape `git_clone_base_url` already uses —
+    /// safe here because `storage::OpenDalBlobStore::new` only builds an
+    /// `opendal::Operator` handle, doing no I/O of its own (confirmed
+    /// against `opendal`'s own `Operator::new` before relying on it,
+    /// same discipline NF-26's `opendal` upgrade work already applied).
+    pub blob_store: Arc<dyn storage::BlobStore>,
+    /// `LFS_OBJECT_META` (NF-34) — see that module's own doc for why this
+    /// is written only by the real Batch API's "verify" step, never by
+    /// the presigned-upload response itself.
+    pub lfs: Arc<dyn metadata::LfsObjectMetaRepository>,
 }
 
 /// Phase 5, P5-4 (`ARCHITECTURE.md` §4.7's own geo-replication sketch —

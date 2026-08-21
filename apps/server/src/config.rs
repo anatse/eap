@@ -220,6 +220,26 @@ pub struct AppConfig {
     /// real multi-node deployment sharing `repo_root` over NFS/sshfs,
     /// which must point this at genuinely node-local storage instead.
     pub search_index_dir: String,
+    /// NF-34 (`tasks/new_features_plan.md` §3.9, Git LFS): which real
+    /// `storage::BlobStoreConfig` variant to build — `"s3"` (the default,
+    /// pointed at this dev stack's own real MinIO, `scripts/init-minio-bucket.sh`'s
+    /// `blobtest` bucket) or `"fs"` (`blob_store_fs_root` below, a plain
+    /// local directory via `opendal`'s own `fs` service — same "kept
+    /// specifically so config-only backend selection can be exercised
+    /// against a second real backend" reasoning `crates/storage`'s own
+    /// `BlobStoreConfig::Fs` doc already gives). Free text, not a strict
+    /// enum, matching this struct's own existing convention
+    /// (`region_role`'s doc has the fuller reasoning) — parsed once in
+    /// `main()`, where an unrecognized value is a real, loud startup
+    /// failure.
+    pub blob_store_backend: String,
+    pub blob_store_s3_bucket: String,
+    pub blob_store_s3_endpoint: String,
+    pub blob_store_s3_region: String,
+    pub blob_store_s3_access_key_id: String,
+    pub blob_store_s3_secret_access_key: String,
+    /// Only read when `blob_store_backend = "fs"`.
+    pub blob_store_fs_root: String,
 }
 
 impl Default for AppConfig {
@@ -258,6 +278,13 @@ impl Default for AppConfig {
             strict_org_scoping: true,
             intelligence_enabled: true,
             search_index_dir: "./data/search-index".to_string(),
+            blob_store_backend: "s3".to_string(),
+            blob_store_s3_bucket: "blobtest".to_string(),
+            blob_store_s3_endpoint: "http://127.0.0.1:9000".to_string(),
+            blob_store_s3_region: "us-east-1".to_string(),
+            blob_store_s3_access_key_id: "platform".to_string(),
+            blob_store_s3_secret_access_key: "platform123".to_string(),
+            blob_store_fs_root: "./data/blob-store".to_string(),
         }
     }
 }

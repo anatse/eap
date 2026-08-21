@@ -28,13 +28,14 @@
 //! `git` must never depend on `auth` (§4.1's forbidden edge).
 
 use crate::authn;
+use crate::lfs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
     http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Json, Response},
 };
 use crate::lease;
 use common::{RepoId, RepoPath};
@@ -71,6 +72,16 @@ pub async fn handler(
         tracing::debug!(path = %repo_path_str, "repository not found");
         return (StatusCode::NOT_FOUND, "repository not found").into_response();
     };
+
+    // NF-34: Git LFS's own real Batch API resolves relative to this same
+    // `<clone-url>/info/lfs/...` address (git-lfs's own published spec)
+    // -- routed here, before the Smart HTTP write/read decision below,
+    // since neither LFS request is CGI-shaped and `apps/server::lfs`'s
+    // own module doc explains why its auth decision needs the parsed
+    // body, not just method+path.
+    if let Some(lfs_response) = handle_lfs_request(&state, repo_id, repo_path_str, &claims, method.clone(), remainder, &body).await {
+        return lfs_response;
+    }
 
     // P1-5: the actual authorization gate. Which of the two actions this
     // request needs is the same question the write lease below already
@@ -262,6 +273,69 @@ pub(crate) async fn resolve_repository(state: &AppState, address: &str) -> Optio
 /// correctness hole in the other.
 fn is_write_operation(method: &Method, remainder: &str) -> bool {
     method == Method::POST && remainder.trim_end_matches('/').ends_with("git-receive-pack")
+}
+
+/// `None` when this isn't an LFS request at all (the ordinary Smart HTTP
+/// path continues); `Some` is this request's real, final response.
+/// `repo_address` is the exact address the client itself resolved this
+/// request against (`repo_path_str`, from the `.git/`-remainder split
+/// above) -- needed so a batch response's own `verify.href` can be
+/// scoped under that same address (`lfs::plan_upload`'s own doc: a
+/// real `git-lfs` client never re-derives it, only ever resolves
+/// relative to the URL it already has).
+async fn handle_lfs_request(state: &AppState, repo_id: RepoId, repo_address: &str, claims: &auth::Claims, method: Method, remainder: &str, body: &Bytes) -> Option<Response> {
+    match (method, remainder.trim_end_matches('/')) {
+        (Method::POST, "info/lfs/objects/batch") => Some(handle_lfs_batch(state, repo_id, repo_address, claims, body).await),
+        (Method::POST, "info/lfs/objects/verify") => Some(handle_lfs_verify(state, repo_id, claims, body).await),
+        _ => None,
+    }
+}
+
+async fn handle_lfs_batch(state: &AppState, repo_id: RepoId, repo_address: &str, claims: &auth::Claims, body: &Bytes) -> Response {
+    let req: lfs::BatchRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, format!("malformed LFS batch request: {e}")).into_response(),
+    };
+    // `lfs.rs`'s own module doc: LFS's write/read split needs the parsed
+    // body, not method+path -- both operations POST the same URL.
+    // Anything other than a real "upload" is treated as a read for this
+    // gate's purposes; `plan_batch` itself is the one place an
+    // unrecognized `operation` value gets a real, loud rejection.
+    let action = if req.operation == "upload" { Action::Write } else { Action::Read };
+    if let Err(e) = state.authorizer.enforce(claims, Resource::Repository(repo_id), action).await {
+        return authn::forbidden(e);
+    }
+    match lfs::plan_batch(state, repo_id, repo_address, req).await {
+        lfs::BatchOutcome::Ok(response) => {
+            (StatusCode::OK, [(CONTENT_TYPE, "application/vnd.git-lfs+json")], Json(response)).into_response()
+        }
+        lfs::BatchOutcome::UnknownOperation(op) => (StatusCode::UNPROCESSABLE_ENTITY, format!("unknown LFS operation {op:?}")).into_response(),
+    }
+}
+
+async fn handle_lfs_verify(state: &AppState, repo_id: RepoId, claims: &auth::Claims, body: &Bytes) -> Response {
+    // Verify only ever follows a real upload -- the same `Write`
+    // standing the presigned upload URL itself already required.
+    if let Err(e) = state.authorizer.enforce(claims, Resource::Repository(repo_id), Action::Write).await {
+        return authn::forbidden(e);
+    }
+    let req: lfs::VerifyRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, format!("malformed LFS verify request: {e}")).into_response(),
+    };
+    match lfs::verify(state, repo_id, &req).await {
+        Ok(lfs::VerifyOutcome::Verified) => StatusCode::OK.into_response(),
+        Ok(lfs::VerifyOutcome::SizeMismatch { expected, actual }) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("uploaded object size {actual} does not match the expected {expected}"),
+        )
+            .into_response(),
+        Ok(lfs::VerifyOutcome::NotFound) => (StatusCode::NOT_FOUND, "uploaded object was not found in the blob store").into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "lfs: verify failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
 }
 
 fn to_axum_response(response: CgiResponse) -> Response {
