@@ -295,13 +295,18 @@ pub trait MetadataRepository: Send + Sync {
     /// `organization.repo_id`) is `ON DELETE CASCADE` (or `SET NULL` for
     /// `fork_parent_id`/`fork_network_id` themselves) already — Postgres
     /// does that relational cleanup for free, this call is the one thing
-    /// that triggers it. What this does **not** clean up: the on-disk git
-    /// directory, the search indexes (neither is a Postgres table a
-    /// cascade can reach — `RepositoryDeleted`, published by the caller
-    /// after this succeeds, is what closes those, `search_indexer`/
-    /// `code_search_indexer`'s own new consumers), or blob-store (LFS)
-    /// objects (a real, deliberately named scope cut — see `repos::delete_repo`'s
-    /// own doc). `Ok(())` even if `id` was already gone (delete is
+    /// that triggers it. What this does **not** clean up on its own:
+    /// the on-disk git directory, the search indexes, and blob-store
+    /// (LFS) objects — none of the three is a Postgres table a cascade
+    /// can reach, so `repos::delete_repo` (this method's one real
+    /// caller) handles all three itself, in the right order relative to
+    /// this call: LFS objects are *listed* before this runs (their own
+    /// `lfs_object_meta` rows cascade away the instant this succeeds, so
+    /// that's the last chance to learn which `BlobStore` keys existed),
+    /// then actually deleted after; the on-disk directory and the
+    /// `RepositoryDeleted` event (which `search_indexer`/
+    /// `code_search_indexer`'s own consumers act on) both follow this
+    /// call too. `Ok(())` even if `id` was already gone (delete is
     /// naturally idempotent; the caller already confirmed existence via
     /// its own `get_repository` before reaching here).
     async fn delete_repository(&self, id: RepoId) -> Result<()>;

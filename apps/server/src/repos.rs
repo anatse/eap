@@ -347,20 +347,25 @@ pub async fn patch_repo(
 /// scope (this task's own DoD title is "refuse rather than corrupt," not
 /// "never blocked") — the caller detaches/deletes the forks first.
 ///
-/// Order of operations, each a real, separate failure mode: (1) the
-/// Postgres row, and everything `ON DELETE CASCADE` reaches from it
-/// (`delete_repository`'s own doc) (2) the `RepositoryDeleted` event, so
-/// `search_indexer`/`code_search_indexer` clean up the one thing a
-/// Postgres cascade can never reach (3) the on-disk git directory. (1)
-/// and (2)/(3) are **not** one atomic transaction — the same accepted
-/// gap `NF-18`'s own domain events already have (that row's own doc: the
-/// metadata trait exposes no transaction across the crate boundary). If
-/// (3) fails after (1)/(2) succeed, the repository is gone from every
-/// API and search result but its bytes linger on disk — a real, named,
-/// bounded gap (a disk-reclaim sweep is real future scope), logged
-/// loudly rather than silently, and strictly safer than the reverse
-/// ordering would be (deleting bytes out from under a still-registered
-/// repository's own routes, which would then 500 trying to read them).
+/// Order of operations, each a real, separate failure mode: (0) list this
+/// repository's own LFS objects (`lfs_object_meta`'s rows cascade away
+/// the instant step 1 runs, so this is the last chance to learn which
+/// `BlobStore` keys existed at all) (1) the Postgres row, and everything
+/// else `ON DELETE CASCADE` reaches from it (`delete_repository`'s own
+/// doc) (2) the `RepositoryDeleted` event, so `search_indexer`/
+/// `code_search_indexer` clean up the one thing a Postgres cascade can
+/// never reach (3) the on-disk git directory (4) the real LFS objects
+/// listed in step 0, one `BlobStore::delete` each. (1) and (2)/(3)/(4)
+/// are **not** one atomic transaction — the same accepted gap `NF-18`'s
+/// own domain events already have (that row's own doc: the metadata
+/// trait exposes no transaction across the crate boundary). If any of
+/// (2)/(3)/(4) fails after (1) succeeds, the repository is gone from
+/// every API and search result but some of its bytes linger (on disk,
+/// in the object store, or both) — a real, named, bounded gap (a
+/// reclaim sweep for either is real future scope), logged loudly rather
+/// than silently, and strictly safer than the reverse ordering would be
+/// (deleting bytes out from under a still-registered repository's own
+/// routes, which would then 500 trying to read them).
 pub async fn delete_repo(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authn::authenticate(&state, &headers).await {
@@ -394,6 +399,26 @@ pub async fn delete_repo(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(false) => {}
         Err(e) => return error_response(e),
     }
+
+    // NF-37 follow-up: real LFS blob-store cleanup, closing the gap that
+    // task's own DoD named and deliberately deferred ("blob-store (LFS)
+    // object cleanup... a real, separate follow-up, not attempted
+    // here"). Read *before* the metadata delete below -- `lfs_object_meta`
+    // itself is `ON DELETE CASCADE` off `repository`, so its rows are
+    // gone the instant that row is, same as every other real FK on that
+    // table (`MetadataRepository::delete_repository`'s own doc); this is
+    // the one and only chance to learn which `BlobStore` keys this
+    // repository ever owned before that happens. A lookup failure here
+    // is logged, not fatal -- the same "the real deletion is more
+    // important than a cleanup step" posture the on-disk directory
+    // removal below already takes.
+    let lfs_objects = match state.lfs.list_objects_for_repo(repo_id).await {
+        Ok(objects) => objects,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "failed to list this repository's LFS objects before deleting it -- its blob-store objects will not be cleaned up");
+            Vec::new()
+        }
+    };
 
     if let Err(e) = state.metadata.delete_repository(repo_id).await {
         return error_response(e);
@@ -430,6 +455,20 @@ pub async fn delete_repo(State(state): State<AppState>, headers: HeaderMap, Path
             error = %e, repo_id = %repo_id, path = %repo_dir.display(),
             "failed to remove the repository's on-disk directory after deleting its metadata row -- its bytes remain on disk"
         );
+    }
+
+    // The real LFS cleanup itself -- one `BlobStore::delete` per object
+    // this repository ever verified (`lfs::object_key`'s own doc: always
+    // repo-scoped, `lfs/<repo_id>/<oid>`, so this can never touch another
+    // repository's object even when both share a real content hash). A
+    // per-object failure is logged, not fatal -- a partial cleanup still
+    // leaves fewer orphaned objects than none at all, and the repository
+    // itself is already gone regardless.
+    for object in lfs_objects {
+        let key = crate::lfs::object_key(repo_id, &object.oid);
+        if let Err(e) = state.blob_store.delete(&key).await {
+            tracing::error!(error = %e, repo_id = %repo_id, oid = %object.oid, "failed to delete an LFS object from the blob store after deleting its repository");
+        }
     }
 
     StatusCode::NO_CONTENT.into_response()

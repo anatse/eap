@@ -26,6 +26,7 @@ Cargo.lock.bak
 /demo/server.pid
 
 tasks/common
+data
 
 # xtask clippy-report/weblint-report/build-report (build.sh): generated
 # by a real build.sh run, picked up by demo/jenkins/Jenkinsfile.example

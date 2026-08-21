@@ -3918,6 +3918,79 @@ mod tests {
         assert_eq!(cloned_content, content, "a fresh clone's smudged content must match the real original bytes exactly");
     }
 
+    /// NF-37 follow-up: `DELETE /repos/{id}` must actually remove a
+    /// repository's real LFS objects from the object store, not just
+    /// its `lfs_object_meta` rows (which cascade away for free -- the
+    /// real gap this closes is the *bytes*, still sitting in MinIO with
+    /// nothing left to ever reference them again otherwise). A real
+    /// `git-lfs` push lands a real object via a real presigned PUT (same
+    /// mechanism the round-trip test above proves), then a real `DELETE`
+    /// removes the repository, then a real `BlobStore::stat` against the
+    /// exact same key confirms the object is genuinely gone, not just
+    /// unreferenced.
+    #[tokio::test]
+    async fn delete_repo_removes_its_real_lfs_objects_from_the_blob_store() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.git_clone_base_url = format!("http://{addr}");
+
+        let org_id = common::OrgId::generate();
+        let org = state.organizations.create_organization(org_id, None, "LFS Delete Org", common::OrgSlug::new(format!("lfsdel_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let repo_path = format!("lfs-delete-{}", Uuid::new_v4().simple());
+        state.metadata.create_repository(repo_id, common::RepoPath::new(&repo_path).unwrap(), Some(org_id.as_uuid()), &state.storage.repo_dir(repo_id).to_string_lossy()).await.unwrap();
+        // Org-qualified -- an org-scoped repo has no address in the
+        // org-less path space `pat_remote_url`'s bare-path shape would
+        // otherwise resolve against.
+        let qualified_address = format!("{}/{repo_path}", org.path.replace('.', "/"));
+
+        let blob_store = state.blob_store.clone();
+        let app = build_app(state);
+        let serve_app = app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, serve_app).await.unwrap();
+        });
+
+        let remote_url = pat_remote_url(&pool, "alice", addr, &qualified_address).await;
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work_dir).await;
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        run_git(&["lfs", "install", "--local"], work_dir).await;
+        run_git(&["lfs", "track", "*.bin"], work_dir).await;
+        run_git(&["add", ".gitattributes"], work_dir).await;
+
+        let content: Vec<u8> = (0..8192u32).map(|i| (i % 256) as u8).collect();
+        std::fs::write(work.join("asset.bin"), &content).unwrap();
+        run_git(&["add", "asset.bin"], work_dir).await;
+        run_git(&["commit", "-m", "add a real LFS-tracked binary asset"], work_dir).await;
+        let push_output = tokio::process::Command::new("git").args(["push", "origin", "main"]).current_dir(work_dir).output().await.unwrap();
+        assert!(push_output.status.success(), "real git-lfs push failed: {}", String::from_utf8_lossy(&push_output.stderr));
+
+        let oid = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&content);
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let key = crate::lfs::object_key(repo_id, &oid);
+        assert!(blob_store.stat(&key).await.is_ok(), "sanity: the real object must exist in the blob store before deletion");
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        assert!(blob_store.stat(&key).await.is_err(), "the real LFS object must be gone from the blob store after the repository is deleted");
+    }
+
     /// Phase 5, P5-3: the real end-to-end proof that a `direction: "push"`
     /// mirror config actually gets driven -- a real push into the source
     /// repo, through the real outbox/Kafka pipeline, reaching

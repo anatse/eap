@@ -200,10 +200,12 @@ paths:
         them first. On success, deletes the Postgres row (every real
         `repo_id` foreign key cascades from it), publishes a
         `RepositoryDeleted` event so the commit/file-content search
-        indexes clean up their own documents (neither is a Postgres
-        table a cascade can reach), and removes the on-disk git
-        directory. Does not clean up blob-store (LFS) objects — a real,
-        named scope cut, not attempted here.
+        indexes clean up their own documents, removes the on-disk git
+        directory, and deletes every real LFS object this repository
+        ever verified from the blob store (listed just before the
+        Postgres delete, since `lfs_object_meta`'s own rows cascade away
+        with it) — none of the three is a Postgres table a cascade can
+        reach on its own.
       security:
         - bearerAuth: []
         - basicAuth: []

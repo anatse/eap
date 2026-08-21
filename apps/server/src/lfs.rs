@@ -102,8 +102,10 @@ const PRESIGN_TTL: Duration = Duration::from_secs(900);
 /// hash) would itself dedupe identical content across repos, because
 /// this platform's own authorization is per-repo: two repos must never
 /// be able to read each other's objects just by knowing (or guessing) a
-/// shared oid.
-fn object_key(repo_id: RepoId, oid: &str) -> String {
+/// shared oid. `pub(crate)`: `repos::delete_repo` reuses this directly
+/// (NF-37's own real LFS cleanup) rather than re-deriving the key format
+/// a second place.
+pub(crate) fn object_key(repo_id: RepoId, oid: &str) -> String {
     format!("lfs/{repo_id}/{oid}")
 }
 

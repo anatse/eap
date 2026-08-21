@@ -46,6 +46,18 @@ pub trait LfsObjectMetaRepository: Send + Sync {
     /// per-object loop needs to avoid one real object-store round trip
     /// per requested oid.
     async fn get_object(&self, repo_id: RepoId, oid: &str) -> Result<Option<LfsObjectMeta>>;
+
+    /// Every object this repository has ever verified — `repos::delete_repo`'s
+    /// own real use for this: `lfs_object_meta` cascades away the instant
+    /// the `repository` row is deleted (`ON DELETE CASCADE`), same as
+    /// every other real FK on that table, but nothing cascades the
+    /// matching bytes out of the object store — this list is what a
+    /// caller needs *before* that delete happens, to know which
+    /// `BlobStore` keys to remove afterward. Not scoped/paginated: a
+    /// per-repository LFS object count is bounded by what one repository
+    /// can plausibly track (nothing like `commit_index`'s per-repo
+    /// history scale), so this is a plain `SELECT`, not a keyset walk.
+    async fn list_objects_for_repo(&self, repo_id: RepoId) -> Result<Vec<LfsObjectMeta>>;
 }
 
 pub struct PostgresLfsObjectMetaRepository {
@@ -85,6 +97,15 @@ impl LfsObjectMetaRepository for PostgresLfsObjectMetaRepository {
             .await
             .map_err(|e| Error::Other(format!("failed to look up lfs object meta: {e}")))?;
         Ok(row.map(row_to_meta))
+    }
+
+    async fn list_objects_for_repo(&self, repo_id: RepoId) -> Result<Vec<LfsObjectMeta>> {
+        let rows: Vec<Row> = sqlx::query_as("SELECT repo_id, oid, size, created_at FROM lfs_object_meta WHERE repo_id = $1 ORDER BY oid")
+            .bind(repo_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to list lfs objects for repo: {e}")))?;
+        Ok(rows.into_iter().map(row_to_meta).collect())
     }
 }
 
@@ -153,5 +174,36 @@ mod tests {
             lfs.get_object(repo_b, &oid).await.unwrap().is_none(),
             "the same real content hash recorded for repo_a must not leak into repo_b's own lookup"
         );
+    }
+
+    /// `repos::delete_repo`'s own real use: the exact set of objects one
+    /// repository owns, not leaking a sibling repository's own objects
+    /// even when both happen to reference the same real content hash.
+    #[tokio::test]
+    async fn list_objects_for_repo_returns_exactly_that_repos_own_objects() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_a = a_repo(&pool).await;
+        let repo_b = a_repo(&pool).await;
+        let lfs = PostgresLfsObjectMetaRepository::new(pool);
+        let shared_oid = "e".repeat(64);
+
+        lfs.record_object(repo_a, &shared_oid, 10).await.unwrap();
+        lfs.record_object(repo_a, &"f".repeat(64), 20).await.unwrap();
+        lfs.record_object(repo_b, &shared_oid, 10).await.unwrap();
+
+        let a_objects = lfs.list_objects_for_repo(repo_a).await.unwrap();
+        assert_eq!(a_objects.len(), 2, "got {a_objects:?}");
+        assert!(a_objects.iter().all(|o| o.repo_id == repo_a));
+
+        let b_objects = lfs.list_objects_for_repo(repo_b).await.unwrap();
+        assert_eq!(b_objects.len(), 1, "repo_b's own listing must not include repo_a's second object, got {b_objects:?}");
+    }
+
+    #[tokio::test]
+    async fn list_objects_for_repo_with_none_recorded_is_a_harmless_empty_list() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let lfs = PostgresLfsObjectMetaRepository::new(pool);
+        assert!(lfs.list_objects_for_repo(repo_id).await.unwrap().is_empty());
     }
 }
