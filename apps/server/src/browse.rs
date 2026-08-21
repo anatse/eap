@@ -108,14 +108,31 @@ pub(crate) async fn resolve_ref(git_backend: &dyn GitBackend, id: RepoId, rref: 
     Oid::new(rref.clone()).map_err(|_| (StatusCode::BAD_REQUEST, format!("{rref:?} is not a known ref or a valid oid")).into_response())
 }
 
+/// NF-36: `Read` against `repo_id`, tolerating a fully anonymous caller
+/// (`authn::authenticate_or_anonymous`) — the one real behavior change
+/// this task makes to `get_tree`/`get_blob`/`get_blob_raw`, factored out
+/// once rather than repeated three times. An authenticated caller is
+/// checked exactly as before (`enforce`, `403` on denial); an anonymous
+/// one is checked via `enforce_anonymous` and denied with `401`, not
+/// `403` — there is no identity to be "forbidden," and `401` is what
+/// correctly invites the caller to try again *with* credentials. This is
+/// also why `every_gated_route_rejects_an_unauthenticated_request`'s own
+/// sweep (`main.rs`, tested against a random, always-nonexistent repo id)
+/// keeps passing unmodified: a credential-less request only ever succeeds
+/// against a **real, existing, `public`** repository, which that sweep's
+/// synthetic id can never be.
+async fn authorize_read(state: &AppState, headers: &HeaderMap, repo_id: RepoId) -> Result<(), Response> {
+    match authn::authenticate_or_anonymous(state, headers).await? {
+        Some(claims) => state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await.map_err(authn::forbidden),
+        None => state.authorizer.enforce_anonymous(Resource::Repository(repo_id), Action::Read).await.map_err(|_| authn::unauthorized("this repository requires authentication to read")),
+    }
+    .map(|_| ())
+}
+
 pub async fn get_tree(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<RefPathQuery>) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authn::authenticate(&state, &headers).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
-        return authn::forbidden(e);
+    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
+        return response;
     }
     let oid = match resolve_ref(state.git_backend.as_ref(), repo_id, &query.rref).await {
         Ok(oid) => oid,
@@ -137,12 +154,8 @@ pub async fn get_tree(State(state): State<AppState>, headers: HeaderMap, Path(id
 
 pub async fn get_blob(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<RefPathQuery>) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authn::authenticate(&state, &headers).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
-        return authn::forbidden(e);
+    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
+        return response;
     }
     let oid = match resolve_ref(state.git_backend.as_ref(), repo_id, &query.rref).await {
         Ok(oid) => oid,
@@ -207,12 +220,8 @@ fn content_type_for_path(path: &str) -> &'static str {
 /// else.
 pub async fn get_blob_raw(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<RefPathQuery>) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authn::authenticate(&state, &headers).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
-        return authn::forbidden(e);
+    if let Err(response) = authorize_read(&state, &headers, repo_id).await {
+        return response;
     }
     let oid = match resolve_ref(state.git_backend.as_ref(), repo_id, &query.rref).await {
         Ok(oid) => oid,

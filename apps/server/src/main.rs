@@ -1242,6 +1242,23 @@ mod tests {
     /// exposing route introspection — so this constant stays a real,
     /// permanent, hand-maintained obligation. Say so honestly rather than
     /// naming this a "sweep" the way the old doc comment did.
+    ///
+    /// **NF-36 note, no companion "publicly readable" list needed.** Three
+    /// of these routes (`get_tree`/`get_blob`/`get_blob_raw` in
+    /// `browse.rs`) plus the git Smart HTTP wildcard route now tolerate a
+    /// fully anonymous caller for a `public` repository — a real,
+    /// deliberate exception to "every gated route rejects an
+    /// unauthenticated request." The sweep below still passes unmodified
+    /// for all of them: every entry is instantiated against a random,
+    /// always-nonexistent repo id, and an anonymous request against a
+    /// nonexistent-or-non-public repository still 401s (`authn::authenticate_or_anonymous`/
+    /// `Authorizer::enforce_anonymous`'s own docs) — a credential-less
+    /// request only ever succeeds against a real, existing, `public`
+    /// repository, which this sweep's synthetic id can never be. The
+    /// anonymous-success path itself is proven separately, by real,
+    /// dedicated tests (`anonymous_git_clone_is_rejected_for_a_private_repo_and_succeeds_once_it_is_made_public`,
+    /// `anonymous_browse_of_tree_and_blob_is_rejected_for_a_private_repo_and_succeeds_once_it_is_made_public`),
+    /// not by this constant.
     struct RouteSpec {
         method: &'static str,
         /// Spelled exactly as `build_app` writes it to `.route()` — axum
@@ -1568,6 +1585,20 @@ mod tests {
             .arg("clone")
             .arg(remote_url)
             .arg(target)
+            // NF-36: every prior caller of this helper embeds real (if
+            // sometimes deliberately wrong) credentials in `remote_url`,
+            // so a 401 was always a definitive rejection, never a reason
+            // for git's own credential subsystem to fall back to an
+            // interactive terminal prompt. A genuinely credential-less
+            // URL against a private repo is real, new territory this
+            // helper's callers didn't exercise before NF-36's anonymous
+            // tests -- without this, that case hangs forever waiting on
+            // stdin instead of failing (found the hard way: a real test
+            // run here hung past its own timeout). Disabling the prompt
+            // is strictly safer for every existing caller too -- no
+            // automated test should ever want a real interactive prompt
+            // to silently succeed.
+            .env("GIT_TERMINAL_PROMPT", "0")
             .status()
             .await
             .expect("failed to spawn git clone")
@@ -2482,6 +2513,60 @@ mod tests {
         );
     }
 
+    /// NF-36's headline proof: a real `git clone` with **no credentials
+    /// presented at all** — this test's whole point is that
+    /// `authenticate_or_anonymous` really is reached over the real Smart
+    /// HTTP transport, not just proven at the `Authorizer`/REST-route
+    /// layers above. Rejected while `private` (the default); succeeds,
+    /// byte-for-byte, once flipped `public` through the real `PATCH
+    /// /repos/{id}` route. `git push` (anonymous or not) stays refused
+    /// regardless of visibility — `public` never grants `Write`.
+    #[tokio::test]
+    async fn anonymous_git_clone_is_rejected_for_a_private_repo_and_succeeds_once_it_is_made_public() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let pool = test_support::ephemeral_db_pool().await;
+        let node = spawn_test_node(repo_root.path(), pool.clone()).await;
+
+        let (org_id, bare_repo_path, repo_address) = create_test_repo_in_new_org(&node.state).await;
+        bind_and_invalidate(&node.state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = node.state.metadata.resolve_org_qualified_path(&repo_address).await.unwrap();
+
+        let anon_url = format!("http://{}/{repo_address}.git", node.addr);
+        let clone_root = tempfile::tempdir().unwrap();
+
+        // Still `private` -- a real, fully credential-less `git clone`
+        // must fail.
+        assert!(
+            !try_git_clone(&anon_url, &clone_root.path().join("private-attempt")).await,
+            "an anonymous clone of a private repo must fail"
+        );
+
+        // Flip to public through the real REST route, as the real owner.
+        let app_for_patch = build_app(node.state.clone());
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, _) = patch_json_as(&app_for_patch, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "visibility": "public" })).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The very next anonymous clone succeeds, with the real content.
+        let target = clone_root.path().join("public-clone");
+        assert!(try_git_clone(&anon_url, &target).await, "an anonymous clone of a public repo must succeed");
+        assert_eq!(std::fs::read_to_string(target.join("seed.txt")).unwrap(), "seed\n");
+
+        // `git push`, anonymous, against the now-public repo -- still
+        // refused. `public` is `Read` only.
+        let target_dir = target.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], target_dir).await;
+        run_git(&["config", "user.name", "Test"], target_dir).await;
+        std::fs::write(target.join("anon.txt"), b"should never land\n").unwrap();
+        run_git(&["add", "anon.txt"], target_dir).await;
+        run_git(&["commit", "-m", "anonymous push attempt"], target_dir).await;
+        assert!(
+            !try_git_push(target_dir, &anon_url, "main", false).await,
+            "an anonymous push must be refused even against a public repo"
+        );
+    }
+
     /// **P1-8's real end-to-end proof**: `POST /repos/{id}/fork` over the
     /// real REST API, then a real `git clone` of the *fork itself* over
     /// real Smart HTTP — proving `objects/info/alternates` resolution
@@ -2895,6 +2980,10 @@ mod tests {
         tokio::process::Command::new("git")
             .args(&args)
             .current_dir(cwd)
+            // NF-36: same reasoning as `try_git_clone`'s identical env
+            // var -- a credential-less push against a repo requiring
+            // auth must fail outright, not hang on an interactive prompt.
+            .env("GIT_TERMINAL_PROMPT", "0")
             .status()
             .await
             .expect("failed to spawn git push")
@@ -13972,6 +14061,60 @@ mod tests {
         // Unauthenticated -> 401, exactly the same gate as `/blob`.
         let (status, _, _) = get_raw_as(&app, None, &format!("/repos/{repo_id}/blob/raw?ref=main&path=README.md")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "blob/raw must be Action::Read-gated exactly like blob");
+    }
+
+    /// NF-36: an org-scoped repository's browse routes stay 401 for an
+    /// anonymous caller while `private` (the default), and start
+    /// succeeding the instant it's flipped `public` through the real
+    /// `PATCH /repos/{id}` route -- no restart, no cache staleness,
+    /// mirroring `flipping_a_repository_to_private_denies_the_very_next_read`'s
+    /// own synchronous-invalidation proof at the `crates/auth` layer, now
+    /// proven through the real REST routes an anonymous caller actually
+    /// hits.
+    #[tokio::test]
+    async fn anonymous_browse_of_tree_and_blob_is_rejected_for_a_private_repo_and_succeeds_once_it_is_made_public() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let (org_id, bare_repo_path, repo_address) = create_test_repo_in_new_org(&state).await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&repo_address).await.unwrap();
+
+        let app = build_app(state.clone());
+        let alice = authenticated_as(&pool, "alice").await;
+
+        // Still `private` (the column's own default) -- anonymous is 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/tree?ref=main")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a private repo's tree must stay closed to an anonymous caller");
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/blob?ref=main&path=seed.txt")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a private repo's blob must stay closed to an anonymous caller");
+
+        // Real `PATCH /repos/{id}`, as an org owner -- the real, only way
+        // an operator actually flips this in production.
+        let (status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "visibility": "public" })).await;
+        assert_eq!(status, StatusCode::OK, "an org owner must be able to set visibility to public");
+
+        // The very next anonymous request succeeds -- no restart, no
+        // cache staleness.
+        let (status, body) = get_json_as(&app, None, &format!("/repos/{repo_id}/tree?ref=main")).await;
+        assert_eq!(status, StatusCode::OK, "a public repo's tree must be readable anonymously, got {body}");
+        let names: Vec<String> = body.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.contains(&"seed.txt".to_string()), "got {names:?}");
+
+        let (status, body) = get_json_as(&app, None, &format!("/repos/{repo_id}/blob?ref=main&path=seed.txt")).await;
+        assert_eq!(status, StatusCode::OK, "a public repo's blob must be readable anonymously, got {body}");
+        assert_eq!(body["content"], "seed\n");
+
+        // Write still requires real authentication and standing --
+        // `public` is a read-visibility switch, nothing more. Proven at
+        // the route an anonymous caller could otherwise reach: setting
+        // visibility itself (Admin) must still be refused anonymously.
+        let (status, _) = patch_json_as(&app, None, &format!("/repos/{repo_id}"), serde_json::json!({ "visibility": "private" })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "an anonymous caller must never be able to change visibility, even on a public repo");
     }
 
     /// A real bug, found 2026-08-14 via the actual UI hitting it against a

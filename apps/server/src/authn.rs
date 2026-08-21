@@ -58,6 +58,26 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claim
     })
 }
 
+/// NF-36: `authenticate`'s anonymous-tolerant sibling, for the handful of
+/// read routes that also accept `Authorizer::enforce_anonymous`'s one new
+/// principal (git clone/fetch, repo browse — see each route's own call
+/// site for why it, specifically, gained this). `Ok(None)` only for a
+/// request with **no** `Authorization` header at all; a header that is
+/// present but malformed or rejected still 401s exactly like
+/// `authenticate` does. This is deliberate and load-bearing: a caller who
+/// *presented* credentials must never be silently downgraded to
+/// "anonymous" just because those credentials didn't check out — that
+/// would turn a real authentication failure into a confusing partial
+/// success (a private repo would 404/403 instead of the caller learning
+/// their token is bad) instead of the clear "your credentials are wrong"
+/// `authenticate`'s own contract already gives every other route.
+pub async fn authenticate_or_anonymous(state: &AppState, headers: &HeaderMap) -> Result<Option<Claims>, Response> {
+    if headers.get(AUTHORIZATION).is_none() {
+        return Ok(None);
+    }
+    authenticate(state, headers).await.map(Some)
+}
+
 /// A 401 that also carries the `WWW-Authenticate` challenge `git`'s http
 /// transport needs before it will retry with Basic credentials.
 ///

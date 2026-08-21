@@ -746,6 +746,77 @@ async fn flipping_a_repository_to_private_denies_the_very_next_read() {
     f.assert_denied("mallory", Resource::Repository(repo), Action::Read).await;
 }
 
+/// NF-36: `enforce_anonymous`'s permission matrix — the anonymous-caller
+/// analog of the `enforce` cases just above. Each case pins both
+/// directions, same discipline this whole file's own doc names.
+#[tokio::test]
+async fn a_public_repositorys_read_is_open_to_an_anonymous_caller_but_nothing_else_is() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let repo = f.repo_in(Some(org)).await;
+    f.set_visibility(org, repo, RepoVisibility::Public).await;
+
+    match f.authorizer.enforce_anonymous(Resource::Repository(repo), Action::Read).await {
+        Ok(Decision::Allowed) => {}
+        other => panic!("expected an anonymous Read of a public repo to be allowed, got {other:?}"),
+    }
+    // Write/Admin/Grant stay closed to anonymous regardless of visibility
+    // -- `public` is a read-visibility switch, same as `internal`.
+    for action in [Action::Write, Action::Admin, Action::Grant] {
+        match f.authorizer.enforce_anonymous(Resource::Repository(repo), action).await {
+            Err(Error::Forbidden(_)) => {}
+            other => panic!("expected anonymous {action:?} of a public repo to be denied, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_private_or_internal_repositorys_read_is_denied_to_an_anonymous_caller() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    let private_repo = f.repo_in(Some(org)).await; // stays at its 'private' default
+    let internal_repo = f.repo_in(Some(org)).await;
+    f.set_visibility(org, internal_repo, RepoVisibility::Internal).await;
+
+    for repo in [private_repo, internal_repo] {
+        match f.authorizer.enforce_anonymous(Resource::Repository(repo), Action::Read).await {
+            Err(Error::Forbidden(_)) => {}
+            other => panic!("expected anonymous Read of a non-public repo to be denied, got {other:?}"),
+        }
+    }
+}
+
+/// The org-less analog of `enforce`'s own `AllowedUnscoped` default --
+/// deliberately the *opposite* default for an anonymous caller. An
+/// authenticated caller reaching an org-less repository is allowed by
+/// default (Phase-0 behaviour, preserved); an anonymous one reaching the
+/// exact same repository must still be denied, since an org-less
+/// repository carries no `visibility` value at all to ever have been set
+/// to `public` in the first place.
+#[tokio::test]
+async fn an_org_less_repositorys_read_is_denied_to_an_anonymous_caller_even_though_it_is_allowed_unscoped_for_an_authenticated_one() {
+    let f = Fixture::new().await;
+    let repo = f.repo_in(None).await;
+
+    f.assert_allowed("mallory", Resource::Repository(repo), Action::Read).await;
+    match f.authorizer.enforce_anonymous(Resource::Repository(repo), Action::Read).await {
+        Err(Error::Forbidden(_)) => {}
+        other => panic!("expected anonymous Read of an org-less repository to be denied, got {other:?}"),
+    }
+}
+
+/// No "public org" concept exists — an anonymous caller is refused
+/// outright for an `Organization` resource, never consulting casbin.
+#[tokio::test]
+async fn an_organization_resource_is_never_anonymously_readable() {
+    let f = Fixture::new().await;
+    let org = f.org(None, "acme").await;
+    match f.authorizer.enforce_anonymous(Resource::Organization(org), Action::Read).await {
+        Err(Error::Forbidden(_)) => {}
+        other => panic!("expected an anonymous Read of an Organization resource to be denied, got {other:?}"),
+    }
+}
+
 /// NF-9b: an archived repository denies `Write` only — `Read` and `Admin`
 /// resolve exactly as they would for an unarchived repository.
 #[tokio::test]

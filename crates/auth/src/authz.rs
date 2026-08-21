@@ -256,6 +256,35 @@ pub trait Authorizer: Send + Sync {
     /// construction call sites (test fixtures with no team-binding
     /// scenario) never need to call this at all.
     async fn set_keycloak_admin_client(&self, client: Arc<crate::keycloak_admin::KeycloakAdminClient>);
+
+    /// NF-36: the anonymous-principal half of [`enforce`](Self::enforce),
+    /// deliberately a *separate* method rather than a signature change to
+    /// `enforce` itself. `enforce` has 35+ real call sites, every one of
+    /// them already holding a genuine, authenticated `Claims` it will
+    /// always have — threading an `Option<&Claims>` through all of them
+    /// for the sake of the handful that ever need to tolerate a missing
+    /// one would be exactly the "twenty new checks" `new_features.md`'s
+    /// own framing warns against; one new method, called only from the
+    /// few routes that actually gained an anonymous entry point
+    /// (`apps/server::authn::authenticate_or_anonymous`'s own doc names
+    /// them), is the real minimal-diff shape.
+    ///
+    /// An anonymous caller can only ever gain `Read` on a
+    /// [`Resource::Repository`] whose `visibility` is
+    /// [`RepoVisibility::Public`] — never `Write`/`Admin`/`Grant` (`Err`
+    /// immediately, no lookup needed), never a [`Resource::Organization`]
+    /// (no "public org" concept exists), and never an org-less repository
+    /// (`repo_visibility` is only ever `Some` for a repo with an `org_id`
+    /// — see [`ResourceFacts`]'s own doc — so an org-less repository
+    /// resolves to `None` here and is denied; unlike [`enforce`](Self::enforce)'s
+    /// authenticated-caller [`Decision::AllowedUnscoped`] default, an
+    /// *unauthenticated* caller getting silently org-less-unscoped access
+    /// would be a real, serious hole, not a preserved Phase-0 behaviour).
+    /// Never memoized, never consulted by casbin at all — this is a pure
+    /// visibility check, the exact same one `enforce`'s own NF-9/NF-36
+    /// branch already makes for an authenticated caller, just without a
+    /// `Claims` to fall through to a policy decision for.
+    async fn enforce_anonymous(&self, resource: Resource, action: Action) -> Result<Decision>;
 }
 
 /// The casbin model. `p_eft` + the priority effector is what makes
@@ -745,18 +774,22 @@ impl Authorizer for CasbinAuthorizer {
             return Ok(Decision::AllowedUnscoped);
         };
 
-        // NF-9: an `internal` repository's `Read` is allowed for any
-        // authenticated caller, resolved *before* the memo lookup and
-        // **never inserted into it**. This has to bypass the memo
-        // entirely, not just be computed ahead of it: the memo's key is
-        // `(subject, org_path, action)` — no repo id — so caching this
-        // repo-specific allow under that key would leak it to every other
-        // (private) repository sharing the same org and action, the exact
-        // trap this plan row names.
-        if action == Action::Read && facts.repo_visibility == Some(RepoVisibility::Internal) {
+        // NF-9/NF-36: an `internal` *or* `public` repository's `Read` is
+        // allowed for any authenticated caller, resolved *before* the
+        // memo lookup and **never inserted into it**. This has to bypass
+        // the memo entirely, not just be computed ahead of it: the memo's
+        // key is `(subject, org_path, action)` — no repo id — so caching
+        // this repo-specific allow under that key would leak it to every
+        // other (private) repository sharing the same org and action, the
+        // exact trap this plan row names. `public` widens `internal`'s
+        // own read visibility strictly (public ⊇ internal for an
+        // *authenticated* caller — the extra reach `public` grants over
+        // `internal` is anonymous access, handled separately by
+        // `enforce_anonymous`, never here).
+        if action == Action::Read && matches!(facts.repo_visibility, Some(RepoVisibility::Internal) | Some(RepoVisibility::Public)) {
             tracing::debug!(
-                subject = %claims.subject, org_path = %org_path,
-                "read allowed: repository visibility is internal (NF-9), not memoized"
+                subject = %claims.subject, org_path = %org_path, visibility = ?facts.repo_visibility,
+                "read allowed: repository visibility is internal or public (NF-9/NF-36), not memoized"
             );
             return Ok(Decision::Allowed);
         }
@@ -794,6 +827,22 @@ impl Authorizer for CasbinAuthorizer {
         };
         self.memo.lock().await.insert(key, MemoEntry { outcome: outcome.clone(), inserted_at: Instant::now() });
         Self::outcome_to_decision(&outcome)
+    }
+
+    async fn enforce_anonymous(&self, resource: Resource, action: Action) -> Result<Decision> {
+        if action != Action::Read {
+            return Err(Error::Forbidden(format!("{} requires authentication", action.as_str())));
+        }
+        let Resource::Repository(repo_id) = resource else {
+            return Err(Error::Forbidden("only a repository may be read anonymously".to_string()));
+        };
+        let facts = self.resource_facts_of(resource).await?;
+        if facts.repo_visibility == Some(RepoVisibility::Public) {
+            tracing::debug!(repo_id = %repo_id, "anonymous read allowed: repository visibility is public (NF-36)");
+            Ok(Decision::Allowed)
+        } else {
+            Err(Error::Forbidden(format!("repository {repo_id} is not publicly readable")))
+        }
     }
 
     async fn invalidate(&self, org_path: &str) -> Result<()> {

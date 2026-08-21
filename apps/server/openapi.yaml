@@ -145,12 +145,17 @@ paths:
   /repos/{id}:
     patch:
       operationId: patchRepo
-      summary: Set a repository's visibility and/or archive state (NF-9/NF-9b).
+      summary: Set a repository's visibility and/or archive state (NF-9/NF-9b/NF-36).
       description: >
         Requires `admin` on the repository. Refused (400) on an org-less
         repository — the same "no admin distinct from any other
         authenticated caller" restriction branch protection and mirror
         config already establish for that shape of repository.
+        `visibility` accepts `private` (default), `internal` (any
+        authenticated caller may read), or `public` (NF-36: any caller
+        may read, authenticated or not — see `GET /repos/{id}/tree` and
+        the git Smart HTTP route's own descriptions for the anonymous-read
+        path this actually enables).
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -237,10 +242,13 @@ paths:
         `ref` may be a branch/tag short name, a full ref name, or a raw
         commit sha — resolved via a real GitBackend::list_refs call. `path`
         (default the repository root) is one directory level, not
-        recursive.
+        recursive. NF-36: no Authorization header at all is tolerated for
+        a `public` repository (Authorizer::enforce_anonymous) — a
+        presented-but-invalid credential still 401s exactly as before.
       security:
         - bearerAuth: []
         - basicAuth: []
+        - {}
       parameters:
         - name: id
           in: path
@@ -271,11 +279,13 @@ paths:
         "400":
           description: ref is not a known ref and not a valid oid.
         "401":
-          description: Missing or invalid credentials.
-        "403":
-          description: Authenticated, but lacks read on this repository.
+          description: >
+            Missing/invalid credentials against a non-public repository,
+            or an anonymous request the repository's visibility does not
+            allow (NF-36) — deliberately not 403/404, so an anonymous
+            caller can never distinguish "private" from "doesn't exist".
         "404":
-          description: path does not exist, or is not a directory.
+          description: path does not exist, or is not a directory (authenticated caller only).
   /repos/{id}/blob:
     get:
       operationId: getBlob
@@ -285,10 +295,12 @@ paths:
         only when the blob is valid UTF-8 text with no NUL byte — a binary
         file has no useful syntax-highlighted rendering, so its bytes are
         not shipped at all (a separate raw/download route is real, future
-        scope).
+        scope). NF-36: anonymous-tolerant for a `public` repository, same
+        as GET /repos/{id}/tree.
       security:
         - bearerAuth: []
         - basicAuth: []
+        - {}
       parameters:
         - name: id
           in: path
@@ -316,7 +328,10 @@ paths:
         "400":
           description: ref is not a known ref and not a valid oid.
         "401":
-          description: Missing or invalid credentials.
+          description: >
+            Missing/invalid credentials against a non-public repository,
+            or an anonymous request the repository's visibility does not
+            allow (NF-36).
         "403":
           description: Authenticated, but lacks read on this repository.
         "404":
@@ -333,10 +348,12 @@ paths:
         MS Office formats; anything else falls back to
         application/octet-stream. The enabling primitive for the frontend's
         image/PDF/Office preview registry and for a plain "download this
-        file" link.
+        file" link. NF-36: anonymous-tolerant for a `public` repository,
+        same as GET /repos/{id}/tree.
       security:
         - bearerAuth: []
         - basicAuth: []
+        - {}
       parameters:
         - name: id
           in: path
@@ -365,7 +382,10 @@ paths:
         "400":
           description: ref is not a known ref and not a valid oid.
         "401":
-          description: Missing or invalid credentials.
+          description: >
+            Missing/invalid credentials against a non-public repository,
+            or an anonymous request the repository's visibility does not
+            allow (NF-36).
         "403":
           description: Authenticated, but lacks read on this repository.
         "404":
@@ -2850,7 +2870,14 @@ paths:
         Git Smart HTTP download surface — `{path}.git/info/refs`,
         `{path}.git/git-upload-pack`. Opaque binary passthrough to `git
         http-backend` (crates/git::smart_http); not modeled field-by-field
-        here, git's own protocol is the actual contract.
+        here, git's own protocol is the actual contract. NF-36: no
+        Authorization header at all is tolerated for a real `clone`/`fetch`
+        (never receive-pack) against a `public` repository
+        (`authn::authenticate_or_anonymous`/`Authorizer::enforce_anonymous`)
+        — a presented-but-invalid credential still 401s exactly as before,
+        and Git LFS (`.../info/lfs/objects/{batch,verify}`) stays
+        authenticated-only regardless of visibility, a deliberate,
+        named scope cut.
       parameters:
         - name: path
           in: path
@@ -2859,25 +2886,36 @@ paths:
             type: string
       security:
         - bearerAuth: []
+        - basicAuth: []
+        - {}
       responses:
         "200":
           description: Git protocol response (pkt-line / packfile), passed through as-is.
           content:
             application/octet-stream: {}
         "401":
-          description: Missing or invalid credentials (Bearer JWT or Basic PAT).
+          description: >
+            Missing/invalid credentials against a non-public repository or
+            a write operation, or an anonymous request the repository's
+            visibility does not allow (NF-36) — deliberately not 404, so
+            an anonymous caller can never distinguish "private"/write-only
+            from "doesn't exist" (a malformed path or a genuinely
+            nonexistent repository both 401 here too, for the same reason).
         "403":
           description: >
             Authenticated, but not permitted to perform this operation on
             this repository (P1-5) — `read` for clone/fetch and ref
             advertisement, `write` for receive-pack.
         "404":
-          description: No repository is registered at this path.
+          description: No repository is registered at this path (authenticated caller only).
     post:
       operationId: gitSmartHttpUpload
       summary: >
-        Git Smart HTTP upload surface — `{path}.git/git-upload-pack`,
-        `{path}.git/git-receive-pack`. Same opaque-passthrough contract as
+        Git Smart HTTP upload surface — `{path}.git/git-upload-pack`
+        (a real *read*, the pack-negotiation POST that follows the GET
+        `info/refs` advertisement — not a write despite the method),
+        `{path}.git/git-receive-pack` (the real push, the only write this
+        whole route ever performs). Same opaque-passthrough contract as
         the GET form.
       parameters:
         - name: path
@@ -2887,20 +2925,26 @@ paths:
             type: string
       security:
         - bearerAuth: []
+        - basicAuth: []
+        - {}
       responses:
         "200":
           description: Git protocol response, passed through as-is.
           content:
             application/octet-stream: {}
         "401":
-          description: Missing or invalid credentials (Bearer JWT or Basic PAT).
+          description: >
+            Missing/invalid credentials against a non-public repository or
+            a `git-receive-pack` (push) request, which is never anonymous-
+            eligible (NF-36) — or an anonymous `git-upload-pack` request
+            the repository's visibility does not allow.
         "403":
           description: >
             Authenticated, but not permitted to perform this operation on
             this repository (P1-5) — `read` for clone/fetch and ref
             advertisement, `write` for receive-pack.
         "404":
-          description: No repository is registered at this path.
+          description: No repository is registered at this path (authenticated caller only).
 components:
   securitySchemes:
     bearerAuth:

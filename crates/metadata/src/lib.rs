@@ -61,11 +61,12 @@ pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 
 /// A repository's visibility (NF-9, `tasks/new_features_plan.md` §3.1).
 ///
-/// Deliberately two-valued, not three. `Public` does not exist yet — see
-/// `NF-36` (anonymous read): without an anonymous-read path, `public` and
-/// `internal` would be behaviorally identical, and an admin who sets a
-/// value that does nothing is worse off than one with no such value to
-/// set at all.
+/// Three-valued as of NF-36. `Public` was deliberately withheld until a
+/// real anonymous-read path existed to differentiate it from `Internal`
+/// (`0033-repository-visibility-and-archived-at.sql`'s own doc) — that
+/// path is `Authorizer::enforce_anonymous`/
+/// `apps/server::authn::authenticate_or_anonymous`, added the same task
+/// this variant landed in (`0041-repository-public-visibility.sql`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepoVisibility {
     /// Governed strictly by `ORG_ROLE_BINDING`s — today's behaviour,
@@ -76,6 +77,11 @@ pub enum RepoVisibility {
     /// bindings entirely for that one action. Write/Admin/Grant are
     /// unaffected — this is a read-visibility switch, not a second role.
     Internal,
+    /// NF-36: any caller may `read` (clone/fetch/browse), authenticated
+    /// or not — the one visibility value an unauthenticated caller can
+    /// ever see content through. Write/Admin/Grant are unaffected, same
+    /// as `Internal`.
+    Public,
 }
 
 impl RepoVisibility {
@@ -83,6 +89,7 @@ impl RepoVisibility {
         match self {
             RepoVisibility::Private => "private",
             RepoVisibility::Internal => "internal",
+            RepoVisibility::Public => "public",
         }
     }
 
@@ -93,8 +100,9 @@ impl RepoVisibility {
         match s {
             "private" => Ok(RepoVisibility::Private),
             "internal" => Ok(RepoVisibility::Internal),
+            "public" => Ok(RepoVisibility::Public),
             other => {
-                Err(Error::InvalidInput(format!("unknown visibility {other:?} (expected `private` or `internal`)")))
+                Err(Error::InvalidInput(format!("unknown visibility {other:?} (expected `private`, `internal`, or `public`)")))
             }
         }
     }

@@ -54,8 +54,16 @@ pub async fn handler(
     body: Bytes,
 ) -> Response {
     // Two ways in, one claims shape out (`ARCHITECTURE.md` §3.3) — see
-    // `authn::authenticate`, which every route now shares.
-    let claims = match authn::authenticate(&state, &headers).await {
+    // `authn::authenticate`. NF-36: `authenticate_or_anonymous`, not
+    // `authenticate` directly, so a real anonymous clone/fetch of a
+    // `public` repository (the only case a `None` here can ever end in
+    // success — see the `enforce_anonymous` branch below) becomes
+    // possible. A caller who *presents* credentials still gets exactly
+    // today's behavior: bad/malformed credentials 401 immediately, right
+    // here, before repository resolution even runs (`authenticate_or_anonymous`'s
+    // own doc: presenting-but-failing must never silently downgrade to
+    // anonymous).
+    let claims = match authn::authenticate_or_anonymous(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -65,11 +73,29 @@ pub async fn handler(
     // onto a `...repo.git` remote URL) — split there rather than assuming
     // a single path segment, so an org-scoped address
     // (`acme/platform/backend.git/info/refs`, P1-4/P1-5) resolves correctly.
+    //
+    // NF-36: a malformed path or a genuinely nonexistent repository both
+    // 401 here for an anonymous caller, **not** 404 -- an unauthenticated
+    // prober must never be able to distinguish "you can't have this"
+    // from "this doesn't exist" (a real information-disclosure gap this
+    // task's own reordering would otherwise open: repo resolution now
+    // has to run *before* the read/write decision, since it needs a real
+    // `repo_id` to check a `public` visibility; without this, a bare
+    // `curl` with no credentials against any made-up path would 404
+    // instead of 401, exactly the `git_route_401_matches_the_spec` test's
+    // own regression when this was first tried). An *authenticated*
+    // caller still gets the honest 404 below, unchanged.
     let Some((repo_path_str, remainder)) = path.split_once(".git/") else {
+        if claims.is_none() {
+            return authn::unauthorized("missing Authorization header");
+        }
         return (StatusCode::NOT_FOUND, "repository not found").into_response();
     };
     let Some(repo_id) = resolve_repository(&state, repo_path_str).await else {
         tracing::debug!(path = %repo_path_str, "repository not found");
+        if claims.is_none() {
+            return authn::unauthorized("missing Authorization header");
+        }
         return (StatusCode::NOT_FOUND, "repository not found").into_response();
     };
 
@@ -78,8 +104,11 @@ pub async fn handler(
     // -- routed here, before the Smart HTTP write/read decision below,
     // since neither LFS request is CGI-shaped and `apps/server::lfs`'s
     // own module doc explains why its auth decision needs the parsed
-    // body, not just method+path.
-    if let Some(lfs_response) = handle_lfs_request(&state, repo_id, repo_path_str, &claims, method.clone(), remainder, &body).await {
+    // body, not just method+path. NF-36: LFS stays authenticated-only --
+    // a real, named scope cut, not an oversight (`handle_lfs_request`'s
+    // own doc has the reasoning); an anonymous caller is refused before
+    // either LFS operation's own read/write split ever runs.
+    if let Some(lfs_response) = handle_lfs_request(&state, repo_id, repo_path_str, claims.as_ref(), method.clone(), remainder, &body).await {
         return lfs_response;
     }
 
@@ -88,8 +117,29 @@ pub async fn handler(
     // asks, deliberately reusing one definition of "this request writes"
     // rather than two that could disagree.
     let action = if is_write_operation(&method, remainder) { Action::Write } else { Action::Read };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await {
-        return authn::forbidden(e);
+    match &claims {
+        Some(claims) => {
+            if let Err(e) = state.authorizer.enforce(claims, Resource::Repository(repo_id), action).await {
+                return authn::forbidden(e);
+            }
+        }
+        // NF-36: an anonymous caller can only ever reach here for a
+        // `Read` (a `Write` -- `git push` -- was never anonymous-eligible
+        // in the first place, `enforce_anonymous`'s own doc). Denied with
+        // `401`, not `403`: git's own Smart HTTP client only retries with
+        // credentials after a `401` naming a scheme it supports
+        // (`authn::unauthorized`'s own doc, PFIX-... "libcurl never sends
+        // Basic credentials on the first request"). This is also why the
+        // existing `every_gated_route_rejects_an_unauthenticated_request`
+        // sweep and this route's own dedicated 401 test both keep passing
+        // unmodified -- a credential-less request only ever succeeds
+        // against a real, existing, `public` repository.
+        None => {
+            if let Err(e) = state.authorizer.enforce_anonymous(Resource::Repository(repo_id), action).await {
+                tracing::debug!(error = %e, repo_id = %repo_id, "anonymous git request denied");
+                return authn::unauthorized("this repository requires authentication");
+            }
+        }
     }
 
     let repo_dir = state.storage.repo_dir(repo_id);
@@ -177,8 +227,13 @@ pub async fn handler(
             // above) and authorized `write`/`read` for this specific
             // request — the branch-protection check only needs it to ask
             // one more question (does it *also* hold `admin`), not to
-            // re-establish who it is.
-            pusher_subject: &claims.subject,
+            // re-establish who it is. NF-36: an anonymous caller can only
+            // ever reach this point via a `Read` (`enforce_anonymous`
+            // above refuses every `Write`), so branch-protection's own
+            // admin-override question never actually gets asked about
+            // this literal string for a real push -- it exists only to
+            // give `HookCallbacks` a real `&str` to hold.
+            pusher_subject: claims.as_ref().map(|c| c.subject.as_str()).unwrap_or("anonymous"),
             client_cert_path: &state.hook_client_paths.cert.to_string_lossy(),
             client_key_path: &state.hook_client_paths.key.to_string_lossy(),
             ca_cert_path: &state.hook_client_paths.ca.to_string_lossy(),
@@ -283,7 +338,22 @@ fn is_write_operation(method: &Method, remainder: &str) -> bool {
 /// scoped under that same address (`lfs::plan_upload`'s own doc: a
 /// real `git-lfs` client never re-derives it, only ever resolves
 /// relative to the URL it already has).
-async fn handle_lfs_request(state: &AppState, repo_id: RepoId, repo_address: &str, claims: &auth::Claims, method: Method, remainder: &str, body: &Bytes) -> Option<Response> {
+///
+/// NF-36: `claims: Option<&auth::Claims>`, not a bare `&auth::Claims` --
+/// LFS deliberately stays authenticated-only (a real, named scope cut:
+/// public-repo LFS objects are real future scope, not built here), so an
+/// anonymous caller hitting either LFS-shaped remainder is refused
+/// outright, before either operation's own read/write split ever runs,
+/// rather than silently threading a fabricated `Claims` through
+/// `enforce`.
+async fn handle_lfs_request(state: &AppState, repo_id: RepoId, repo_address: &str, claims: Option<&auth::Claims>, method: Method, remainder: &str, body: &Bytes) -> Option<Response> {
+    let is_lfs = matches!(remainder.trim_end_matches('/'), "info/lfs/objects/batch" | "info/lfs/objects/verify");
+    if !is_lfs {
+        return None;
+    }
+    let Some(claims) = claims else {
+        return Some(authn::unauthorized("Git LFS requires authentication"));
+    };
     match (method, remainder.trim_end_matches('/')) {
         (Method::POST, "info/lfs/objects/batch") => Some(handle_lfs_batch(state, repo_id, repo_address, claims, body).await),
         (Method::POST, "info/lfs/objects/verify") => Some(handle_lfs_verify(state, repo_id, claims, body).await),
