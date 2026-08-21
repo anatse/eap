@@ -119,6 +119,16 @@ pub struct RepoResponse {
     /// NF-9b: `None` unless this repository is currently archived.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Real "when did this repository last actually change" (found live:
+    /// the repo list had no way to tell a repository with fresh activity
+    /// from one untouched for months). Defaults to `Repository::created_at`
+    /// here — the honest answer for a repo this response was just built
+    /// for fresh (just created/forked/imported, nothing has pushed to it
+    /// since) — `list_repos` overrides it per-repo with the real
+    /// `MetadataRepository::last_activity_at` answer (`ref.updated_at`,
+    /// the actual "a real push landed" signal), since only that handler
+    /// has a real reason to pay for the extra bulk query.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -132,6 +142,7 @@ impl From<metadata::Repository> for RepoResponse {
             fork_network_id: repository.fork_network_id.map(|id| id.as_uuid()),
             visibility: repository.visibility.as_str().to_string(),
             archived_at: repository.archived_at,
+            updated_at: repository.created_at,
         }
     }
 }
@@ -585,6 +596,27 @@ pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap) -> im
             // fail the whole listing over one now-gone row.
             Err(Error::NotFound(_)) => continue,
             Err(e) => return error_response(e),
+        }
+    }
+
+    // Real last-activity, one bulk query for the whole visible list --
+    // see `RepoResponse::updated_at`'s own doc for why `list_repos`
+    // specifically is worth this over the `created_at` default every
+    // other repo-returning response keeps.
+    let visible_ids: Vec<RepoId> = repos.iter().map(|r| RepoId::new(r.id)).collect();
+    match state.metadata.last_activity_at(&visible_ids).await {
+        Ok(activity) => {
+            for repo in &mut repos {
+                if let Some(at) = activity.get(&RepoId::new(repo.id)) {
+                    repo.updated_at = *at;
+                }
+            }
+        }
+        Err(e) => {
+            // A real, non-fatal degradation: the list itself is still
+            // correct without this, just less useful for "what's fresh" --
+            // worth logging, not worth failing the whole listing over.
+            tracing::error!(error = %e, "failed to look up real repository last-activity times; list_repos falling back to created_at for all rows");
         }
     }
 

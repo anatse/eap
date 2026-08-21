@@ -10901,6 +10901,71 @@ mod tests {
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     }
 
+    /// UI: `GET /repos`'s own `updated_at` must be the real last-*activity*
+    /// time (`MetadataRepository::last_activity_at`'s own doc: the newest
+    /// `ref.updated_at`, a real push landing) — not `created_at`, which
+    /// never moves again once a repo exists. Found live: the repo list
+    /// had no way to tell "pushed to five minutes ago" from "created a
+    /// year ago and never touched since," which is exactly the freshness
+    /// signal a real operator needs to scan a large repo list by eye.
+    #[tokio::test]
+    async fn list_repos_reports_real_last_activity_not_just_creation_time() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (status, active_repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("active-{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "{active_repo}");
+        let active_id = active_repo["id"].as_str().unwrap().to_string();
+        let created_at: chrono::DateTime<chrono::Utc> = active_repo["updated_at"].as_str().unwrap().parse().unwrap();
+
+        let (status, untouched_repo) =
+            post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("untouched-{suffix}") })).await;
+        assert_eq!(status, StatusCode::CREATED, "{untouched_repo}");
+        let untouched_id = untouched_repo["id"].as_str().unwrap().to_string();
+
+        // A real ref row, well after both repos' own creation time --
+        // this test's own boundary is the REST layer, so the ref update
+        // is inserted directly rather than driving a real git push
+        // (`list_repos_returns_only_repositories_the_caller_can_read`'s
+        // own sibling tests already cover the push -> REF pipeline
+        // itself at the `refs.rs` layer).
+        let ref_time = created_at + chrono::Duration::hours(1);
+        sqlx::query("INSERT INTO ref (repo_id, name, target_oid, updated_at) VALUES ($1, 'refs/heads/main', $2, $3)")
+            .bind(uuid::Uuid::parse_str(&active_id).unwrap())
+            .bind("a".repeat(40))
+            .bind(ref_time)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (status, repos) = get_json_as(&app, Some(&alice), "/repos").await;
+        assert_eq!(status, StatusCode::OK);
+        let repos = repos.as_array().unwrap();
+        let active = repos.iter().find(|r| r["id"] == active_id).expect("the active repo must be listed");
+        let untouched = repos.iter().find(|r| r["id"] == untouched_id).expect("the untouched repo must be listed");
+
+        let active_updated_at: chrono::DateTime<chrono::Utc> = active["updated_at"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (active_updated_at - ref_time).num_milliseconds().abs() < 1000,
+            "the actively-pushed repo's updated_at must reflect the real ref update time, got {active_updated_at}, expected close to {ref_time}"
+        );
+
+        let untouched_updated_at: chrono::DateTime<chrono::Utc> = untouched["updated_at"].as_str().unwrap().parse().unwrap();
+        assert!(
+            untouched_updated_at < ref_time,
+            "a repo with no real ref activity must not report the other repo's ref time"
+        );
+        assert!(
+            active_updated_at > untouched_updated_at,
+            "the actively-pushed repo must sort as more recently updated than the untouched one"
+        );
+    }
+
     // ------------------------------------------------------------------
     // 7A — Agent Gateway (MCP server, `crates/agentgw`).
     // ------------------------------------------------------------------

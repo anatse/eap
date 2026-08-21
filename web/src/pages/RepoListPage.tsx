@@ -1,41 +1,117 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, Download, FolderGit2, Plus, RefreshCw, Search } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, FolderGit2, Plus, RefreshCw, Search } from "lucide-react";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+
+type SortKey = "path" | "org" | "updated_at";
+type SortDir = "asc" | "desc";
 
 export function RepoListPage() {
   const navigate = useNavigate();
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
+  // Real org paths, not just ids -- found live: with only `org_id` to go
+  // on, the list had no way to show *which* organization a repo belongs
+  // to, so every repo read as though it existed in one flat, org-less
+  // space even though organizations very much aren't. Keyed by id for
+  // O(1) lookup per row.
+  const [orgsById, setOrgsById] = useState<Map<string, OrgSummary>>(new Map());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  // Defaults to the same alphabetical-by-path order the list always had --
+  // switching sort is opt-in, not a surprise on first load.
+  const [sortKey, setSortKey] = useState<SortKey>("path");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
   // The backend returns repos in an arbitrary (id-ordered) sequence with
   // no pagination -- fine at API scale, but a flat unsorted list of a few
   // hundred repos (this project's own long-lived dev stand included) is
-  // unusable to scan by eye. Sorted alphabetically and filterable
-  // client-side -- found by hand: a real repo (this project's own source,
-  // pushed for the Agent Gateway dogfood) was genuinely present in the
-  // API response but effectively invisible in an unsorted 268-repo list.
+  // unusable to scan by eye. Sorted client-side and filterable -- found
+  // by hand: a real repo (this project's own source, pushed for the
+  // Agent Gateway dogfood) was genuinely present in the API response but
+  // effectively invisible in an unsorted 268-repo list.
   const [filter, setFilter] = useState("");
+
+  function orgPath(repo: RepoSummary): string | undefined {
+    return repo.org_id ? orgsById.get(repo.org_id)?.path : undefined;
+  }
+
   const visibleRepos = useMemo(() => {
-    const sorted = [...(repos ?? [])].sort((a, b) => a.path.localeCompare(b.path));
+    const dir = sortDir === "asc" ? 1 : -1;
+    const sorted = [...(repos ?? [])].sort((a, b) => {
+      switch (sortKey) {
+        case "updated_at":
+          return dir * (new Date(a.updated_at).getTime() - new Date(b.updated_at).getTime());
+        case "org": {
+          // Org-less repos sort last regardless of direction -- "no
+          // organization" isn't meaningfully before or after any real
+          // org path, and burying it at the bottom either way keeps the
+          // sort from bouncing it to the top on a descending click.
+          const orgA = orgPath(a);
+          const orgB = orgPath(b);
+          if (!orgA && !orgB) return a.path.localeCompare(b.path);
+          if (!orgA) return 1;
+          if (!orgB) return -1;
+          return dir * orgA.localeCompare(orgB) || a.path.localeCompare(b.path);
+        }
+        case "path":
+        default:
+          return dir * a.path.localeCompare(b.path);
+      }
+    });
     const needle = filter.trim().toLowerCase();
-    return needle ? sorted.filter((r) => r.path.toLowerCase().includes(needle)) : sorted;
-  }, [repos, filter]);
+    return needle ? sorted.filter((r) => r.path.toLowerCase().includes(needle) || (orgPath(r) ?? "").toLowerCase().includes(needle)) : sorted;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repos, filter, sortKey, sortDir, orgsById]);
+
+  function toggleSort(key: SortKey) {
+    if (sortKey === key) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      // A freshly-selected "Last updated" column defaults to newest
+      // first -- the actual question this column exists to answer
+      // ("what changed recently") reads backwards under an ascending
+      // default.
+      setSortDir(key === "updated_at" ? "desc" : "asc");
+    }
+  }
+
+  function SortButton({ column, children }: { column: SortKey; children: React.ReactNode }) {
+    const active = sortKey === column;
+    const Icon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+    return (
+      <button
+        type="button"
+        onClick={() => toggleSort(column)}
+        className="flex items-center gap-1 font-medium hover:text-foreground data-[active=true]:text-foreground"
+        data-active={active}
+      >
+        {children}
+        <Icon className={`size-3.5 ${active ? "" : "text-muted-foreground/60"}`} />
+      </button>
+    );
+  }
 
   async function load() {
     setLoading(true);
     setError(null);
     try {
-      setRepos(await listRepos());
+      // Parallel, independent fetches -- the org list is purely a
+      // display lookup for the repo table, not a dependency the repo
+      // fetch itself needs to wait on.
+      const [reposResult, orgsResult] = await Promise.all([listRepos(), listOrgs({ action: "read", flat: true })]);
+      setRepos(reposResult);
+      setOrgsById(new Map(orgsResult.map((o) => [o.id, o])));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -51,7 +127,7 @@ export function RepoListPage() {
   }, []);
 
   return (
-    <div className="mx-auto max-w-2xl px-4 py-8">
+    <div className="mx-auto max-w-4xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
         <h1 className="font-heading text-lg font-medium">Repositories</h1>
         <div className="flex items-center gap-2">
@@ -92,7 +168,7 @@ export function RepoListPage() {
             <div className="relative mb-3">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder={`Find a repository… (${repos.length} total)`}
+                placeholder={`Find a repository or organization… (${repos.length} total)`}
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 className="pl-8"
@@ -100,26 +176,61 @@ export function RepoListPage() {
             </div>
           )}
           <Card className="p-0">
-            <ul className="divide-y">
-              {visibleRepos.map((repo) => (
-                <li key={repo.id}>
-                  <Link
-                    to={`/repos/${repo.id}/tree`}
-                    state={{ repoPath: repo.path, orgId: repo.org_id }}
-                    className="flex items-center gap-3 px-4 py-3 hover:bg-muted/50"
-                  >
-                    <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-                    <span className="truncate font-mono text-sm">{repo.path}</span>
-                  </Link>
-                </li>
-              ))}
-              {repos.length === 0 && (
-                <li className="px-4 py-6 text-center text-sm text-muted-foreground">No repositories yet.</li>
-              )}
-              {repos.length > 0 && visibleRepos.length === 0 && (
-                <li className="px-4 py-6 text-center text-sm text-muted-foreground">No repository matches "{filter}".</li>
-              )}
-            </ul>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>
+                    <SortButton column="path">Repository</SortButton>
+                  </TableHead>
+                  <TableHead>
+                    <SortButton column="org">Organization</SortButton>
+                  </TableHead>
+                  <TableHead>
+                    <SortButton column="updated_at">Last updated</SortButton>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visibleRepos.map((repo) => {
+                  const org = orgPath(repo);
+                  return (
+                    <TableRow key={repo.id} className="cursor-pointer" onClick={() => navigate(`/repos/${repo.id}/tree`, { state: { repoPath: repo.path, orgId: repo.org_id } })}>
+                      <TableCell>
+                        <Link
+                          to={`/repos/${repo.id}/tree`}
+                          state={{ repoPath: repo.path, orgId: repo.org_id }}
+                          className="flex items-center gap-2 hover:underline"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="truncate font-mono text-sm">{repo.path}</span>
+                        </Link>
+                      </TableCell>
+                      <TableCell>
+                        {org ? <Badge variant="outline">{org}</Badge> : <span className="text-xs text-muted-foreground">— (no organization)</span>}
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
+                        {new Date(repo.updated_at).toLocaleString()}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+                {repos.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={3} className="whitespace-normal py-6 text-center text-sm text-muted-foreground">
+                      No repositories yet.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {repos.length > 0 && visibleRepos.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={3} className="whitespace-normal py-6 text-center text-sm text-muted-foreground">
+                      No repository matches "{filter}".
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
           </Card>
         </>
       )}

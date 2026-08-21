@@ -11,6 +11,10 @@ export interface RepoSummary {
   id: string;
   path: string;
   org_id?: string;
+  /// Real last-activity time (`RepoResponse::updated_at`'s own doc) —
+  /// the newest real ref update for a repo something has pushed to,
+  /// falling back to creation time for one nothing has.
+  updated_at: string;
 }
 
 export interface TreeEntry {

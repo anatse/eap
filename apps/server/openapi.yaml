@@ -2913,7 +2913,7 @@ components:
           description: An already-resolved SecretStore handle; null means an anonymous remote.
     ImportRepoResponse:
       type: object
-      required: [id, path, disk_path, visibility, mirror_id, updated_refs]
+      required: [id, path, disk_path, visibility, updated_at, mirror_id, updated_refs]
       properties:
         id:
           type: string
@@ -2933,6 +2933,10 @@ components:
           type: string
           format: date-time
           nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          description: Repository creation time — see RepoResponse.updated_at's own doc.
         mirror_id:
           type: string
           format: uuid
@@ -2960,7 +2964,7 @@ components:
           description: The org the fork is created in — same semantics as CreateRepoRequest.org_id.
     RepoResponse:
       type: object
-      required: [id, path, disk_path, visibility]
+      required: [id, path, disk_path, visibility, updated_at]
       properties:
         id:
           type: string
@@ -2998,6 +3002,17 @@ components:
           format: date-time
           nullable: true
           description: NF-9b. Absent/null unless this repository is currently archived.
+        updated_at:
+          type: string
+          format: date-time
+          description: >
+            Real last-activity time — the newest real ref update
+            (`ref.updated_at`), falling back to repository creation time
+            for a repo nothing has pushed to yet. `GET /repos` computes
+            this for real (one bulk query for the whole visible list);
+            every other repo-returning response (create/patch/fork/import)
+            reports its own creation time, the honest answer for a
+            response built the moment the repo itself came into being.
     PatchRepoRequest:
       type: object
       description: >

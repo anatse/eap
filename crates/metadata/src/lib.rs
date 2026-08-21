@@ -240,6 +240,24 @@ pub trait MetadataRepository: Send + Sync {
     /// assumed away.
     async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>>;
 
+    /// UI: real last-activity time per repo, for `GET /repos`'s own
+    /// "which repos have moved recently" question — found live to be a
+    /// real gap (the list showed every repo with no way to tell freshness
+    /// or which org owned what). `ref.updated_at` (`refs::reconcile`'s own
+    /// real `ON CONFLICT ... updated_at = now()`) is the actual signal: a
+    /// repo's newest ref update is exactly "the last real push landed,"
+    /// not `repository.created_at` (which never moves again after the row
+    /// is first inserted). One bulk query for the whole visible list
+    /// (`repo_id = ANY($1)`), not N — this rides the same "flat, fine at
+    /// today's scale" list already accepted for `list_repos` itself, but
+    /// there's no reason to turn one bulk-queryable question into N round
+    /// trips just because the caller loop already has one. A repo with no
+    /// ref rows at all (freshly created, never pushed to) is simply
+    /// absent from the returned map — the caller falls back to
+    /// `Repository::created_at`, the same "no activity yet" answer a
+    /// brand-new repo actually has.
+    async fn last_activity_at(&self, repo_ids: &[RepoId]) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>>;
+
     /// NF-9: sets a repository's visibility. Returns the updated row so
     /// the caller (`repos.rs`) can respond with the real post-write state
     /// rather than assuming the write matched what was asked.
@@ -455,6 +473,20 @@ impl MetadataRepository for PostgresMetadataRepository {
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
         Ok(rows.into_iter().map(|(id,)| RepoId::new(id)).collect())
+    }
+
+    async fn last_activity_at(&self, repo_ids: &[RepoId]) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>> {
+        if repo_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids: Vec<Uuid> = repo_ids.iter().map(|id| id.as_uuid()).collect();
+        let rows: Vec<(Uuid, DateTime<Utc>)> =
+            sqlx::query_as("SELECT repo_id, MAX(updated_at) FROM ref WHERE repo_id = ANY($1) GROUP BY repo_id")
+                .bind(&ids)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rows.into_iter().map(|(id, at)| (RepoId::new(id), at)).collect())
     }
 
     async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository> {
@@ -704,6 +736,51 @@ mod tests {
         let all_ids = repo.list_all_repository_ids().await.unwrap();
         assert!(all_ids.contains(&id_a), "list_all_repository_ids must include a just-created repository");
         assert!(all_ids.contains(&id_b), "list_all_repository_ids must include every just-created repository, not just the first");
+    }
+
+    /// UI: `last_activity_at`'s real signal is `ref.updated_at`
+    /// (`refs::reconcile`'s own real `ON CONFLICT ... updated_at = now()`),
+    /// not `repository.created_at` -- a repo whose ref moved *after*
+    /// creation must report the later time, and a repo with no ref rows
+    /// at all must be absent from the map rather than default to
+    /// anything, so its own caller falls back to `created_at` honestly.
+    #[tokio::test]
+    async fn last_activity_at_reflects_the_real_newest_ref_update_not_repo_creation_time() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+
+        let active_id = RepoId::generate();
+        repo.create_repository(active_id, unique_path("activity-active"), None, "/data/repos/activity-active.git").await.unwrap();
+        let untouched_id = RepoId::generate();
+        repo.create_repository(untouched_id, unique_path("activity-untouched"), None, "/data/repos/activity-untouched.git").await.unwrap();
+
+        // A real ref row, inserted directly (this crate's own boundary --
+        // `refs::reconcile` is `apps/server`'s job) with a timestamp well
+        // after both repos' own `created_at`, so this test can't
+        // accidentally pass by comparing against creation time instead.
+        let ref_time = Utc::now() + chrono::Duration::seconds(5);
+        sqlx::query("INSERT INTO ref (repo_id, name, target_oid, updated_at) VALUES ($1, 'refs/heads/main', $2, $3)")
+            .bind(active_id.as_uuid())
+            .bind("a".repeat(40))
+            .bind(ref_time)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let activity = repo.last_activity_at(&[active_id, untouched_id]).await.unwrap();
+        // Postgres `TIMESTAMPTZ` is microsecond-precision, `Utc::now()`
+        // is nanosecond -- a real, expected round-trip truncation, not a
+        // bug, so this compares within a millisecond rather than for
+        // exact equality.
+        let reported = activity.get(&active_id).copied().expect("the active repo must have a reported last-activity time");
+        assert!(
+            (reported - ref_time).num_milliseconds().abs() < 1,
+            "must report the real ref update time, not created_at: got {reported}, expected {ref_time}"
+        );
+        assert!(
+            !activity.contains_key(&untouched_id),
+            "a repo with no ref rows at all must be absent from the map, not defaulted to some value"
+        );
     }
 
     #[tokio::test]
