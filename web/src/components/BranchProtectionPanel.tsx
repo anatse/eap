@@ -16,6 +16,7 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
   const [blockDirectPush, setBlockDirectPush] = useState(false);
   const [blockForcePush, setBlockForcePush] = useState(true);
   const [requiredApprovals, setRequiredApprovals] = useState(0);
+  const [allowedPushers, setAllowedPushers] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   async function load() {
@@ -35,8 +36,19 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
     setSubmitting(true);
     setError(null);
     try {
-      await createBranchProtectionRule(repoId, { pattern: pattern.trim(), blockDirectPush, blockForcePush, requiredApprovals });
+      const allowedPushersList = allowedPushers
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      await createBranchProtectionRule(repoId, {
+        pattern: pattern.trim(),
+        blockDirectPush,
+        blockForcePush,
+        requiredApprovals,
+        allowedPushers: allowedPushersList,
+      });
       setPattern("");
+      setAllowedPushers("");
       await load();
     } catch (e) {
       setError(String(e));
@@ -74,6 +86,11 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
               {r.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no direct push</span>}
               {r.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no force push</span>}
               {r.required_approvals > 0 && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{r.required_approvals} approval(s)</span>}
+              {r.allowed_pushers.length > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs" title={r.allowed_pushers.join(", ")}>
+                  restricted to {r.allowed_pushers.length} pusher(s)
+                </span>
+              )}
               <Button variant="ghost" size="sm" title="Remove rule" onClick={() => void remove(r.id)}>
                 <Trash2 className="size-3.5" />
               </Button>
@@ -103,6 +120,12 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
             className="h-7 w-16"
           />
         </label>
+        <Input
+          placeholder="Allowed pushers (comma-separated, e.g. alice, team:release-managers)"
+          value={allowedPushers}
+          onChange={(e) => setAllowedPushers(e.target.value)}
+          className="w-72"
+        />
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !pattern.trim()}>
           <ShieldPlus className="size-3.5" />
           Add rule

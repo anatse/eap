@@ -69,6 +69,15 @@ pub struct CreateBranchProtectionRequest {
     /// `metadata::BranchProtection::required_human_approvals`'s own doc.
     #[serde(default)]
     pub required_human_approvals: i32,
+    /// GitHub/Bitbucket-style "restrict who can push" -- subjects allowed
+    /// to bypass `block_direct_push`/`block_force_push` without needing
+    /// full repo `admin`. Same grammar `POST /orgs/{id}/role-bindings`
+    /// already accepts: a bare identity subject, or `team:
+    /// <keycloak_group_id>` (resolved live against Keycloak -- see
+    /// [`is_pusher_allowed`]). Defaults to empty, meaning no restriction
+    /// beyond the two boolean flags above.
+    #[serde(default)]
+    pub allowed_pushers: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -84,6 +93,7 @@ pub struct BranchProtectionResponse {
     pub block_force_push: bool,
     pub required_approvals: i32,
     pub required_human_approvals: i32,
+    pub allowed_pushers: Vec<String>,
 }
 
 impl From<BranchProtection> for BranchProtectionResponse {
@@ -96,6 +106,7 @@ impl From<BranchProtection> for BranchProtectionResponse {
             block_force_push: r.block_force_push,
             required_approvals: r.required_approvals,
             required_human_approvals: r.required_human_approvals,
+            allowed_pushers: r.allowed_pushers,
         }
     }
 }
@@ -176,7 +187,16 @@ pub async fn create_rule(
 
     match state
         .branch_protection
-        .create_rule(Uuid::new_v4(), repo_id, &req.pattern, req.block_direct_push, req.block_force_push, req.required_approvals, req.required_human_approvals)
+        .create_rule(
+            Uuid::new_v4(),
+            repo_id,
+            &req.pattern,
+            req.block_direct_push,
+            req.block_force_push,
+            req.required_approvals,
+            req.required_human_approvals,
+            &req.allowed_pushers,
+        )
         .await
     {
         Ok(rule) => {
@@ -260,6 +280,21 @@ pub struct RefUpdate {
     pub refname: String,
 }
 
+/// Why [`evaluate_ref_updates`] denied an update -- lets a caller phrase a
+/// more specific error than one generic "admin required" message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefUpdateRejectionReason {
+    /// `block_direct_push`/`block_force_push` governs this update, the
+    /// rule has no `allowed_pushers` list (or none of the update's
+    /// history matters -- see [`evaluate_ref_updates`]'s own doc), and
+    /// `pusher_subject` doesn't hold `admin`.
+    PolicyRequiresAdmin,
+    /// The rule's `allowed_pushers` is non-empty, and `pusher_subject` is
+    /// neither an `admin`-holder nor named in it (directly, or via
+    /// `team:` membership).
+    NotAnAllowedPusher,
+}
+
 /// A rejected update -- carries exactly what a caller needs to build its
 /// own error response (the hook's `403` body today; a future REST
 /// ref-mutator's own `403` tomorrow).
@@ -268,6 +303,7 @@ pub struct RefUpdateRejection {
     pub refname: String,
     pub pattern: String,
     pub fast_forward: bool,
+    pub reason: RefUpdateRejectionReason,
 }
 
 #[derive(Debug)]
@@ -298,6 +334,18 @@ pub enum RefUpdateDecision {
 ///   *whole* check returns the first rejection found — matching the
 ///   hook's own "reject the whole push on the first violation" behavior,
 ///   not a partial-apply.
+/// - **`allowed_pushers`** (GitHub/Bitbucket-style "restrict who can
+///   push"): a rule with a non-empty list governs *every* update it
+///   matches, fast-forwards included, independent of
+///   `block_direct_push`/`block_force_push` — being on the list (or
+///   holding `admin`) is what a real "restrict pushes to specific
+///   people/teams" protection means, not merely a stricter version of the
+///   force-push check. Membership on the list is *also* accepted wherever
+///   `block_direct_push`/`block_force_push` alone would otherwise demand
+///   full `admin` — the doc on [`BranchProtection::allowed_pushers`]'s
+///   equivalent, `CreateBranchProtectionRequest::allowed_pushers`, calls
+///   this out explicitly: a listed subject may bypass those two flags
+///   without needing `admin` itself.
 pub async fn evaluate_ref_updates(
     state: &AppState,
     repo_id: RepoId,
@@ -333,7 +381,8 @@ pub async fn evaluate_ref_updates(
 
         let requires_admin =
             if is_fast_forward { rule.block_direct_push } else { rule.block_direct_push || rule.block_force_push };
-        if !requires_admin {
+        let restricts_pushers = !rule.allowed_pushers.is_empty();
+        if !requires_admin && !restricts_pushers {
             continue;
         }
 
@@ -343,12 +392,50 @@ pub async fn evaluate_ref_updates(
             continue;
         }
 
+        if restricts_pushers && is_pusher_allowed(state, pusher_subject, &rule.allowed_pushers).await {
+            continue;
+        }
+
         return Ok(RefUpdateDecision::Denied(RefUpdateRejection {
             refname: update.refname.clone(),
             pattern: rule.pattern.clone(),
             fast_forward: is_fast_forward,
+            reason: if restricts_pushers { RefUpdateRejectionReason::NotAnAllowedPusher } else { RefUpdateRejectionReason::PolicyRequiresAdmin },
         }));
     }
 
     Ok(RefUpdateDecision::Allowed)
+}
+
+/// Whether `pusher_subject` matches one of `allowed_pushers` -- either
+/// directly (a bare identity subject, same shape `org_role_binding.
+/// subject` uses for a person) or via `team:<keycloak_group_id>`
+/// membership, resolved live against Keycloak (NF-26's own precedent: a
+/// pull, not a frozen snapshot). A Keycloak lookup failure for one team
+/// fails closed for *that* team's members only (logged, not propagated) —
+/// the same per-team fail-closed posture `OrgRoleBindingAdapter::
+/// load_policy` already established for the identical `team:` expansion
+/// inside the authorization policy itself.
+async fn is_pusher_allowed(state: &AppState, pusher_subject: &str, allowed_pushers: &[String]) -> bool {
+    for allowed in allowed_pushers {
+        if let Some(group_id) = allowed.strip_prefix("team:") {
+            match state.keycloak.list_group_members(group_id).await {
+                Ok(members) => {
+                    if members.iter().any(|m| m.id == pusher_subject) {
+                        return true;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e, group_id = %group_id,
+                        "failed to resolve a branch-protection allowed_pushers team while evaluating a push -- \
+                         this team's members are temporarily withheld, not the whole check"
+                    );
+                }
+            }
+        } else if allowed == pusher_subject {
+            return true;
+        }
+    }
+    false
 }

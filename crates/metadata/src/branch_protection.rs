@@ -42,6 +42,16 @@ pub struct BranchProtection {
     /// same product-owner policy answer this whole task's own DoD names
     /// — recorded now so that day needs no migration first.
     pub required_human_approvals: i32,
+    /// GitHub/Bitbucket-style "restrict who can push" — subjects allowed
+    /// to bypass `block_direct_push`/`block_force_push` without needing
+    /// full repo `admin`. Same grammar `org_role_binding.subject` already
+    /// established: either a bare identity subject, or `team:
+    /// <keycloak_group_id>` (NF-26, resolved live against Keycloak at
+    /// enforcement time — see `apps/server::branch_protection::
+    /// is_pusher_allowed`). Empty (the default) means no restriction
+    /// beyond the two boolean flags — unchanged behavior for every rule
+    /// created before this field existed.
+    pub allowed_pushers: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -89,6 +99,7 @@ pub trait BranchProtectionRepository: Send + Sync {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        allowed_pushers: &[String],
     ) -> Result<BranchProtection>;
 
     /// Scoped to `repo_id` as well as `id` — the same reason
@@ -116,7 +127,7 @@ impl PostgresBranchProtectionRepository {
 // spelled out per query rather than composed — same note as
 // `role_binding.rs`/`organization.rs`.
 
-type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32);
+type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>);
 
 fn row_to_rule(row: Row) -> BranchProtection {
     BranchProtection {
@@ -128,6 +139,7 @@ fn row_to_rule(row: Row) -> BranchProtection {
         created_at: row.5,
         required_approvals: row.6,
         required_human_approvals: row.7,
+        allowed_pushers: row.8,
     }
 }
 
@@ -142,11 +154,12 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        allowed_pushers: &[String],
     ) -> Result<BranchProtection> {
         let row: Row = sqlx::query_as(
-            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals",
+            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
@@ -155,6 +168,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         .bind(block_force_push)
         .bind(required_approvals)
         .bind(required_human_approvals)
+        .bind(allowed_pushers)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -178,7 +192,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
 
     async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals \
+            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers \
              FROM branch_protection WHERE repo_id = $1 ORDER BY pattern",
         )
         .bind(repo_id.as_uuid())
@@ -203,6 +217,7 @@ mod tests {
             block_force_push: true,
             required_approvals: 0,
             required_human_approvals: 0,
+            allowed_pushers: vec![],
             created_at: Utc::now(),
         }
     }
@@ -257,7 +272,7 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
         assert_eq!(created.pattern, "main");
         assert!(created.block_direct_push);
         assert!(created.block_force_push);
@@ -267,6 +282,24 @@ mod tests {
 
         repos.delete_rule(repo_id, created.id).await.unwrap();
         assert!(repos.list_rules(repo_id).await.unwrap().is_empty());
+    }
+
+    /// GitHub/Bitbucket-style "restrict who can push" -- the allowlist
+    /// round-trips the same way `required_approvals`/`required_human_approvals`
+    /// already do, storing both grammar shapes `org_role_binding.subject`
+    /// uses (a bare identity subject, and `team:<keycloak_group_id>`).
+    #[tokio::test]
+    async fn allowed_pushers_round_trips_both_subject_shapes() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        let pushers = vec!["alice".to_string(), "team:release-managers".to_string()];
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &pushers).await.unwrap();
+        assert_eq!(created.allowed_pushers, pushers);
+
+        let listed = repos.list_rules(repo_id).await.unwrap();
+        assert_eq!(listed[0].allowed_pushers, pushers);
     }
 
     /// NF-41: `required_human_approvals` round-trips like every other
@@ -280,7 +313,7 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 3, 1).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 3, 1, &[]).await.unwrap();
         assert_eq!(created.required_approvals, 3);
         assert_eq!(created.required_human_approvals, 1);
 
@@ -295,8 +328,8 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0).await.unwrap();
-        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap_err();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[]).await.unwrap();
+        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
     }
 
@@ -305,8 +338,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
     }
 
     #[tokio::test]
@@ -323,7 +356,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
         let other_repo = RepoId::generate();
 
         let err = repos.delete_rule(other_repo, created.id).await.unwrap_err();

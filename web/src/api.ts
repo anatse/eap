@@ -116,6 +116,7 @@ export interface BranchProtectionRule {
   block_direct_push: boolean;
   block_force_push: boolean;
   required_approvals: number;
+  allowed_pushers: string[];
 }
 
 export interface MergeRequestInfo {
@@ -734,13 +735,20 @@ export async function listBranchProtectionRules(repoId: string): Promise<BranchP
 /// `POST /repos/{id}/branch-protection` -- requires `admin` on the repo.
 export async function createBranchProtectionRule(
   repoId: string,
-  opts: { pattern: string; blockDirectPush?: boolean; blockForcePush?: boolean; requiredApprovals?: number },
+  opts: {
+    pattern: string;
+    blockDirectPush?: boolean;
+    blockForcePush?: boolean;
+    requiredApprovals?: number;
+    allowedPushers?: string[];
+  },
 ): Promise<BranchProtectionRule> {
   const res = await apiMutate(`/repos/${repoId}/branch-protection`, "POST", {
     pattern: opts.pattern,
     block_direct_push: opts.blockDirectPush ?? false,
     block_force_push: opts.blockForcePush ?? true,
     required_approvals: opts.requiredApprovals ?? 0,
+    allowed_pushers: opts.allowedPushers ?? [],
   });
   await expectOk(res, "POST branch protection");
   return (await res.json()) as BranchProtectionRule;

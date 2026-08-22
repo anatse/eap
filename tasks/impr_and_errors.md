@@ -67,6 +67,22 @@ Origin поддерживает stacked pull requests — несколько �
       - сколько должно быть ревьюверов обязательны, п
       - равила джолжен ли быть хоть один билд и т.п.
       - проверка безопасности тоже варианты либо CI 
-7. Branch protection rules
+7. [СДЕЛАНО] Branch protection rules
+
+   Уточнение: на момент рассмотрения оказалось, что сама фича (обязательные ревью, обязательные
+   status-check'и, блокировка прямого/force push, реальный UI) уже была полностью реализована ранее
+   (P1-7/P2-5/P2-8/P2-9 в `tasks/phase-1-enterprise-core.md`/`tasks/phase-2-review-cicd.md`) — этот
+   пункт списка устарел и не отражал текущее состояние кода. Единственный реальный пробел, найденный
+   при повторном чтении этой работы: не было возможности разрешить пуш конкретным людям/командам в
+   обход `admin` (GitHub/Bitbucket-style "restrict who can push") — были только boolean-флаги
+   `block_direct_push`/`block_force_push`. Добавлено: `branch_protection.allowed_pushers` (миграция
+   `0045-branch-protection-allowed-pushers.sql`, `TEXT[]`) — список субъектов в той же грамматике,
+   что уже использует `org_role_binding.subject` (обычный subject или `team:<keycloak_group_id>`,
+   живое разрешение через Keycloak, тот же механизм, что и в casbin-адаптере). Перечисленный субъект
+   может пушить в защищённую ветку без полного `admin` — работает как независимое от
+   `block_direct_push`/`block_force_push` дополнительное измерение матрицы решения в
+   `evaluate_ref_updates` (NF-14), с отдельной причиной отказа (`NotAnAllowedPusher` вместо общего
+   `PolicyRequiresAdmin`). REST/UI (`PATCH/POST /repos/{id}/branch-protection`, `BranchProtectionPanel`)
+   расширены тем же полем.
 8. Создание релизов и тегов, прикрепление артефактов, артефакты также могут быть прикреплены через ci/cd джобу
 9. Планирование задач для агентов

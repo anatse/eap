@@ -267,11 +267,17 @@ pub async fn branch_protection_check(
         Ok(crate::branch_protection::RefUpdateDecision::Denied(rejection)) => {
             tracing::warn!(
                 repo_id = %repo_id, r#ref = %rejection.refname, pattern = %rejection.pattern, subject = %pusher_subject,
-                fast_forward = rejection.fast_forward, "branch protection rejected a push"
+                fast_forward = rejection.fast_forward, reason = ?rejection.reason, "branch protection rejected a push"
             );
+            let requirement = match rejection.reason {
+                crate::branch_protection::RefUpdateRejectionReason::PolicyRequiresAdmin => "admin required",
+                crate::branch_protection::RefUpdateRejectionReason::NotAnAllowedPusher => {
+                    "pusher is not on the branch's allowed_pushers list and does not hold admin"
+                }
+            };
             (
                 StatusCode::FORBIDDEN,
-                format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern),
+                format!("branch protection: {} matches protected pattern {:?}; {requirement}", rejection.refname, rejection.pattern),
             )
                 .into_response()
         }

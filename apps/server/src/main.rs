@@ -3074,9 +3074,9 @@ mod tests {
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
         // `main`: fully locked -- even an ordinary fast-forward push needs admin.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
         // `feature/*`: only force-pushes/deletes are blocked.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3174,6 +3174,84 @@ mod tests {
         );
     }
 
+    /// GitHub/Bitbucket-style "restrict who can push": a branch fully
+    /// locked to admin (`block_direct_push: true`) still lets a *named,
+    /// non-admin* subject on `allowed_pushers` push -- the whole point of
+    /// the list, per its own doc, is to be a bypass short of full `admin`.
+    /// A different non-admin developer, holding the identical `write`
+    /// standing but not on the list, is still rejected -- proving this is
+    /// a genuine allow-*list*, not "any Developer may push once one rule
+    /// on the repo happens to have an allowlist."
+    #[tokio::test]
+    async fn branch_protection_allowed_pushers_lets_a_named_non_admin_bypass_a_locked_branch() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let (hook_listener, hook_tls, callback_base_url) = prepare_hook_listener();
+        let pool = test_support::ephemeral_db_pool().await;
+        let state = build_state(
+            repo_root.path(),
+            &repo_root.path().join(".search-index"),
+            pool.clone(),
+            EventProducer::new_without_ensuring_topic("127.0.0.1:9092").unwrap(),
+            callback_base_url,
+            hook_tls.client_paths.clone(),
+            Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool.clone())),
+
+        test_vault_config(),
+        test_task_tracker_url(),
+    )
+        .await;
+        let (org_id, bare_repo_path, address) = create_test_repo_in_new_org(&state).await;
+        seed_bare_repo(&bare_repo_path).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+
+        bind_and_invalidate(&state, org_id, "release-bot", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "other-dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+
+        state
+            .branch_protection
+            .create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &["release-bot".to_string()])
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        spawn_hook_listener(hook_listener, hook_tls, state.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let db_pool = state.db_pool.clone();
+        let app = build_app(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let release_bot_url = pat_remote_url(&db_pool, "release-bot", addr, &address).await;
+        let other_dev_url = pat_remote_url(&db_pool, "other-dev", addr, &address).await;
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(
+            &["clone", bare_repo_path.to_str().unwrap(), work.to_str().unwrap()],
+            work_root.path().to_str().unwrap(),
+        )
+        .await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        run_git(&["checkout", "main"], work_dir).await;
+
+        std::fs::write(work.join("seed.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work_dir).await;
+        assert!(
+            !try_git_push(work_dir, &other_dev_url, "main", false).await,
+            "other-dev holds write but is neither admin nor on allowed_pushers -- must be rejected \
+             (if this incorrectly succeeds, the assertion below proves nothing about the list actually restricting anyone)"
+        );
+        assert!(
+            try_git_push(work_dir, &release_bot_url, "main", false).await,
+            "release-bot holds no admin either, but is named in allowed_pushers -- main is fully locked \
+             (block_direct_push) yet this push must still succeed, the documented allowlist bypass"
+        );
+    }
+
     /// NF-14: the same rejection matrix as the test just above, re-pointed
     /// directly at the extracted `branch_protection::evaluate_ref_updates`
     /// — the DoD's own real evidence that the extraction preserved the
@@ -3206,8 +3284,8 @@ mod tests {
         bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0).await.unwrap();
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
 
         let work_root = tempfile::tempdir().unwrap();
         let work = work_root.path().join("work");
@@ -3313,6 +3391,111 @@ mod tests {
         );
     }
 
+    /// `allowed_pushers` at the extracted-function level: a direct-subject
+    /// entry bypasses `block_direct_push` for a non-admin, a subject not on
+    /// the list gets the more specific `NotAnAllowedPusher` reason (not the
+    /// generic `PolicyRequiresAdmin` every other rejection in this file
+    /// carries), and a `team:` entry whose group Keycloak can't resolve
+    /// fails *closed* -- proving `is_pusher_allowed` never silently treats
+    /// an unresolvable team as "everyone" or panics.
+    #[tokio::test]
+    async fn evaluate_ref_updates_allowed_pushers_bypasses_admin_and_reports_the_specific_reason() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        let dir = state.storage.repo_dir(repo_id);
+        run_git(&["init", "--bare", "--initial-branch=main", dir.to_str().unwrap()], ".").await;
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("allowlist-{suffix}")).unwrap(), Some(org_id.as_uuid()), &dir.to_string_lossy())
+            .await
+            .unwrap();
+
+        bind_and_invalidate(&state, org_id, "release-bot", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "other-dev", metadata::Role::Developer, metadata::Effect::Allow).await;
+
+        state
+            .branch_protection
+            .create_rule(
+                Uuid::new_v4(),
+                repo_id,
+                "main",
+                true,
+                true,
+                0,
+                0,
+                &["release-bot".to_string(), "team:nonexistent-group".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let work_root = tempfile::tempdir().unwrap();
+        let work = work_root.path().join("work");
+        run_git(&["clone", dir.to_str().unwrap(), work.to_str().unwrap()], work_root.path().to_str().unwrap()).await;
+        let work_dir = work.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], work_dir).await;
+        run_git(&["config", "user.name", "Test"], work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c1\n").unwrap();
+        run_git(&["add", "-A"], work_dir).await;
+        run_git(&["commit", "-m", "c1"], work_dir).await;
+        run_git(&["push", "-q", dir.to_str().unwrap(), "main"], work_dir).await;
+
+        async fn head_oid(work_dir: &str) -> String {
+            let out = tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(work_dir).output().await.unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
+        use branch_protection::{evaluate_ref_updates, RefUpdate, RefUpdateDecision, RefUpdateRejectionReason};
+        async fn decide(state: &AppState, repo_id: RepoId, subject: &str, old: &str, new: &str, refname: &str) -> RefUpdateDecision {
+            evaluate_ref_updates(
+                state,
+                repo_id,
+                subject,
+                &[RefUpdate { old: old.to_string(), new: new.to_string(), refname: refname.to_string() }],
+                None,
+            )
+            .await
+            .unwrap()
+        }
+
+        let c1 = head_oid(work_dir).await;
+        std::fs::write(work.join("seed.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2"], work_dir).await;
+        let c2 = head_oid(work_dir).await;
+
+        assert!(
+            matches!(decide(&state, repo_id, "release-bot", &c1, &c2, "refs/heads/main").await, RefUpdateDecision::Allowed),
+            "release-bot is a plain (non-team) entry in allowed_pushers, and holds no admin -- \
+             the list must let it bypass block_direct_push on its own"
+        );
+
+        // other-dev matches neither allowed_pushers entry: not "release-bot"
+        // (the direct one), and the rule's other entry, `team:
+        // nonexistent-group`, is a group Keycloak cannot resolve in this
+        // fixture -- exercising both "not on the list" and "the team
+        // branch fails closed on an unresolvable group" in one push, since
+        // both must independently deny for this assertion to mean anything.
+        match decide(&state, repo_id, "other-dev", &c1, &c2, "refs/heads/main").await {
+            RefUpdateDecision::Denied(rejection) => assert_eq!(
+                rejection.reason,
+                RefUpdateRejectionReason::NotAnAllowedPusher,
+                "other-dev is on no allowed_pushers entry (direct or team) and holds no admin -- once the rule \
+                 carries a non-empty allowlist, the specific reason must be NotAnAllowedPusher, not the generic \
+                 PolicyRequiresAdmin every other rejection in this file already covers"
+            ),
+            RefUpdateDecision::Allowed => panic!(
+                "other-dev must be denied -- it is on no allowed_pushers entry, and the team: entry's group \
+                 cannot resolve, so a permissive bug here would mean is_pusher_allowed silently admits anyone \
+                 whenever a listed team is unresolvable"
+            ),
+        }
+    }
+
     /// NF-16's own branch-management fixture: a real org-scoped repo, one
     /// real commit on `main` (pushed straight to the bare repo's own disk
     /// path). Uses `prepare_hook_listener`'s own real, valid mTLS client
@@ -3394,7 +3577,7 @@ mod tests {
     #[tokio::test]
     async fn create_branch_matching_a_fully_locked_pattern_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0, 0, &[]).await.unwrap();
         let app = build_app(state.clone());
 
         let (status, body) =
@@ -3445,7 +3628,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_protected_branch_through_the_rest_route_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
         let app = build_app(state.clone());
         let (status, _) =
             post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature/x", "from": "main" })).await;
@@ -3603,7 +3786,10 @@ mod tests {
             &app,
             Some(&alice),
             &format!("/repos/{repo_id}/branch-protection"),
-            serde_json::json!({ "pattern": "main", "block_direct_push": true, "required_human_approvals": 1 }),
+            serde_json::json!({
+                "pattern": "main", "block_direct_push": true, "required_human_approvals": 1,
+                "allowed_pushers": ["alice", "team:release-managers"],
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "alice holds admin via the org's auto-granted Owner binding");
@@ -3613,6 +3799,7 @@ mod tests {
         // NF-41: recorded and returned, independent of required_approvals
         // (defaults to 0, unset here).
         assert_eq!(created["required_human_approvals"], 1, "{created}");
+        assert_eq!(created["allowed_pushers"], serde_json::json!(["alice", "team:release-managers"]), "{created}");
         assert_eq!(created["required_approvals"], 0, "{created}");
         let rule_id = created["id"].as_str().unwrap().to_string();
 
@@ -8488,7 +8675,7 @@ mod tests {
             // route's own org-scoping requirement, which isn't what this
             // test is about) the same way other fixtures here bypass the
             // thing under test when it isn't the point.
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -8510,7 +8697,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -8552,7 +8739,7 @@ mod tests {
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
             // required_approvals=1 (an agent alone can satisfy this),
             // required_human_approvals=1 (only a human review can).
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 1).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 1, &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -8650,7 +8837,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             let base_oid = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;

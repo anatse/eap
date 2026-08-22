@@ -3659,9 +3659,22 @@ components:
             decision, §5.3, not made here) — see
             metadata::BranchProtection.required_human_approvals for the
             full reasoning.
+        allowed_pushers:
+          type: array
+          items:
+            type: string
+          default: []
+          description: >
+            GitHub/Bitbucket-style "restrict who can push" -- subjects
+            allowed to bypass block_direct_push/block_force_push without
+            needing full repo admin. Same grammar org_role_binding.subject
+            already uses: a bare identity subject, or `team:
+            <keycloak_group_id>` (resolved live against Keycloak, not a
+            frozen member list). Empty (the default) means no restriction
+            beyond the two boolean flags above.
     BranchProtectionResponse:
       type: object
-      required: [id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals]
+      required: [id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers]
       properties:
         id:
           type: string
@@ -3679,6 +3692,10 @@ components:
           type: integer
         required_human_approvals:
           type: integer
+        allowed_pushers:
+          type: array
+          items:
+            type: string
     CreateMirrorRequest:
       type: object
       required: [remote_url]
