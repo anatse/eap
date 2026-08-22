@@ -11,7 +11,7 @@
 //! | `POST /orgs` with a `parent_id` | `admin` on the parent |
 //! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
 //! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent; `parent_id` must not be null (see Finding 8 below) |
-//! | `PATCH /orgs/{id}` (rename) | `admin` on the org |
+//! | `PATCH /orgs/{id}` (rename, and/or the "Project" fields `is_project`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
 //!
 //! **Cross-architecture review Finding 8 (2026-07-28), resolved 2026-07-29
 //! — moving a node to the root is forbidden outright.** The original
@@ -75,9 +75,28 @@ pub struct MoveOrgRequest {
     pub parent_id: Option<Uuid>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct RenameOrgRequest {
-    pub slug: String,
+/// `PATCH /orgs/{id}` — every field optional and independently
+/// applicable, same "multiple optional fields, apply whichever were
+/// sent" shape `repos::PatchRepoRequest` already established, generalized
+/// from the old rename-only `RenameOrgRequest`.
+#[derive(Debug, Deserialize, Default)]
+pub struct PatchOrgRequest {
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`): marks this node
+    /// as a real project, not just a department/grouping level — a pure
+    /// UI marker (`Organization::is_project`'s own doc).
+    #[serde(default)]
+    pub is_project: Option<bool>,
+    /// The project architecture doc. Present-and-non-empty sets it;
+    /// present-and-**empty** (`""`) clears it back to `None`; absent
+    /// leaves whatever is already stored untouched — the same
+    /// "an empty string is how you clear a free-text field over a PATCH
+    /// that also needs to distinguish 'not sent'" convention, chosen
+    /// over a nested-`Option` field since nothing else in this codebase's
+    /// PATCH handlers needed the extra ceremony yet.
+    #[serde(default)]
+    pub architecture_doc: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +106,9 @@ pub struct OrgResponse {
     pub name: String,
     pub slug: String,
     pub path: String,
+    pub is_project: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture_doc: Option<String>,
 }
 
 impl From<Organization> for OrgResponse {
@@ -97,6 +119,8 @@ impl From<Organization> for OrgResponse {
             name: org.name,
             slug: org.slug.to_string(),
             path: org.path,
+            is_project: org.is_project,
+            architecture_doc: org.architecture_doc,
         }
     }
 }
@@ -342,34 +366,55 @@ pub async fn move_org(
     }
 }
 
-pub async fn rename_org(
+/// Handles both the pre-existing rename (via `slug`) and the "Project"
+/// fields (`is_project`/`architecture_doc`) in one PATCH, each applied
+/// only if the caller actually sent it — see `PatchOrgRequest`'s own doc.
+pub async fn patch_org(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(req): Json<RenameOrgRequest>,
+    Json(req): Json<PatchOrgRequest>,
 ) -> impl IntoResponse {
     let id = OrgId::new(id);
     if let Err(response) = authorize(&state, &headers, id, Action::Admin).await {
         return response;
     }
-    let slug = match OrgSlug::new(req.slug) {
-        Ok(slug) => slug,
+
+    let mut current = match state.organizations.get_organization(id).await {
+        Ok(org) => org,
         Err(e) => return error_response(e),
     };
-    // P1-6: a rename changes this node's own path segment, so it needs the
-    // same before-and-after invalidation a move does — see `move_org`.
-    let old_path = match state.organizations.get_organization(id).await {
-        Ok(org) => org.path,
-        Err(e) => return error_response(e),
-    };
-    match state.organizations.rename_organization(id, slug).await {
-        Ok(org) => {
-            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &old_path)
-                .await;
-            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &org.path)
-                .await;
-            Json(OrgResponse::from(org)).into_response()
-        }
-        Err(e) => error_response(e),
+
+    if let Some(raw_slug) = req.slug {
+        let slug = match OrgSlug::new(raw_slug) {
+            Ok(slug) => slug,
+            Err(e) => return error_response(e),
+        };
+        // P1-6: a rename changes this node's own path segment, so it
+        // needs the same before-and-after invalidation a move does —
+        // see `move_org`.
+        let old_path = current.path.clone();
+        current = match state.organizations.rename_organization(id, slug).await {
+            Ok(org) => org,
+            Err(e) => return error_response(e),
+        };
+        crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &old_path).await;
+        crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &current.path)
+            .await;
     }
+
+    if req.is_project.is_some() || req.architecture_doc.is_some() {
+        let is_project = req.is_project.unwrap_or(current.is_project);
+        let architecture_doc = match req.architecture_doc {
+            Some(doc) if doc.is_empty() => None,
+            Some(doc) => Some(doc),
+            None => current.architecture_doc.clone(),
+        };
+        current = match state.organizations.update_project_fields(id, is_project, architecture_doc.as_deref()).await {
+            Ok(org) => org,
+            Err(e) => return error_response(e),
+        };
+    }
+
+    Json(OrgResponse::from(current)).into_response()
 }

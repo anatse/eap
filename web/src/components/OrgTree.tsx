@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Building2, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import { AlertCircle, Building2, ChevronDown, ChevronRight, FolderKanban, Loader2 } from "lucide-react";
 import { Link } from "react-router";
 import { getOrgDescendants, type OrgSummary } from "@/api";
 import { OrgActions } from "@/components/OrgActions";
@@ -139,7 +139,11 @@ export function OrgTree({
               <ChevronRight className="size-3.5" />
             )}
           </button>
-          <Building2 className="size-4 shrink-0 text-muted-foreground" />
+          {org.is_project ? (
+            <FolderKanban className="size-4 shrink-0 text-primary" aria-label="Project" />
+          ) : (
+            <Building2 className="size-4 shrink-0 text-muted-foreground" />
+          )}
           <Link to={`/orgs/${org.id}`} className="truncate text-sm font-medium hover:underline">
             {org.name}
           </Link>

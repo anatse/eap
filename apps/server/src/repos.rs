@@ -38,7 +38,7 @@ use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -717,13 +717,29 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
 /// unscoped sweep, fine at today's scale, a real pagination need once a
 /// deployment has enough repositories for it to matter (tracked in
 /// `tasks/ui-workstream-context.md`, not silently assumed away).
-pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+///
+/// `?org_id=` (`tasks/impr_and_errors.md`'s "Project" idea): a real,
+/// indexed, server-side filter (`list_repository_ids_by_org`) rather
+/// than the caller fetching every repo on the platform just to filter
+/// client-side — the exact gap a "Project" view listing just its own
+/// repos would otherwise hit at any real repo count.
+#[derive(Debug, Deserialize)]
+pub struct ListReposQuery {
+    #[serde(default)]
+    pub org_id: Option<Uuid>,
+}
+
+pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListReposQuery>) -> impl IntoResponse {
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
 
-    let ids = match state.metadata.list_all_repository_ids().await {
+    let ids = match query.org_id {
+        Some(org_id) => state.metadata.list_repository_ids_by_org(org_id).await,
+        None => state.metadata.list_all_repository_ids().await,
+    };
+    let ids = match ids {
         Ok(ids) => ids,
         Err(e) => return error_response(e),
     };

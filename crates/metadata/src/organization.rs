@@ -29,6 +29,15 @@ pub struct Organization {
     /// plain `String` rather than a validated newtype.
     pub path: String,
     pub created_at: DateTime<Utc>,
+    /// `tasks/impr_and_errors.md`'s "Project" idea (`0044-organization-
+    /// project-fields.sql`): a pure UI/navigation marker, never consulted
+    /// by authorization — role bindings work identically on every org
+    /// node regardless of this flag. Defaults `false`.
+    pub is_project: bool,
+    /// The "project architecture" artifact the same idea named — free
+    /// text/markdown, for both AI and human readers. `None` until an
+    /// admin writes one.
+    pub architecture_doc: Option<String>,
 }
 
 #[async_trait]
@@ -51,6 +60,12 @@ pub trait OrganizationRepository: Send + Sync {
     /// trigger rewrites descendants' paths, since their paths embed this
     /// org's slug too.
     async fn rename_organization(&self, id: OrgId, new_slug: OrgSlug) -> Result<Organization>;
+    /// Sets `is_project`/`architecture_doc` in place — deliberately its
+    /// own narrow method, not folded into `rename_organization` (a
+    /// different real operation on a different pair of fields, the same
+    /// "one focused method per real operation" split this crate's other
+    /// repositories already follow).
+    async fn update_project_fields(&self, id: OrgId, is_project: bool, architecture_doc: Option<&str>) -> Result<Organization>;
     /// All nodes strictly below `id` in the tree, at any depth, root-first.
     async fn list_descendants(&self, id: OrgId) -> Result<Vec<Organization>>;
     /// All nodes strictly above `id` in the tree, root-first — the shape
@@ -108,7 +123,7 @@ impl PostgresOrganizationRepository {
     }
 }
 
-type OrganizationRow = (uuid::Uuid, Option<uuid::Uuid>, String, String, String, DateTime<Utc>);
+type OrganizationRow = (uuid::Uuid, Option<uuid::Uuid>, String, String, String, DateTime<Utc>, bool, Option<String>);
 
 fn row_to_organization(row: OrganizationRow) -> Result<Organization> {
     Ok(Organization {
@@ -118,6 +133,8 @@ fn row_to_organization(row: OrganizationRow) -> Result<Organization> {
         slug: OrgSlug::new(row.3)?,
         path: row.4,
         created_at: row.5,
+        is_project: row.6,
+        architecture_doc: row.7,
     })
 }
 
@@ -137,7 +154,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     ) -> Result<Organization> {
         let row: OrganizationRow = sqlx::query_as(
             "INSERT INTO organization (id, parent_id, name, slug) VALUES ($1, $2, $3, $4) \
-             RETURNING id, parent_id, name, slug, path::text, created_at",
+             RETURNING id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc",
         )
         .bind(id.as_uuid())
         .bind(parent_id.map(|p| p.as_uuid()))
@@ -152,7 +169,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
 
     async fn get_organization(&self, id: OrgId) -> Result<Organization> {
         let row: Option<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization WHERE id = $1",
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization WHERE id = $1",
         )
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
@@ -165,7 +182,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     async fn move_organization(&self, id: OrgId, new_parent_id: Option<OrgId>) -> Result<Organization> {
         let row: Option<OrganizationRow> = sqlx::query_as(
             "UPDATE organization SET parent_id = $1 WHERE id = $2 \
-             RETURNING id, parent_id, name, slug, path::text, created_at",
+             RETURNING id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc",
         )
         .bind(new_parent_id.map(|p| p.as_uuid()))
         .bind(id.as_uuid())
@@ -179,9 +196,24 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     async fn rename_organization(&self, id: OrgId, new_slug: OrgSlug) -> Result<Organization> {
         let row: Option<OrganizationRow> = sqlx::query_as(
             "UPDATE organization SET slug = $1 WHERE id = $2 \
-             RETURNING id, parent_id, name, slug, path::text, created_at",
+             RETURNING id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc",
         )
         .bind(new_slug.as_str())
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_organization(row.ok_or_else(|| Error::NotFound(format!("organization {id}")))?)
+    }
+
+    async fn update_project_fields(&self, id: OrgId, is_project: bool, architecture_doc: Option<&str>) -> Result<Organization> {
+        let row: Option<OrganizationRow> = sqlx::query_as(
+            "UPDATE organization SET is_project = $1, architecture_doc = $2 WHERE id = $3 \
+             RETURNING id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc",
+        )
+        .bind(is_project)
+        .bind(architecture_doc)
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
@@ -193,7 +225,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     async fn list_descendants(&self, id: OrgId) -> Result<Vec<Organization>> {
         let org = self.get_organization(id).await?;
         let rows: Vec<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization \
              WHERE path <@ $1::ltree AND id <> $2 ORDER BY path",
         )
         .bind(&org.path)
@@ -208,7 +240,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
     async fn list_ancestors(&self, id: OrgId) -> Result<Vec<Organization>> {
         let org = self.get_organization(id).await?;
         let rows: Vec<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization \
              WHERE path @> $1::ltree AND id <> $2 ORDER BY path",
         )
         .bind(&org.path)
@@ -228,7 +260,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         // than leaning on that constraint alone, the same defense-in-depth
         // posture the constraint's own migration doc names.
         let rows: Vec<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization \
              WHERE parent_id IS NULL AND repo_id IS NULL ORDER BY path",
         )
         .fetch_all(&self.pool)
@@ -243,7 +275,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         // -- a synthetic repo node must never appear in a "pick an org"
         // dropdown or an org-tree browser.
         let rows: Vec<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization \
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization \
              WHERE repo_id IS NULL ORDER BY path",
         )
         .fetch_all(&self.pool)
@@ -255,7 +287,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
 
     async fn find_repo_node(&self, repo_id: RepoId) -> Result<Option<Organization>> {
         let row: Option<OrganizationRow> = sqlx::query_as(
-            "SELECT id, parent_id, name, slug, path::text, created_at FROM organization WHERE repo_id = $1",
+            "SELECT id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc FROM organization WHERE repo_id = $1",
         )
         .bind(repo_id.as_uuid())
         .fetch_optional(&self.pool)
@@ -278,7 +310,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         let row: OrganizationRow = sqlx::query_as(
             "INSERT INTO organization (id, parent_id, name, slug, repo_id) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (repo_id) WHERE repo_id IS NOT NULL DO UPDATE SET repo_id = organization.repo_id \
-             RETURNING id, parent_id, name, slug, path::text, created_at",
+             RETURNING id, parent_id, name, slug, path::text, created_at, is_project, architecture_doc",
         )
         .bind(uuid::Uuid::new_v4())
         .bind(parent_org_id.as_uuid())
@@ -450,6 +482,45 @@ mod tests {
             grandchild_after.path,
             renamed.path
         );
+    }
+
+    /// The "Project" idea's own real schema: a fresh org defaults to
+    /// `is_project = false, architecture_doc = None`, both are settable
+    /// independently of every other field (slug/parent unchanged), and
+    /// a later call can clear `architecture_doc` back to `None` -- a
+    /// project that never gets one written, or has one removed, is a
+    /// real, valid state, not an error.
+    #[tokio::test]
+    async fn update_project_fields_round_trips_and_defaults_correctly() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let id = OrgId::generate();
+        let created = repo.create_organization(id, None, "Platform", unique_slug("platform")).await.unwrap();
+        assert!(!created.is_project, "a fresh org must not default to being a project");
+        assert_eq!(created.architecture_doc, None);
+
+        let updated = repo.update_project_fields(id, true, Some("# Architecture\n\nreal docs")).await.unwrap();
+        assert!(updated.is_project);
+        assert_eq!(updated.architecture_doc.as_deref(), Some("# Architecture\n\nreal docs"));
+        assert_eq!(updated.slug, created.slug, "unrelated fields must be untouched");
+        assert_eq!(updated.path, created.path);
+
+        let fetched = repo.get_organization(id).await.unwrap();
+        assert_eq!(fetched, updated);
+
+        let cleared = repo.update_project_fields(id, true, None).await.unwrap();
+        assert_eq!(cleared.architecture_doc, None, "a later call must be able to clear the doc back to None");
+        assert!(cleared.is_project, "clearing the doc must not silently flip is_project back off");
+    }
+
+    #[tokio::test]
+    async fn update_project_fields_on_an_unknown_id_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let err = repo.update_project_fields(OrgId::generate(), true, None).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
     }
 
     #[tokio::test]

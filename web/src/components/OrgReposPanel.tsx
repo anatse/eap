@@ -7,20 +7,17 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 
 /// Repositories in this org, each expandable into its own branch-
-/// protection rules. No dedicated "repos in org X" endpoint exists (a
-/// deliberate, named scope limit -- see `ui-workstream.md`'s own UI-3c
-/// row) -- reuses `GET /repos` (every repo the caller may read) and
-/// filters client-side by `org_id`, the same "no new endpoint, real
-/// scope limit" shape UI-1c's own friendly-repo-name fallback already
-/// used.
+/// protection rules. `GET /repos?org_id=` is a real, indexed server-side
+/// filter (closing UI-3c's own previously-named scope limit — this used
+/// to fetch every repo the caller could read and filter client-side).
 export function OrgReposPanel({ orgId }: { orgId: string }) {
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   useEffect(() => {
-    listRepos()
-      .then((all) => setRepos(all.filter((r) => r.org_id === orgId)))
+    listRepos(orgId)
+      .then(setRepos)
       .catch((e: unknown) => setError(String(e)));
   }, [orgId]);
 

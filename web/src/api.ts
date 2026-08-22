@@ -74,6 +74,8 @@ export interface OrgSummary {
   name: string;
   slug: string;
   path: string;
+  is_project: boolean;
+  architecture_doc?: string | null;
 }
 
 export interface RoleBindingInfo {
@@ -374,8 +376,12 @@ async function expectOk(res: Response, what: string): Promise<Response> {
   return res;
 }
 
-export async function listRepos(): Promise<RepoSummary[]> {
-  const res = await expectOk(await apiFetch("/repos"), "GET /repos");
+/// `orgId`: a real, indexed server-side filter (`?org_id=`) — omit to
+/// list every repository the caller may read, same as before this
+/// parameter existed.
+export async function listRepos(orgId?: string): Promise<RepoSummary[]> {
+  const path = orgId ? `/repos?org_id=${encodeURIComponent(orgId)}` : "/repos";
+  const res = await expectOk(await apiFetch(path), "GET /repos");
   return (await res.json()) as RepoSummary[];
 }
 
@@ -604,6 +610,18 @@ export async function createOrg(name: string, slug: string, parentId?: string): 
 /// `PATCH /orgs/{id}` -- renames (changes the slug of) an org in place.
 export async function renameOrg(orgId: string, slug: string): Promise<OrgSummary> {
   const res = await apiMutate(`/orgs/${orgId}`, "PATCH", { slug });
+  await expectOk(res, "PATCH org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `PATCH /orgs/{id}` -- the "Project" fields half ("Наброски" idea #1),
+/// same route `renameOrg` above uses for its own field, applied
+/// independently server-side. `architectureDoc: ""` clears it back to
+/// null; `undefined` leaves whatever is already stored untouched.
+export async function updateOrgProjectFields(orgId: string, isProject: boolean, architectureDoc?: string): Promise<OrgSummary> {
+  const body: Record<string, unknown> = { is_project: isProject };
+  if (architectureDoc !== undefined) body.architecture_doc = architectureDoc;
+  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", body);
   await expectOk(res, "PATCH org");
   return (await res.json()) as OrgSummary;
 }

@@ -45,6 +45,18 @@ paths:
       security:
         - bearerAuth: []
         - basicAuth: []
+      parameters:
+        - name: org_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: >
+            Scopes the listing to one org node's own direct repositories
+            (a real, indexed server-side filter) instead of every
+            repository on the platform — the "Project" view's own real
+            use ("Наброски" idea #1).
       responses:
         "200":
           description: The repositories this caller may read.
@@ -1215,8 +1227,15 @@ paths:
         "404":
           description: No such org.
     patch:
-      operationId: renameOrg
-      summary: Rename an org node (its slug, and so its path).
+      operationId: patchOrg
+      summary: Rename an org node and/or set its "Project" fields (all fields optional, applied independently).
+      description: >
+        slug renames the node (and so its path). is_project marks this
+        node as a real project, a pure UI/navigation marker never
+        consulted by authorization. architecture_doc sets the project
+        architecture doc; an empty string clears it back to null;
+        omitting it entirely leaves whatever is already stored
+        untouched. Any subset of the three may be sent in one request.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -1232,10 +1251,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/RenameOrgRequest"
+              $ref: "#/components/schemas/PatchOrgRequest"
       responses:
         "200":
-          description: Renamed.
+          description: Updated.
           content:
             application/json:
               schema:
@@ -3515,12 +3534,16 @@ components:
           format: uuid
           nullable: true
           description: Null mints a new root org, auto-granting the creator `Owner`.
-    RenameOrgRequest:
+    PatchOrgRequest:
       type: object
-      required: [slug]
       properties:
         slug:
           type: string
+        is_project:
+          type: boolean
+        architecture_doc:
+          type: string
+          description: An empty string clears it back to null; omit the field entirely to leave it untouched.
     MoveOrgRequest:
       type: object
       properties:
@@ -3533,7 +3556,7 @@ components:
             operation's description (Finding 8).
     OrgResponse:
       type: object
-      required: [id, parent_id, name, slug, path]
+      required: [id, parent_id, name, slug, path, is_project]
       properties:
         id:
           type: string
@@ -3549,6 +3572,13 @@ components:
         path:
           type: string
           description: The ltree-style dotted path from the root (§4.4a).
+        is_project:
+          type: boolean
+          description: 'A pure UI/navigation marker ("Наброски" idea #1) — never consulted by authorization.'
+        architecture_doc:
+          type: string
+          nullable: true
+          description: The project architecture doc, if one has been written.
     CreateRoleBindingRequest:
       type: object
       required: [subject, role]

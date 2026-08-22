@@ -250,6 +250,19 @@ pub trait MetadataRepository: Send + Sync {
     /// assumed away.
     async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>>;
 
+    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`): a real, indexed
+    /// `WHERE org_id = $1` query (the composite index
+    /// `repository_org_id_path_key` already leads with `org_id`, so this
+    /// needs no new index) — `repos::list_repos`'s own real motivation:
+    /// a "Project" view listing just its own repos must not sweep and
+    /// ACL-check every repository on the whole platform to find them,
+    /// the way the unscoped `list_all_repository_ids` above deliberately
+    /// still does for the general case. Direct match only — a repo
+    /// attached to a *descendant* org node (a sub-project, say) is not
+    /// included; that's a different, broader question this method
+    /// doesn't answer.
+    async fn list_repository_ids_by_org(&self, org_id: Uuid) -> Result<Vec<RepoId>>;
+
     /// UI: real last-activity time per repo, for `GET /repos`'s own
     /// "which repos have moved recently" question — found live to be a
     /// real gap (the list showed every repo with no way to tell freshness
@@ -513,6 +526,15 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn list_all_repository_ids(&self) -> Result<Vec<RepoId>> {
         let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM repository ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rows.into_iter().map(|(id,)| RepoId::new(id)).collect())
+    }
+
+    async fn list_repository_ids_by_org(&self, org_id: Uuid) -> Result<Vec<RepoId>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM repository WHERE org_id = $1 ORDER BY id")
+            .bind(org_id)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -836,6 +858,31 @@ mod tests {
         let all_ids = repo.list_all_repository_ids().await.unwrap();
         assert!(all_ids.contains(&id_a), "list_all_repository_ids must include a just-created repository");
         assert!(all_ids.contains(&id_b), "list_all_repository_ids must include every just-created repository, not just the first");
+    }
+
+    /// "Наброски" idea #1: a real "Project" view listing just its own
+    /// repos needs this scoped to one `org_id`, not the unscoped sweep
+    /// `list_all_repository_ids` deliberately still does.
+    #[tokio::test]
+    async fn list_repository_ids_by_org_is_scoped_to_one_org_not_the_global_list() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresMetadataRepository::new(pool.clone());
+        let orgs = crate::organization::PostgresOrganizationRepository::new(pool);
+
+        let org_a = common::OrgId::generate();
+        orgs.create_organization(org_a, None, "Org A", common::OrgSlug::new(format!("orga{}", uuid::Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let org_b = common::OrgId::generate();
+        orgs.create_organization(org_b, None, "Org B", common::OrgSlug::new(format!("orgb{}", uuid::Uuid::new_v4().simple())).unwrap()).await.unwrap();
+
+        let id_a = RepoId::generate();
+        repo.create_repository(id_a, unique_path("byorg-a"), Some(org_a.as_uuid()), "/data/repos/byorg-a.git").await.unwrap();
+        let id_b = RepoId::generate();
+        repo.create_repository(id_b, unique_path("byorg-b"), Some(org_b.as_uuid()), "/data/repos/byorg-b.git").await.unwrap();
+        let id_orgless = RepoId::generate();
+        repo.create_repository(id_orgless, unique_path("byorg-none"), None, "/data/repos/byorg-none.git").await.unwrap();
+
+        let for_a = repo.list_repository_ids_by_org(org_a.as_uuid()).await.unwrap();
+        assert_eq!(for_a, vec![id_a], "org_b's and the org-less repo must not leak into org_a's own list");
     }
 
     /// UI: `last_activity_at`'s real signal is `ref.updated_at`

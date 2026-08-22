@@ -3,6 +3,7 @@ import { AlertCircle, Building2 } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { getOrg, type OrgSummary } from "@/api";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
+import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
 import { TaskReferencePatternsPanel } from "@/components/TaskReferencePatternsPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -62,6 +63,8 @@ export function OrgDetailPage() {
 
       {org && (
         <Card className="flex flex-col gap-6 p-4">
+          <ProjectPanel org={org} onUpdated={setOrg} />
+          <Separator />
           <RoleBindingsPanel orgId={org.id} />
           <Separator />
           <TaskReferencePatternsPanel orgId={org.id} />
