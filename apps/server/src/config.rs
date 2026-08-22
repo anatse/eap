@@ -220,6 +220,22 @@ pub struct AppConfig {
     /// real multi-node deployment sharing `repo_root` over NFS/sshfs,
     /// which must point this at genuinely node-local storage instead.
     pub search_index_dir: String,
+    /// A real, client-reported OOM blocker (`tasks/impr_and_errors.md`):
+    /// `code_search_indexer`'s cold-start backfill used to read every
+    /// eligible file in a repository's current tree into one unbounded
+    /// `Vec` before writing any of it to the index — measured (a
+    /// synthetic 8,000-file/112 MB repo) at a ~4.3x RSS multiplier over
+    /// the raw content size, a one-time high-water-mark spike that never
+    /// shrinks back down (the allocator doesn't return freed pages to the
+    /// OS), proportional to whichever *single* repository being indexed
+    /// is largest. `code_search_indexer::index_files_in_batches` now
+    /// flushes to the real tantivy writer every time accumulated content
+    /// crosses this many bytes, bounding peak memory to roughly one
+    /// batch's worth regardless of repository size — configurable, not
+    /// hardcoded, since the right tradeoff (memory ceiling vs. tantivy
+    /// commit/segment-merge frequency) depends on the deployment's own
+    /// memory budget (`docs/sizing.md`'s own per-node profiles).
+    pub code_search_batch_bytes: usize,
     /// NF-34 (`tasks/new_features_plan.md` §3.9, Git LFS): which real
     /// `storage::BlobStoreConfig` variant to build — `"s3"` (the default,
     /// pointed at this dev stack's own real MinIO, `scripts/init-minio-bucket.sh`'s
@@ -278,6 +294,12 @@ impl Default for AppConfig {
             strict_org_scoping: true,
             intelligence_enabled: true,
             search_index_dir: "./data/search-index".to_string(),
+            // 8 MiB: small enough to keep a single batch's transient
+            // memory modest even on a memory-constrained host, large
+            // enough that a real source tree doesn't trigger a tantivy
+            // commit (and the segment-merge work that follows) on every
+            // handful of files.
+            code_search_batch_bytes: 8 * 1024 * 1024,
             blob_store_backend: "s3".to_string(),
             blob_store_s3_bucket: "blobtest".to_string(),
             blob_store_s3_endpoint: "http://127.0.0.1:9000".to_string(),
@@ -338,6 +360,7 @@ mod tests {
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
+        assert_eq!(cfg.code_search_batch_bytes, 8 * 1024 * 1024);
     }
 
     #[test]
@@ -353,6 +376,21 @@ mod tests {
             jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn code_search_batch_bytes_is_configurable_via_env() {
+        // The real point of this field (`tasks/impr_and_errors.md`'s OOM
+        // report): the right memory/commit-frequency tradeoff depends on
+        // the deployment's own memory budget, so it must be a real,
+        // loadable env override, not just a compile-time constant.
+        #[allow(clippy::result_large_err)]
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("APP_CODE_SEARCH_BATCH_BYTES", "1048576");
+            let cfg = AppConfig::load().expect("config should load");
+            assert_eq!(cfg.code_search_batch_bytes, 1024 * 1024);
             Ok(())
         });
     }

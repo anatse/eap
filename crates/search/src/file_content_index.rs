@@ -140,8 +140,14 @@ impl FileContentIndex {
     }
 
     /// Indexes a batch of files and makes them visible to subsequent
-    /// [`Self::search`] calls.
-    pub fn index_files(&self, files: &[IndexedFile]) -> Result<()> {
+    /// [`Self::search`] calls. Takes `files` by value, not `&[IndexedFile]`
+    /// — `code_search_indexer`'s own real caller already builds each batch
+    /// fresh and has no further use for it afterward, so this can move
+    /// each file's fields into its tantivy `Document` instead of cloning
+    /// them a second time on top of whatever the caller already holds (a
+    /// real, measured contributor to the client-reported OOM blocker
+    /// investigated in `tasks/impr_and_errors.md`).
+    pub fn index_files(&self, files: Vec<IndexedFile>) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
@@ -150,9 +156,9 @@ impl FileContentIndex {
             writer
                 .add_document(doc!(
                     self.fields.repo_id => file.repo_id.to_string(),
-                    self.fields.path => file.path.clone(),
-                    self.fields.blob_oid => file.blob_oid.clone(),
-                    self.fields.content => file.content.clone(),
+                    self.fields.path => file.path,
+                    self.fields.blob_oid => file.blob_oid,
+                    self.fields.content => file.content,
                 ))
                 .map_err(|e| Error::Other(format!("failed to add a file to the search index: {e}")))?;
         }
@@ -256,7 +262,7 @@ mod tests {
         let index = FileContentIndex::create_in_ram();
 
         index
-            .index_files(&[
+            .index_files(vec![
                 file(repo_a, "src/auth.rs", "a1", "fn authenticate(user: &str) -> bool { validate_token(user) }"),
                 file(repo_a, "src/main.rs", "a2", "fn main() { println!(\"hello\"); }"),
                 file(repo_a, "README.md", "a3", "# Project\nsee LICENSE"),
@@ -297,7 +303,7 @@ mod tests {
 
         {
             let index = FileContentIndex::open_or_create(dir.path()).unwrap();
-            index.index_files(&[file(repo, "a.rs", "p1", "fn persisted_marker() {}")]).unwrap();
+            index.index_files(vec![file(repo, "a.rs", "p1", "fn persisted_marker() {}")]).unwrap();
         }
 
         let reopened = FileContentIndex::open_or_create(dir.path()).unwrap();
@@ -309,7 +315,7 @@ mod tests {
     #[test]
     fn indexing_zero_files_is_a_harmless_no_op() {
         let index = FileContentIndex::create_in_ram();
-        index.index_files(&[]).unwrap();
+        index.index_files(vec![]).unwrap();
         assert!(index.search("anything", None, 10).unwrap().is_empty());
     }
 
@@ -322,7 +328,7 @@ mod tests {
         let repo_b = RepoId::generate();
         let index = FileContentIndex::create_in_ram();
         index
-            .index_files(&[file(repo_a, "a.rs", "a1", "fn shared_marker() {}"), file(repo_b, "b.rs", "b1", "fn shared_marker() {}")])
+            .index_files(vec![file(repo_a, "a.rs", "a1", "fn shared_marker() {}"), file(repo_b, "b.rs", "b1", "fn shared_marker() {}")])
             .unwrap();
         assert_eq!(index.search("shared_marker", None, 10).unwrap().len(), 2);
 
@@ -352,7 +358,7 @@ mod tests {
         let index = FileContentIndex::create_in_ram();
         let long_preamble = "// padding line above the match\n".repeat(5);
         let content = format!("{long_preamble}fn authenticate(token: &str) -> bool {{ validate(token) }}\n");
-        index.index_files(&[file(repo, "src/auth.rs", "a1", &content)]).unwrap();
+        index.index_files(vec![file(repo, "src/auth.rs", "a1", &content)]).unwrap();
 
         let hits = index.search("authenticate", Some(repo), 10).unwrap();
         assert_eq!(hits.len(), 1);

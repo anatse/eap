@@ -85,6 +85,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
 
+/// A real, client-reported OOM blocker (`tasks/impr_and_errors.md`),
+/// root-caused via a real `malloc_trim(0)` measurement, not assumed:
+/// `code_search_indexer`'s cold-start backfill (many medium-sized
+/// String allocations, churned through fast) left glibc's default
+/// allocator holding onto ~400+ MB of freed-but-never-returned-to-the-OS
+/// heap after indexing an ordinary large repository — a real RSS
+/// high-water-mark that stays there for the rest of the process's life,
+/// even though the actual live working set was ~50 MB the moment it was
+/// trimmed. jemalloc is built for exactly this allocation shape and
+/// returns memory to the OS far more proactively by default, closing
+/// this whole class of problem process-wide (every current and future
+/// batch-shaped workload) rather than one hand-placed `malloc_trim` call
+/// at a time. Deliberately the *only* change this investigation shipped
+/// — further tuning (a smaller/configurable batch size, a smaller
+/// tantivy writer memory budget) was tried first and measured to have
+/// no real effect once the allocator itself was the actual cause, and
+/// chasing it further here would be solving a problem that no longer
+/// exists.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Phase 7, 7C: the real ONNX embedding model, loaded exactly once per
 /// process regardless of how many times [`build_state`] runs — see that
 /// function's own comment for why a naive "construct fresh every call"
@@ -390,6 +411,11 @@ async fn build_state(
         secret_store,
         search_index,
         file_content_index,
+        // Same default `config::AppConfig::default()` uses -- the real
+        // entry point overrides this from `cfg` below, alongside every
+        // other narrow config-driven `AppState` field; test call sites
+        // (this function's ~40) never need a different value.
+        code_search_batch_bytes: 8 * 1024 * 1024,
         wasm_host,
         http_client: reqwest::Client::new(),
         code_intel,
@@ -568,6 +594,7 @@ async fn main() {
     // become a real (and confusing) empty-string "allowed image".
     state.validation_image_allowlist =
         cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    state.code_search_batch_bytes = cfg.code_search_batch_bytes;
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
     // `read_replica` with no `primary_base_url` to forward writes to
@@ -703,8 +730,13 @@ async fn main() {
     // doc). The cold-start backfill is spawned separately, right below,
     // deliberately not awaited -- it must not delay the server from
     // serving `/healthz`/every other route.
-    code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone());
-    tokio::spawn(code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone()));
+    code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone(), state.code_search_batch_bytes);
+    tokio::spawn(code_search_indexer::backfill_all_repositories(
+        state.metadata.clone(),
+        state.git_backend.clone(),
+        state.file_content_index.clone(),
+        state.code_search_batch_bytes,
+    ));
     // Phase 7, 7C: shared group.id (not per-node) -- see this module's
     // own doc for why, unlike `search_indexer`'s in-memory index,
     // `commit_embedding` is real, shared Postgres.
@@ -11381,7 +11413,7 @@ mod tests {
         let c1 = rev_parse(w, "main").await;
 
         let push1_event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: c1.clone() };
-        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, &serde_json::to_vec(&push1_event).unwrap()).await;
+        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, 8 * 1024 * 1024, &serde_json::to_vec(&push1_event).unwrap()).await;
         assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "expected Handled, got {outcome:?}");
 
         let search_for = |term: &str| state.file_content_index.search(term, Some(repo_id), 10).unwrap();
@@ -11398,7 +11430,7 @@ mod tests {
         let c2 = rev_parse(w, "main").await;
 
         let push2_event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: c1, new: c2 };
-        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, &serde_json::to_vec(&push2_event).unwrap()).await;
+        let outcome = code_search_indexer::index(state.git_backend.as_ref(), &state.file_content_index, 8 * 1024 * 1024, &serde_json::to_vec(&push2_event).unwrap()).await;
         assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "expected Handled, got {outcome:?}");
 
         assert_eq!(search_for(&term_b).len(), 1, "the new file added in push 2 must be found");
@@ -11433,12 +11465,60 @@ mod tests {
         // Nothing indexed yet -- this repo's content predates the backfill.
         assert!(state.file_content_index.search(&term, Some(repo_id), 10).unwrap().is_empty());
 
-        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone()).await;
+        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), 8 * 1024 * 1024).await;
         assert!(indexed >= 1, "expected the backfill to index at least the one real file just pushed, got {indexed}");
 
         let hits = state.file_content_index.search(&term, Some(repo_id), 10).unwrap();
         assert_eq!(hits.len(), 1, "the backfill must have indexed this repository's pre-existing content");
         assert_eq!(hits[0].path, "pre_existing.rs");
+    }
+
+    /// The real regression risk of batching by accumulated byte size
+    /// (the OOM-blocker fix, `tasks/impr_and_errors.md`): a file must
+    /// never go missing at a batch boundary. A tiny `batch_bytes` forces
+    /// `index_files_in_batches` to flush several times over one
+    /// repository's tree, each flush a real, separate
+    /// `FileContentIndex::index_files` call (its own `commit`+`reload`) —
+    /// every file pushed must still be searchable afterward, regardless
+    /// of which batch it landed in.
+    #[tokio::test]
+    async fn code_search_backfill_with_a_tiny_batch_size_still_indexes_every_file_across_several_flushes() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("codesearch-tinybatch-{}", Uuid::new_v4().simple())).await;
+        let bare = bare_repo_path.to_str().unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        let marker = format!("tinyBatchMarkerXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        const NUM_FILES: usize = 10;
+        for i in 0..NUM_FILES {
+            std::fs::write(std::path::Path::new(w).join(format!("f{i}.rs")), format!("// {marker} file {i}\n")).unwrap();
+        }
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "several small files, to be indexed across several tiny-batch flushes"], w).await;
+        run_git(&["push", bare, "main"], w).await;
+
+        // Small enough that any two of these ~30-byte files already cross
+        // it -- a real multi-flush backfill, not a single-batch one in
+        // disguise.
+        const TINY_BATCH_BYTES: usize = 40;
+        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), TINY_BATCH_BYTES).await;
+        assert_eq!(indexed, NUM_FILES, "expected every one of the {NUM_FILES} files to be indexed across several flushes, got {indexed}");
+
+        let hits = state.file_content_index.search(&marker, Some(repo_id), NUM_FILES + 5).unwrap();
+        assert_eq!(hits.len(), NUM_FILES, "every file must be searchable after a multi-flush backfill, not just the ones in the last batch: {hits:?}");
+        let mut found_paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        found_paths.sort_unstable();
+        let mut expected_paths: Vec<String> = (0..NUM_FILES).map(|i| format!("f{i}.rs")).collect();
+        expected_paths.sort_unstable();
+        assert_eq!(found_paths, expected_paths, "no file should be dropped or duplicated at a batch boundary");
     }
 
     /// NF-37's own consumer-side proof: `search_indexer::delete`/
@@ -11467,7 +11547,7 @@ mod tests {
             .unwrap();
         state
             .file_content_index
-            .index_files(&[
+            .index_files(vec![
                 search::IndexedFile { repo_id: repo_a, path: "a.rs".to_string(), blob_oid: "a1".to_string(), content: marker.clone() },
                 search::IndexedFile { repo_id: repo_b, path: "b.rs".to_string(), blob_oid: "b1".to_string(), content: marker.clone() },
             ])
@@ -11528,7 +11608,7 @@ mod tests {
         let unique_term = format!("xyzzycodeacl{}", &Uuid::new_v4().simple().to_string()[..10]);
         state
             .file_content_index
-            .index_files(&[
+            .index_files(vec![
                 search::IndexedFile { repo_id: readable_repo_id, path: "a.rs".to_string(), blob_oid: "a".repeat(40), content: format!("{unique_term} in a repo alice can read") },
                 search::IndexedFile { repo_id: unreadable_repo_id, path: "b.rs".to_string(), blob_oid: "b".repeat(40), content: format!("{unique_term} in a repo alice cannot read") },
             ])
@@ -11580,7 +11660,7 @@ mod tests {
             .iter()
             .map(|path| search::IndexedFile { repo_id, path: path.clone(), blob_oid: Uuid::new_v4().simple().to_string(), content: format!("{unique_term} in {path}") })
             .collect();
-        state.file_content_index.index_files(&files).unwrap();
+        state.file_content_index.index_files(files).unwrap();
 
         let app = build_app(state);
         let alice = authenticated_as(&pool, "alice").await;

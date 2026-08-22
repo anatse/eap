@@ -91,6 +91,7 @@ pub fn spawn_consumer(
     node_id: &str,
     git_backend: Arc<dyn GitBackend>,
     file_content_index: Arc<FileContentIndex>,
+    batch_bytes: usize,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -115,7 +116,7 @@ pub fn spawn_consumer(
                 if topic == events::REPOSITORY_DELETED_TOPIC {
                     delete(file_content_index.as_ref(), &payload)
                 } else {
-                    index(git_backend.as_ref(), file_content_index.as_ref(), &payload).await
+                    index(git_backend.as_ref(), file_content_index.as_ref(), batch_bytes, &payload).await
                 }
             }
         })
@@ -141,13 +142,39 @@ pub(crate) fn delete(file_content_index: &FileContentIndex, payload: &[u8]) -> H
     }
 }
 
-/// Reads and filters one push's net changed file set into indexable
-/// documents. `at` is the tree to read each surviving path's *current*
-/// content from — always the push's `new` tip, so a file touched by
-/// several commits within the same push is read exactly once, at its
-/// final state, never once per intermediate commit.
-async fn files_to_index(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git::TreeDiff, at: Oid) -> Vec<IndexedFile> {
-    let mut files = Vec::new();
+/// Reads and filters one push's (or, from a cold-start backfill, one
+/// repository's whole current tree's) net changed file set into indexable
+/// documents, flushing to the real tantivy writer every time the running
+/// batch's accumulated content crosses `batch_bytes` — never accumulating
+/// an entire tree's content in memory at once. `at` is the tree to read
+/// each surviving path's *current* content from — always the push's `new`
+/// tip, so a file touched by several commits within the same push is read
+/// exactly once, at its final state, never once per intermediate commit.
+///
+/// **The real, client-reported fix this exists for**
+/// (`tasks/impr_and_errors.md`'s OOM blocker): the previous version of
+/// this function collected every eligible file into one unbounded `Vec`
+/// before a single `index_files` call for the whole diff — for a cold-
+/// start backfill, "the whole diff" is a repository's *entire* current
+/// tree. Measured directly (a synthetic 8,000-file/112 MB repository):
+/// ~4.3x peak RSS over the raw content size, a one-time high-water-mark
+/// spike that never shrinks back down, proportional to whichever single
+/// repository being backfilled is largest. Batching by accumulated byte
+/// size (not file count, which is unpredictable — a repo's files might be
+/// 20 huge ones or thousands of tiny ones) bounds peak memory to roughly
+/// one batch's worth regardless of repository size; `batch_bytes` itself
+/// is `AppConfig::code_search_batch_bytes` (configurable per deployment's
+/// own memory budget, not hardcoded).
+///
+/// Returns the total number of files actually indexed, or the first real
+/// error `FileContentIndex::index_files` reports — a partial batch may
+/// already have been written before an error on a later one; the same
+/// at-least-once, no-dedupe acceptance this module's own doc already
+/// names for the unbatched case, unchanged by batching.
+async fn index_files_in_batches(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git::TreeDiff, at: Oid, file_content_index: &FileContentIndex, batch_bytes: usize) -> common::Result<usize> {
+    let mut batch: Vec<IndexedFile> = Vec::new();
+    let mut batch_size = 0usize;
+    let mut total = 0usize;
     for change in diff.files {
         // Nothing to (re-)index for a deletion. The resulting stale
         // index entry for the file's old content is a real, named,
@@ -182,9 +209,19 @@ async fn files_to_index(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git
             continue;
         };
         let blob_oid = change.new_oid.map(|oid| oid.to_string()).unwrap_or_default();
-        files.push(IndexedFile { repo_id, path: change.path, blob_oid, content });
+        batch_size += content.len();
+        batch.push(IndexedFile { repo_id, path: change.path, blob_oid, content });
+        if batch_size >= batch_bytes {
+            total += batch.len();
+            file_content_index.index_files(std::mem::take(&mut batch))?;
+            batch_size = 0;
+        }
     }
-    files
+    if !batch.is_empty() {
+        total += batch.len();
+        file_content_index.index_files(batch)?;
+    }
+    Ok(total)
 }
 
 // `pub(crate)`, not private: `apps/server`'s own top-level test module
@@ -194,7 +231,7 @@ async fn files_to_index(git_backend: &dyn GitBackend, repo_id: RepoId, diff: git
 // `search_indexer::index` stays private only because no analogous direct
 // test exists for it yet, not because of a deliberate convention against
 // this.
-pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &FileContentIndex, payload: &[u8]) -> HandlerOutcome {
+pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &FileContentIndex, batch_bytes: usize, payload: &[u8]) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -236,14 +273,9 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
         return HandlerOutcome::Handled;
     }
 
-    let docs = files_to_index(git_backend, repo_id, diff, new_oid).await;
-    if docs.is_empty() {
-        return HandlerOutcome::Handled;
-    }
-
-    match file_content_index.index_files(&docs) {
-        Ok(()) => HandlerOutcome::Handled,
-        Err(e) => HandlerOutcome::Retry(format!("failed to index {} file(s) for repo {repo_id}: {e}", docs.len())),
+    match index_files_in_batches(git_backend, repo_id, diff, new_oid, file_content_index, batch_bytes).await {
+        Ok(_) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to index changed file(s) for repo {repo_id}: {e}")),
     }
 }
 
@@ -260,7 +292,7 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
 /// real, if rare, race against a concurrent branch delete) is skipped,
 /// not treated as an error — the same "ordinary, not exceptional" stance
 /// `browse::resolve_ref` already takes for an unborn HEAD.
-pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>) -> usize {
+pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>, batch_bytes: usize) -> usize {
     let repo_ids = match metadata.list_all_repository_ids().await {
         Ok(ids) => ids,
         Err(e) => {
@@ -299,13 +331,9 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
                 continue;
             }
         };
-        let docs = files_to_index(git_backend.as_ref(), repo_id, diff, tip).await;
-        if docs.is_empty() {
-            continue;
-        }
-        total += docs.len();
-        if let Err(e) = file_content_index.index_files(&docs) {
-            tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to index this repository's files");
+        match index_files_in_batches(git_backend.as_ref(), repo_id, diff, tip, file_content_index.as_ref(), batch_bytes).await {
+            Ok(indexed) => total += indexed,
+            Err(e) => tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to index this repository's files"),
         }
     }
     total

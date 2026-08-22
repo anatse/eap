@@ -83,6 +83,17 @@ sha2 = "0.11.0"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "macros", "chrono"] }
 storage = { workspace = true }
 tempfile = "3.27.0"
+# A real, client-reported OOM blocker (`tasks/impr_and_errors.md`):
+# `code_search_indexer`'s cold-start backfill genuinely does churn
+# through many medium-sized (~10-20 KB) String allocations, and measured
+# directly (a real `malloc_trim(0)` call, before/after RSS), the memory
+# growth this leaves behind is glibc malloc's own arena fragmentation --
+# freed heap never returned to the OS -- not a real, live working set
+# (RSS dropped from ~460 MB to ~51 MB on `malloc_trim`). jemalloc is
+# built for exactly this workload shape and returns memory to the OS
+# far more aggressively by default, closing this class of problem
+# process-wide rather than one `malloc_trim` call at a time.
+tikv-jemallocator = "0.6.0"
 tokio = { version = "1.53.1", features = ["full"] }
 # P3-4: for `tonic::metadata::MetadataMap` -- the OTLP gRPC exporters'
 # auth/organization/stream-name headers to OpenObserve.

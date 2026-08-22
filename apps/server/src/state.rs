@@ -178,6 +178,11 @@ pub struct AppState {
     /// `Index`es, each with its own writer lock, can't share one
     /// directory.
     pub file_content_index: Arc<search::FileContentIndex>,
+    /// Parsed once from `config::AppConfig::code_search_batch_bytes` —
+    /// same "narrow, explicit override after construction" shape as
+    /// `validation_image_allowlist` below. `code_search_indexer`'s own
+    /// module doc has the real "why" (a client-reported OOM blocker).
+    pub code_search_batch_bytes: usize,
     /// P4-2 (`ARCHITECTURE.md` §4.5) — the `wasmtime`-backed WASM plugin
     /// host (`crates/plugin`). One `Engine`/`Linker` per process, shared
     /// across every request the same way `search_index` is: constructing
