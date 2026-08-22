@@ -41,12 +41,32 @@ async function sha256(input: string): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+/// Real Docker Hub feedback: `crypto.subtle` only exists in a secure
+/// context (HTTPS, or `localhost`/`127.0.0.1`) -- the browser doesn't
+/// polyfill or warn, it just leaves `crypto.subtle` `undefined`. Without
+/// this check, `sha256` above throws a bare
+/// `TypeError: Cannot read properties of undefined (reading 'digest')`
+/// deep in the PKCE flow, visible only in the devtools console; the
+/// user just sees the "Sign in" button do nothing. Checked once, up
+/// front in `login()`, so the real cause surfaces as an actual message
+/// in the UI (`App.tsx`'s existing sign-in-error `Alert`) instead.
+function assertSecureContextForLogin(): void {
+  if (typeof crypto === "undefined" || typeof crypto.subtle === "undefined") {
+    throw new Error(
+      "Sign-in needs a secure context (HTTPS, or http://localhost / http://127.0.0.1) — " +
+        `the browser doesn't expose the Web Crypto API PKCE needs on ${window.location.origin}. ` +
+        "Access this app via HTTPS or localhost/127.0.0.1 instead.",
+    );
+  }
+}
+
 /// Kicks off the real Authorization Code + PKCE flow: stashes a fresh
 /// verifier/state pair in `sessionStorage`, then navigates the browser
 /// to Keycloak's own real `/auth` endpoint. There is no return value —
 /// the next thing that runs in this app is `handleCallback`, after
 /// Keycloak redirects back with `?code=&state=`.
 export async function login(): Promise<void> {
+  assertSecureContextForLogin();
   const codeVerifier = randomUrlSafeString(64);
   const state = randomUrlSafeString(16);
   const codeChallenge = base64UrlEncode(await sha256(codeVerifier));

@@ -1,0 +1,10 @@
+target
+web/node_modules
+web/dist
+demo/data
+demo/server.log
+demo/server.pid
+.git
+.claude
+bench-data
+data

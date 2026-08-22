@@ -70,7 +70,20 @@ function App() {
             <CardDescription>Sign in with your platform account to continue.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
-            <Button className="w-full" onClick={() => void login()}>
+            <Button
+              className="w-full"
+              onClick={() => {
+                // Real Docker Hub feedback: `void login()` here used to
+                // discard a real rejection (e.g. no secure context for
+                // `crypto.subtle`) as an unhandled promise rejection --
+                // visible only in devtools, never to the person looking
+                // at the button. Routed through the same sign-in-error
+                // `Alert` below that `handleCallback`'s own failures
+                // already use.
+                setError(null);
+                login().catch((e: unknown) => setError(String(e)));
+              }}
+            >
               Sign in
             </Button>
             {error && (

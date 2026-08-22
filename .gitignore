@@ -24,6 +24,9 @@ Cargo.lock.bak
 /demo/data
 /demo/server.log
 /demo/server.pid
+# A real generated SSH host private key -- `*.key` above doesn't match
+# this literal filename (no extension).
+/demo/ssh_host_key
 
 tasks/common
 data
