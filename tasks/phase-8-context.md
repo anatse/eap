@@ -1172,3 +1172,63 @@ from the HTTP push path anyway.)
 changes whether `merge_gate::evaluate` refuses a real merge) and `3-C8` (a finding on an
 unreadable element is omitted, the same `8.10` posture as everywhere else in this phase). The
 last row in `8d-4`'s own six-way decomposition.
+
+### 2026-08-25 — `8d-4f`: the last row of `8d-4` — merge gate end to end, and visibility finally wired
+
+**`3-C2`/`3-C3` needed no new production code at all** — `merge_gate.rs` already reads whatever
+`mr_status_check` rows exist for `(mr.source_repo_id, source_tip)`, and `run_and_publish` already
+writes real ones. These two tests call `run_and_publish` directly (a plain function call, not
+through Kafka — `8d-4d`/`8d-4e`'s own triggers are already proven elsewhere) and then hit the
+*real* `POST .../merge-requests/{id}/merge` route, reusing `merge_is_blocked_by_a_real_failing_
+check_and_allowed_once_it_passes`'s own exact shape. A real bug surfaced immediately on the first
+run, though: the shared `branch_off_with_commit` test helper writes straight into a fresh temp
+checkout with no parent-directory creation, and the fixture's own SCIP-matching file path
+(`src/billing/handler.rs`) doesn't exist as a real directory yet — `std::fs::write` failed with a
+plain "No such file or directory". Fixed by using a flat filename for the real git commit (the
+SCIP occurrence rows themselves are inserted directly into Postgres and never needed to
+correspond to a real file in the tree at all — same "author the row directly" shortcut this
+phase already takes throughout).
+
+**`3-C8` needed a real design decision this row is where it got made: how does a *reader*,
+later, know which repo an element named in a finding is bound to, given `run_and_publish` never
+persists the model itself?** The model that produced a given check run's findings is read fresh
+from git at publish time and then discarded — nothing else remembers it. Storing the *elements'
+own binding repos* (not the whole model) alongside the findings, captured from that exact model,
+closes this without either (a) re-reading `architecture.yaml` from git at read time (expensive,
+and which sha's version, given the checked sha might not be the default branch's own current
+tip?) or (b) falling back to `ArchitectureStore::get_model` (wrong for the identical §8.19 reason
+`run_and_publish` itself never uses it: an MR-branch check's own model can differ from what's
+stored). `element_repos_referenced_by` walks only the finding *kinds* that actually name an
+element (`UndeclaredRelation`/`DeadRelation`/`OrphanedElement` — never `OrphanedPath`, which
+names a file in the repo already being checked, not another element at all), and `org_id`
+(fetched the same way `run_and_publish` already fetches `repo.path`, not from the stored model)
+travels alongside it — the exact scope `architecture_api.rs::binding_is_visible` requires to
+resolve a binding's own repo *name* back to a real `RepoId`.
+
+**Redaction reuses `binding_is_visible` directly rather than reimplementing it** — made
+`pub(crate)` in `architecture_api.rs`, called from a new `architecture_conformance::
+redact_details_for_caller`, wired into `check_runs.rs::list_check_runs` gated on
+`context == "architecture/conformance"` so every other check-run context's own `details` keeps
+passing through completely unfiltered, exactly as reported. This is the same "one function, not
+two" discipline this whole phase has kept to for path-glob matching (`owning_element`) and
+address normalization — a second, independent visibility check here would have been exactly the
+kind of silently-diverging implementation `architecture_api.rs`'s own module doc already warned
+about as a real, named future risk.
+
+**Proven both directions, not just the redacted one** — `alice` (an explicit `Deny` override on
+the one repo `Ledger` is bound to) never sees the finding; `bob` (no deny anywhere in the same
+org) does. Skipping the second assertion would have left this test unable to distinguish "the
+redaction works" from "the redaction eats everything, including findings it shouldn't touch" —
+the identical discipline `1a-R1`/`1a-R2` already apply to the plain model read, applied here to a
+check run's own findings instead.
+
+**This closes `8d-4`'s own six-row decomposition (`8d-4a` through `8d-4f`), and with it all of
+phase `8d`** (`8d-1`/`8d-2`/`8d-3` already `DONE`). Live-verified throughout: the demo server was
+rebuilt and restarted after every row that touched `apps/server`'s own boot wiring, stayed
+healthy each time, and `8d-4e`'s own debounce flusher was watched claiming a real manually-marked
+dirty row and publishing a real check run within seconds against the live Postgres.
+
+**Next:** `8b` (editing — a web editor writing `architecture.yaml` back through a real MR) and
+`8e` (diverse inventories — the WASM adapter contract) are the two remaining rows in the whole
+phase-8 epic, both independent of each other and of everything just shipped; the task table's own
+ordering note has no further hard sequencing constraint between them.

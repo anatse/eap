@@ -107,7 +107,7 @@ async fn authorize_shape(state: &AppState, claims: &Claims, repo_id: RepoId, org
 /// visible — the same "skip, don't reject" posture `codeowners.rs`/
 /// `git::glob` already take for a pattern or path they can't use, applied
 /// here to a name instead of a glob.
-async fn binding_is_visible(state: &AppState, claims: &Claims, org_id: Option<Uuid>, repo_name: &str) -> bool {
+pub(crate) async fn binding_is_visible(state: &AppState, claims: &Claims, org_id: Option<Uuid>, repo_name: &str) -> bool {
     let Ok(path) = RepoPath::new(repo_name) else {
         return false;
     };

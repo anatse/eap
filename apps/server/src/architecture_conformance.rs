@@ -155,13 +155,125 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
     let has_findings = !l3_findings.is_empty() || !l2_findings.is_empty();
     let conclusion = if blocking && has_findings { CheckConclusion::Failure } else { CheckConclusion::Success };
 
+    // `3-C8`/plan §A8: every element name any finding below names, mapped
+    // to its own binding repos -- captured from *this exact* model (never
+    // `get_model`, same reasoning as everywhere else in this function),
+    // so a redaction step reading this back later applies the right
+    // visibility rule even for an MR-branch check whose model differs
+    // from the stored default-branch one. `org_id` travels alongside it:
+    // `architecture_api.rs::binding_is_visible`'s own required scope for
+    // resolving a binding's own repo *name* to a real `RepoId`.
+    let element_repos = element_repos_referenced_by(&l3_findings, &l2_findings, &model);
+
     let details = serde_json::json!({
         "model_modified": model_modified,
         "blocking": blocking,
+        "org_id": repo.org_id,
+        "element_repos": element_repos,
         "l3": { "status": l3_status, "findings": l3_findings },
         "l2": { "findings": l2_findings },
     });
     publish(deps, repo_id, sha, conclusion, details).await
+}
+
+/// Every element name any L3/L2 finding below references (`from`/`to`/
+/// `element` — never `OrphanedPath`'s own `path`, which names a file in
+/// the repo already being checked, not another element), mapped to that
+/// element's own declared binding repos. A caller-side redaction step
+/// (task `8d-4f`) reads this back to decide, per finding, whether every
+/// element it names is one the caller may actually see — the same
+/// binding-level visibility rule `architecture_api.rs::binding_is_visible`
+/// already enforces for the plain model read, applied here instead of a
+/// second, silently-diverging implementation.
+fn element_repos_referenced_by(l3_findings: &[architecture::Finding], l2_findings: &[architecture::L2Finding], model: &architecture::Model) -> std::collections::BTreeMap<String, Vec<String>> {
+    use architecture::{FindingKind, L2FindingKind};
+    let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for finding in l3_findings {
+        match &finding.kind {
+            FindingKind::UndeclaredRelation { from, to } | FindingKind::DeadRelation { from, to } => {
+                names.insert(from);
+                names.insert(to);
+            }
+            FindingKind::OrphanedElement { element } => {
+                names.insert(element);
+            }
+            FindingKind::OrphanedPath { .. } => {}
+        }
+    }
+    for finding in l2_findings {
+        match &finding.kind {
+            L2FindingKind::UndeclaredRelation { from, to, .. } | L2FindingKind::DeadRelation { from, to, .. } => {
+                names.insert(from);
+                names.insert(to);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|name| model.elements.iter().find(|e| e.name == name).map(|e| (name.to_string(), e.bindings.iter().map(|b| b.repo.clone()).collect())))
+        .collect()
+}
+
+/// Task `8d-4f`, plan §A8/§8.10: redacts every finding in a real
+/// `architecture/conformance` check run's own `details` that names an
+/// element the caller may not read — never *which* elements exist or
+/// what the model's own shape is (that's tier 1's own job, unrelated to
+/// this check run), only whether a specific finding's own text is safe
+/// to hand back. An element with no recorded bindings (an abstract
+/// element, or one this run never touched) is vacuously visible — there
+/// is nothing to redact it against, the same "absence, not overreach"
+/// posture the rest of this phase already takes.
+///
+/// No `Claims`/caller exists at *publish* time (`run_and_publish` runs
+/// from a background trigger) — this is deliberately a separate, later
+/// step, called from whichever route actually serves a check run back to
+/// a human (`check_runs.rs::list_check_runs`).
+pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &auth::Claims, details: &serde_json::Value) -> serde_json::Value {
+    let org_id: Option<uuid::Uuid> = details.get("org_id").and_then(|v| v.as_str()).and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let Some(element_repos) = details.get("element_repos").and_then(|v| v.as_object()) else {
+        // No `element_repos` at all -- either an error/no-model publish
+        // (nothing to redact) or a check run from before this field
+        // existed; either way, nothing this function can act on.
+        return details.clone();
+    };
+
+    let mut visible: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for repos in element_repos.values() {
+        let Some(repos) = repos.as_array() else { continue };
+        for repo in repos {
+            let Some(repo_name) = repo.as_str() else { continue };
+            if visible.contains_key(repo_name) {
+                continue;
+            }
+            let ok = crate::architecture_api::binding_is_visible(state, claims, org_id, repo_name).await;
+            visible.insert(repo_name.to_string(), ok);
+        }
+    }
+    let element_visible = |name: &str| -> bool {
+        match element_repos.get(name).and_then(|v| v.as_array()) {
+            None => true, // an element this run never resolved bindings for -- nothing to redact against
+            Some(repos) if repos.is_empty() => true,
+            Some(repos) => repos.iter().filter_map(|r| r.as_str()).any(|r| visible.get(r).copied().unwrap_or(false)),
+        }
+    };
+    let finding_visible = |finding: &serde_json::Value| -> bool {
+        for field in ["from", "to", "element"] {
+            if let Some(name) = finding.get(field).and_then(|v| v.as_str()) {
+                if !element_visible(name) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut redacted = details.clone();
+    for section in ["l3", "l2"] {
+        if let Some(findings) = redacted.get_mut(section).and_then(|s| s.get_mut("findings")).and_then(|f| f.as_array_mut()) {
+            findings.retain(finding_visible);
+        }
+    }
+    redacted
 }
 
 async fn publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid, conclusion: CheckConclusion, details: serde_json::Value) -> Result<CheckRun> {

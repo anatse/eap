@@ -201,17 +201,37 @@ pub async fn report_check_run(
     }
 }
 
+/// Task `8d-4f`, plan §A8/§8.10: a caller's `read` on the *checked*
+/// repository (`authorize`, above) is not the same as `read` on every
+/// repository an `architecture/conformance` finding's own elements are
+/// bound to — this route's own `id` only ever names the repo whose
+/// commit is being checked, never the repos its model's bindings point
+/// at. `architecture_conformance::redact_details_for_caller` is the one
+/// place that gap is closed, called only for that one real context so
+/// every other check-run context's own `details` keeps passing through
+/// unfiltered, exactly as reported.
 pub async fn list_check_runs(State(state): State<AppState>, headers: HeaderMap, Path((id, sha)): Path<(Uuid, String)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
-    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
-        return response;
-    }
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
     let sha = match Oid::new(sha) {
         Ok(sha) => sha,
         Err(e) => return error_response(e),
     };
     match state.check_runs.list_check_runs(repo_id, &sha).await {
-        Ok(checks) => Json(checks.into_iter().map(CheckRunResponse::from).collect::<Vec<_>>()).into_response(),
+        Ok(checks) => {
+            let mut responses = Vec::with_capacity(checks.len());
+            for check in checks {
+                let mut response = CheckRunResponse::from(check);
+                if response.context == crate::architecture_conformance::CONFORMANCE_CHECK_CONTEXT {
+                    response.details_json = crate::architecture_conformance::redact_details_for_caller(&state, &claims, &response.details_json).await;
+                }
+                responses.push(response);
+            }
+            Json(responses).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

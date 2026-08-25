@@ -1786,6 +1786,100 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "a caller without read on the project must be refused the whole model -- 1a-R3: {body}");
     }
 
+    /// `3-C8`/plan §A8: the same three-repo visibility fixture
+    /// [`architecture_read_route_applies_the_three_tier_visibility_rule`]
+    /// already established, applied this time to a real
+    /// `architecture/conformance` finding read back through
+    /// `check_runs.rs::list_check_runs` — `Billing` bound to a readable
+    /// repo, `Ledger` bound to one the caller cannot read, and a single
+    /// real L2 finding naming both. Proven both directions: `alice`
+    /// (denied `hidden_repo`) never sees it; `bob` (no deny anywhere)
+    /// does — the same "prove the redaction isn't just eating everything"
+    /// discipline `1a-R1`/`1a-R2` already apply to the plain model read.
+    #[tokio::test]
+    async fn a_finding_on_an_element_the_caller_cannot_read_is_omitted_from_the_response() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let (org_id, ..) = create_test_repo_in_new_org(&state).await;
+        let source_repo = create_repo_in_org(&state, org_id, &format!("source-{suffix}")).await;
+        let visible_repo = create_repo_in_org(&state, org_id, &format!("visible-{suffix}")).await;
+        let hidden_repo = create_repo_in_org(&state, org_id, &format!("hidden-{suffix}")).await;
+        let visible_repo_path = state.metadata.get_repository(visible_repo).await.unwrap().path.to_string();
+        let hidden_repo_path = state.metadata.get_repository(hidden_repo).await.unwrap().path.to_string();
+
+        let yaml = format!(
+            "elements:\n  - name: Billing\n    kind: component\n    bindings:\n      - repo: \"{visible_repo_path}\"\n  - name: Ledger\n    kind: component\n    bindings:\n      - repo: \"{hidden_repo_path}\"\nenvironments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n"
+        );
+        let model = architecture::parse(&yaml).unwrap();
+
+        let source_disk_path = state.storage.repo_dir(source_repo);
+        let work_dir = tempfile::tempdir().unwrap();
+        let work = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], work).await;
+        run_git(&["config", "user.email", "test@example.com"], work).await;
+        run_git(&["config", "user.name", "Test"], work).await;
+        std::fs::write(work_dir.path().join("architecture.yaml"), &yaml).unwrap();
+        run_git(&["add", "architecture.yaml"], work).await;
+        run_git(&["commit", "-m", "declare Billing and Ledger, bound to two other repos"], work).await;
+        run_git(&["push", source_disk_path.to_str().unwrap(), "main"], work).await;
+        let output = tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(work).output().await.unwrap();
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        state.architecture.replace_model(source_repo, Some(org_id.as_uuid()), &sha, &model).await.unwrap();
+        let prod_env = state.architecture.ensure_environment(org_id.as_uuid(), "prod").await.unwrap();
+        let entries = vec![
+            architecture::InventoryEntry { element: "Billing".to_string(), address: Some("svc:1".to_string()), version: None, references: vec![] },
+            architecture::InventoryEntry { element: "Ledger".to_string(), address: None, version: None, references: vec!["svc:1".to_string()] },
+        ];
+        state.architecture.replace_deployment_units(source_repo, prod_env, &entries, "ref", "digest").await.unwrap();
+
+        let deps = crate::architecture_conformance::ConformanceDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            architecture: state.architecture.clone(),
+            code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        };
+        let oid = common::Oid::new(sha.clone()).unwrap();
+        let check_run = crate::architecture_conformance::run_and_publish(&deps, source_repo, &oid).await.unwrap();
+        assert_eq!(
+            check_run.details["l2"]["findings"].as_array().unwrap().len(),
+            1,
+            "sanity: the fixture must produce exactly one real finding naming Ledger: {:?}",
+            check_run.details
+        );
+
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        bind_repo_and_invalidate(&state, org_id, hidden_repo, "alice", metadata::Role::Reader, metadata::Effect::Deny).await;
+
+        let bob = authenticated_as(&pool, "bob").await;
+        bind_and_invalidate(&state, org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{source_repo}/commits/{sha}/check-runs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let alice_check = body.as_array().unwrap().iter().find(|c| c["context"] == "architecture/conformance").expect("the check run itself must still be listed");
+        assert_eq!(
+            alice_check["details_json"]["l2"]["findings"].as_array().unwrap().len(),
+            0,
+            "a finding naming an element bound only to an unreadable repo must be omitted, not just its own repo name: {alice_check}"
+        );
+
+        let (status, body) = get_json_as(&app, Some(&bob), &format!("/repos/{source_repo}/commits/{sha}/check-runs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bob_check = body.as_array().unwrap().iter().find(|c| c["context"] == "architecture/conformance").unwrap();
+        assert_eq!(
+            bob_check["details_json"]["l2"]["findings"].as_array().unwrap().len(),
+            1,
+            "a caller who can read every element's own bound repo must still see the real finding -- redaction must not eat everything indiscriminately: {bob_check}"
+        );
+    }
+
     /// `S-28`: "the rule is new, the mechanism is old" -- tier 3 (plan
     /// §2.2's deployment row) reuses the exact same per-repository
     /// `enforce` call tier 2 already does, just aggregated with "at least
@@ -9278,6 +9372,116 @@ mod tests {
 
             let tip = rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/main").await;
             assert_eq!(tip, base_oid, "a gate-blocked merge attempt must never move the target branch -- the gate runs before any git work");
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 8, 8d-4f -- `architecture/conformance` tied to the real
+        // Merge Gate, end to end. `run_and_publish` is called directly
+        // (a plain function call, not through Kafka) -- 8d-4d/8d-4e's own
+        // trigger mechanisms are already proven elsewhere; what these two
+        // tests prove is that once a real check run lands, `merge_gate`
+        // actually honors it, the same way `merge_is_blocked_by_a_real_
+        // failing_check_and_allowed_once_it_passes` already proves for an
+        // ordinary CI-reported check.
+        // ------------------------------------------------------------------
+
+        async fn conformance_deps(state: &AppState) -> crate::architecture_conformance::ConformanceDeps {
+            crate::architecture_conformance::ConformanceDeps {
+                git_backend: state.git_backend.clone(),
+                metadata: state.metadata.clone(),
+                architecture: state.architecture.clone(),
+                code_intel: state.code_intel.clone(),
+                check_runs: state.check_runs.clone(),
+            }
+        }
+
+        /// Pushes `architecture.yaml` declaring `Billing`/`Ledger` (no
+        /// relation between them, both bound to `repo_id`'s own path) to
+        /// `main`, branches `feature` off it with one real file, and
+        /// seeds two `code_symbol_occurrence` rows that make `Billing`
+        /// reference `Ledger` -- the exact real fixture
+        /// `architecture_conformance.rs`'s own `3-C1` test already uses,
+        /// reused here at the HTTP layer instead of calling `run_and_publish`
+        /// in isolation.
+        async fn seed_undeclared_relation_finding(state: &AppState, repo_id: RepoId, disk_path: &std::path::Path) -> String {
+            let repo_path = state.metadata.get_repository(repo_id).await.unwrap().path.to_string();
+            let yaml = format!(
+                "elements:\n  - name: Billing\n    kind: component\n    bindings:\n      - repo: \"{repo_path}\"\n        path_glob: \"src/billing/**\"\n  - name: Ledger\n    kind: component\n    bindings:\n      - repo: \"{repo_path}\"\n        path_glob: \"src/ledger/**\"\n"
+            );
+            init_branch_with_commit(disk_path, "main", "architecture.yaml", yaml.as_bytes()).await;
+            // A flat filename -- `branch_off_with_commit` writes straight
+            // into its own fresh temp checkout with no parent-directory
+            // creation, unlike the nested SCIP paths seeded below, which
+            // never need to correspond to a real file in the git tree at
+            // all (only the commit sha itself, and any real commit works).
+            let source_sha = branch_off_with_commit(disk_path, "main", "feature", "billing_handler.rs", b"// touches billing\n").await;
+
+            sqlx::query(
+                "INSERT INTO code_symbol_occurrence (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) \
+                 VALUES ($1, $2, 'sym1', NULL, 'src/ledger/lib.rs', true, 1, 0, 1, 1)",
+            )
+            .bind(repo_id.as_uuid())
+            .bind(&source_sha)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO code_symbol_occurrence (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) \
+                 VALUES ($1, $2, 'sym1', NULL, 'src/billing/handler.rs', false, 1, 0, 1, 1)",
+            )
+            .bind(repo_id.as_uuid())
+            .bind(&source_sha)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            source_sha
+        }
+
+        /// `3-C2`: blocking on + a real finding -> `Failure` -> the real
+        /// merge route refuses.
+        #[tokio::test]
+        async fn with_blocking_enabled_a_finding_turns_the_check_run_into_a_failure_and_the_merge_gate_refuses() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("conformance-gate-repo")).await;
+            let source_sha = seed_undeclared_relation_finding(&state, repo_id, &disk_path).await;
+
+            state.architecture.set_blocking(repo_id, true).await.unwrap();
+            let deps = conformance_deps(&state).await;
+            let oid = common::Oid::new(source_sha).unwrap();
+            let check_run = crate::architecture_conformance::run_and_publish(&deps, repo_id, &oid).await.unwrap();
+            assert_eq!(check_run.conclusion, Some(metadata::CheckConclusion::Failure), "sanity: blocking on + a real finding must publish Failure: {:?}", check_run.details);
+
+            let app = build_app(state);
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a real architectural finding with blocking enabled must actually stop the merge: {body}");
+            assert!(body.as_str().unwrap_or_default().contains("check"), "the reason should name the failing check: {body}");
+        }
+
+        /// `3-C3`: the identical finding, blocking left at its default
+        /// (off) -> `Success` -> the merge is allowed. Proves the default
+        /// is genuinely safe, not just documented as such.
+        #[tokio::test]
+        async fn with_blocking_disabled_the_same_finding_leaves_the_merge_allowed() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("conformance-gate-repo")).await;
+            let source_sha = seed_undeclared_relation_finding(&state, repo_id, &disk_path).await;
+
+            // Blocking is never enabled -- the default.
+            let deps = conformance_deps(&state).await;
+            let oid = common::Oid::new(source_sha).unwrap();
+            let check_run = crate::architecture_conformance::run_and_publish(&deps, repo_id, &oid).await.unwrap();
+            assert_eq!(check_run.conclusion, Some(metadata::CheckConclusion::Success), "sanity: the same finding with blocking off must still publish Success: {:?}", check_run.details);
+            assert!(!check_run.details["l3"]["findings"].as_array().unwrap().is_empty(), "sanity: the finding must be real, not an empty fixture that trivially passes");
+
+            let app = build_app(state);
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "the default (blocking off) must leave the merge allowed despite the real finding: {body}");
         }
 
         // ------------------------------------------------------------------
