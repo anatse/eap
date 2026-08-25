@@ -309,3 +309,73 @@ live, independent of how long the backlog replay takes to finish. Correctness it
 within the session — it will land on its own once the consumer group's replay reaches it.
 
 **Next:** `8a-6` (diagram renderer — blocked on `S-8`..`S-12` per plan §10.3/§10.4, phase-blocking).
+
+---
+
+## 2026-08-25 — `8a-6`: the renderer split cleanly along a real test-infrastructure gap
+
+**Where the line falls, and why it's not arbitrary.** Asked the user how to handle `S-12`
+("the renderer still initializes mermaid with `securityLevel: 'strict'`") before writing any
+frontend code: `S-8`..`S-11` are all backend logic (safe mermaid-source generation, safe
+`href` computation) and fit `cargo test` exactly; `S-12` is inherently a frontend property, and
+`web/` has **no JS test runner configured at all** — no vitest/jest, no `.test.ts` file
+anywhere in the tree. Introducing one mid-feature would be a real, separate infra decision
+(`IMPLEMENTATION_PRINCIPLES.md` §3's "spike before an unknown," not something to fold into an
+already-large security-sensitive task). User's call: backend-only testing this task, build the
+frontend component too, leave `S-12` as a code-comment guard, name the gap explicitly rather
+than pretend it's covered.
+
+**The security-relevant logic lives entirely in `crates/architecture/src/diagram.rs`, a pure
+function, by design — not by accident.** `render(model: &Model) -> Diagram` generates the
+mermaid source; `node_href(node_id: &str) -> String` computes each node's link target from
+*only* the synthetic id, with no way to reach any model field at all (the function's own
+signature makes `S-10`/`S-11` structurally true, not just tested true). The frontend
+(`ArchitectureDiagram.tsx`) never builds or edits an `href` — it renders the already-safe
+source through the same strict-mode `mermaid.render` `MermaidDiagram.tsx` uses, then walks the
+resulting SVG purely mechanically (mermaid's own `flowchart-<nodeId>-<counter>` DOM-id
+convention) to wrap each node in the `<a>` it was handed. This mirrors §11.6's own reasoning
+for the sverka engine (`merge_gate::evaluate`'s precedent) applied to a different piece of this
+same crate: keep the part that has to be exhaustively correct as an I/O-free function, keep the
+coordinating/rendering shell mechanical.
+
+**`§10.4`'s real attack, defused precisely, not by over-escaping.** `securityLevel: "strict"`
+already HTML-escapes rendered text (confirmed by re-reading `MermaidDiagram.tsx`'s own doc
+comment) — what it doesn't stop is a label breaking *mermaid's own syntax*, e.g. the plan's own
+example `A"] --> Evil["` closing a quoted node label early and smuggling a real new edge into
+the graph. `escape_label` only touches the one character that can terminate a quoted mermaid
+label (`"` → `#quot;`, mermaid's own entity) plus newlines (flattened to a space, since a raw
+one would break the single-line node/edge grammar this generator relies on) — deliberately not
+a blanket HTML-escape, since strict mode already owns that half. `an_element_name_containing_
+mermaid_syntax_does_not_alter_the_graph_structure`'s first version asserted on a naive
+`source.matches("-->").count()`, which double-counted: the escaped adversarial label still
+contains the literal text `--> ` as *inert* content once safely quoted, which is exactly the
+point (the label reaches the diagram, escaped; it just can't act as syntax) — not a bug in the
+escaping. Fixed the test to count actual edge *lines* (`    n<id> -->`) rather than a raw
+substring, so it asserts the real property instead of a coincidental character count.
+
+**`href`'s destination is a same-page anchor (`#arch-node-<id>`), an honest MVP, not a stub.**
+No per-element detail page exists anywhere in this phase's own scope yet to link to, and
+resolving `arch_binding.repo` (free text, per `8a-5`'s own documented deviation) to a real
+browsable route would need work no row in this phase's task table asks for yet. Building that
+resolution now would be exactly the "design for a hypothetical" `IMPLEMENTATION_PRINCIPLES.md`
+warns against — the anchor is a real, working, minimal link target today, upgradeable once an
+actual destination exists, not a placeholder pretending to be finished.
+
+**Frontend housekeeping, not scope creep:** pulled `ensureInitialized` out of
+`MermaidDiagram.tsx` into `web/src/lib/mermaidInit.ts` (matching this codebase's own existing
+`web/src/lib/*.ts` convention) rather than re-exporting it from a component file — oxlint's own
+`react(only-export-components)` rule flagged the re-export as breaking Fast Refresh; the fix
+also happens to be the *more* correct shape for "exactly one place this setting is ever
+written," since a shared non-component module is a cleaner single source of truth than a
+component file that happens to also export a function. `npx tsc -b` and `npm run lint` both
+clean after the move.
+
+**The real, named gap this leaves:** `S-12` has no automated regression guard. If `web/` ever
+gains a real JS test runner (a decision for whenever the frontend surface justifies the
+investment, not forced by this task), the very first test worth writing there is "`mermaid.
+initialize` is called with `securityLevel: 'strict'`" — trivial once the infra exists, not
+possible honestly before it does.
+
+**Next:** `8a-7` (three-tier authorization + REST read route — plan §2.2; this is also where a
+real page could finally consume `ArchitectureDiagram`, once there's a route to fetch a
+`Diagram` from).

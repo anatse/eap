@@ -1,13 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import mermaid from "mermaid";
-
-let initialized = false;
-function ensureInitialized() {
-  if (!initialized) {
-    mermaid.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "strict" });
-    initialized = true;
-  }
-}
+import { ensureInitialized } from "../lib/mermaidInit";
 
 /// UI-1e: real client-side Mermaid rendering for a ```mermaid fenced
 /// block inside a rendered markdown file -- `mermaid` has first-party JS

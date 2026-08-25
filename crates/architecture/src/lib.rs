@@ -24,10 +24,12 @@
 //! security requirements, §11 architectural sweep). Decision log for this
 //! phase specifically: `tasks/phase-8-context.md`.
 
+mod diagram;
 mod overlap;
 mod parser;
 mod store;
 
+pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use overlap::owning_element;
 pub use parser::{Binding, Element, ElementKind, Model, ParseError, Relation, parse};
 pub use store::ArchitectureStore;
