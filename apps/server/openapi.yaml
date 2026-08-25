@@ -2651,6 +2651,64 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `write` on this repository.
+  /repos/{id}/commits/{sha}/code-index:
+    post:
+      operationId: uploadCodeIndex
+      summary: Upload a gzip-compressed SCIP index for a commit (Phase 8, 8d-3).
+      description: >
+        One step — body → gzip decompress → stored, queryable occurrences
+        (plan §8.16: no presigned-URL multi-step upload, added only if
+        someone genuinely hits the limit). The compressed body itself is
+        capped well below the git route's own 512 MiB (this route's own
+        `DefaultBodyLimit`); independently, the *uncompressed* stream is
+        capped and checked mid-decompression, not after — a gzip bomb
+        never fully materializes (plan §10.2). `sha` must already exist
+        in this repository. The uploader's own subject and PAT
+        `token_kind` are recorded (plan §10.6), the same shape
+        `crates/agentgw`'s own MCP tool provenance already uses.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Indexed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [occurrences_indexed]
+                properties:
+                  occurrences_indexed:
+                    type: integer
+        "400":
+          description: Not a valid gzip stream, or a corrupt/rejected SCIP payload (a bad protobuf, or a document path that's absolute or contains `..`, plan §10.14).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: This commit sha does not exist in the repository.
+        "413":
+          description: The compressed body, or the index's own uncompressed size or compression ratio, exceeds this route's own limit.
   /repos/{id}/commits/{sha}/comments:
     get:
       operationId: listCommitComments

@@ -25,6 +25,7 @@ mod dlq;
 mod events;
 mod check_runs;
 mod cluster_membership;
+mod code_index;
 mod codeowners;
 mod failure_summary;
 mod gc;
@@ -993,6 +994,16 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/commits/{sha}/check-runs",
             get(check_runs::list_check_runs).post(check_runs::report_check_run).patch(check_runs::report_check_run),
         )
+        // Phase 8, 8d-3: inbound SCIP-index upload (`code_index.rs`) --
+        // own `DefaultBodyLimit` override, same "not the git route's
+        // inherited 512 MiB, its own much smaller one" reasoning that
+        // route's own comment already documents, scoped to just this
+        // method router via `MethodRouter::route_layer`, not the whole
+        // outer `Router`.
+        .route(
+            "/repos/{id}/commits/{sha}/code-index",
+            post(code_index::upload_code_index).route_layer(axum::extract::DefaultBodyLimit::max(code_index::MAX_COMPRESSED_BODY_BYTES)),
+        )
         // P2-7: commit comments (`commit_comments.rs`) + task-reference
         // patterns and their per-commit matches (`task_references.rs`).
         .route(
@@ -1418,6 +1429,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/code-index", body: Some("x") },
         RouteSpec {
             method: "POST",
             path: "/repos/{id}/commits/{sha}/check-runs",
@@ -1762,6 +1774,219 @@ mod tests {
             !architecture_api::any_repo_readable(&state, &claims, &[unreadable_repo]).await,
             "none of the repos in this set are readable, so the check must fail"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Task 8d-3 — `POST /repos/{id}/commits/{sha}/code-index`.
+    // ------------------------------------------------------------------
+
+    fn fixture_scip_bytes() -> Vec<u8> {
+        use protobuf::Message;
+        use scip::types::{Document, Index, Occurrence as ScipOccurrence, SymbolInformation, SymbolRole};
+        let mut occ = ScipOccurrence::new();
+        occ.range = vec![1, 0, 1];
+        occ.symbol = "test-fixture cargo code-index 0.0.0 Widget#".to_string();
+        occ.symbol_roles = SymbolRole::Definition as i32;
+        let mut symbol_info = SymbolInformation::new();
+        symbol_info.symbol = occ.symbol.clone();
+        symbol_info.display_name = "Widget".to_string();
+        let mut doc = Document::new();
+        doc.relative_path = "src/lib.rs".to_string();
+        doc.occurrences = vec![occ];
+        doc.symbols = vec![symbol_info];
+        let mut index = Index::new();
+        index.documents = vec![doc];
+        index.write_to_bytes().expect("a freshly built Index should always serialize")
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn post_bytes_as(app: &Router, auth: Option<&str>, uri: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let mut builder = Request::builder().method("POST").uri(uri).header("content-type", "application/gzip");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
+    /// A repo with one real commit, over git's local transport — the
+    /// same `seed_bare_repo`-style fixture, but this row's own tests
+    /// need the resulting commit sha back, which that helper doesn't
+    /// return.
+    async fn create_repo_with_one_commit(state: &AppState) -> (RepoId, String) {
+        let (repo_id, bare_path) = create_test_repo(state, &format!("code-index-{}", Uuid::new_v4().simple())).await;
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.path().join("lib.rs"), b"fn widget() {}\n").unwrap();
+        run_git(&["add", "lib.rs"], dir).await;
+        run_git(&["commit", "-m", "c1"], dir).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], dir).await;
+        let sha = rev_parse(dir, "main").await;
+        (repo_id, sha)
+    }
+
+    /// `3-S1`: the happy path — a real write-scoped PAT uploads a
+    /// gzipped real SCIP index and it becomes queryable through
+    /// `find_occurrences`, the same read this route's own write feeds.
+    #[tokio::test]
+    async fn a_ci_caller_with_a_write_pat_can_upload_a_gzipped_scip_index_and_it_becomes_queryable() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, sha) = create_repo_with_one_commit(&state).await;
+
+        let alice = authenticated_as(&pool, "alice").await;
+        // `authenticated_as` mints a PAT with no repo scope at all --
+        // this org-less repo's own `AllowedUnscoped` default (any
+        // authenticated caller) is what actually grants write here, the
+        // same Phase-0 posture every other org-less-repo test in this
+        // file already relies on.
+        let app = build_app(state.clone());
+        let (status, body) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), gzip_bytes(&fixture_scip_bytes())).await;
+        assert_eq!(status, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+
+        let found = state.code_intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
+        assert_eq!(found.len(), 1, "the uploaded index must be queryable through the same store a real CI upload feeds");
+    }
+
+    /// `3-S2`/`S-5`: an index whose *compressed* body exceeds this
+    /// route's own `DefaultBodyLimit` override is rejected with `413`,
+    /// never silently truncated and accepted as a real (partial) index.
+    #[tokio::test]
+    async fn an_index_over_the_body_limit_is_rejected_with_413_not_a_truncated_index() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, sha) = create_repo_with_one_commit(&state).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        // Genuinely incompressible-ish random-looking bytes past the
+        // route's own compressed-body ceiling -- not a claim about the
+        // *uncompressed* size (this is axum's own `DefaultBodyLimit`
+        // rejecting the request body itself, before the handler, let
+        // alone `decompress_gzip_with_limit`, ever runs).
+        let oversized: Vec<u8> = (0..(code_index::MAX_COMPRESSED_BODY_BYTES + 1024)).map(|i| (i % 251) as u8).collect();
+        let (status, _) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), oversized).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "an oversized body must be refused outright, not truncated and processed");
+    }
+
+    /// `3-S3`: the same repo-write control a check-run publish already
+    /// gets — a caller with no standing on this specific repo is 403.
+    #[tokio::test]
+    async fn uploading_an_index_for_a_repo_the_caller_cannot_write_is_403() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (org_id, _disk_path, _address) = create_test_repo_in_new_org(&state).await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("no-write-{suffix}")).await;
+        // Reader, not Write -- deliberately the wrong side of the line
+        // this route needs.
+        let bob = authenticated_as(&pool, "bob").await;
+        bind_repo_and_invalidate(&state, org_id, repo_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let app = build_app(state);
+
+        let (status, _) = post_bytes_as(&app, Some(&bob), &format!("/repos/{repo_id}/commits/{}/code-index", "0".repeat(40)), gzip_bytes(&fixture_scip_bytes())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// `3-S4`: a corrupt payload is a `400`, and the previous good index
+    /// survives it untouched.
+    #[tokio::test]
+    async fn a_corrupt_protobuf_payload_is_a_400_and_leaves_the_previous_index_intact() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, sha) = create_repo_with_one_commit(&state).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state.clone());
+
+        let (status, _) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), gzip_bytes(&fixture_scip_bytes())).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), gzip_bytes(b"this is not a scip protobuf message")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {}", String::from_utf8_lossy(&body));
+
+        let found = state.code_intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
+        assert_eq!(found.len(), 1, "a corrupt upload must not wipe the previous good index");
+    }
+
+    /// `3-S5`: re-uploading the same commit replaces the index
+    /// atomically — `index_scip_bytes`'s own delete-then-insert
+    /// transaction, exercised here through the real route rather than
+    /// only at `crates/intelligence`'s own level.
+    #[tokio::test]
+    async fn re_uploading_the_same_commit_replaces_the_index_atomically() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, sha) = create_repo_with_one_commit(&state).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state.clone());
+
+        for _ in 0..2 {
+            let (status, body) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), gzip_bytes(&fixture_scip_bytes())).await;
+            assert_eq!(status, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        }
+
+        let found = state.code_intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
+        assert_eq!(found.len(), 1, "re-uploading the identical index for the same commit must not duplicate rows");
+    }
+
+    /// `S-14`, plan §10.6: the uploader's own subject and token kind are
+    /// recorded — checked directly against `agent_provenance`, the same
+    /// `db_inspection_*`-style direct-query proof this file's other
+    /// provenance-adjacent tests already use.
+    #[tokio::test]
+    async fn an_uploaded_index_records_its_uploader_subject_and_token_kind() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, sha) = create_repo_with_one_commit(&state).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let (status, _) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{sha}/code-index"), gzip_bytes(&fixture_scip_bytes())).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let row: (String, String) = sqlx::query_as("SELECT subject, token_kind FROM agent_provenance WHERE repo_id = $1 AND action = 'upload_code_index'")
+            .bind(repo_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.0, "alice");
+        assert_eq!(row.1, "human", "a Basic-auth PAT minted with no agent scope must record as human, not agent");
+    }
+
+    /// `S-15`, plan §10.6: an index for a sha that doesn't exist in this
+    /// repository is rejected outright, never silently accepted and
+    /// attributed to a commit that was never actually pushed.
+    #[tokio::test]
+    async fn an_index_for_a_sha_that_does_not_exist_in_the_repo_is_rejected() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, _real_sha) = create_repo_with_one_commit(&state).await;
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state);
+
+        let never_pushed_sha = "f".repeat(40);
+        let (status, _) = post_bytes_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{never_pushed_sha}/code-index"), gzip_bytes(&fixture_scip_bytes())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// Seeds a bare repo with one commit over git's *local* transport —

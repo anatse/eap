@@ -91,6 +91,21 @@ impl CodeIntelIndex {
     pub async fn index_scip_bytes(&self, repo_id: RepoId, commit_sha: &str, scip_bytes: &[u8]) -> Result<usize> {
         let index = Index::parse_from_bytes(scip_bytes).map_err(|e| Error::InvalidInput(format!("failed to parse SCIP index: {e}")))?;
 
+        // Phase 8, 8d-3 (plan §10.14): `relative_path` is set by whoever
+        // uploaded the index, and it participates in path-glob matching
+        // once a later slice reads these rows back for L3 sverka -- an
+        // absolute path or a `..` segment could misattribute a file to
+        // the wrong element. Rejected on receipt, for the whole index at
+        // once (checked before any row is built, not discovered mid-
+        // transaction): a corrupt/hostile index must leave the previous
+        // one intact, the same `3-S4` discipline a malformed protobuf
+        // already gets.
+        for doc in &index.documents {
+            if doc.relative_path.starts_with('/') || doc.relative_path.split('/').any(|segment| segment == "..") {
+                return Err(Error::InvalidInput(format!("document path {:?} is absolute or contains '..'", doc.relative_path)));
+            }
+        }
+
         let mut rows: Vec<OccurrenceRow> = Vec::new();
         for doc in &index.documents {
             for occ in &doc.occurrences {
@@ -673,6 +688,43 @@ mod tests {
 
         let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
         assert_eq!(all.len(), 2, "re-indexing the same commit must not accumulate duplicate rows");
+    }
+
+    fn fixture_scip_bytes_with_path(relative_path: &str) -> Vec<u8> {
+        let mut occ = ScipOccurrence::new();
+        occ.range = vec![1, 0, 1];
+        occ.symbol = "rust-analyzer cargo fixture 0.0.0 Widget#".to_string();
+        occ.symbol_roles = SymbolRole::Definition as i32;
+
+        let mut doc = Document::new();
+        doc.relative_path = relative_path.to_string();
+        doc.occurrences = vec![occ];
+
+        let mut index = Index::new();
+        index.documents = vec![doc];
+        index.write_to_bytes().expect("a freshly built Index should always serialize")
+    }
+
+    /// `S-25`, plan §10.14: an absolute path or a `..` segment in an
+    /// uploaded index's own `relative_path` is refused outright, and a
+    /// prior good index must survive the rejected upload untouched --
+    /// checked directly, not assumed from "the whole call returned
+    /// `Err`, so presumably nothing was written."
+    #[tokio::test]
+    async fn an_absolute_path_or_dot_dot_in_an_uploaded_index_is_refused_and_leaves_the_previous_index_intact() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let intel = CodeIntelIndex::new(pool.clone());
+        let repo_id = make_repo(&pool).await;
+
+        intel.index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes()).await.unwrap();
+
+        for bad_path in ["/etc/passwd", "../../etc/passwd", "src/../../secret.rs"] {
+            let err = intel.index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes_with_path(bad_path)).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)), "{bad_path:?}: {err:?}");
+        }
+
+        let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
+        assert_eq!(all.len(), 2, "the previous good index must be untouched by every rejected upload");
     }
 
     #[tokio::test]

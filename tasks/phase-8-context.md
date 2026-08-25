@@ -752,3 +752,63 @@ tests, not caught by running them.
 
 **Next:** `8d-3` (SCIP ingestion route — genuinely new surface in this codebase, real
 streaming-gzip-with-abort defense, `flate2` becomes a new dependency).
+
+---
+
+## 2026-08-25 — `8d-3`: the ingestion route, and three real bugs the tests actually caught
+
+**§10.2's streaming defense, both checks inside the read loop, not after it.**
+`decompress_gzip_with_limit` (`apps/server/src/code_index.rs`) reads a gzip stream in fixed
+64 KiB chunks; after every chunk it checks both the running uncompressed total against an
+absolute ceiling (128 MiB) and the running ratio of uncompressed-so-far to the *whole*
+compressed input against a ratio ceiling (100×) — either one aborts immediately. `flate2`
+becomes this workspace's first dependency for real streaming (de)compression; confirmed by
+research before writing this that no such precedent existed anywhere in `apps/server` (the git
+route's own 512 MiB `DefaultBodyLimit` is a plain buffered-then-checked ceiling on the
+*compressed* body, a different mechanism entirely).
+
+**`S-25` (plan §10.14) lives in `crates/intelligence::index_scip_bytes` itself, not in the new
+route.** An absolute path or a `..` segment in an uploaded index's own `relative_path` is
+checked once, in the one place that already parses the protobuf and already owns the "leave
+the previous index intact on a bad upload" transaction boundary — adding a second check in the
+route would either duplicate the rule or (worse) not actually cover a caller that reaches
+`index_scip_bytes` some other way later. Real test added to `crates/intelligence`'s own suite
+(`an_absolute_path_or_dot_dot_...`), not just at the route level.
+
+**Bug 1 — two test fixtures asserted a specific `DecompressError` variant that the real
+mechanism doesn't guarantee.** `S-5`'s own bomb (a huge, all-zero, near-perfectly-compressible
+payload) genuinely trips the *ratio* check before the absolute-size check ever gets the
+chance — both are real, working defenses, but forcing `TooLarge` specifically in the test was
+asserting an implementation detail neither `S-5` nor `S-6` actually care about. Fixed by
+accepting either variant in those two tests, while `S-7`'s own test deliberately keeps its
+bomb's absolute size *under* the ceiling so it's the one test that does isolate the ratio check
+specifically — three tests, one real property matrix, no accidental overlap.
+
+**Bug 2 — the first version of the "does it actually stream" tests took nearly 12 seconds each
+and one nearly timed out the whole suite.** Building an 8 GiB gzip-bomb fixture with
+`Compression::best()` (maximum compression effort) cost real, unnecessary CPU even though the
+*decompression* side aborts almost instantly — caught by literally watching a 90-second test
+run time out, not by estimating. Fixed two ways: `Compression::fast()` for fixture construction
+(this is test setup, not the adversarial input under test) and a much smaller nominal bomb size
+(512 MiB–2 GiB is already 4–16× over the 128 MiB ceiling, proving the identical point without
+gigabytes of redundant setup). `S-6`'s own test ("stops mid-stream, not after completing") was
+rewritten to assert a real wall-clock budget (`elapsed < 5s`) instead of just "eventually
+returns an error" — the only way a multi-gigabyte bomb returns that fast is if the abort really
+happens mid-read, which is the actual property `S-6` is supposed to prove.
+
+**Bug 3 — the real one, a genuine schema mismatch that would have silently broken `S-14` in
+production, not just in tests.** `record_index_provenance`'s first version wrote
+`outcome = "success"` / `"rejected"` — but `agent_provenance.outcome`'s own `CHECK` constraint
+(`0025-agent-provenance.sql`, widened once already by `0029-agent-provenance-outcome-values.sql`)
+only allows a fixed vocabulary (`'merged'`, `'closed'`, `'reverted'`, `'completed'`, `'timed
+out'`, `'job failed'`) or the literal pattern `'error: %'` — neither of my made-up values
+matched, so every INSERT silently violated the constraint and the whole provenance row was
+never written at all. Caught by `an_uploaded_index_records_its_uploader_subject_and_token_kind`
+failing with `RowNotFound` — a real, load-bearing test, not a redundant one. Fixed to reuse the
+existing vocabulary honestly: `'completed'` for success (the same value
+`validate_proposed_change`'s own successful run already writes, not a new one this route would
+be the sole user of) and `format!("error: {msg}")` for a rejected upload, matching the
+constraint's own documented wildcard clause.
+
+**Next:** `8d-4` (coordination — lease-scheduled + push-triggered `architecture/conformance`
+check run, wiring `8d-1`, `8d-2`, and `8d-3` together against real infra end to end).

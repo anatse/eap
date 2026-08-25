@@ -22,6 +22,11 @@ chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 gix-glob = "0.27.0"
 figment = { version = "0.10.19", features = ["env"] }
+# Phase 8, 8d-3: the SCIP-index ingestion route's own streaming gzip
+# decompression, aborted mid-stream on the uncompressed-size limit
+# (plan §10.2) -- the first place in this workspace that needs a real
+# streaming decompressor rather than a plain buffered body limit.
+flate2 = "1.1.9"
 git = { workspace = true }
 intelligence = { workspace = true }
 # P1-14: HMAC-SHA256 webhook signing (ARCHITECTURE.md §4.2a: "hmac + sha2
@@ -115,6 +120,12 @@ serde_yaml = "0.9.34"
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["test"] }
 gix = "0.86.0"
+# Phase 8, 8d-3: real SCIP fixture bytes for the code-index upload
+# route's own tests -- same versions `crates/intelligence`'s own test
+# fixtures already pin, for the identical "author a tiny real message by
+# hand via the crate's own generated types" reason.
+protobuf = "=3.7.2"
+scip = "0.9.0"
 # Phase 7, 7F: the real end-to-end test for `validate_proposed_change`
 # queries the real cluster's own Node objects directly (to resolve a
 # pod-reachable address for this test's own server) -- same real crates

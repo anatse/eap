@@ -117,7 +117,11 @@ pub fn forbidden(e: Error) -> Response {
 /// commonly send the literal string `git`, or the account name) and never
 /// itself checked; only the password half (the PAT) is, matching how every
 /// other PAT-over-HTTPS tool (GitHub, GitLab) treats this field.
-fn decode_basic_auth(basic: &str) -> Option<(String, String)> {
+/// `pub(crate)` rather than private — `code_index.rs` (task 8d-3) needs
+/// to re-derive the presented PAT's own `TokenKind` for provenance
+/// (`S-14`), which needs the raw token string this function already
+/// extracts, not just the `Credentials` `authenticate` builds from it.
+pub(crate) fn decode_basic_auth(basic: &str) -> Option<(String, String)> {
     let decoded = base64::engine::general_purpose::STANDARD.decode(basic).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (principal, secret) = decoded.split_once(':')?;
