@@ -11,6 +11,7 @@
 //! concrete type directly.
 
 mod agent_tools;
+mod architecture_api;
 mod architecture_import;
 mod audit;
 mod authn;
@@ -372,6 +373,7 @@ async fn build_state(
     // below) never triggers it in the background either.
     let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder);
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
+    let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -424,6 +426,7 @@ async fn build_state(
         rationale_graph,
         embedder,
         vector_index,
+        architecture,
         // Real defaults, matching `config::AppConfig::default()` -- see
         // this function's own doc for why it's these two, not threaded
         // through as parameters.
@@ -685,7 +688,7 @@ async fn main() {
         architecture_import::ArchitectureImportDeps {
             git_backend: state.git_backend.clone(),
             metadata: state.metadata.clone(),
-            store: architecture::ArchitectureStore::new(state.db_pool.clone()),
+            store: (*state.architecture).clone(),
         },
     );
     // P3-3: periodic repository maintenance (real `git gc`, deduped
@@ -937,6 +940,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/role-bindings/{binding_id}", axum::routing::delete(repo_role_bindings::delete_binding))
         // UI-18: the resolved "who can reach this repo and why" view.
         .route("/repos/{id}/permissions", get(repo_role_bindings::list_permissions))
+        // Phase 8, 8a-7: the stored architecture.yaml projection, three-tier read.
+        .route("/repos/{id}/architecture", get(architecture_api::get_architecture))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1373,6 +1378,7 @@ mod tests {
         },
         RouteSpec { method: "DELETE", path: "/repos/{id}/role-bindings/{binding_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/permissions", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/architecture", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -1617,6 +1623,144 @@ mod tests {
         state.role_bindings.create_binding(Uuid::new_v4(), org_id, subject, role, effect).await.unwrap();
         let org_path = state.organizations.get_organization(org_id).await.unwrap().path;
         state.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// A second (or third...) repository inside an *existing* org --
+    /// `create_test_repo_in_new_org`'s own sibling for a fixture that
+    /// needs several repos sharing one project node, task 8a-7's own
+    /// tests being the first caller.
+    async fn create_repo_in_org(state: &AppState, org_id: common::OrgId, path: &str) -> RepoId {
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.expect("failed to create repo fixture on disk");
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(path).unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+            .await
+            .expect("failed to register repo fixture in metadata");
+        repo_id
+    }
+
+    /// [`bind_and_invalidate`]'s repo-scoped sibling -- a binding against
+    /// `repo_id`'s own synthetic node (`repo_role_bindings.rs`'s own
+    /// convention), used here to *override* an inherited org-level allow
+    /// with an explicit `Effect::Deny` on one specific repo
+    /// (`crates/auth/tests/authz_matrix.rs` already proves this mechanism
+    /// in general; 8a-7's own tests exercise it through the real read
+    /// route instead of the authorizer directly).
+    async fn bind_repo_and_invalidate(
+        state: &AppState,
+        org_id: common::OrgId,
+        repo_id: RepoId,
+        subject: &str,
+        role: metadata::Role,
+        effect: metadata::Effect,
+    ) {
+        let node = state.organizations.get_or_create_repo_node(repo_id, org_id).await.unwrap();
+        state.role_bindings.create_binding(Uuid::new_v4(), node.id, subject, role, effect).await.unwrap();
+        let org_path = state.organizations.get_organization(org_id).await.unwrap().path;
+        state.authorizer.invalidate(&org_path).await.unwrap();
+    }
+
+    /// 8a-7's own three real scenarios in one push: `1a-R1`/`S-27`
+    /// (a readable binding renders with its real repo name and a working
+    /// link), `1a-R2`/`S-27` (an unreadable binding's own repo name and
+    /// path never leak, but the element -- and the fact that it has *a*
+    /// binding at all -- stays, per plan §8.10), and `1a-R3`/`S-26` (the
+    /// whole model 403s without project read; shape is visible with
+    /// project read *alone*, i.e. even before either binding's own
+    /// per-repo check is reached).
+    #[tokio::test]
+    async fn architecture_read_route_applies_the_three_tier_visibility_rule() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+
+        let (org_id, _disk_path, _address) = create_test_repo_in_new_org(&state).await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let source_repo = create_repo_in_org(&state, org_id, &format!("source-{suffix}")).await;
+        let visible_repo = create_repo_in_org(&state, org_id, &format!("visible-{suffix}")).await;
+        let hidden_repo = create_repo_in_org(&state, org_id, &format!("hidden-{suffix}")).await;
+        let visible_repo_path = state.metadata.get_repository(visible_repo).await.unwrap().path.to_string();
+        let hidden_repo_path = state.metadata.get_repository(hidden_repo).await.unwrap().path.to_string();
+
+        let model = architecture::Model {
+            elements: vec![architecture::Element {
+                name: "Billing".to_string(),
+                kind: architecture::ElementKind::Container,
+                parent: None,
+                bindings: vec![
+                    architecture::Binding { repo: visible_repo_path.clone(), path_glob: Some("src/**".to_string()) },
+                    architecture::Binding { repo: hidden_repo_path.clone(), path_glob: Some("secret/**".to_string()) },
+                ],
+            }],
+            relations: vec![],
+        };
+        state.architecture.replace_model(source_repo, Some(org_id.as_uuid()), "deadbeef", &model).await.unwrap();
+
+        // alice: project (org) read, plus an explicit repo-scoped deny on
+        // `hidden_repo` overriding her own inherited allow from that same
+        // org grant.
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        bind_repo_and_invalidate(&state, org_id, hidden_repo, "alice", metadata::Role::Reader, metadata::Effect::Deny).await;
+
+        let app = build_app(state);
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{source_repo}/architecture")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        let elements = body["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 1, "shape is visible with project read alone -- S-26");
+        assert_eq!(elements[0]["name"], "Billing");
+        let bindings = elements[0]["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 2, "both bindings still appear as rows -- an element's own binding count is not itself hidden");
+
+        let visible = bindings.iter().find(|b| b["repo"] == visible_repo_path).expect("the readable binding must show its real repo name -- 1a-R1");
+        assert_eq!(visible["visible"], true);
+        assert_eq!(visible["path_glob"], "src/**");
+
+        let hidden = bindings.iter().find(|b| b["visible"] == false).expect("the unreadable binding must still be present, just redacted -- 1a-R2/S-27");
+        assert!(hidden["repo"].is_null(), "the repo name itself must not leak: {hidden}");
+        assert!(hidden["path_glob"].is_null(), "{hidden}");
+
+        // bob: authenticated, but no binding anywhere in `org_id` at all.
+        let bob = authenticated_as(&pool, "bob").await;
+        let (status, body) = get_json_as(&app, Some(&bob), &format!("/repos/{source_repo}/architecture")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a caller without read on the project must be refused the whole model -- 1a-R3: {body}");
+    }
+
+    /// `S-28`: "the rule is new, the mechanism is old" -- tier 3 (plan
+    /// §2.2's deployment row) reuses the exact same per-repository
+    /// `enforce` call tier 2 already does, just aggregated with "at least
+    /// one" instead of "this one specific repository". No route surfaces
+    /// deployment data yet (`deployment_unit` isn't built until `8c`), so
+    /// this exercises `any_repo_readable` directly rather than through a
+    /// live endpoint -- the mechanism is real and tested now, its first
+    /// caller is later.
+    #[tokio::test]
+    async fn any_repo_readable_is_true_iff_at_least_one_bound_repo_is_readable() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let (org_id, _disk_path, _address) = create_test_repo_in_new_org(&state).await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let readable_repo = create_repo_in_org(&state, org_id, &format!("readable-{suffix}")).await;
+        let unreadable_repo = create_repo_in_org(&state, org_id, &format!("unreadable-{suffix}")).await;
+
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_repo_and_invalidate(&state, org_id, readable_repo, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, alice.parse().unwrap());
+        let claims = authn::authenticate(&state, &headers).await.expect("alice's own PAT should authenticate");
+        assert!(
+            architecture_api::any_repo_readable(&state, &claims, &[unreadable_repo, readable_repo]).await,
+            "at least one of the two repos is readable, so the whole check must succeed"
+        );
+        assert!(
+            !architecture_api::any_repo_readable(&state, &claims, &[unreadable_repo]).await,
+            "none of the repos in this set are readable, so the check must fail"
+        );
     }
 
     /// Seeds a bare repo with one commit over git's *local* transport —

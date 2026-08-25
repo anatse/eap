@@ -1600,6 +1600,44 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/architecture:
+    get:
+      operationId: getArchitecture
+      summary: The stored architecture.yaml projection for this repository (Phase 8, 8a-7).
+      description: >
+        Reads the projection built on push (8a-5), never a fresh git
+        parse. Two-tier visibility (plan §2.2): the model's own shape
+        (element names, the relation graph) requires `read` on the
+        model's project node, or on this repository itself if it has no
+        org — the whole request 403s otherwise. Each binding's own
+        `repo`/`path_glob` additionally requires `read` on that specific
+        bound repository; a binding the caller can't see comes back with
+        `visible: false` and both fields `null` — the element itself, and
+        the fact that it has a binding at all, still appear (plan §8.10:
+        a leaky diagram is worse than a whole one).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projection, with per-binding visibility already applied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchitectureResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this model's project (or, for an org-less model, on the repository itself).
+        "404":
+          description: This repository has never declared an architecture.yaml.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -3705,6 +3743,64 @@ components:
           type: string
           enum: [repo, org, inherited]
           description: Where this binding is attached, relative to the repo being queried.
+    ArchitectureBinding:
+      type: object
+      required: [visible]
+      properties:
+        visible:
+          type: boolean
+        repo:
+          type: string
+          nullable: true
+          description: Present only when `visible` is true.
+        path_glob:
+          type: string
+          nullable: true
+    ArchitectureElement:
+      type: object
+      required: [name, kind, bindings]
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [system, container, component, external_system]
+        parent:
+          type: string
+          nullable: true
+        bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureBinding"
+    ArchitectureRelation:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        kind:
+          type: string
+          nullable: true
+    ArchitectureResponse:
+      type: object
+      required: [source_sha, elements, relations]
+      properties:
+        source_sha:
+          type: string
+        parse_error:
+          type: string
+          nullable: true
+          description: Set when the most recent import attempt failed to parse (plan §8.15) — elements/relations then still reflect the last *successful* parse, if any.
+        elements:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureElement"
+        relations:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureRelation"
     CreateBranchProtectionRequest:
       type: object
       required: [pattern]

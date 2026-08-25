@@ -103,7 +103,7 @@ struct RawRelation {
 /// an unbound, unowned placeholder that exists only so a diagram can
 /// reference a system outside this model without inventing a second
 /// model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElementKind {
     System,

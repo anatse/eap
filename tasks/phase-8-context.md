@@ -379,3 +379,73 @@ possible honestly before it does.
 **Next:** `8a-7` (three-tier authorization + REST read route — plan §2.2; this is also where a
 real page could finally consume `ArchitectureDiagram`, once there's a route to fetch a
 `Diagram` from).
+
+---
+
+## 2026-08-25 — `8a-7`: the read route, and finding a real mechanism to test redaction with
+
+**Route: `GET /repos/{id}/architecture`**, scoped by the *source* repo (the one that pushed
+`architecture.yaml`), not by a project/org id — there's no separate "project → its
+architecture model" lookup anywhere, and `arch_source` is already keyed by `repo_id`
+(`8a-5`'s own design), so this is the one identifier a caller can always supply without a
+prior lookup of its own. The route resolves `arch_source.org_id` server-side and checks tier 1
+against *that* — the caller never has to know or pass an org id explicitly.
+
+**Reads the stored projection, never re-parses git** — added `ArchitectureStore::get_model`
+(`crates/architecture/src/store.rs`), reconstructing `Model`/`Element`/`Binding`/`Relation`
+from `arch_element`/`arch_binding`/`arch_relation` (parent-by-id resolved back to parent-by-
+name via a one-pass id→name map, since the in-memory `Element.parent` is a name, matching
+`8a-2`'s own shape, while the DB row's `parent_id` is a real FK). Round-tripped and tested
+directly against real Postgres (`store::tests::get_model_round_trips_a_replaced_model_exactly`)
+before it ever reached the REST layer — the store's own correctness isn't something the route's
+authorization tests should have to also prove.
+
+**Where the real design decision landed: an org-less source repo falls back to `read` on the
+repo itself for tier 1**, rather than being unreadable outright or silently `Allowed` for
+anyone. Justified by an existing, already-established default:
+`Authorizer::enforce(Resource::Repository(id), ...)` already returns `Decision::
+AllowedUnscoped` for any repo with `org_id IS NULL` — Phase-0 behavior, "no policy exists to
+consult." Falling back to that exact same call for an org-less architecture model's tier 1
+reuses a decision this codebase already made, rather than inventing a second one.
+
+**The real problem worth naming: how do you *test* per-binding redaction with a system that
+has no field-level ACLs of its own?** `1a-R1`/`1a-R2` need one caller who can read the
+*project* (tier 1) but can see only *one* of two bound repos (tier 2) — and an ordinary
+org-level `Reader` grant *inherits* down to every repo in that org (confirmed by reading
+`crates/auth/tests/authz_matrix.rs` before assuming it, not after — its own comment: "An
+explicit `deny` is for overriding an *inherited* allow"). That inheritance is exactly the tool
+needed: grant `alice` org-level `Reader`/`Allow` (tier 1, plus inherited read on every repo in
+the org), then bind an explicit repo-scoped `Reader`/`Deny` on just the "hidden" repo,
+overriding her own inherited allow for that one repo alone. This is a real mechanism this
+codebase already had for a different purpose (an admin narrowing access below what an org
+grant would otherwise give), reused here as the test's own way to construct a genuine,
+non-contrived "can read the project, can't read this one binding" caller — not a special case
+invented for the test.
+
+**`S-28`'s own mechanism (`any_repo_readable`) is real and tested, with no live caller yet** —
+`deployment_unit` doesn't exist until `8c`, so nothing today asks "is at least one of these
+repos readable." Tested directly rather than left unbuilt: a route that needs it later calls an
+already-proven function, not a new one written under deadline pressure once `8c` lands.
+
+**`S-29` ("the UI, this route, and `locate_component` apply the same rule") is true by
+construction, not by test** — `binding_is_visible`/`any_repo_readable` are the only code that
+ever decides visibility today; there is no second implementation *yet* to have drifted from
+them. This is worth remembering, not just asserting: when `crates/agentgw`'s `locate_component`
+or a real UI page is eventually built, the correct move is calling these exact functions
+(exporting them from `architecture_api` or lifting them somewhere both `apps/server` and
+`agentgw` can reach, if `agentgw` needs them directly), not writing a parallel check that
+happens to agree today.
+
+**Clippy note:** `authorize_shape`'s `Result<(), Response>` return trips the same
+`clippy::result_large_err` every other `apps/server::authorize`-shaped helper already does
+(`repo_role_bindings::authorize`, `orgs::authorize`, ...). Rather than being the one function
+in the codebase that boxes its `Response` (inconsistent with ~15 identical siblings, for no
+real gain — the other 15 stay exactly as large), matched the existing accepted pattern with an
+explicit `#[allow(clippy::result_large_err)]` and a comment saying so, keeping the workspace's
+own clippy count at its unchanged 16-warning baseline rather than growing it to 17.
+
+**Phase 1a is now complete** — all seven `8a` rows `DONE`, seven real commits, clippy
+unchanged throughout. One real, named gap carried forward rather than silently dropped: `S-12`
+(`securityLevel: "strict"` never weakened) has no automated regression guard, since `web/` has
+no JS test runner. Next up per this phase's own file: `8c` (deployment view — the ordering note
+explains why it's next, not `8b`/`8d`/`8e`) or `8b` in parallel, whichever a session picks up.

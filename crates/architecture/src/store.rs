@@ -17,7 +17,7 @@
 //! divergence, forward or backward — this module does not, and should
 //! not, try to reconstruct "did the branch move forward or back" itself.
 
-use crate::{ElementKind, Model};
+use crate::{Binding, Element, ElementKind, Model, Relation};
 use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -32,6 +32,36 @@ impl ElementKind {
             ElementKind::ExternalSystem => "external_system",
         }
     }
+
+    /// The inverse of [`ElementKind::as_db_str`] — every value this ever
+    /// needs to parse back was written by `as_db_str` itself in the same
+    /// migration's own column, so an unrecognized string here means the
+    /// schema and this match fell out of sync, not a real runtime input
+    /// to validate defensively against.
+    fn from_db_str(raw: &str) -> ElementKind {
+        match raw {
+            "system" => ElementKind::System,
+            "container" => ElementKind::Container,
+            "component" => ElementKind::Component,
+            "external_system" => ElementKind::ExternalSystem,
+            other => unreachable!("arch_element.kind {other:?} was never written by ElementKind::as_db_str"),
+        }
+    }
+}
+
+/// The full stored projection for one repo's `architecture.yaml`, as
+/// [`ArchitectureStore::get_model`] read it back — `arch_source`'s own
+/// metadata plus the reconstructed [`Model`]. A caller (task 8a-7's own
+/// REST route) reads `parse_error`/`last_good_sha` to tell "healthy" from
+/// "declared but currently broken" apart, the same three-state
+/// distinction `arch_source`'s own migration comment documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredModel {
+    pub org_id: Option<Uuid>,
+    pub source_sha: String,
+    pub last_good_sha: Option<String>,
+    pub parse_error: Option<String>,
+    pub model: Model,
 }
 
 #[derive(Clone)]
@@ -167,6 +197,72 @@ impl ArchitectureStore {
         Ok(())
     }
 
+    /// Reads back the stored projection for `repo_id`, or `None` if this
+    /// repo has never declared an `architecture.yaml` at all (`1a-I3`'s
+    /// own "absence, not an error" state — the caller, not this method,
+    /// decides what that means for a REST response). Returns `Some` even
+    /// when `parse_error` is set: a first-ever import that failed to
+    /// parse (`1a-I7`) still has a real row, `elements`/`relations` just
+    /// come back empty in that case, reflecting the schema honestly
+    /// rather than hiding the distinction one layer down.
+    pub async fn get_model(&self, repo_id: RepoId) -> Result<Option<StoredModel>> {
+        let Some((org_id, source_sha, last_good_sha, parse_error)) = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, Option<String>)>(
+            "SELECT org_id, source_sha, last_good_sha, parse_error FROM arch_source WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read arch_source: {e}")))?
+        else {
+            return Ok(None);
+        };
+
+        let element_rows: Vec<(Uuid, String, String, Option<Uuid>)> =
+            sqlx::query_as("SELECT id, name, kind, parent_id FROM arch_element WHERE repo_id = $1 ORDER BY name")
+                .bind(repo_id.as_uuid())
+                .fetch_all(&self.db_pool)
+                .await
+                .map_err(|e| Error::Other(format!("failed to read arch_element: {e}")))?;
+
+        let id_to_name: HashMap<Uuid, String> = element_rows.iter().map(|(id, name, ..)| (*id, name.clone())).collect();
+
+        let binding_rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT b.element_id, b.repo, b.path_glob FROM arch_binding b \
+             JOIN arch_element e ON e.id = b.element_id WHERE e.repo_id = $1 ORDER BY b.repo",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read arch_binding: {e}")))?;
+        let mut bindings_by_element: HashMap<Uuid, Vec<Binding>> = HashMap::new();
+        for (element_id, repo, path_glob) in binding_rows {
+            bindings_by_element.entry(element_id).or_default().push(Binding { repo, path_glob });
+        }
+
+        let elements = element_rows
+            .into_iter()
+            .map(|(id, name, kind, parent_id)| Element {
+                parent: parent_id.and_then(|p| id_to_name.get(&p).cloned()),
+                kind: ElementKind::from_db_str(&kind),
+                bindings: bindings_by_element.remove(&id).unwrap_or_default(),
+                name,
+            })
+            .collect();
+
+        let relations = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT from_name, to_name, kind FROM arch_relation WHERE repo_id = $1 ORDER BY from_name, to_name",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read arch_relation: {e}")))?
+        .into_iter()
+        .map(|(from, to, kind)| Relation { from, to, kind })
+        .collect();
+
+        Ok(Some(StoredModel { org_id, source_sha, last_good_sha, parse_error, model: Model { elements, relations } }))
+    }
+
     /// Removes the entire declared model for `repo_id` — the honest
     /// response to `architecture.yaml` disappearing from the default
     /// branch (deleted, or the file itself renamed away): §9's "fact,
@@ -180,6 +276,65 @@ impl ArchitectureStore {
             .await
             .map_err(|e| Error::Other(format!("failed to clear the architecture projection: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ElementKind;
+
+    async fn store_with_repo() -> (ArchitectureStore, RepoId) {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        (ArchitectureStore::new(pool), repo_id)
+    }
+
+    #[tokio::test]
+    async fn get_model_on_a_repo_that_never_declared_one_is_none() {
+        let (store, repo_id) = store_with_repo().await;
+        assert!(store.get_model(repo_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn get_model_round_trips_a_replaced_model_exactly() {
+        let (store, repo_id) = store_with_repo().await;
+        let org_id = Uuid::new_v4();
+        let model = Model {
+            elements: vec![
+                Element { name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![Binding { repo: "billing-api".to_string(), path_glob: Some("src/charge/**".to_string()) }] },
+                Element { name: "ChargeHandler".to_string(), kind: ElementKind::Component, parent: Some("Billing".to_string()), bindings: vec![] },
+            ],
+            relations: vec![Relation { from: "Billing".to_string(), to: "ChargeHandler".to_string(), kind: Some("contains".to_string()) }],
+        };
+        store.replace_model(repo_id, Some(org_id), "sha1", &model).await.unwrap();
+
+        let stored = store.get_model(repo_id).await.unwrap().expect("a row must exist after replace_model");
+        assert_eq!(stored.org_id, Some(org_id));
+        assert_eq!(stored.source_sha, "sha1");
+        assert_eq!(stored.last_good_sha, Some("sha1".to_string()));
+        assert!(stored.parse_error.is_none());
+        assert_eq!(stored.model, model, "a round trip through Postgres must reproduce the exact model that was stored");
+    }
+
+    #[tokio::test]
+    async fn get_model_on_a_first_ever_failed_import_reports_no_elements_but_a_real_row() {
+        let (store, repo_id) = store_with_repo().await;
+        store.record_import_error(repo_id, None, "bad-sha", "syntax error").await.unwrap();
+
+        let stored = store.get_model(repo_id).await.unwrap().expect("a first-ever failed import still leaves a row -- 1a-I7");
+        assert_eq!(stored.source_sha, "bad-sha");
+        assert!(stored.last_good_sha.is_none());
+        assert_eq!(stored.parse_error, Some("syntax error".to_string()));
+        assert!(stored.model.elements.is_empty());
+        assert!(stored.model.relations.is_empty());
     }
 }
 

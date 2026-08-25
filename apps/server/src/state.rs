@@ -229,6 +229,13 @@ pub struct AppState {
     /// writer is `semantic_indexer`'s own `RepositoryUpdated` consumer;
     /// first real reader is `crates/agentgw`'s `semantic_search_commits`.
     pub vector_index: Arc<intelligence::PgVectorIndex>,
+    /// Phase 8, 8a-5/8a-7: the `architecture.yaml` projection
+    /// (`arch_source`/`arch_element`/`arch_binding`/`arch_relation`).
+    /// Cheap to hold, same `PgPool`-handle reasoning as `code_intel`/
+    /// `vector_index` above. Written by `architecture_import`'s own
+    /// `RepositoryUpdated` consumer; read by `architecture_api`'s REST
+    /// route.
+    pub architecture: Arc<architecture::ArchitectureStore>,
     /// Phase 7, 7F: see `config::AppConfig::git_clone_base_url`'s own
     /// doc. `build_state` sets the same default `AppConfig` does; only
     /// `main()`'s real production boot path overrides it from the real

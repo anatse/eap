@@ -60,7 +60,7 @@ by this row's own DoD (fixed there too, see the context log entry).
 | 8a-4 | `arch_binding` overlap resolution — longest pattern wins | DONE | New function modeled on `branch_protection::matching_rule` (not on `codeowners::route`, per the entry-check note above). `1a-I8`. `owning_element` in `crates/architecture/src/overlap.rs`, built on `git::glob::glob_covers_path`. |
 | 8a-5 | Import `architecture.yaml` on push → Postgres projection | DONE | Migration `0047-arch-model.sql` (`arch_source`/`arch_element`/`arch_binding`/`arch_relation` — no separate `arch_model` header row, folded into `arch_source`; see context log). Own `RepositoryUpdated` consumer (`apps/server/src/architecture_import.rs`), not a step riding `indexer`'s own pass. Tests `1a-I1`..`1a-I7`, all real Postgres + real git, all green. |
 | 8a-6 | Diagram renderer — flowchart-under-C4 with post-processed SVG links | DONE | The named component from plan §11.4: synthetic node ids → mermaid source → render → SVG walk → `<a>` injected by the platform, never `href` from file content. `securityLevel: "strict"` stays untouched. `S-8`..`S-11` are pure-function tests in `crates/architecture/src/diagram.rs` (real `cargo test`, all green). `S-12` is frontend-only and **not** automated — `web/` has no JS test runner; guarded by a code comment and a single shared `ensureInitialized` instead. A real, named gap, not silently skipped — see the context log. |
-| 8a-7 | Three-tier authorization + REST read route | TODO | Plan §2.2: shape/bindings/deployment-data are three separate `read` checks, applied identically wherever the model is read (this row's own REST route now; MCP and the UI later reuse the same check, not a parallel one). Tests `1a-R1`..`1a-R3`, `S-26`..`S-29`. |
+| 8a-7 | Three-tier authorization + REST read route | DONE | Plan §2.2: shape/bindings/deployment-data are three separate `read` checks, applied identically wherever the model is read (this row's own REST route now; MCP and the UI later reuse the same check, not a parallel one). `GET /repos/{id}/architecture`. Tests `1a-R1`..`1a-R3`, `S-26`..`S-28` real (real Postgres + real authorizer, including an `Effect::Deny` override proving genuine per-repo redaction, not a stub). `S-29` holds by construction (one shared function, no second caller yet to diverge) — see context log. |
 
 ### 8b — Editing
 
@@ -94,3 +94,12 @@ parser and the normalization boundary it defines). 8b is independent of 8c/8d an
 in parallel by a different session once 8a's projection exists. 8e last, deliberately — it
 only replaces 8c's built-in parser with a swappable one, and doing it before a first real
 customer inventory format is known is speculative.
+
+**8a — DONE (2026-08-25), all seven rows.** `architecture.yaml` parses, projects into Postgres
+on push, resolves `arch_binding` overlaps, renders a C4-styled diagram with safe clickable
+links, and reads back through a three-tier-authorized REST route — the full "standalone value"
+slice `tasks/architecture-model-plan.md` scoped for phase 1a. Seven commits, real Postgres/git/
+Kafka/authorizer throughout, clippy at the workspace's own unchanged 16-warning baseline the
+whole way. One real, named gap carried forward: `S-12` (mermaid `securityLevel: "strict"` never
+weakened) has no automated frontend test — `web/` has no JS test runner today. 8b/8c/8d/8e are
+unstarted; next up per the ordering above is 8c (or 8b in parallel).
