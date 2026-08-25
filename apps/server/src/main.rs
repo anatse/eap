@@ -13,6 +13,7 @@
 mod agent_tools;
 mod architecture_api;
 mod architecture_conformance;
+mod architecture_conformance_scheduler;
 mod architecture_conformance_trigger;
 mod architecture_import;
 mod audit;
@@ -703,6 +704,7 @@ async fn main() {
     // platform.
     architecture_conformance_trigger::spawn_consumer(
         &cfg.kafka_brokers,
+        state.db_pool.clone(),
         architecture_conformance::ConformanceDeps {
             git_backend: state.git_backend.clone(),
             metadata: state.metadata.clone(),
@@ -712,6 +714,28 @@ async fn main() {
         },
         state.merge_requests.clone(),
     );
+    // Phase 8, 8d-4e: `architecture/conformance`'s own two remaining
+    // triggers -- a periodic sweep (catches drift a push never
+    // announces: an inventory edit, a SCIP reindex) and the debounce
+    // flush that actually runs whatever `architecture_conformance_trigger`
+    // marked dirty above. Both share `lease::ARCH_CONFORMANCE`, so a
+    // sweep tick and a debounce flush racing the same repository can
+    // never both do the real work (`3-C9`). Ten minutes for the sweep --
+    // a real, conservative "catch drift" cadence, the same reasoning
+    // `gc::spawn_scheduler`'s own hourly default gives for its own
+    // interval; three seconds for the debounce flush, comfortably more
+    // frequent than a human would ever notice as "slow," while still
+    // giving `architecture_conformance_scheduler::COALESCE_WINDOW` (two
+    // seconds) room to actually coalesce a real push burst.
+    let conformance_scheduler_deps = architecture_conformance::ConformanceDeps {
+        git_backend: state.git_backend.clone(),
+        metadata: state.metadata.clone(),
+        architecture: state.architecture.clone(),
+        code_intel: state.code_intel.clone(),
+        check_runs: state.check_runs.clone(),
+    };
+    architecture_conformance_scheduler::spawn_scheduler(state.db_pool.clone(), conformance_scheduler_deps.clone(), state.node_id.clone(), std::time::Duration::from_secs(600));
+    architecture_conformance_scheduler::spawn_debounce_flusher(state.db_pool.clone(), conformance_scheduler_deps, state.node_id.clone(), std::time::Duration::from_secs(3));
     // P3-3: periodic repository maintenance (real `git gc`, deduped
     // across nodes via the `lease::GC` job kind). Hourly is a real,
     // conservative default for routine maintenance -- see `gc.rs`'s own

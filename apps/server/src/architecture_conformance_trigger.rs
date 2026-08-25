@@ -1,11 +1,19 @@
 //! Push trigger for `architecture/conformance` (task 8d-4d, plan §8.9:
 //! "push in any bound repo + schedule"). Subscribes to
 //! `RepositoryUpdated` — the same event `architecture_import.rs`
-//! consumes — and calls `architecture_conformance::run_and_publish` for
-//! the pushed commit. A separate consumer (own `group.id`, own DLQ
-//! topic), the same "own pass, not a second step riding `indexer`'s
-//! own loop" reasoning `architecture_import.rs`'s own doc already gives
-//! for itself.
+//! consumes — and marks the pushed `(repo_id, branch)` dirty
+//! (`architecture_conformance_scheduler::mark_dirty`, `8d-4e`) rather
+//! than calling `run_and_publish` directly. A separate consumer (own
+//! `group.id`, own DLQ topic), the same "own pass, not a second step
+//! riding `indexer`'s own loop" reasoning `architecture_import.rs`'s own
+//! doc already gives for itself.
+//!
+//! **Marks dirty instead of running directly, so a burst of pushes
+//! coalesces (`8d-4e`, plan §10.8/`S-20`) rather than each one paying
+//! its own full evaluation.** This module's own job stays exactly "is
+//! this push worth ever checking" (the two filters below); *when* the
+//! actual check runs, and how many real pushes it collapses, is
+//! `architecture_conformance_scheduler`'s own concern.
 //!
 //! **Unlike `architecture_import.rs`, this reacts to a push on *any*
 //! branch, not just the default one** — plan §4/§8.9's own reasoning:
@@ -43,21 +51,23 @@
 //! to special-case that; `find_open_by_source` only ever gates whether
 //! to run at all, never *what* to publish against.
 
-use crate::architecture_conformance::{run_and_publish, ConformanceDeps};
+use crate::architecture_conformance::ConformanceDeps;
+use crate::architecture_conformance_scheduler::mark_dirty;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
-use common::{Oid, RepoId};
+use common::RepoId;
 use metadata::MergeRequestRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const CONFORMANCE_TRIGGER_DLQ_TOPIC: &str = "architecture-conformance-trigger.dlq";
 
-pub fn spawn_consumer(brokers: &str, deps: ConformanceDeps, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
-    spawn_consumer_with_group_id(brokers, "architecture-conformance-trigger", deps, merge_requests)
+pub fn spawn_consumer(brokers: &str, pool: PgPool, deps: ConformanceDeps, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
+    spawn_consumer_with_group_id(brokers, "architecture-conformance-trigger", pool, deps, merge_requests)
 }
 
 /// Split out from [`spawn_consumer`] for the same reason
@@ -65,7 +75,7 @@ pub fn spawn_consumer(brokers: &str, deps: ConformanceDeps, merge_requests: Arc<
 /// its own identical split — an explicit `group_id` lets a test run
 /// several independent consumer instances against one broker without
 /// stealing each other's messages.
-pub fn spawn_consumer_with_group_id(brokers: &str, group_id: &str, deps: ConformanceDeps, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_consumer_with_group_id(brokers: &str, group_id: &str, pool: PgPool, deps: ConformanceDeps, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", group_id)
@@ -78,9 +88,10 @@ pub fn spawn_consumer_with_group_id(brokers: &str, group_id: &str, deps: Conform
     let brokers = brokers.to_string();
     tokio::spawn(async move {
         run_with_dlq(consumer, &brokers, CONFORMANCE_TRIGGER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+            let pool = pool.clone();
             let deps = deps.clone();
             let merge_requests = merge_requests.clone();
-            async move { handle(&deps, merge_requests.as_ref(), &payload).await }
+            async move { handle(&pool, &deps, merge_requests.as_ref(), &payload).await }
         })
         .await;
     })
@@ -90,7 +101,7 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
-async fn handle(deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, payload: &[u8]) -> HandlerOutcome {
+async fn handle(pool: &PgPool, deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, payload: &[u8]) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -124,12 +135,9 @@ async fn handle(deps: &ConformanceDeps, merge_requests: &dyn MergeRequestReposit
         return HandlerOutcome::Handled; // no default-branch and no open MR -- see this module's own doc
     }
 
-    let Ok(sha) = Oid::new(event.new.clone()) else {
-        return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a valid oid: {}", event.new));
-    };
-    match run_and_publish(deps, repo_id, &sha).await {
-        Ok(_) => HandlerOutcome::Handled,
-        Err(e) => HandlerOutcome::Retry(format!("failed to run and publish architecture conformance for repo {repo_id} at {sha}: {e}")),
+    match mark_dirty(pool, repo_id, branch, &event.new).await {
+        Ok(()) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to mark repo {repo_id} branch {branch:?} dirty for architecture conformance: {e}")),
     }
 }
 
@@ -138,6 +146,7 @@ mod tests {
     use super::*;
     use crate::architecture_conformance::CONFORMANCE_CHECK_CONTEXT;
     use metadata::{PostgresCheckRunRepository, PostgresMergeRequestRepository};
+    use std::time::Duration;
     use storage::{LocalFilesystemRepositoryStorage, RepositoryStorage};
 
     async fn run_git(args: &[&str], cwd: &std::path::Path) {
@@ -227,6 +236,28 @@ mod tests {
             > 0
     }
 
+    async fn dirty_row_exists(pool: &sqlx::PgPool, repo_id: RepoId, branch: &str) -> bool {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM architecture_conformance_dirty WHERE repo_id = $1 AND branch = $2")
+            .bind(repo_id.as_uuid())
+            .bind(branch)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            > 0
+    }
+
+    /// `8d-4e`'s own contract: `handle` never publishes a check run
+    /// itself any more, only marks dirty — every "must produce a check
+    /// run" assertion below flushes with `Duration::ZERO` first (the
+    /// same coalescing mechanism a real deploy uses, minus the real
+    /// wall-clock wait) so this module's own filters stay the thing
+    /// under test, not the debounce window's timing.
+    async fn handle_and_flush(pool: &sqlx::PgPool, deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, event: &RepositoryUpdated) -> HandlerOutcome {
+        let outcome = handle(pool, deps, merge_requests, &serde_json::to_vec(event).unwrap()).await;
+        crate::architecture_conformance_scheduler::flush_dirty(pool, deps, "test-node", Duration::ZERO).await;
+        outcome
+    }
+
     /// `3-C4`: a push to a branch with an open MR publishes a real check
     /// run against that push's own sha (== the MR's own current head).
     #[tokio::test]
@@ -238,10 +269,10 @@ mod tests {
 
         let sha = commit_and_push(&work, &bare_path, "feature", None, "work on feature").await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/feature".to_string(), old: "0".repeat(40), new: sha.clone() };
-        let outcome = handle(&deps, merge_requests.as_ref(), &serde_json::to_vec(&event).unwrap()).await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let outcome = handle_and_flush(&pool, &deps, merge_requests.as_ref(), &event).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
 
-        let pool = test_support::ephemeral_db_pool().await;
         assert!(check_run_exists(&pool, repo_id, &sha).await, "an open MR on the pushed branch must produce a real check run at that push's own sha");
     }
 
@@ -251,10 +282,10 @@ mod tests {
         let (deps, merge_requests, repo_id, _repo_path, bare_path, work) = setup().await;
         let sha = commit_and_push(&work, &bare_path, "main", None, "straight to main").await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha.clone() };
-        let outcome = handle(&deps, merge_requests.as_ref(), &serde_json::to_vec(&event).unwrap()).await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let outcome = handle_and_flush(&pool, &deps, merge_requests.as_ref(), &event).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
 
-        let pool = test_support::ephemeral_db_pool().await;
         assert!(check_run_exists(&pool, repo_id, &sha).await, "the default branch must always be checked, regardless of any open MR");
     }
 
@@ -267,10 +298,11 @@ mod tests {
         commit_and_push(&work, &bare_path, "main", None, "initial").await;
         let sha = commit_and_push(&work, &bare_path, "scratch", None, "nobody is reviewing this yet").await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/scratch".to_string(), old: "0".repeat(40), new: sha.clone() };
-        let outcome = handle(&deps, merge_requests.as_ref(), &serde_json::to_vec(&event).unwrap()).await;
+        let pool = test_support::ephemeral_db_pool().await;
+        let outcome = handle_and_flush(&pool, &deps, merge_requests.as_ref(), &event).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
 
-        let pool = test_support::ephemeral_db_pool().await;
+        assert!(!dirty_row_exists(&pool, repo_id, "scratch").await, "a branch with no open MR and no default-branch status must never even be marked dirty");
         assert!(!check_run_exists(&pool, repo_id, &sha).await, "a branch with no open MR and no default-branch status must not produce a check run");
     }
 
@@ -284,7 +316,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let sha = "f".repeat(40);
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha.clone() };
-        let outcome = handle(&deps, merge_requests.as_ref(), &serde_json::to_vec(&event).unwrap()).await;
+        let outcome = handle_and_flush(&pool, &deps, merge_requests.as_ref(), &event).await;
         assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
         assert!(!check_run_exists(&pool, repo_id, &sha).await, "an unbound repo must never get a conformance check run");
     }

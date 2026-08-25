@@ -48,6 +48,19 @@ pub const PUSH: &str = "push";
 /// the correct design, not an oversight.
 pub const GC: &str = "gc";
 
+/// `job_kind` for architecture conformance (Phase 8, `8d-4e`) — one
+/// repository-scoped lease shared by *both* real triggers that can run
+/// `architecture_conformance::run_and_publish` for a repo's own default
+/// branch: the periodic sweep (`architecture_conformance_scheduler::
+/// run_once`) and the push-triggered debounce flush
+/// (`architecture_conformance_scheduler::flush_dirty`). Deliberately the
+/// *same* lease for both, not two — they're the same underlying
+/// operation ("run conformance for this repo, right now") reached by two
+/// different triggers, and sharing one lease is what makes `3-C9`
+/// ("the sweep and the push trigger don't double-publish for the same
+/// sha") true by construction rather than by coincidence.
+pub const ARCH_CONFORMANCE: &str = "arch-conformance";
+
 /// `job_kind` for one mirror config's scheduled sync (P3-7). Encodes the
 /// mirror config's own id, not just `"mirror"` — a repository can have
 /// more than one `mirror_config` row (`ARCHITECTURE.md` §4.7:

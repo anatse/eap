@@ -1105,3 +1105,70 @@ written. Not a regression, not a bug in this row's own code.
 **Next:** `8d-4e` (lease-scheduled sweep + burst coalescing) — the scheduled half of §8.9's
 "push + schedule" trigger pair, and the row that finally gives `list_repos_with_model` (`8d-4b`)
 a real caller of its own.
+
+### 2026-08-25 — `8d-4e`: the sweep was easy; coalescing meant rewriting `8d-4d`'s own dispatch
+
+The sweep half (`run_once`) is a straight copy of `gc.rs`'s own shape — nothing new to say about
+it beyond "it uses `list_repos_with_model` (`8d-4b`) and `resolve_branch_tip`
+(`merge_requests.rs`, already `pub(crate)`) instead of `list_all_repository_ids` and `git gc`."
+
+**Coalescing turned out to require going back and changing how `8d-4d`'s own push trigger
+dispatches, not just adding a new file alongside it.** The entry check's own research already
+named this as real, new work with no precedent (`try_acquire`'s dedup only protects one *tick*
+from running on two nodes, not a *rapid sequence* of ticks on one repo) — what wasn't fully
+appreciated until sitting down to build it is that "coalesce a push burst" is meaningless unless
+the push trigger stops calling `run_and_publish` synchronously on every push. So
+`architecture_conformance_trigger.rs::handle` now marks `(repo_id, branch)` dirty
+(`architecture_conformance_dirty`, `0052-architecture-conformance-dirty.sql`) instead, and
+`architecture_conformance_scheduler::flush_dirty` is the only thing that actually calls
+`run_and_publish` from the push side now. `8d-4d`'s own tests needed a small adjustment for
+this (`handle_and_flush`, a local test helper that calls `handle` then immediately
+`flush_dirty(..., Duration::ZERO)`) — not a sign anything was wrong with `8d-4d`'s own filters,
+which are completely unchanged and still the thing under test; only the "does a check run appear"
+half of each assertion needed the extra flush step.
+
+**The claim step, not just the lease, is what makes a mid-flush re-mark safe.** A naive design
+("read dirty rows, run them, delete them") would lose a push that lands *while* the run for an
+earlier mark is still in flight: by the time the delete runs, the row has already been
+overwritten with the newer mark, and a plain `DELETE WHERE repo_id = $1 AND branch = $2` would
+wipe out that newer mark along with the old, already-processed one. The actual claim
+(`DELETE ... WHERE marked_at = $3 RETURNING sha`, `$3` bound to the exact timestamp just read)
+only ever matches the *exact* row version that was read — a concurrent re-mark changes
+`marked_at`, so the delete matches nothing and the fresh mark survives untouched for the next
+tick. Proven directly by `a_burst_of_pushes_to_bound_repos_coalesces_into_a_single_conformance_run`
+(`S-20`): three rapid pushes, one real run, and specifically the *last* sha, not an arbitrary one
+— the upsert in `mark_dirty` is what guarantees only the latest ever survives to be claimed.
+
+**Sharing one lease (`lease::ARCH_CONFORMANCE`) between the sweep and the debounce flush is a
+real design decision, not an incidental reuse.** They're the same underlying operation ("run
+conformance for this repo, right now") reached by two different triggers; giving them separate
+lease kinds would have let a sweep tick and a debounce flush race each other for the *identical*
+`(repo_id, sha)` and both win, `3-C9`'s own scenario. Proven directly, not just reasoned about:
+the test marks a repo dirty for its own current default-branch tip, then runs the sweep and the
+flush concurrently via `tokio::join!`, and asserts a real write-counter saw exactly one.
+
+**No HTTP call to count, unlike P3-7's own mirror-scheduler chaos test — counted at the
+`CheckRunRepository` trait boundary instead.** `CountingCheckRuns` wraps a real
+`PostgresCheckRunRepository` and increments an `AtomicUsize` on every `upsert_check_run` call,
+then delegates — the direct trait-layer equivalent of
+`spawn_test_node_with_fetch_counter`'s own HTTP-middleware counter, for a feature with no
+upstream network call to observe from outside. No calibration step was needed either (unlike the
+mirror test, where "how many HTTP requests does one real fetch produce" varies run to run): one
+`CheckRunRepository::upsert_check_run` call is already exactly one countable unit, not a variable
+number of underlying round trips.
+
+**Live-verified end to end, and it's the strongest live check any row in this phase has gotten
+so far** — a real repo already bound in the live demo Postgres (`arch-live-verify-...`), a
+manually inserted `architecture_conformance_dirty` row (backdated `marked_at` so it was
+immediately eligible), and within about five seconds the running debounce flusher claimed it,
+deleted the dirty row, and wrote a real `mr_status_check` row with `conclusion = success` — the
+entire push → dirty → flush → publish pipeline, observed live, not just in `cargo test`. (The
+earlier attempt at 8d-4d to live-verify via a direct filesystem `git push` never worked, for the
+reason recorded in that row's own entry — this direct-SQL-mark approach sidesteps that
+entirely, and is arguably the more honest way to verify *this specific* mechanism in isolation
+from the HTTP push path anyway.)
+
+**Next:** `8d-4f` (end-to-end: merge gate + visibility) — `3-C2`/`3-C3` (blocking actually
+changes whether `merge_gate::evaluate` refuses a real merge) and `3-C8` (a finding on an
+unreadable element is omitted, the same `8.10` posture as everywhere else in this phase). The
+last row in `8d-4`'s own six-way decomposition.
