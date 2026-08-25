@@ -1205,3 +1205,53 @@ export async function listAgentTools(): Promise<AgentToolInfo[]> {
   const res = await expectOk(await apiFetch("/agent-tools"), "GET /agent-tools");
   return (await res.json()) as AgentToolInfo[];
 }
+
+/// Task 8b (phase 8a-7's own read route, `GET /repos/{id}/architecture`).
+/// `visible: false` means `repo`/`path_glob` were redacted server-side
+/// (plan §8.10) — the element itself, and the fact that it has *a*
+/// binding, still shows; only the specific repo it points at is hidden.
+export interface ArchitectureBindingInfo {
+  visible: boolean;
+  repo: string | null;
+  path_glob: string | null;
+}
+
+export interface ArchitectureElementInfo {
+  name: string;
+  kind: "system" | "container" | "component" | "external_system";
+  parent: string | null;
+  bindings: ArchitectureBindingInfo[];
+}
+
+export interface ArchitectureRelationInfo {
+  from: string;
+  to: string;
+  kind: string | null;
+}
+
+/// Matches `ArchitectureDiagramNode` (`components/ArchitectureDiagram.tsx`)
+/// plus `element_name`, the join key back to `ArchitectureElementInfo`
+/// a clicked node scrolls to.
+export interface ArchitectureDiagramNodeInfo {
+  id: string;
+  href: string;
+  element_name: string;
+}
+
+export interface ArchitectureInfo {
+  source_sha: string;
+  parse_error: string | null;
+  elements: ArchitectureElementInfo[];
+  relations: ArchitectureRelationInfo[];
+  diagram: { mermaid_source: string; nodes: ArchitectureDiagramNodeInfo[] };
+}
+
+/// A `NotFound` (with the backend's own real reason text) on a 404 --
+/// same "a repo that never declared `architecture.yaml` is a normal
+/// state, not an error" contract `getTree`/`getBlob` already follow.
+export async function getArchitecture(repoId: string): Promise<ArchitectureInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/architecture`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an architecture.yaml" };
+  await expectOk(res, "GET architecture");
+  return (await res.json()) as ArchitectureInfo;
+}

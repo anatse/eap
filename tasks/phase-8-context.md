@@ -1232,3 +1232,51 @@ dirty row and publishing a real check run within seconds against the live Postgr
 `8e` (diverse inventories — the WASM adapter contract) are the two remaining rows in the whole
 phase-8 epic, both independent of each other and of everything just shipped; the task table's own
 ordering note has no further hard sequencing constraint between them.
+
+### 2026-08-25 — `8a-8`: wiring the diagram into a real page (user-requested), and a real bug caught live
+
+User asked "как мне посмотреть архитектуру?" (how do I view the architecture) after `8d` shipped —
+the honest answer was "you can't, yet, except via the raw REST API": `ArchitectureDiagram.tsx`
+(`8a-6`) and `GET /repos/{id}/architecture` (`8a-7`) were both real and tested, but no page in
+`web/` ever imported the component or called the route. User chose to have this built now. This
+is **not** `8b`'s own scope (writing `architecture.yaml` back through a real MR) — it's closing a
+real gap left over from `8a`, read-only, and recorded as its own row (`8a-8`) rather than folded
+into `8b`'s tracker entry, which stays exactly what it always was.
+
+**Backend: `diagram` added to `ArchitectureResponse`, derived from the identical `stored.model`
+the route's own `elements`/`relations` already come from** — `architecture::render_diagram`,
+never a second, frontend-side derivation. `node_href` is confirmed (re-read, not assumed) to be
+an *internal* `#arch-node-{id}` anchor only — never a link into code; that's `bindings`' own job,
+already tier-2 gated. A `parse_error` with no prior good model (`1a-I7`) renders an empty diagram
+by construction (`stored.model.elements` is already empty in that state), no special case needed.
+
+**A real, live-caught bug, not a hypothetical one — exactly what `8a-6`'s own doc warned was
+possible.** `ArchitectureDiagram.tsx`'s SVG node-matching used `querySelector('[id^="flowchart-
+<nodeId>-"]')`, a *prefix* match, with a comment explaining "mermaid's own flowchart DOM
+convention: `id="flowchart-<nodeId>-<counter>"`." Real mermaid 11, exercised for the first time
+ever by an actual page (confirmed via a real Playwright session against the running `vite dev`
+server + a real backend-created repo, not by reading mermaid's source): the node group's real id
+is `<mermaid-render-id>-flowchart-<nodeId>-<counter>` — the render id `mermaid.render(id, ...)`
+was itself called with prefixes it. A prefix match against that never matches anything, so every
+node's own `<a href="#arch-node-...">` wrapping silently never happened — the diagram rendered
+looking completely normal, just with zero clickable nodes, the kind of bug that's invisible
+without actually clicking. Fixed to a substring match anchored on both sides of the node id
+(`[id*="-flowchart-<nodeId>-"]`), tolerating both the render-id prefix and the counter suffix the
+same way the original comment intended. Confirmed fixed the same way it was found: real click,
+real URL hash change, real scroll to the right element card.
+
+**Full live verification chain, since this was the first time this whole feature (8a's diagram +
+8a-7's route + 8d's conformance model, all together) was ever driven through a real browser**:
+minted a real JWT via Keycloak's `client_credentials` grant for `platform-server` (direct
+password grant is disabled for both realm clients, confirmed by reading `keycloak/realm-export.json`
+rather than guessing), created a real org + repo over real HTTP, pushed a real
+`architecture.yaml` through the real git-push path (confirming `architecture_import.rs`'s own
+consumer still fires correctly), then loaded the page with the JWT injected into `sessionStorage`
+(matching `auth.ts`'s own storage contract) since no interactive OIDC login flow exists to drive
+headlessly. One fixture mistake caught along the way and worth remembering: a `Binding.repo`
+value must be the plain repo path (`"webarchdemo2"`), never org-qualified — `binding_is_visible`
+resolves it via `resolve_path(path, org_id)` with `org_id` already narrowing the lookup, so an
+org-prefixed string simply never matches and reads as invisible, not an error.
+
+**Next:** `8b` (editing) and `8e` (diverse inventories) remain the two unstarted rows in the
+whole phase-8 epic.

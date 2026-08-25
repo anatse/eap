@@ -3841,9 +3841,33 @@ components:
         kind:
           type: string
           nullable: true
+    ArchitectureDiagramNode:
+      type: object
+      required: [id, href, element_name]
+      properties:
+        id:
+          type: string
+          description: The synthetic mermaid node id (`n0`, `n1`, ...) — never an element name, so a name can't smuggle mermaid syntax into the graph (plan §10.4).
+        href:
+          type: string
+          description: An internal `#arch-node-{id}` anchor, computed from `id` alone — never a link into code (that's `ArchitectureElement.bindings`' own job).
+        element_name:
+          type: string
+          description: The element this node renders — the join key back to `ArchitectureResponse.elements`.
+    ArchitectureDiagram:
+      type: object
+      required: [mermaid_source, nodes]
+      properties:
+        mermaid_source:
+          type: string
+          description: 'A mermaid `flowchart` source, C4-styled (plan §8.13). Element names are escaped (plan §10.4); render with `securityLevel: "strict"`.'
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureDiagramNode"
     ArchitectureResponse:
       type: object
-      required: [source_sha, elements, relations]
+      required: [source_sha, elements, relations, diagram]
       properties:
         source_sha:
           type: string
@@ -3859,6 +3883,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ArchitectureRelation"
+        diagram:
+          $ref: "#/components/schemas/ArchitectureDiagram"
     CreateBranchProtectionRequest:
       type: object
       required: [pattern]

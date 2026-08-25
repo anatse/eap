@@ -1786,6 +1786,39 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "a caller without read on the project must be refused the whole model -- 1a-R3: {body}");
     }
 
+    /// Task 8b: the architecture read route's own `diagram` field is a
+    /// real `architecture::render_diagram(&stored.model)` call, not a
+    /// second, independently-derived model — proven by checking the
+    /// mermaid source actually names the one real element, and that its
+    /// one real node's own `element_name` matches `elements[0].name`
+    /// exactly (the join key the frontend uses to scroll a clicked node
+    /// to its own details).
+    #[tokio::test]
+    async fn architecture_read_route_includes_a_real_diagram_rendered_from_the_same_model() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("diagram-repo-{}", Uuid::new_v4().simple())).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+
+        let model = architecture::Model {
+            elements: vec![architecture::Element { name: "Billing".to_string(), kind: architecture::ElementKind::Container, parent: None, bindings: vec![] }],
+            relations: vec![],
+            environments: vec![],
+        };
+        state.architecture.replace_model(repo_id, None, "deadbeef", &model).await.unwrap();
+
+        let app = build_app(state);
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/architecture")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let diagram = &body["diagram"];
+        assert!(diagram["mermaid_source"].as_str().unwrap().contains("Billing"), "{diagram}");
+        let nodes = diagram["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1, "{diagram}");
+        assert_eq!(nodes[0]["element_name"], "Billing");
+        assert_eq!(nodes[0]["href"], format!("#arch-node-{}", nodes[0]["id"].as_str().unwrap()));
+    }
+
     /// `3-C8`/plan §A8: the same three-repo visibility fixture
     /// [`architecture_read_route_applies_the_three_tier_visibility_rule`]
     /// already established, applied this time to a real

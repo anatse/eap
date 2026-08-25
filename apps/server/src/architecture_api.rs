@@ -71,12 +71,31 @@ pub struct RelationResponse {
     pub kind: Option<String>,
 }
 
+/// Task 8b: one `architecture::DiagramNode`, plus its own `node_href`
+/// (task 8a-6) — an internal `#arch-node-{id}` anchor, never a link into
+/// code (that's `ElementResponse::bindings`' own job, already gated by
+/// tier 2). `element_name` is what the frontend matches a clicked node
+/// back to its own entry in `ArchitectureResponse::elements`.
+#[derive(Debug, Serialize)]
+pub struct DiagramNodeResponse {
+    pub id: String,
+    pub href: String,
+    pub element_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiagramResponse {
+    pub mermaid_source: String,
+    pub nodes: Vec<DiagramNodeResponse>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ArchitectureResponse {
     pub source_sha: String,
     pub parse_error: Option<String>,
     pub elements: Vec<ElementResponse>,
     pub relations: Vec<RelationResponse>,
+    pub diagram: DiagramResponse,
 }
 
 /// Tier 1: `read` on the model's own project node, or — for an org-less
@@ -163,5 +182,17 @@ pub async fn get_architecture(State(state): State<AppState>, headers: HeaderMap,
     }
     let relations = stored.model.relations.iter().map(|r| RelationResponse { from: r.from.clone(), to: r.to.clone(), kind: r.kind.clone() }).collect();
 
-    Json(ArchitectureResponse { source_sha: stored.source_sha, parse_error: stored.parse_error, elements, relations }).into_response()
+    // Task 8b: the same `stored.model` `elements`/`relations` were just
+    // built from, rendered through `8a-6`'s own diagram module -- never
+    // a second, independently-derived model. A `parse_error` with no
+    // prior good model (`1a-I7`) naturally renders an empty diagram, not
+    // a special case here: `stored.model.elements` is already empty in
+    // that state.
+    let rendered = architecture::render_diagram(&stored.model);
+    let diagram = DiagramResponse {
+        mermaid_source: rendered.mermaid_source,
+        nodes: rendered.nodes.into_iter().map(|n| DiagramNodeResponse { href: architecture::node_href(&n.id), id: n.id, element_name: n.element_name }).collect(),
+    };
+
+    Json(ArchitectureResponse { source_sha: stored.source_sha, parse_error: stored.parse_error, elements, relations, diagram }).into_response()
 }

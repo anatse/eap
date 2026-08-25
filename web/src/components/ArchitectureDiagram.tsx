@@ -56,11 +56,17 @@ export function ArchitectureDiagram({ mermaidSource, nodes }: { mermaidSource: s
         const svg = containerRef.current.querySelector("svg");
         if (!svg) return;
         for (const node of nodes) {
-          // mermaid's own flowchart DOM convention: a node's rendered
-          // `<g>` gets `id="flowchart-<nodeId>-<counter>"`. The prefix
-          // match tolerates the counter without this component having
-          // to know or guess its value.
-          const target = svg.querySelector(`[id^="flowchart-${CSS.escape(node.id)}-"]`);
+          // mermaid's own real flowchart DOM convention (mermaid 11,
+          // confirmed live in a real browser, not just read off older
+          // docs): a node's rendered `<g>` gets
+          // `id="<mermaid render id>-flowchart-<nodeId>-<counter>"` --
+          // the render id this component's own `mermaid.render(id, ...)`
+          // call passed in prefixes it, so a *prefix* match on
+          // `flowchart-<nodeId>-` never matches anything. A substring
+          // match, anchored on both sides of `<nodeId>`, tolerates both
+          // the render-id prefix and the trailing counter without this
+          // component needing to know either.
+          const target = svg.querySelector(`[id*="-flowchart-${CSS.escape(node.id)}-"]`);
           if (!target?.parentNode) continue;
           const anchor = document.createElementNS("http://www.w3.org/2000/svg", "a");
           anchor.setAttribute("href", node.href);

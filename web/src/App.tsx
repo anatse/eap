@@ -13,6 +13,7 @@ import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
 import { MergeRequestDetailPage } from "@/pages/MergeRequestDetailPage";
 import { SearchPage } from "@/pages/SearchPage";
 import { ClusterPage } from "@/pages/ClusterPage";
+import { RepoArchitecturePage } from "@/pages/RepoArchitecturePage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
@@ -110,6 +111,7 @@ function App() {
         <Route path="/repos/:repoId/commits/:sha" element={<CommitDiffPage />} />
         <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
         <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
+        <Route path="/repos/:repoId/architecture" element={<RepoArchitecturePage />} />
         <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
         <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
         <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
