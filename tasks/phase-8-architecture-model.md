@@ -54,7 +54,7 @@ by this row's own DoD (fixed there too, see the context log entry).
 
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
-| 8a-1 | New crate `architecture` — skeleton, workspace wiring | TODO | Compiles, `cargo test -p architecture` runs (0 tests). `Cargo.toml` by the `crates/intelligence`/`crates/secrets` template — depends on `common` only for now; `metadata`/`git` added when a later row actually needs them, not speculatively. |
+| 8a-1 | New crate `architecture` — skeleton, workspace wiring | DONE | Compiles, `cargo test -p architecture` runs (0 tests), clippy clean, `xtask lint-deps` clean. `Cargo.toml` by the `crates/intelligence`/`crates/secrets` template — depends on `common` only for now; `metadata`/`git` added when a later row actually needs them, not speculatively. |
 | 8a-2 | `architecture.yaml` parser | TODO | Tests `1a-P1`..`1a-P7` + the parser-side security tests `S-16`..`S-19` (YAML-bomb/depth/size/element-count limits) green together — limits are part of the parser's own DoD, not a follow-up pass. Uses a maintained YAML crate, not `serde_yaml` (plan §10.7 — `serde_yaml` is archived, dev-dependency-only today). |
 | 8a-3 | Glob-match primitive: extract `pattern_covers_path` from `codeowners.rs` | TODO | `1a-M1` (corrected scope: proves the extracted primitive reproduces `codeowners.rs`'s own fixture suite's per-pattern match results, **not** `route()`'s file-order precedence), `1a-M2`..`1a-M4`. `codeowners.rs` calls the extracted function afterward; no second copy of the matching logic remains anywhere. |
 | 8a-4 | `arch_binding` overlap resolution — longest pattern wins | TODO | New function modeled on `branch_protection::matching_rule` (not on `codeowners::route`, per the entry-check note above). `1a-I8`. |

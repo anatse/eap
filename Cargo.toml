@@ -4,6 +4,7 @@ members = [
     "apps/server",
     "apps/xtask",
     "crates/agentgw",
+    "crates/architecture",
     "crates/auth",
     "crates/common",
     "crates/git",
@@ -28,6 +29,7 @@ rust-version = "1.97"
 # `foo = { workspace = true }` and versions stay consistent across the workspace.
 [workspace.dependencies]
 agentgw = { path = "crates/agentgw" }
+architecture = { path = "crates/architecture" }
 auth = { path = "crates/auth" }
 common = { path = "crates/common" }
 git = { path = "crates/git" }

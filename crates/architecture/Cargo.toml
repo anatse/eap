@@ -1,0 +1,13 @@
+[package]
+name = "architecture"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1.53.1", features = ["rt", "macros"] }

@@ -177,6 +177,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "architecture"
+version = "0.0.0"
+dependencies = [
+ "common",
+ "test-support",
+ "tokio",
+]
+
+[[package]]
 name = "arg_enum_proc_macro"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
