@@ -23,3 +23,7 @@
 //! Full design: `tasks/architecture-model-plan.md` (§8 decisions, §10
 //! security requirements, §11 architectural sweep). Decision log for this
 //! phase specifically: `tasks/phase-8-context.md`.
+
+mod parser;
+
+pub use parser::{Binding, Element, ElementKind, Model, ParseError, Relation, parse};

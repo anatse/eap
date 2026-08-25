@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 common = { workspace = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = "1.1.0"
+thiserror = "2.0"
 
 [dev-dependencies]
 test-support = { workspace = true }
