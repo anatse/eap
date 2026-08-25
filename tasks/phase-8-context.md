@@ -717,3 +717,38 @@ coincidence.
 
 **Next:** `8d-2` (L2 pure sverka — resolved inventory addresses vs `arch_relation`, reusing
 `8c-1`'s `normalize_address`).
+
+---
+
+## 2026-08-25 — `8d-2`: L2, and a real gap `8c-3`'s own inventory format left open
+
+**The real design question, found while designing the pure function, not after.** L2's own
+mechanism (plan §8.17/§4: "`LEDGER_URL` in `Billing`'s config = an edge") needs, per element,
+*two* different facts: its own inbound address (already modeled — `deployment_unit.address`,
+`8c-4`) and the set of *outbound* addresses its config values point at (never modeled —
+`8c-3`'s `InventoryEntry` only ever carried one `address` field, always interpreted as "this
+service's own listen address"). These are genuinely different facts a real config file conflates
+under different variable names by convention, not the same field read twice.
+
+**Resolved by *not* resolving it in `8d-2` — deliberately.** `evaluate` takes already-extracted
+`Target`/`ConfigReference` facts as parameters; where `ConfigReference`s actually come from in
+production (extending `8c-3`'s own inventory YAML shape with something like a `references:`
+list, storing them, wiring them through the import consumer) is real, separate work that
+belongs to whichever row actually needs the wiring end to end — `8d-4`, the same "mechanism now,
+live wiring later" precedent `8a-7`'s `any_repo_readable` and `8c-4`'s `report_cd_version`
+already established twice this session. Building the schema/parser extension now, before `8d-4`
+has decided exactly what shape it needs, would risk designing it twice.
+
+**Stand isolation (`3-L2-5`) is structural, not a filter this function applies.** `evaluate`
+takes facts for exactly one environment per call; a target on a different environment simply
+never appears in the `targets` slice handed to that call. The test proves the *caller's*
+obligation (never mix two environments' facts into one call) by simulating a correctly-scoped
+caller, not by adding environment-filtering logic to the function itself that `3-L2-4`'s
+"unmatched address ignored" path would have made redundant anyway.
+
+**All 8 tests real and green on the first run** — no red-then-green story to log here, unlike
+`8d-1`'s own fixture bug; the design questions worth recording were upstream of writing the
+tests, not caught by running them.
+
+**Next:** `8d-3` (SCIP ingestion route — genuinely new surface in this codebase, real
+streaming-gzip-with-abort defense, `flate2` becomes a new dependency).
