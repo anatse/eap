@@ -1,0 +1,45 @@
+State is captured. Now switch with /model to Sonnet 5, then use these.
+
+Prompt A — start / resume yes
+
+(paste this in a fresh session after /model → Sonnet 5)
+
+Read self-ident.md and follow its session bootstrap in order (self-ident →
+IMPLEMENTATION_PRINCIPLES → tasks/phase-0-spike.md + tasks/phase-0-context.md →
+ARCHITECTURE as needed). We are implementing Phase 0.
+
+Pick up from the current state recorded in tasks/phase-1-context.md (P1-0 is DOING)
+and continue task by task through tasks/phase-1-enterprise-core.md. Follow the working rules: target
+stack from day 0, small vertical slices, light DoD (works + a behavior-pinning test
+that drives the real git CLI + committed). Move each task's status forward
+(DOING → TESTING → TESTED → DONE) and append to tasks/phase-1-context.md as you learn things.
+
+Two environment facts: I have Docker, you don't — author the compose files and ask me
+to run `docker compose up -d` and report health; you verify Rust with `cargo build`/
+`cargo test` yourself. We're on `master`, so branch (`phase-0`) before committing, and
+only commit when a task's DoD is met.
+
+Start now with the immediate next step noted in the context log.
+
+Prompt B — continue to the next phase
+
+(paste after a phase is finished and committed)
+
+Read self-ident.md and follow the session bootstrap. Phase <N> is done and committed.
+
+Now decompose Phase 1 from DELIVERY_PLAN.md into tasks/phase-<N+1>-<name>.md
+(task table with statuses) plus tasks/phase-<N+1>-context.md (append-only log), in the
+exact same format and granularity as Phase 0 — short vertical-slice tasks, light DoD.
+Show me the decomposition and wait for my OK before implementing (we decided: phases
+one at a time, detailed just before we enter them).
+
+Same working rules and environment facts as before (target stack from day 0; I run
+Docker, you run cargo; branch before committing).
+
+A few notes:
+
+- Why the prompts are this short: that's the payoff of self-ident.md — the role, working style, model guidance, and bootstrap order all live in the repo now, so you never re-explain them. If you ever want to override, just add a line.
+- Model within Phase 0: Prompt A on Sonnet 5 covers P0-0…P0-6. When you reach P0-7 (gitoxide feasibility judgment), that's the one Phase-0 task worth flipping back to Opus for — the task file and context log both flag it, and a fresh session will tell you so.
+- Nothing is lost in the handoff: the fresh Sonnet session will read the context entry I just wrote and know exactly that Cargo.toml exists but the member crates don't yet, so cargo build fails until it creates them — no re-derivation, no confusion.
+
+When you've run Phase 0 (or hit anything you want an architecture-level opinion on), come back to Opus and we pick up the thread.

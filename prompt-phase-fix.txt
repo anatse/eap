@@ -1,0 +1,59 @@
+Prompt — implement Phase FIX (paste into a fresh session after /model → Sonnet 5)
+
+--------------------------------------------------------------------------------
+
+Read self-ident.md and follow its session bootstrap in order (self-ident →
+IMPLEMENTATION_PRINCIPLES → tasks/phase-fix-architecture-alignment.md +
+tasks/phase-fix-context.md → ARCHITECTURE as needed).
+
+We are implementing Phase FIX — an architecture-alignment phase, created after a
+full cross-architecture review found four load-bearing divergences between
+ARCHITECTURE.md and the code, plus three DELIVERY_PLAN DoDs that Phase 0's
+re-slice closed without meeting. Phase 1 is paused at P1-2 until this lands,
+because three of the findings block P1-4, P1-8, and P1-13.
+
+Read tasks/phase-fix-context.md carefully before touching anything. It carries
+the evidence for each finding and two proposed architecture decisions (RepoId
+becomes a UUID; the filesystem is authoritative for refs and Postgres REF
+becomes a read-model). Check their status in that file before implementing —
+each is marked either RECOMMENDED-pending-confirmation or ratified. If one is
+still pending, ask me to confirm rather than assuming; PFIX-3's in particular
+rewrites ARCHITECTURE.md's central correctness claim. The same file also lists
+what the review confirmed is CORRECT and must not be "fixed" — read that list so
+you don't burn a session undoing good work.
+
+Work the tasks in order: PFIX-0, then PFIX-1 → PFIX-2 (the structural core),
+then PFIX-3 and PFIX-4. PFIX-5 and PFIX-6 are independent and can be taken any
+time you want a self-contained slice.
+
+Working rules, unchanged: target stack from day 0, small vertical slices, light
+DoD (it works + a behavior-pinning test that drives the real git CLI / real
+Postgres / real Redpanda + committed). Move each task's status forward
+(DOING → TESTING → TESTED → DONE) in the task file and append to
+phase-fix-context.md whenever you learn something non-obvious — especially real
+bugs and real gotchas, which is what makes that log worth reading cold.
+
+One stop-and-escalate: PFIX-5 measures ARCHITECTURE.md §9's #1 risk (the
+storage-physics risk), which has never once been measured on this project. Build
+the corpus generator, run the bench, record the numbers in the context log —
+then STOP and hand the verdict back. Interpreting it feeds §6's git-engine
+decision gate and is an Opus call, not a Sonnet one.
+
+Environment facts: I have Podman, you don't — the dev stack should already be up
+(`podman compose ps` to confirm; ask me to bring it up or re-run
+`./scripts/migrate.sh` if not). You verify Rust yourself with cargo build /
+cargo test. We're on branch `phase-1`; branch `phase-fix` off it before your
+first commit, and only commit when a task's DoD is actually met.
+
+Two things that will bite you if you don't know them up front, both learned the
+hard way earlier in this project and written up in the phase-1 context log:
+  - Don't share a sqlx PgPool across #[tokio::test] functions via a process-wide
+    static — each test gets its own runtime, and a pool outliving the runtime
+    that created it dies with PoolTimedOut. Use test_support::ephemeral_db_pool(),
+    which builds a fresh pool per call for exactly this reason.
+  - Never assume a default branch name in a fixture that goes through `git clone`
+    of an empty repo — force it with `git symbolic-ref HEAD refs/heads/main`.
+    This sandbox's ambient init.defaultBranch is `master`, not `main`.
+
+Start with PFIX-0 — it's pure bookkeeping and removes a false premise ("Phase 0
+fully delivered") from the record before anything else builds on it.
