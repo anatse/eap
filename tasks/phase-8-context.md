@@ -498,3 +498,34 @@ what the function itself already discarded.
 
 **Next:** `8c-2` (`architecture.yaml`'s new `environments:` section — the parser extension
 `8c-3`'s inventory parser depends on knowing where to look).
+
+---
+
+## 2026-08-25 — `8c-2`: `environments:`, and why it deliberately isn't part of the projection
+
+**`Environment { name, inventory_path }` on `Model`, not restricted to a closed `prod|stage|
+dev` set** — the plan's own §2 text lists those three as worked examples of what an
+`environment.name` looks like, not a closed enumeration this parser should enforce; a real
+deployment naming a `canary` or `qa` stand shouldn't need this parser's permission. `name`
+stays a plain, validated (non-empty via the duplicate-name check already needing it) string,
+the same posture `ElementKind` *doesn't* take (that one genuinely is closed, per the plan's own
+explicit C4-level enumeration) — two different fields, two different amounts of restriction,
+each justified by what the plan actually said about it rather than applied uniformly out of
+habit.
+
+**Deliberately not part of `ArchitectureStore`'s round-trip.** `get_model`/`replace_model`
+(the `arch_source`/`arch_element`/`arch_binding`/`arch_relation` projection, `8a-5`) never read
+or write `Model.environments` — confirmed by leaving `get_model`'s own reconstruction hard-coded
+to `environments: vec![]` with a comment explaining why, rather than silently letting it round-
+trip through those tables by accident. The reasoning: `environments:` is *input configuration*
+for `8c-5`'s own import step ("which file, in which repo, to read this push") — consumed once,
+directly from a fresh parse, not a fact about the architecture's own shape the way elements/
+relations are. The real, *persisted* `environment` concept (`8c-4`'s own table, `org_id +
+name`) is a different row, upserted *from* a parse's `environments:` list during import, not
+the same data reused verbatim. Conflating the two — storing `environments:` itself as though it
+were shape data — would have made `8c-4`'s schema answer a question nobody asked ("what did
+the YAML declare last time") instead of the one that matters ("what stands does this project
+actually have, and what's deployed on them").
+
+**Next:** `8c-3` (built-in inventory YAML format + parser, real resource limits matching
+`8a-2`'s own discipline — `S-3`).

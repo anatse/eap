@@ -141,7 +141,7 @@ mod tests {
     }
 
     fn model(elements: Vec<Element>, relations: Vec<Relation>) -> Model {
-        Model { elements, relations }
+        Model { elements, relations, environments: vec![] }
     }
 
     #[test]

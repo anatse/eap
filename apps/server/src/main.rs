@@ -1695,6 +1695,7 @@ mod tests {
                 ],
             }],
             relations: vec![],
+            environments: vec![],
         };
         state.architecture.replace_model(source_repo, Some(org_id.as_uuid()), "deadbeef", &model).await.unwrap();
 

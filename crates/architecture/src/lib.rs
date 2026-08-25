@@ -33,5 +33,5 @@ mod store;
 pub use address::normalize_address;
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use overlap::owning_element;
-pub use parser::{Binding, Element, ElementKind, Model, ParseError, Relation, parse};
+pub use parser::{Binding, Element, ElementKind, Environment, Model, ParseError, Relation, parse};
 pub use store::{ArchitectureStore, StoredModel};

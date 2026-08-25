@@ -54,6 +54,11 @@ const MAX_YAML_ALIASES: usize = 256;
 const MAX_ELEMENTS: usize = 2_000;
 const MAX_BINDINGS_PER_ELEMENT: usize = 50;
 const MAX_RELATIONS: usize = 5_000;
+/// A handful of stands (prod/stage/dev, maybe a canary or two) — nothing
+/// about this phase's own design (plan §2's schema sketch) expects this
+/// to scale anywhere near `MAX_ELEMENTS`; the limit exists for the same
+/// "tripwire, not a real ceiling" reason the others do.
+const MAX_ENVIRONMENTS: usize = 50;
 
 // ---------------------------------------------------------------------
 // Wire shape — what `architecture.yaml` actually deserializes into.
@@ -68,6 +73,24 @@ struct RawFile {
     elements: Vec<RawElement>,
     #[serde(default)]
     relations: Vec<RawRelation>,
+    #[serde(default)]
+    environments: Vec<RawEnvironment>,
+}
+
+/// Task 8c-2's own entry-check decision (`tasks/phase-8-context.md`'s
+/// 2026-08-25 entry): the plan never says how the platform learns which
+/// file, in which repo, holds a given environment's inventory —
+/// resolved the same way §8.11 resolved the identical problem for
+/// `architecture.yaml` itself, a small declaration in the file the
+/// platform already parses, not a second discovery mechanism.
+/// `inventory_path` is repo-relative, the same convention `path_glob`
+/// already uses, read the same way `architecture.yaml` itself is (a git
+/// blob at the pushed commit — `8c-5`'s own job, not this module's).
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvironment {
+    name: String,
+    inventory_path: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -120,6 +143,18 @@ pub enum ElementKind {
 pub struct Model {
     pub elements: Vec<Element>,
     pub relations: Vec<Relation>,
+    pub environments: Vec<Environment>,
+}
+
+/// A declared stand (plan §2: "prod|stage|dev" as the worked examples,
+/// not a closed set this module enforces — a real deployment's own
+/// naming, e.g. "canary"/"qa", is not this parser's business to
+/// restrict; `8c-4`'s schema doesn't need a fixed enum to be useful, and
+/// no test in this phase's own suite asks for one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Environment {
+    pub name: String,
+    pub inventory_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +217,15 @@ pub enum ParseError {
 
     #[error("external_system element {name:?} must not declare bindings (plan §8.2)")]
     ExternalSystemWithBinding { name: String },
+
+    #[error("model declares {actual} environments, over the {limit} limit")]
+    TooManyEnvironments { limit: usize, actual: usize },
+
+    #[error("two environments share the name {name:?} — names must be unique")]
+    DuplicateEnvironmentName { name: String },
+
+    #[error("environment {name:?} has an empty inventory_path")]
+    EmptyInventoryPath { name: String },
 }
 
 /// Parses and validates `content` as `architecture.yaml`. An empty (or
@@ -285,7 +329,22 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
         relations.push(Relation { from: r.from, to: r.to, kind: r.kind });
     }
 
-    Ok(Model { elements, relations })
+    if raw.environments.len() > MAX_ENVIRONMENTS {
+        return Err(ParseError::TooManyEnvironments { limit: MAX_ENVIRONMENTS, actual: raw.environments.len() });
+    }
+    let mut seen_env_names: BTreeSet<String> = BTreeSet::new();
+    let mut environments = Vec::with_capacity(raw.environments.len());
+    for e in raw.environments {
+        if !seen_env_names.insert(e.name.clone()) {
+            return Err(ParseError::DuplicateEnvironmentName { name: e.name });
+        }
+        if e.inventory_path.trim().is_empty() {
+            return Err(ParseError::EmptyInventoryPath { name: e.name });
+        }
+        environments.push(Environment { name: e.name, inventory_path: e.inventory_path });
+    }
+
+    Ok(Model { elements, relations, environments })
 }
 
 /// Depth-first flatten of the `children:` nesting into `out`, stamping
@@ -340,6 +399,54 @@ relations:
         let handler = model.elements.iter().find(|e| e.name == "ChargeHandler").unwrap();
         assert_eq!(handler.parent.as_deref(), Some("Billing"), "nesting must flatten into a real parent link");
         assert_eq!(model.relations, vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: Some("calls".to_string()) }]);
+    }
+
+    // ------------------------------------------------------------------
+    // 8c-2: `environments:` -- task 8c's own entry-check decision
+    // (`tasks/phase-8-context.md`'s 2026-08-25 entry).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn environments_declare_a_name_and_an_inventory_path() {
+        let yaml = "environments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n  - name: stage\n    inventory_path: deploy/stage.yaml\n";
+        let model = parse(yaml).unwrap();
+        assert_eq!(
+            model.environments,
+            vec![
+                Environment { name: "prod".to_string(), inventory_path: "deploy/prod.yaml".to_string() },
+                Environment { name: "stage".to_string(), inventory_path: "deploy/stage.yaml".to_string() },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_architecture_file_with_no_environments_section_parses_with_an_empty_list() {
+        let model = parse("elements:\n  - {name: Billing, kind: container}\n").unwrap();
+        assert!(model.environments.is_empty());
+    }
+
+    #[test]
+    fn two_environments_sharing_a_name_are_rejected() {
+        let yaml = "environments:\n  - name: prod\n    inventory_path: a.yaml\n  - name: prod\n    inventory_path: b.yaml\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::DuplicateEnvironmentName { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn an_environment_with_an_empty_inventory_path_is_rejected() {
+        let yaml = "environments:\n  - name: prod\n    inventory_path: \"\"\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::EmptyInventoryPath { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn an_environment_with_an_unknown_field_is_a_parse_error() {
+        // `deny_unknown_fields` -- the same discipline every other wire
+        // shape in this file already has, proven for this one too rather
+        // than assumed from the others.
+        let yaml = "environments:\n  - name: prod\n    inventory_path: a.yaml\n    region: us-east-1\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(err, ParseError::Syntax { .. }), "{err:?}");
     }
 
     #[test]
@@ -441,6 +548,16 @@ relations:
         }
         let err = parse(&yaml).unwrap_err();
         assert!(matches!(err, ParseError::TooManyElements { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_model_exceeding_the_environment_limit_is_refused() {
+        let mut yaml = String::from("environments:\n");
+        for i in 0..(MAX_ENVIRONMENTS + 1) {
+            yaml.push_str(&format!("  - {{name: env{i}, inventory_path: deploy/env{i}.yaml}}\n"));
+        }
+        let err = parse(&yaml).unwrap_err();
+        assert!(matches!(err, ParseError::TooManyEnvironments { .. }), "{err:?}");
     }
 
     #[test]

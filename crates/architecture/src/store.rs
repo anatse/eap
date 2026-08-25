@@ -260,7 +260,14 @@ impl ArchitectureStore {
         .map(|(from, to, kind)| Relation { from, to, kind })
         .collect();
 
-        Ok(Some(StoredModel { org_id, source_sha, last_good_sha, parse_error, model: Model { elements, relations } }))
+        // `environments:` declarations are a parse-time input to 8c-5's
+        // own import step (which inventory file to read where), not part
+        // of this store's own round-trip contract -- `replace_model`
+        // never persists them into `arch_element`-family tables, so
+        // there is nothing to read back here. The real, persisted
+        // `environment`/`deployment_unit` concept (8c-4) is a separate
+        // set of rows and a separate accessor once that row starts.
+        Ok(Some(StoredModel { org_id, source_sha, last_good_sha, parse_error, model: Model { elements, relations, environments: vec![] } }))
     }
 
     /// Removes the entire declared model for `repo_id` — the honest
@@ -313,6 +320,7 @@ mod tests {
                 Element { name: "ChargeHandler".to_string(), kind: ElementKind::Component, parent: Some("Billing".to_string()), bindings: vec![] },
             ],
             relations: vec![Relation { from: "Billing".to_string(), to: "ChargeHandler".to_string(), kind: Some("contains".to_string()) }],
+            environments: vec![],
         };
         store.replace_model(repo_id, Some(org_id), "sha1", &model).await.unwrap();
 
