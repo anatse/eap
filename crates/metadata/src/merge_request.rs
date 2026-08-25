@@ -130,6 +130,20 @@ pub trait MergeRequestRepository: Send + Sync {
     /// this exact `merge_commit_oid` — the common case for the vast
     /// majority of commits, which were never a merge commit at all.
     async fn find_by_merge_commit(&self, target_repo_id: RepoId, merge_commit_oid: &Oid) -> Result<Option<MergeRequest>>;
+
+    /// Task 8d-4b (plan §8.19): a push-triggered architecture-conformance
+    /// check needs to find the *open* MR (if any) a pushed branch is the
+    /// source of, so it can publish `architecture/conformance` against
+    /// that MR rather than only ever checking default branches — the
+    /// mirror-image lookup direction of `find_by_merge_commit` (that one
+    /// resolves target-repo-and-commit to an already-merged MR; this one
+    /// resolves source-repo-and-branch to a still-open one). A `Vec`, not
+    /// `Option`, because nothing in the schema stops two open MRs from
+    /// naming the same source branch against two different target repos
+    /// (a fork's branch opened against both `upstream` and a sibling
+    /// fork, say) — narrowing to "at most one" would be a false
+    /// assumption this store has no basis for enforcing.
+    async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>>;
 }
 
 pub struct PostgresMergeRequestRepository {
@@ -335,6 +349,21 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             .map_err(|e| Error::Other(e.to_string()))?;
         row.map(row_to_mr).transpose()
     }
+
+    async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>> {
+        let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at \
+             FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 AND status = 'open' \
+             ORDER BY created_at";
+        let rows: Vec<Row> = sqlx::query_as(query)
+            .bind(source_repo_id.as_uuid())
+            .bind(source_branch)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_mr).collect()
+    }
 }
 
 #[cfg(test)]
@@ -490,6 +519,26 @@ mod tests {
         let ordinary_commit = Oid::new("d".repeat(40)).unwrap();
         let miss = repo.find_by_merge_commit(target, &ordinary_commit).await.unwrap();
         assert_eq!(miss, None, "a commit that was never any MR's merge_commit_oid should return None, not an error");
+    }
+
+    /// Task 8d-4b's own real need: a push-triggered conformance check
+    /// resolves the pushed branch to its open MR, if any -- proven for a
+    /// real hit, a branch with no MR at all, and a branch whose only MR
+    /// is already merged (must not come back, `status = 'open'` only).
+    #[tokio::test]
+    async fn find_open_by_source_finds_the_open_mr_and_excludes_merged_or_absent_ones() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let open_mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let found = repo.find_open_by_source(source, "feature").await.unwrap();
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), vec![open_mr.id]);
+
+        assert_eq!(repo.find_open_by_source(source, "no-such-branch").await.unwrap(), vec![], "a branch with no MR at all is an empty list, not an error");
+
+        repo.merge_into(open_mr.id, Oid::new("e".repeat(40)).unwrap()).await.unwrap();
+        assert_eq!(repo.find_open_by_source(source, "feature").await.unwrap(), vec![], "a merged MR's own branch must not come back from an 'open' lookup");
     }
 
     #[tokio::test]

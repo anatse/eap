@@ -928,3 +928,37 @@ same "write now, read/consume comes later" split every other row in this phase h
 
 **Next:** `8d-4b` (new read-side lookups — `ArchitectureStore::list_repos_with_model`,
 `CodeIntelIndex::list_occurrences_for_commit`, `MergeRequestRepository::find_open_by_source`).
+
+### 2026-08-25 — 8d-4b done: three small, mechanical read-side lookups
+
+All three are exactly what the entry check identified as missing, nothing more:
+
+**`ArchitectureStore::list_repos_with_model()`** — `SELECT DISTINCT repo_id` over `arch_source`
+would have been wrong; it's not distinct, `repo_id` is already the table's own primary key.
+Deliberately includes a repo whose *only* import ever failed to parse (`record_import_error`
+ran, `replace_model` never did) — this store layer only ever answers "does a declared source
+exist," the same line `get_model` already draws between "the row exists" and "the row is
+healthy." What `8d-4e`'s sweep should *do* with a permanently-broken repo (skip it? report the
+parse error itself as a finding?) is left to that task, not decided here by omission.
+
+**`CodeIntelIndex::list_occurrences_for_commit`** — `find_occurrences` already existed but is
+shaped for a human/agent typing a symbol or name to search for; a caller that already knows
+exactly which `(repo_id, commit_sha)` it's checking and wants *everything* needed a second,
+unfiltered method, not a `find_occurrences(repo_id, "", false)` abuse of the LIKE-based one.
+
+**`MergeRequestRepository::find_open_by_source`** — the mirror-image lookup direction of
+`find_by_merge_commit` (that one: target repo + merge commit → the MR it came through; this one:
+source repo + branch → the still-open MR sourced from it). Returns `Vec`, not `Option` —
+nothing in the schema stops two open MRs naming the same source branch against two different
+target repos (e.g. a fork's branch opened against both `upstream` and a sibling fork), so
+narrowing to "at most one" would have been an assumption this store has no basis to enforce.
+Filtered to `status = 'open'` in SQL, not in Rust after fetching everything — proven by a test
+that merges the MR mid-test and re-asserts the same lookup now comes back empty.
+
+No new tables, no schema changes — this was strictly the smallest slice that could ship on its
+own and be independently real-tested, exactly as the entry check's six-way decomposition
+intended. `cargo build --workspace` and `make lint` both stay clean (the 16-diagnostic
+`result_large_err` baseline in `apps/server` is untouched — this task never touched that crate).
+
+**Next:** `8d-4c` (blocking setting + the core conformance work function) — the first sub-task
+that actually calls `evaluate_l2`/`evaluate_l3` and publishes a real check run.

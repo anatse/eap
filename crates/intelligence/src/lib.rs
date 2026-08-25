@@ -201,6 +201,28 @@ impl CodeIntelIndex {
 
         Ok(rows)
     }
+
+    /// Task 8d-4b (plan §8.19): every occurrence stored for one
+    /// `(repo_id, commit_sha)`, unfiltered -- what L3 sverka (`l3::evaluate`)
+    /// needs as its own input, distinct from [`Self::find_occurrences`]'s
+    /// symbol/name-search shape built for a human or agent typing a query,
+    /// not a caller that already knows exactly which commit it's checking
+    /// and wants everything.
+    pub async fn list_occurrences_for_commit(&self, repo_id: RepoId, commit_sha: &str) -> Result<Vec<Occurrence>> {
+        let rows: Vec<Occurrence> = sqlx::query_as(
+            "SELECT symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char \
+             FROM code_symbol_occurrence \
+             WHERE repo_id = $1 AND commit_sha = $2 \
+             ORDER BY relative_path, start_line",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(commit_sha)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to list occurrences for commit: {e}")))?;
+
+        Ok(rows)
+    }
 }
 
 /// One `decision_record` row -- the "why" node this graph adds that
@@ -688,6 +710,28 @@ mod tests {
 
         let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
         assert_eq!(all.len(), 2, "re-indexing the same commit must not accumulate duplicate rows");
+    }
+
+    /// Task 8d-4b: unlike `find_occurrences`, no query string narrows the
+    /// result -- both the definition and the reference come back, and a
+    /// second commit's own occurrences are excluded even though they
+    /// share the same repo and symbol.
+    #[tokio::test]
+    async fn list_occurrences_for_commit_returns_everything_for_that_commit_only() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let intel = CodeIntelIndex::new(pool.clone());
+        let repo_id = make_repo(&pool).await;
+
+        intel.index_scip_bytes(repo_id, "sha-a", &fixture_scip_bytes()).await.unwrap();
+        intel.index_scip_bytes(repo_id, "sha-b", &fixture_scip_bytes()).await.unwrap();
+
+        let for_a = intel.list_occurrences_for_commit(repo_id, "sha-a").await.unwrap();
+        assert_eq!(for_a.len(), 2, "both the definition and the reference occurrence for sha-a should come back, unfiltered");
+        assert!(for_a.iter().any(|o| o.is_definition));
+        assert!(for_a.iter().any(|o| !o.is_definition));
+
+        let for_missing = intel.list_occurrences_for_commit(repo_id, "sha-nonexistent").await.unwrap();
+        assert_eq!(for_missing, vec![], "an unindexed commit has no occurrences, not an error");
     }
 
     fn fixture_scip_bytes_with_path(relative_path: &str) -> Vec<u8> {

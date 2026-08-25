@@ -299,6 +299,23 @@ impl ArchitectureStore {
     /// not history" cuts both ways, an absent file is as much a fact as
     /// a present one, and leaving the row would otherwise let a stale
     /// projection survive forever with nothing left to ever correct it.
+    /// Task 8d-4b (plan §8.19): every repo with an `arch_source` row at
+    /// all — including one whose only import ever failed to parse
+    /// (`last_good_sha IS NULL`, `1a-I7`'s own state) — what 8d-4e's
+    /// periodic sweep enumerates to decide which repos to visit. Policy
+    /// about what a broken-parse repo's own sweep visit should *do* is
+    /// deliberately left to that caller, not decided here: this store
+    /// layer only ever answers "does a declared source exist," the same
+    /// separation [`Self::get_model`] already keeps between "the row
+    /// exists" and "the row is currently healthy."
+    pub async fn list_repos_with_model(&self) -> Result<Vec<RepoId>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT repo_id FROM arch_source ORDER BY repo_id")
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to list repos with an architecture source: {e}")))?;
+        Ok(ids.into_iter().map(RepoId::new).collect())
+    }
+
     pub async fn clear(&self, repo_id: RepoId) -> Result<()> {
         sqlx::query("DELETE FROM arch_source WHERE repo_id = $1")
             .bind(repo_id.as_uuid())
@@ -325,6 +342,40 @@ mod tests {
             .await
             .unwrap();
         (ArchitectureStore::new(pool), repo_id)
+    }
+
+    /// Task 8d-4b: a repo with no `arch_source` row at all is absent from
+    /// the list; a repo whose only import ever *failed* to parse
+    /// (`replace_model` never ran, only `record_import_error`) still
+    /// counts, because this method deliberately answers "does a source
+    /// exist," not "is it currently healthy" — see this method's own doc.
+    #[tokio::test]
+    async fn list_repos_with_model_includes_a_repo_whose_only_import_failed_to_parse() {
+        let (store, repo_with_good_model) = store_with_repo().await;
+        let repo_with_only_error = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_with_only_error.as_uuid())
+            .bind(format!("repo-{repo_with_only_error}"))
+            .bind(format!("/tmp/{repo_with_only_error}"))
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+        let repo_with_no_source = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_with_no_source.as_uuid())
+            .bind(format!("repo-{repo_with_no_source}"))
+            .bind(format!("/tmp/{repo_with_no_source}"))
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+
+        store.replace_model(repo_with_good_model, None, "sha-good", &Model { elements: vec![], relations: vec![], environments: vec![] }).await.unwrap();
+        store.record_import_error(repo_with_only_error, None, "sha-bad", "syntax error").await.unwrap();
+
+        let listed = store.list_repos_with_model().await.unwrap();
+        assert!(listed.contains(&repo_with_good_model));
+        assert!(listed.contains(&repo_with_only_error), "a permanently-broken parse still has a real arch_source row");
+        assert!(!listed.contains(&repo_with_no_source));
     }
 
     #[tokio::test]
