@@ -95,7 +95,27 @@ Kustomize (those are what 8e's plugin dialects exist to read instead).
 
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
-| 8d | L2 (inventory) + L3 (SCIP) drift, `architecture/conformance` check run | TODO | Full slice deferred. Pure sverka function lives in the `architecture` crate (no I/O — plan §11.6, modeled on `merge_gate::evaluate`); coordination (git reads, SCIP query, check-run publish, lease) lives in `apps/server`. Blocked on: 8a (model), 8c (inventory + normalization). Delivery condition from plan §11.3 — L3 is only meaningful where CI indexes *every* commit; say this to whoever schedules the row, don't discover it at demo time. Tests: all `3-L3-*`, `3-L2-*`, `3-C*`, `3-S*`, plus security `S-5`..`S-7`, `S-13`..`S-15`, `S-20`, `S-25`. |
+**Entry check for 8d — decomposed 2026-08-25, before any code, per this file's own "decompose
+an XL only when work starts" convention.** The plan's own §11.6 layering ("сверка — чистая
+функция в крейте; координация в apps/server") splits cleanly into two independently-buildable
+halves plus two genuinely new pieces of I/O surface. Also found: the plan's own six-row
+finding-type table (§4) lists "Расхождение стендов"/"Конфиг против факта" (stand discrepancy /
+config-vs-fact) as L2 findings, but **no test in `3-L2-*` exercises either one** — both are
+correctly left unbuilt here (a real, documented gap, not an oversight; see the context log).
+`evaluate_l3`'s own DoD (`3-L3-6`) needs "no SCIP index at all" distinguishable from "indexed,
+zero occurrences" *in the pure function's own return type*, not left to a caller convention —
+`L3Report::IndexMissing` vs `L3Report::Findings(vec![])`.
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8d-1 | L3 pure sverka — SCIP def↔ref self-join vs `arch_relation` | DONE | `crates/architecture/src/l3.rs`, no I/O. Reuses `overlap::owning_element` (8a-4) for path→element attribution — `3-L3-8` is `8.18` applied at the sverka level, the same function, not a second one. `L3Report::IndexMissing` vs `Findings(vec![])` in the return type itself (`3-L3-6`). All 8 tests real and green; one (`3-L3-3`) caught its own fixture under-specifying an element's own file presence, spuriously tripping `OrphanedElement` alongside — fixed in the test, not the production code. |
+| 8d-2 | L2 pure sverka — resolved inventory addresses vs `arch_relation` | TODO | Same crate, same "no I/O" discipline. Reuses `8c-1`'s `normalize_address` (already applied at storage time, `S-30` demands it's applied identically on the comparison side — there is no second normalization to apply, the stored `deployment_unit.address` already *is* normalized). Tests `3-L2-1`..`7`. |
+| 8d-3 | SCIP ingestion route — `POST /repos/{id}/commits/{sha}/code-index` | TODO | New surface, genuinely novel in this codebase (confirmed by research: no existing gzip-streaming-limit precedent anywhere in `apps/server`; `flate2` isn't a dependency yet). Body limit + streaming gzip decompression, aborted mid-stream on the uncompressed-size limit (§10.2, **not** `DefaultBodyLimit`'s own buffered-then-checked shape — a real new mechanism, first of its kind here). Commit-sha-exists validation (`S-15`, absent from `index_scip_bytes` today). Uploader provenance (`S-14`) written the same shape `agentgw::record_provenance` already uses. Path normalization (`S-25`, plan §10.14). Tests `3-S1`..`5`, `S-5`..`S-7`, `S-14`, `S-15`, `S-25`. |
+| 8d-4 | Coordination — lease-scheduled + push-triggered `architecture/conformance` check run | TODO | `apps/server`, modeled on `check_runs.rs`'s own upsert-then-outbox-publish shape and `mirror_scheduler`/`gc::spawn_scheduler`'s lease pattern. MR-branch-aware model read (`8.19`), collapse-on-burst (`10.8`), `neutral`-by-default with an opt-in blocking setting (`8.3`). Blocked on `8d-1`, `8d-2`, `8d-3` all landing first — this row is where they're actually wired together and exercised end to end. Tests `3-C1`..`10`, `S-13`, `S-20`. |
+
+**Delivery condition, not a detail (plan §11.3):** L3 is only meaningful on a commit CI actually
+indexed — if indexing isn't wired into every CI run, L3 on an MR degrades to "almost never
+fires." Recorded here so it's said once, not discovered at a demo.
 
 ### 8e — Diverse inventories
 

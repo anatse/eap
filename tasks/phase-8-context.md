@@ -677,3 +677,43 @@ confirming the fix didn't alter any externally-visible behavior those rows alrea
 **Next:** `8d` (L2/L3 conformance — the sverka engine, `architecture/conformance` check run).
 Both of its stated dependencies (`8a`'s model, `8c`'s inventory + normalization boundary) are
 now `DONE`.
+
+---
+
+## 2026-08-25 — `8d` entry check, and `8d-1`: L3, and a real fixture bug the discipline caught
+
+**Decomposed into four rows before any code**, same convention as `8a`/`8c`'s own entry
+checks: `8d-1` (L3, pure), `8d-2` (L2, pure), `8d-3` (SCIP ingestion route — genuinely new
+surface, confirmed by research that no gzip-streaming-limit precedent exists anywhere in
+`apps/server` today, `flate2` isn't even a dependency yet), `8d-4` (coordination, wiring the
+first three together against a real lease/check-run/MR-branch-model-read shape).
+
+**A real gap found in the plan's own finding-type table, left unbuilt on purpose.** §4 lists six
+finding kinds; only four have any test coverage in `3-L3-*`/`3-L2-*` (undeclared relation, dead
+relation, orphaned path, orphaned element). "Расхождение стендов"/"Конфиг против факта" (stand
+discrepancy / config-vs-fact) — the two findings `8c-5`'s own context entry already flagged as
+belonging to `8d` — have no test anywhere in this phase's own test plan. Left unbuilt here too,
+not silently: no row in `8d`'s own DoD asks for them, and inventing an untested finding type
+would be exactly the "design for a hypothetical" `IMPLEMENTATION_PRINCIPLES.md` warns against.
+A real, revisit-worthy gap for whenever the test plan itself grows a case for it.
+
+**`8d-1` (L3) is `crates/architecture/src/l3.rs`** — SCIP's own def↔ref self-join (a reference
+occurrence *is* the call site, per plan §4's own wording), file→element attribution reusing
+`overlap::owning_element` (8a-4) directly rather than a second copy of longest-glob-wins
+(`3-L3-8`). `3-L3-6`'s own contract ("no index" must never read as "no violations," plan §8.20)
+is baked into the return type itself — `L3Report::IndexMissing` vs `Findings(vec![])` — rather
+than left as a convention a caller has to remember to honor.
+
+**A real fixture bug, caught by running the test red before accepting it green.**
+`a_declared_relation_with_no_reference_left_in_code_is_a_dead_relation_finding`'s first version
+gave element `B` a file in the occurrence set but never gave `A` one — meaning `A` itself had
+zero known files, which correctly (if unintentionally) also tripped `OrphanedElement { A }`
+alongside the `DeadRelation` finding the test actually meant to isolate. Not a production bug:
+the sverka logic was doing exactly the right thing given the input it was handed; the *test*
+under-specified its own fixture. Fixed by giving `A` an unrelated self-contained occurrence
+(a definition with no matching reference anywhere) so the test isolates the one property its
+own name describes, rather than accidentally exercising two at once and asserting on both by
+coincidence.
+
+**Next:** `8d-2` (L2 pure sverka — resolved inventory addresses vs `arch_relation`, reusing
+`8c-1`'s `normalize_address`).

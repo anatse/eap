@@ -11,14 +11,11 @@
 //! either of those crates' own `lib.rs` doc for the precedent this one
 //! follows.
 //!
-//! **8a (model & diagram) only, for now** — the parser, the glob-match
-//! primitives (§8a-3/§8a-4 of the task table), the projection tables, and
-//! the diagram-rendering support each land here as their own commit;
-//! `metadata`/`git` are added to this crate's dependencies only once a
-//! later slice genuinely needs them (import-on-push needs `git` to read
-//! `architecture.yaml`'s blob; nothing here does yet), not speculatively
-//! — the same discipline `ARCHITECTURE.md` §4.1's forbidden-edges note
-//! asks of every crate in this workspace.
+//! **8a (model & diagram) and 8c (deployment view) are `DONE`** — the
+//! parser, glob-match primitives, projection tables, diagram rendering,
+//! address normalization, and the inventory parser + `deployment_unit`
+//! projection all live here. `8d` (L2/L3 conformance) is the current
+//! phase — `l3.rs` is its first, I/O-free half.
 //!
 //! Full design: `tasks/architecture-model-plan.md` (§8 decisions, §10
 //! security requirements, §11 architectural sweep). Decision log for this
@@ -28,6 +25,7 @@ mod address;
 mod deployment_store;
 mod diagram;
 mod inventory;
+mod l3;
 mod overlap;
 mod parser;
 mod store;
@@ -37,6 +35,7 @@ pub use address::normalize_address;
 pub use deployment_store::{StoredDeploymentUnit, VersionSource};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
+pub use l3::{evaluate as evaluate_l3, Finding, FindingKind, L3Report, SymbolOccurrence};
 pub use overlap::owning_element;
 pub use parser::{Binding, Element, ElementKind, Environment, Model, ParseError, Relation, parse};
 pub use store::{ArchitectureStore, StoredModel};
