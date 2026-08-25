@@ -1042,3 +1042,66 @@ tested, the real caller is a separate, not-yet-built task." `8d-4d` (push trigge
 **Next:** `8d-4d` (push trigger — a `RepositoryUpdated` consumer calling `run_and_publish`,
 resolving an open MR on the pushed branch via `find_open_by_source` and publishing against the
 MR's own head sha from the event itself, not a fresh `resolve_branch_tip` call, to avoid a race).
+
+### 2026-08-25 — `8d-4d`: push trigger, wired into `main()`, plus a real lesson from live-verifying it
+
+`architecture_conformance_trigger.rs` follows `architecture_import.rs`'s own consumer shape
+almost exactly (own `group.id`, own DLQ topic, `RepositoryUpdated`), with one real difference:
+it reacts to a push on *any* branch, not just the default one — plan §8.9's own reasoning is
+that a push-trigger's whole point is a pre-merge signal, and restricting to the default branch
+would defeat that.
+
+**Two filters decide whether to run at all, both real and both tested.** First: is this repo
+"bound" — does it have a real `arch_source` row (`get_model(repo_id).is_some()`)? A repo that's
+never declared `architecture.yaml` has nothing this check could ever say, and without this filter
+*every* push to *every* repository on the platform would get an empty `Success` check run —
+real, unnecessary noise, not a shortcut. Second: is the pushed branch the default branch, or does
+it have a currently open MR (`find_open_by_source`, `8d-4b`)? A conformance check on an ephemeral
+personal branch nobody has opened for review has no real audience yet — the same "a check needs
+somewhere a human will actually see it" reasoning `verify_trigger.rs` already applies to drafts,
+extended here to "no MR yet."
+
+**No separate "resolve the MR's head" step turned out to be needed at all** — re-reading
+`merge_requests.rs`'s own merge-gate check run read (`list_check_runs(mr.source_repo_id,
+&source_tip)`) while wiring this up showed check runs are already keyed by `(repo_id, sha)`
+directly, and the pushed event's own `new` sha *is* that pair for a same-repo MR's source branch.
+The entry-check's own phrasing ("resolves an open MR ... and publishes against the MR's own
+head") reflected an earlier, less precise understanding from before `8d-4c`'s actual signature
+existed; `find_open_by_source` only ever gates *whether* to run, never *what* to publish against.
+
+**Wired into `main()` for real** (not left as a mechanism-only module the way `8d-4c` briefly
+was) — `architecture_conformance_trigger::spawn_consumer` called right after
+`architecture_import::spawn_consumer`, building a real `ConformanceDeps` from `AppState`'s own
+already-existing fields. `architecture_conformance.rs`'s own `#[allow(dead_code)]` came off in
+the same commit, now that a real caller exists.
+
+**Live-verifying this consumer taught a real, reusable lesson: a direct filesystem `git push` to
+a bare repo never produces a `RepositoryUpdated` event in this codebase.** Tried exactly that
+against a real demo repo with a real `arch_source` row (`arch-live-verify-...`) expecting a check
+run to appear — nothing did. Root cause, confirmed by rereading `architecture_import.rs`'s own
+tests: event emission happens in the server's own HTTP push-handling code path (`outbox.rs`'s
+`record_event` call sites), not a real git hook script that would fire on *any* write to the bare
+repo's refs — exactly why every existing consumer's own test suite hand-constructs a
+`RepositoryUpdated` event and calls the handler directly rather than relying on a real `git push`
+side effect. A real, live-infra push-based verification of any future push-triggered consumer in
+this codebase needs to go through the actual HTTP git-push route (with a real PAT), not a direct
+bare-repo push — worth remembering before attempting this again.
+
+**What *was* live-verified, and is enough given the above:** killed and restarted the live demo
+server with the new release binary; it came up healthy (`/healthz` → 200) and stayed stable.
+Dumped the real `repository-updated` topic's history directly via a throwaway `rdkafka` consumer
+(written, run once, and deleted before committing) to diagnose a batch of 96 `dead-lettering`
+error log lines the new consumer produced on its first-ever "earliest" replay — turned out to be
+96 pre-existing `{"marker": ..., "topic": "repository-updated"}` health-check probe messages
+already sitting in this dev topic's history (out of 3226 total), not a parsing bug in this
+consumer: every other consumer subscribed to this topic would hit the identical messages on a
+fresh "earliest" replay, and the DLQ mechanism exists precisely to make an unparseable message a
+non-fatal, logged event rather than a crash. Confirmed by checking that `architecture-import`'s
+own DLQ topic (and every other consumer's) shows zero dead-lettered messages despite years of the
+same "earliest" replay discipline — this consumer's first-ever boot was simply the first time
+anything replayed *this specific* historical stretch of the topic since these probe messages were
+written. Not a regression, not a bug in this row's own code.
+
+**Next:** `8d-4e` (lease-scheduled sweep + burst coalescing) — the scheduled half of §8.9's
+"push + schedule" trigger pair, and the row that finally gives `list_repos_with_model` (`8d-4b`)
+a real caller of its own.

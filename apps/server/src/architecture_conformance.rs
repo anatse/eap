@@ -59,15 +59,9 @@
 //! `details` with `conclusion = Success`, not a fixed `Neutral` that
 //! would block via `merge_gate` regardless of the blocking setting.
 //!
-//! **No production caller exists yet** — `8d-4d`'s push consumer and
-//! `8d-4e`'s scheduled sweep are the two real triggers, neither built
-//! yet; today this module is exercised only by its own tests, the same
-//! "mechanism now, real caller later" shape `architecture_api.rs`'s own
-//! `any_repo_readable` already used, including its identical
-//! `#[allow(dead_code)]` — remove it once `8d-4d` (or `8d-4e`) adds a
-//! real call site.
-
-#![allow(dead_code)]
+//! **Real callers: `architecture_conformance_trigger` (`8d-4d`, push) and
+//! a future scheduled sweep (`8d-4e`, not built yet).** Both call
+//! [`run_and_publish`] directly with their own resolved `(repo_id, sha)`.
 
 use architecture::{ArchitectureStore, ConfigReference, L2Target, SymbolOccurrence};
 use common::{Oid, RepoId, Result};

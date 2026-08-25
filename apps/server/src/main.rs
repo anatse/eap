@@ -13,6 +13,7 @@
 mod agent_tools;
 mod architecture_api;
 mod architecture_conformance;
+mod architecture_conformance_trigger;
 mod architecture_import;
 mod audit;
 mod authn;
@@ -692,6 +693,24 @@ async fn main() {
             metadata: state.metadata.clone(),
             store: (*state.architecture).clone(),
         },
+    );
+    // Phase 8, 8d-4d: `architecture/conformance`'s own push trigger, own
+    // consumer (own `group.id`, own DLQ topic) -- see
+    // `architecture_conformance_trigger`'s own module doc for why it
+    // reacts to any branch, not just the default one, and for the
+    // "bound repo + a real audience" filter that keeps it from
+    // publishing a check run on every push to every repository on the
+    // platform.
+    architecture_conformance_trigger::spawn_consumer(
+        &cfg.kafka_brokers,
+        architecture_conformance::ConformanceDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            architecture: state.architecture.clone(),
+            code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        },
+        state.merge_requests.clone(),
     );
     // P3-3: periodic repository maintenance (real `git gc`, deduped
     // across nodes via the `lease::GC` job kind). Hourly is a real,
