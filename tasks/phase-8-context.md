@@ -449,3 +449,52 @@ unchanged throughout. One real, named gap carried forward rather than silently d
 (`securityLevel: "strict"` never weakened) has no automated regression guard, since `web/` has
 no JS test runner. Next up per this phase's own file: `8c` (deployment view — the ordering note
 explains why it's next, not `8b`/`8d`/`8e`) or `8b` in parallel, whichever a session picks up.
+
+---
+
+## 2026-08-25 — `8c` entry check: the inventory file format was never decided, and `8c-1`
+
+**A real gap, not a nitpick, found before writing `8c-3`'s parser.** The plan decides
+`architecture.yaml`'s own format explicitly (§8.11: "our own minimal YAML, `serde_yaml`
+already in the project, no need to stretch someone else's model or write a Structurizr DSL
+parser"). It never makes the equivalent decision for the *inventory* file: §2's schema sketch
+gives `deployment_unit.inventory_ref` as "references, doesn't parse" and §3's own diagram shows
+Ansible/Helm/Kustomize/"own YAML" as example *plugin* dialects (8e) — but nothing says what the
+**built-in** parser (this phase, 8c, per plan §6's own phase table: "built-in inventory
+parsing... phase 2") actually reads, or how the platform learns *which file, in which repo*
+holds a given environment's inventory in the first place.
+
+**Resolved the same way §8.11 resolved the identical problem one level up:** a new
+`environments:` section in `architecture.yaml` itself (`{name, inventory_path}` per entry) —
+declaring the file the same way `arch_binding` already declares which repo+path an element
+maps to — and the built-in parser (`8c-3`) reads a small, purpose-built YAML shape there, not
+a real customer format. This is a genuinely new decision, not implied by anything already
+written, and it changes an already-shipped file (`architecture.yaml`'s own schema, `8a-2`) —
+recorded here explicitly rather than folded into a commit message as if it were always the
+plan.
+
+**`8c-1`: the normalization function, built and tested before anything calls it.**
+`crates/architecture/src/address.rs`, `normalize_address(raw: &str) -> Option<String>` — pure,
+no I/O, no persistence of its own (enforced by the module having none). Hand-rolled string
+splitting rather than pulling in the `url` crate (already present transitively in the
+workspace, per `Cargo.lock`, so it would have been a zero-new-dependency choice) — deliberate:
+the actual job is narrower than general URL parsing ("keep scheme/host/port, drop everything
+else"), and a general-purpose parser's much larger surface (relative URLs, IDNA, `file:`/
+`data:` special-casing) is exactly the unnecessary machinery `IMPLEMENTATION_PRINCIPLES.md`
+warns against for a need this narrow. Never splitting `host:port` apart (kept as one opaque
+unit throughout) is what makes an IPv6 literal like `[::1]:5432` safe for free, without any
+bracket-aware special-casing.
+
+**`S-30` tested at the only level that exists yet.** The real property ("the config side and
+the stored side must normalize identically") needs an actual L2 comparison (8d) to test
+end-to-end. What's testable now, and is the same property from the function's own side: calling
+`normalize_address` on its own output is a no-op (`normalizing_an_address_twice_is_idempotent`)
+— if the function isn't idempotent, two calls from two different sides could never agree
+regardless of anything 8d builds later. `S-2` (a finding never quotes a raw config value) is
+handled the same way: no finding exists yet to test the text of, so
+`the_normalized_output_never_contains_the_stripped_credential_substring` proves the property one
+layer down — a finding built *only* from this function's own output structurally cannot leak
+what the function itself already discarded.
+
+**Next:** `8c-2` (`architecture.yaml`'s new `environments:` section — the parser extension
+`8c-3`'s inventory parser depends on knowing where to look).

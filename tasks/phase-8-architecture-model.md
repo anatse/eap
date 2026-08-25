@@ -72,7 +72,24 @@ by this row's own DoD (fixed there too, see the context log entry).
 
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
-| 8c | `ENVIRONMENT`/`DEPLOYMENT_UNIT`, inventory parsing, `address` normalization boundary | TODO | Full slice deferred. The normalization boundary built here (plan §11.1) is later reused by 8d's L2 comparison and 8e's plugin output — build it once, correctly, not per-caller. Tests `2-E1`..`2-E6`, `S-1`..`S-4`, `S-30`. |
+**Entry check for 8c — a real gap in the plan, resolved before code (2026-08-25, recorded in
+full in `tasks/phase-8-context.md`):** the plan decides `architecture.yaml`'s own format
+(§8.11) but never decides the *inventory* file's format, nor how the platform learns which
+file, in which repo, holds an environment's inventory. §2's own `deployment_unit.inventory_ref`
+text ("references, doesn't parse") assumes this is already solved elsewhere in the plan; it
+isn't. Resolved the same way §8.11 resolved the identical problem for `architecture.yaml`
+itself ("our own minimal YAML, not someone else's DSL"): a new `environments:` section in
+`architecture.yaml` declares each environment's name and its inventory file path, and the
+built-in parser (8c-3) reads a small, purpose-built YAML shape at that path — not Ansible/Helm/
+Kustomize (those are what 8e's plugin dialects exist to read instead).
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8c-1 | Address normalization boundary — the one function | DONE | `crates/architecture/src/address.rs`, pure, no I/O. Strips userinfo and query/path, keeps `scheme://host:port`. Tests `S-1`, `S-2` (proxied: normalized output never contains a stripped credential substring — the finding-text property itself needs 8d's findings to exist), `S-4`, `S-30` (idempotence: normalizing an already-normalized address is a no-op, the real property behind "config side and stored side must agree"). |
+| 8c-2 | `architecture.yaml`'s new `environments:` section | TODO | Parser extension (`crates/architecture/src/parser.rs`): `environments: [{name, inventory_path}]`, validated the same way `elements`/`relations` already are (limits, `deny_unknown_fields`, no silent duplicates). |
+| 8c-3 | Built-in inventory YAML format + parser | TODO | Own minimal schema (this row's own entry-check decision), real resource limits matching `8a-2`'s own discipline (file size before parse, YAML-bomb defenses) even though plan §10.2 scopes streaming-decompression limits to phase 3's upload route specifically, not this git-blob-read path. `S-3` (raw inventory content never persisted, only normalized fields + a digest). |
+| 8c-4 | `environment`/`deployment_unit` schema + store | TODO | Migration (`environment`, `deployment_unit` tables). `ArchitectureStore` read/write methods, round-trip tested directly against real Postgres, same discipline `get_model`'s own test used. `2-E1`. |
+| 8c-5 | Import consumer — inventory on push → `deployment_unit` projection | TODO | Own step (or a shared pass with `8a-5`'s consumer — decide when this row starts, not speculatively now) reading each declared environment's inventory file, applying `8c-1`'s normalization, writing `deployment_unit` rows. `2-E2`..`2-E6`, real Postgres + real git. |
 
 ### 8d — Conformance
 
