@@ -257,31 +257,9 @@ pub fn parse(content: &str) -> Result<Model, ParseError> {
 }
 
 fn map_yaml_error(err: serde_saphyr::Error) -> ParseError {
-    let line = err.location().map(|l| l.line());
-    let message = err.to_string();
-    // `Options::with_snippet` (on by default, kept on here for a message
-    // worth showing a human) wraps every error in one `Error::WithSnippet`
-    // layer, which the crate's own `without_snippet()` peels back — that
-    // alone is enough for the direct, no-aliasing case.
-    //
-    // It is *not* enough for a bomb built out of aliases (the realistic
-    // shape): each alias hop that carries a different reference/anchor
-    // location re-wraps the true cause in its own `Error::AliasError`
-    // (`events::attach_alias_locations_if_missing`), and that wrapper
-    // flattens the inner error to `msg: err.to_string()` — the structured
-    // `Error::Budget` variant is genuinely gone once an alias boundary is
-    // crossed, not just nested deeper. Confirmed by tripping a real
-    // depth-budget breach through an anchored/aliased document: the
-    // top-level shape was `AliasError`, not `Budget`, even though the
-    // rendered text read "budget breached: Depth { .. }" throughout. That
-    // prefix (`message_formatters.rs`'s fixed rendering of every
-    // `Error::Budget`) is the one signal that survives the flattening, so
-    // it backs up the structural check rather than replacing it.
-    let is_budget = matches!(err.without_snippet(), serde_saphyr::Error::Budget { .. }) || message.contains("budget breached: ");
-    if is_budget {
-        ParseError::ResourceLimit { line: line.unwrap_or(0) }
-    } else {
-        ParseError::Syntax { message, line }
+    match crate::yaml_errors::classify_yaml_error(err) {
+        crate::yaml_errors::YamlErrorKind::Syntax { message, line } => ParseError::Syntax { message, line },
+        crate::yaml_errors::YamlErrorKind::ResourceLimit { line } => ParseError::ResourceLimit { line },
     }
 }
 

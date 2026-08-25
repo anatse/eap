@@ -529,3 +529,45 @@ actually have, and what's deployed on them").
 
 **Next:** `8c-3` (built-in inventory YAML format + parser, real resource limits matching
 `8a-2`'s own discipline — `S-3`).
+
+---
+
+## 2026-08-25 — `8c-3`: the inventory parser, and extracting the YAML-error classifier before duplicating it
+
+**Own minimal schema, same reasoning as `architecture.yaml` itself:** `services: [{element,
+address, version}]` — `element` names the `architecture.yaml` element the entry is for
+(matched by name at import time, `8c-5`'s job, not this parser's), `address` is raw input to
+`8c-1`'s `normalize_address`, `version` is optional (plan §8.4: inventory is the *first*
+`deployed_version` source, CD overrides it later — this parser only ever produces
+`version_source: inventory`-shaped facts; the CD side doesn't exist yet).
+
+**`S-3` held by construction, not by a "don't persist this" convention someone has to
+remember.** `InventoryEntry` — this parser's entire public output — has no field that could
+ever hold raw file content. A caller that only ever stores what `parse_inventory` returns
+structurally cannot leak raw inventory content into the database by accident, the same
+"the type itself makes the bug impossible" discipline `node_href`'s signature already used for
+`8a-6`'s own security property.
+
+**Extracted `yaml_errors::classify_yaml_error` before writing a second `map_yaml_error`.**
+This parser needed the *exact* same `Error::WithSnippet`/`Error::AliasError` unwrapping
+`parser.rs`'s own `map_yaml_error` already worked out the hard way for `8a-2` (the real
+"green test for the wrong reason" investigation logged there). Copying that logic a second
+time would have been exactly the kind of duplicated, easy-to-silently-diverge matching logic
+`codeowners.rs`/`git::glob`'s own extraction (`8a-3`) already argued against for a completely
+different piece of logic — same principle, applied here before the second copy was ever
+written rather than after. `parser.rs`'s own `map_yaml_error` is now four lines, delegating to
+the shared classifier; its full test suite (including the YAML-bomb test) reran green
+unchanged after the refactor, confirming it before moving on rather than trusting the diff by
+inspection alone.
+
+**The "billion laughs" test needed a genuinely different shape here, not a copy-paste of
+`8a-2`'s.** `RawService` is flat (no recursive field to alias into), so the exponential
+construction `parser.rs`'s own equivalent test uses doesn't apply — caught by trying to reuse
+it directly first and finding it didn't compile against a schema with nowhere to nest. The
+real property being tested (the alias-count budget, `MAX_YAML_ALIASES: 64`, fires before
+memory exhaustion) doesn't actually need exponential blowup — enough real alias references
+to *one* shared anchor to cross a *linear* ceiling proves the identical thing. Simpler, and
+correctly scoped to what this parser's own flat schema can actually construct.
+
+**Next:** `8c-4` (`environment`/`deployment_unit` schema + `ArchitectureStore` read/write
+methods, round-trip tested against real Postgres — `2-E1`).
