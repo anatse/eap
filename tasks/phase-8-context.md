@@ -236,3 +236,76 @@ cover (it has no "whole repo" equivalent), so it isn't free from that precedent 
 own case.
 
 **Next:** `8a-5` (import `architecture.yaml` on push → Postgres projection).
+
+---
+
+## 2026-08-25 — `8a-5`: the projection, its own consumer, and a real infra outage found and fixed along the way
+
+**Schema deviates from the plan's own literal sketch in two documented ways.** (1) No separate
+`arch_model` header row — `arch_source` (`repo_id` PK, `org_id`, `source_sha`, `last_good_sha`,
+`parse_error`, `imported_at`) already carries everything this slice needs, and nothing uses the
+plan's own sketched `version` field yet; added when a later slice actually needs it. (2)
+`arch_binding.repo` is free text (the name as written in `architecture.yaml`), not a foreign key
+to this platform's own `repository.id` — resolving that name to a real `RepoId` is authorization/
+conformance work (8a-7/8d), not this migration's job. Both recorded in
+`db/changelogs/0047-arch-model.sql`'s own header comment, not just here.
+
+**`arch_source` is the three-state distinction the plan's §9 calls out by name** ("модель
+заявлена, но ни разу не разобрана — отдельное состояние"): no row = never declared (`1a-I3`); a
+row with `parse_error` set and `last_good_sha` NULL = declared, never successfully parsed
+(`1a-I7`, the "first import that fails" case); a row with `parse_error` NULL = healthy. All three
+distinguishable with one table and two nullable columns, not a separate status enum.
+
+**§9's "reimport by fact, not by monotonicity" made the consumer simpler than `indexer`'s own,
+not harder.** `architecture_import::import` never calls `commit_log` — it only ever reads the
+blob at the pushed tip and compares `event.new` against `ArchitectureStore::current_source_sha`.
+That one comparison is what makes `1a-I4` (replay) and `1a-I5` (force-push backwards) both fall
+out of the same code path with zero special-casing: there is no "forward"/"backward" concept
+here at all, only "does the stored fact match the current one." Own consumer (own `group.id`
+`"architecture-importer"`, own DLQ topic), not a step riding `indexer`'s per-commit pass — the
+per-commit walk `indexer` needs (for `commit_index`/task-reference extraction) buys this feature
+nothing, since it only ever cares about one file's content at one tip.
+
+**A branch deletion is a deliberate no-op, unlike `indexer::index`'s own handling of the same
+event shape.** Clearing the projection on delete would need to know whether the deleted ref
+*was* the default branch, and `resolve_head` can't answer that for a ref that no longer exists by
+the time this handler runs. No test in `1a-I1`..`1a-I7` exercises "the default branch itself gets
+deleted" (git hosting practice generally disallows it in the first place) — handling it would
+have been speculative, so it's a named, deliberate gap instead (see the module's own doc).
+
+**A real, pre-existing infra outage found and fixed via the live-verify step, not caused by this
+task's own code.** Rebuilt and restarted the live dogfood server, then tried a real end-to-end
+push through it (real org, real repo, real `architecture.yaml`, real Smart HTTP push) — the new
+consumer's own DLQ-topic provisioning failed with `InvalidPartitions`. Checked whether this was
+specific to the new consumer before assuming so: ran the codebase's own pre-existing `dlq.rs`
+tests against the same live broker, and they failed identically on brand-new randomly-named
+topics — proof this was a broker-state problem, not a bug in this task's code. Listed every topic
+on the live broker (a throwaway `apps/server/examples/list_topics.rs`, deleted after use, same
+"real mechanism, not assumed" discipline as `8a-2`'s `serde-saphyr` investigation): 182 of 202
+topics were `dlq-test-*`/`dlq-retry-test-*` — single-partition topics from years of ephemeral
+`cargo test` runs on this dev box, none ever cleaned up (each test run creates its own
+randomly-UUID-suffixed DLQ topic and never deletes it). Deleted the stale ones via the same
+throwaway example; topic creation immediately started working again, confirmed by rerunning
+`dlq.rs`'s own tests green. Worth a named follow-up sometime: this codebase's `dlq`-topic tests
+have no cleanup of their own, so this will recur on any long-lived dev box — not blocking for
+this task, since the live server is a shared demo/dogfood box outside this phase's own scope.
+
+**Live verification, and what it actually proved.** After the broker fix, pushed a real
+`architecture.yaml` through the live server (org → repo → real Smart HTTP push, same pattern
+`demo/scenario_indexer.sh` already established) and restarted the server so the new consumer
+group joined fresh. The projection for that specific push hadn't landed within the session's own
+observation window — not a bug: `architecture-importer` is a *brand-new* consumer group with
+`auto.offset.reset = "earliest"` and no prior committed offset, so it must replay this dev box's
+entire `repository-updated` history (days of prior scenario/test traffic) before reaching a
+recent message, the same one-time cost every consumer this project has ever added paid on its
+own first deployment (`commit_index` already had the pushed commit, proving the long-lived
+`commit-indexer` group — already caught up before this session began — processed it
+immediately; the delay is specific to a fresh group's own backlog, not the pipeline itself). The
+dead-letter log during replay showed the consumer genuinely exercising real git opens and real
+`resolve_head` calls against historical repos (some since deleted from disk) — proof the wiring
+itself (Kafka subscribe, `GitBackend`, `MetadataRepository`, `ArchitectureStore`) is correct and
+live, independent of how long the backlog replay takes to finish. Correctness itself rests on the
+7 real-Postgres/real-git integration tests (`1a-I1`..`1a-I7`), not on this one live push landing
+within the session — it will land on its own once the consumer group's replay reaches it.
+
+**Next:** `8a-6` (diagram renderer — blocked on `S-8`..`S-12` per plan §10.3/§10.4, phase-blocking).

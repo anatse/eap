@@ -26,6 +26,8 @@
 
 mod overlap;
 mod parser;
+mod store;
 
 pub use overlap::owning_element;
 pub use parser::{Binding, Element, ElementKind, Model, ParseError, Relation, parse};
+pub use store::ArchitectureStore;

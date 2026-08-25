@@ -11,6 +11,7 @@
 //! concrete type directly.
 
 mod agent_tools;
+mod architecture_import;
 mod audit;
 mod authn;
 mod backup;
@@ -673,6 +674,18 @@ async fn main() {
             metadata: state.metadata.clone(),
             task_references: state.task_references.clone(),
             task_tracker: state.task_tracker.clone(),
+        },
+    );
+    // Phase 8, 8a-5: `architecture.yaml` import on push -- its own
+    // consumer (own `group.id`, own DLQ topic), not a step riding
+    // `indexer`'s own pass; see `architecture_import`'s own module doc
+    // for why.
+    architecture_import::spawn_consumer(
+        &cfg.kafka_brokers,
+        architecture_import::ArchitectureImportDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            store: architecture::ArchitectureStore::new(state.db_pool.clone()),
         },
     );
     // P3-3: periodic repository maintenance (real `git gc`, deduped

@@ -184,9 +184,11 @@ dependencies = [
  "git",
  "serde",
  "serde-saphyr 1.1.0",
+ "sqlx",
  "test-support",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -7467,6 +7469,7 @@ name = "server"
 version = "0.0.0"
 dependencies = [
  "agentgw",
+ "architecture",
  "async-trait",
  "auth",
  "axum",

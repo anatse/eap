@@ -58,4 +58,5 @@
     <include file="0044-organization-project-fields.sql" relativeToChangelogFile="true"/>
     <include file="0045-branch-protection-allowed-pushers.sql" relativeToChangelogFile="true"/>
     <include file="0046-task-reference-text-index.sql" relativeToChangelogFile="true"/>
+    <include file="0047-arch-model.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
