@@ -27,7 +27,7 @@ use crate::orgs::authorize as authorize_org;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -198,7 +198,7 @@ pub struct TaskReferenceResponse {
     pub url: Option<String>,
 }
 
-fn to_response(r: TaskReference, url: Option<String>) -> TaskReferenceResponse {
+pub(crate) fn to_response(r: TaskReference, url: Option<String>) -> TaskReferenceResponse {
     TaskReferenceResponse {
         id: r.id,
         repo_id: r.repo_id.as_uuid(),
@@ -208,6 +208,31 @@ fn to_response(r: TaskReference, url: Option<String>) -> TaskReferenceResponse {
         resolved_title: r.resolved_title,
         url,
     }
+}
+
+/// `url_templates` keyed by `tracker_name` -- one config per tracker per
+/// org (`tracker_name` already says which single `TaskTrackerConnector`
+/// resolves a match, this module's own doc; if an org somehow configures
+/// two patterns under the same `tracker_name` with different
+/// `url_template`s, the later one in `list_patterns`' own creation order
+/// wins, same "last one configured governs" simplicity as every other
+/// single-value-per-key config in this platform). Shared by every route in
+/// this module (and `rationale.rs`'s own bundle route) that turns a
+/// `TaskReference` into a `TaskReferenceResponse` -- one place computing
+/// this map, not one copy per caller.
+pub(crate) async fn url_templates_for_repo(state: &AppState, repo_id: RepoId) -> common::Result<std::collections::HashMap<String, String>> {
+    let repository = state.metadata.get_repository(repo_id).await?;
+    match repository.org_id {
+        Some(org_id) => {
+            let patterns = state.task_references.list_patterns(org_id).await?;
+            Ok(patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect())
+        }
+        None => Ok(Default::default()),
+    }
+}
+
+pub(crate) fn resolve_url(url_templates: &std::collections::HashMap<String, String>, r: &TaskReference) -> Option<String> {
+    url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text))
 }
 
 pub async fn list_references(
@@ -228,35 +253,61 @@ pub async fn list_references(
         Err(e) => return error_response(e),
     };
 
-    // url_templates keyed by tracker_name -- one config per tracker per
-    // org (tracker_name already says which single TaskTrackerConnector
-    // resolves a match, this module's own doc; if an org somehow
-    // configures two patterns under the same tracker_name with different
-    // url_templates, the later one in `list_patterns`' own creation
-    // order wins, same "last one configured governs" simplicity as
-    // every other single-value-per-key config in this platform).
-    let url_templates: std::collections::HashMap<String, String> = match state.metadata.get_repository(repo_id).await {
-        Ok(repository) => match repository.org_id {
-            Some(org_id) => match state.task_references.list_patterns(org_id).await {
-                Ok(patterns) => patterns
-                    .into_iter()
-                    .filter_map(|p| p.url_template.map(|t| (p.tracker_name, t)))
-                    .collect(),
-                Err(e) => return error_response(e),
-            },
-            None => Default::default(),
-        },
+    let url_templates = match url_templates_for_repo(&state, repo_id).await {
+        Ok(templates) => templates,
         Err(e) => return error_response(e),
     };
 
-    let responses = refs
-        .into_iter()
-        .map(|r| {
-            let url = url_templates
-                .get(&r.tracker_name)
-                .map(|template| metadata::resolve_reference_url(template, &r.reference_text));
-            to_response(r, url)
-        })
-        .collect::<Vec<_>>();
+    let responses = refs.into_iter().map(|r| { let url = resolve_url(&url_templates, &r); to_response(r, url) }).collect::<Vec<_>>();
     Json(responses).into_response()
+}
+
+/// "Наброски" idea #4 (`tasks/impr_and_errors.md`): "which commits touch
+/// task X" -- the reverse of `list_references` above (which only ever
+/// answers "what does *this* commit reference"). This is the concrete
+/// capability the idea's own framing asks for: another agent (or a human)
+/// wanting to know whether a task is already done can now ask this
+/// directly, rather than having to already know a candidate sha or grep
+/// every commit message in the repo by hand. No new table -- `task_reference`
+/// (`(repo_id, sha, reference_text)`, the same one `list_references`
+/// reads) already has everything this needs; only the query direction is
+/// new (`crates/metadata::TaskReferenceRepository::list_references_by_text`).
+pub async fn search_by_reference_text(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<SearchByReferenceTextQuery>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize_repo(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if query.reference_text.trim().is_empty() {
+        return error_response(Error::InvalidInput("reference_text must not be empty".to_string()));
+    }
+
+    let refs = match state.task_references.list_references_by_text(repo_id, &query.reference_text).await {
+        Ok(refs) => refs,
+        Err(e) => return error_response(e),
+    };
+    let url_templates = match url_templates_for_repo(&state, repo_id).await {
+        Ok(templates) => templates,
+        Err(e) => return error_response(e),
+    };
+
+    let responses = refs.into_iter().map(|r| { let url = resolve_url(&url_templates, &r); to_response(r, url) }).collect::<Vec<_>>();
+    Json(responses).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchByReferenceTextQuery {
+    /// `#[serde(default)]`, not required: a required field would fail
+    /// axum's own `Query` extraction on a request with no query string at
+    /// all, short-circuiting *before* this handler's own auth check ever
+    /// runs -- the handler's existing "empty reference_text -> 400" check
+    /// already covers the real validation, and now runs strictly after
+    /// auth, matching every other gated route (`search_api::
+    /// SearchCommitsQuery`'s own identical precedent).
+    #[serde(default)]
+    pub reference_text: String,
 }

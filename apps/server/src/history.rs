@@ -261,6 +261,14 @@ pub struct CommitDiffResponse {
     pub oid: String,
     pub parent_oid: String,
     pub files: Vec<FileChangeResponse>,
+    /// "Наброски" idea #3 (`tasks/impr_and_errors.md`, user-reported gap):
+    /// opening a commit only ever showed its diff, never the commit's own
+    /// full message -- the data was already fetched here (`commit_log_page`
+    /// below), just never returned. Reuses `CommitInfoResponse` wholesale
+    /// rather than flattening `message`/`author`/etc. onto this struct, so
+    /// the two routes' shapes for "one commit's own metadata" never drift
+    /// apart independently.
+    pub commit: CommitInfoResponse,
 }
 
 /// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) — this commit's own real
@@ -290,14 +298,15 @@ pub async fn get_commit_diff(State(state): State<AppState>, headers: HeaderMap, 
             return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load commit").into_response();
         }
     };
-    let Some(parent_oid) = commit.parents.into_iter().next() else {
+    let Some(parent_oid) = commit.parents.first().cloned() else {
         return (StatusCode::BAD_REQUEST, "this is a root commit (no parent) — diffing it is not yet supported").into_response();
     };
+    let commit_response = CommitInfoResponse::from(commit);
 
     match state.git_backend.diff_tree(repo_id, parent_oid.clone(), sha_oid.clone()).await {
         Ok(diff) => {
             let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
-            Json(CommitDiffResponse { oid: sha_oid.to_string(), parent_oid: parent_oid.to_string(), files }).into_response()
+            Json(CommitDiffResponse { oid: sha_oid.to_string(), parent_oid: parent_oid.to_string(), files, commit: commit_response }).into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, sha = %sha_oid, "diff_tree failed");

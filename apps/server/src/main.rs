@@ -45,6 +45,7 @@ mod orgs;
 mod outbox;
 mod pats;
 mod policy_relay;
+mod rationale;
 mod refs;
 mod region_forwarding;
 mod repos;
@@ -981,6 +982,8 @@ fn build_app(state: AppState) -> Router {
             get(commit_comments::list_comments).post(commit_comments::create_comment),
         )
         .route("/repos/{id}/commits/{sha}/task-references", get(task_references::list_references))
+        .route("/repos/{id}/task-references", get(task_references::search_by_reference_text))
+        .route("/repos/{id}/commits/{sha}/rationale", get(rationale::get_rationale))
         .route(
             "/orgs/{id}/task-reference-patterns",
             get(task_references::list_patterns).post(task_references::create_pattern),
@@ -1409,6 +1412,8 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/comments", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/comments", body: Some(r#"{"body":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/task-references", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/task-references", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/rationale", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/task-reference-patterns", body: None },
         RouteSpec {
             method: "POST",
@@ -9873,6 +9878,111 @@ mod tests {
             let unconfigured_ref = listed.iter().find(|r| r["reference_text"] == "Fixes #7").expect("Fixes #7 present");
             assert_eq!(unconfigured_ref["url"], serde_json::Value::Null, "{listed:?}");
         }
+
+        /// "Наброски" idea #4: the reverse lookup over real HTTP -- two
+        /// different commits both referencing the same task come back
+        /// together, oldest first; a third commit referencing a
+        /// *different* task, and a reference in a *different* repo
+        /// entirely, must both be excluded.
+        #[tokio::test]
+        async fn searching_task_references_by_text_finds_every_commit_that_references_it() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "searcher").await;
+            let (repo_id, _) = create_test_repo(&state, "task-ref-search-test").await;
+            let (other_repo_id, _) = create_test_repo(&state, "task-ref-search-other-repo").await;
+            let sha1 = a_sha();
+            let sha1_oid = common::Oid::new(sha1.clone()).unwrap();
+            let sha2 = "b".repeat(40);
+            let sha2_oid = common::Oid::new(sha2.clone()).unwrap();
+
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha1_oid, "ACME-42", "jira").await.unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha2_oid, "ACME-42", "jira").await.unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha1_oid, "ACME-999", "jira").await.unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), other_repo_id, &sha1_oid, "ACME-42", "jira").await.unwrap();
+            let app = build_app(state);
+
+            let (status, found) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/task-references?reference_text=ACME-42")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            let found = found.as_array().unwrap();
+            assert_eq!(found.len(), 2, "must find both sha1 and sha2 in repo_id, but no ACME-999 row and no other_repo_id row: {found:?}");
+            let shas: Vec<&str> = found.iter().map(|r| r["sha"].as_str().unwrap()).collect();
+            assert!(shas.contains(&sha1.as_str()) && shas.contains(&sha2.as_str()), "{found:?}");
+
+            let (status, empty) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/task-references?reference_text=NO-SUCH-TASK")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(empty.as_array().unwrap().is_empty());
+
+            let (status, _) = get_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/task-references?reference_text=")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "an empty reference_text must be rejected, not silently return everything");
+
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/task-references?reference_text=ACME-42")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// "Наброски" idea #3 (the AI-agent-metadata half): the same
+        /// rationale bundle `explain_commit` already exposes over MCP,
+        /// now reachable as a real REST route -- and, unlike that MCP
+        /// tool's own test-free history, this is the first place any of
+        /// this bundle-assembly logic gets proven end to end over real
+        /// HTTP with real auth, not just called in isolation from
+        /// `crates/intelligence`'s own unit tests.
+        #[tokio::test]
+        async fn get_rationale_returns_the_full_bundle_for_a_merge_commit_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "rationale-reader").await;
+            let (target_repo, _) = create_test_repo(&state, "rationale-target").await;
+            let (source_repo, _) = create_test_repo(&state, "rationale-source").await;
+
+            let mr = state
+                .merge_requests
+                .create(Uuid::new_v4(), target_repo, "main", source_repo, "feature", "Add widget", "desc", "alice", false)
+                .await
+                .unwrap();
+            let merge_sha = common::Oid::new("c".repeat(40)).unwrap();
+            state.merge_requests.merge_into(mr.id, merge_sha.clone()).await.unwrap();
+            state.mr_reviews.submit_review(Uuid::new_v4(), mr.id, "bob", metadata::ReviewState::Approved, metadata::ReviewAuthorKind::Human).await.unwrap();
+            state.task_references.upsert_reference(Uuid::new_v4(), target_repo, &merge_sha, "ACME-42", "jira").await.unwrap();
+            state
+                .commit_index
+                .upsert_commits(
+                    target_repo,
+                    &[metadata::NewCommit {
+                        sha: merge_sha.clone(),
+                        parents: vec![],
+                        author_name: "Alice".to_string(),
+                        author_email: "alice@example.com".to_string(),
+                        author_time: chrono::Utc::now(),
+                        committer_name: "Alice".to_string(),
+                        committer_email: "alice@example.com".to_string(),
+                        committer_time: chrono::Utc::now(),
+                        message: "Merge widget feature".to_string(),
+                    }],
+                )
+                .await
+                .unwrap();
+            state
+                .rationale_graph
+                .create_decision_record(Uuid::new_v4(), target_repo, "Why this shape", "because X", "alice", Some(&merge_sha), None, "human", None)
+                .await
+                .unwrap();
+            let app = build_app(state);
+
+            let (status, bundle) = get_json_as(&app, Some(&dev), &format!("/repos/{target_repo}/commits/{merge_sha}/rationale")).await;
+            assert_eq!(status, StatusCode::OK, "{bundle}");
+            assert_eq!(bundle["commit"]["message"], "Merge widget feature", "{bundle}");
+            assert_eq!(bundle["merge_request"]["id"], mr.id.to_string(), "a real merge commit must resolve the MR it came through: {bundle}");
+            assert_eq!(bundle["mr_reviews"].as_array().unwrap().len(), 1, "{bundle}");
+            assert_eq!(bundle["mr_reviews"][0]["reviewer_subject"], "bob", "{bundle}");
+            assert_eq!(bundle["decision_records"].as_array().unwrap().len(), 1, "{bundle}");
+            assert_eq!(bundle["decision_records"][0]["title"], "Why this shape", "{bundle}");
+            assert_eq!(bundle["task_references"].as_array().unwrap().len(), 1, "{bundle}");
+            assert_eq!(bundle["task_references"][0]["reference_text"], "ACME-42", "{bundle}");
+
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{target_repo}/commits/{merge_sha}/rationale")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
     }
 
     /// spec for the platform's real, public HTTP surface — these tests
@@ -14666,6 +14776,70 @@ mod tests {
         assert_eq!(refs[0]["url"], serde_json::json!("https://acme.atlassian.net/browse/ACME-7"), "got {resolved}");
     }
 
+    /// "Наброски" idea #4, the MCP half: the reverse of
+    /// `resolve_task_references` above -- given task text, an agent gets
+    /// back every commit that references it, oldest first, with a
+    /// resolved link -- exactly the "check whether this task is already
+    /// done before starting work on it" query the idea itself asks for.
+    #[tokio::test]
+    async fn mcp_find_task_references_tool_returns_every_matching_commit_oldest_first() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Find Task Ref Org", common::OrgSlug::new(format!("mcp_findtaskref_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-findtaskref-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-findtaskref-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        state
+            .task_references
+            .create_pattern(Uuid::new_v4(), org_id.as_uuid(), "jira", "[A-Z]+-[0-9]+", Some("https://acme.atlassian.net/browse/{ref}"))
+            .await
+            .unwrap();
+        let sha1 = common::Oid::new("1".repeat(40)).unwrap();
+        let sha2 = common::Oid::new("2".repeat(40)).unwrap();
+        state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha1, "ACME-7", "jira").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha2, "ACME-7", "jira").await.unwrap();
+        state.task_references.upsert_reference(Uuid::new_v4(), repo_id, &sha1, "ACME-999", "jira").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-findtaskref-agent", "find taskref agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let found =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "find_task_references", serde_json::json!({ "repo_id": repo_id.as_uuid(), "reference_text": "ACME-7" })).await;
+        let structured = &found["result"]["structuredContent"];
+        assert_eq!(structured["reference_text"], serde_json::json!("ACME-7"), "got {found}");
+        let matches = structured["matches"].as_array().unwrap_or_else(|| panic!("expected matches, got {found}"));
+        assert_eq!(matches.len(), 2, "must find both sha1 and sha2, not the unrelated ACME-999 row: got {found}");
+        assert_eq!(matches[0]["sha"], serde_json::json!(sha1.as_str()), "sha1 was referenced first, so it must come first: got {found}");
+        assert_eq!(matches[1]["sha"], serde_json::json!(sha2.as_str()));
+        assert_eq!(matches[0]["url"], serde_json::json!("https://acme.atlassian.net/browse/ACME-7"), "got {found}");
+
+        let empty =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "find_task_references", serde_json::json!({ "repo_id": repo_id.as_uuid(), "reference_text": "NO-SUCH-TASK" })).await;
+        assert_eq!(empty["result"]["structuredContent"]["matches"], serde_json::json!([]), "got {empty}");
+
+        let rejected = mcp_call_tool(&app, &session_id, Some(&bearer), "find_task_references", serde_json::json!({ "repo_id": repo_id.as_uuid(), "reference_text": "" })).await;
+        let rejected_is_error = rejected["error"].is_object() || rejected["result"]["isError"] == serde_json::json!(true);
+        assert!(rejected_is_error, "an empty reference_text must be rejected, not silently return everything: got {rejected}");
+    }
+
     #[tokio::test]
     async fn list_orgs_returns_only_root_orgs_the_caller_can_read() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -15056,7 +15230,7 @@ mod tests {
         std::fs::write(work.path().join("f.txt"), "one\nTWO CHANGED\nthree\n").unwrap();
         std::fs::write(work.path().join("new.txt"), "brand new\n").unwrap();
         run_git(&["add", "-A"], w).await;
-        run_git(&["commit", "-m", "second commit"], w).await;
+        run_git(&["commit", "-m", "second commit\n\nA real multi-line body, not just the subject."], w).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
         let second_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "main"]).current_dir(w).output().await.unwrap().stdout)
             .unwrap()
@@ -15075,6 +15249,13 @@ mod tests {
         assert_eq!(paths.len(), 2, "exactly f.txt (modified) and new.txt (added): {paths:?}");
         assert!(paths.contains(&"f.txt"));
         assert!(paths.contains(&"new.txt"));
+        // "Наброски" idea #3: the full commit message, body included --
+        // previously this response carried only the diff, never the
+        // message at all.
+        assert_eq!(
+            diff["commit"]["message"], "second commit\n\nA real multi-line body, not just the subject.\n",
+            "the diff response must carry the commit's own full message, not just its subject: {diff}"
+        );
 
         // A root commit has no parent -- a real, named limitation, not a
         // silently wrong diff.

@@ -141,6 +141,17 @@ pub trait TaskReferenceRepository: Send + Sync {
     ) -> Result<()>;
 
     async fn list_references(&self, repo_id: RepoId, sha: &Oid) -> Result<Vec<TaskReference>>;
+
+    /// "Наброски" idea #4 (`tasks/impr_and_errors.md`): the reverse of
+    /// [`list_references`](Self::list_references) -- every commit in this
+    /// repo whose extracted text exactly matches `reference_text`, oldest
+    /// first (the same order a real "when was this task first touched,
+    /// and what happened to it since" read wants). Exact match, not a
+    /// substring/regex search -- `reference_text` is already the fully
+    /// extracted, normalized match `extract_references` recorded, so a
+    /// caller who read it off one commit (or a task-tracker key it
+    /// already knows verbatim) can look it up as-is.
+    async fn list_references_by_text(&self, repo_id: RepoId, reference_text: &str) -> Result<Vec<TaskReference>>;
 }
 
 pub struct PostgresTaskReferenceRepository {
@@ -288,6 +299,19 @@ impl TaskReferenceRepository for PostgresTaskReferenceRepository {
         )
         .bind(repo_id.as_uuid())
         .bind(sha.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_reference).collect()
+    }
+
+    async fn list_references_by_text(&self, repo_id: RepoId, reference_text: &str) -> Result<Vec<TaskReference>> {
+        let rows: Vec<ReferenceRow> = sqlx::query_as(
+            "SELECT id, repo_id, sha, reference_text, tracker_name, resolved_title, created_at \
+             FROM task_reference WHERE repo_id = $1 AND reference_text = $2 ORDER BY created_at",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(reference_text)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -530,5 +554,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+    }
+
+    /// "Наброски" idea #4: the reverse lookup -- given task text, find
+    /// every commit that references it, oldest first, scoped to one repo
+    /// (a different repo's identical reference text must never leak in).
+    #[tokio::test]
+    async fn list_references_by_text_finds_every_matching_commit_oldest_first_scoped_to_its_own_repo() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let other_repo_id = make_repo(&pool).await;
+        let repo = PostgresTaskReferenceRepository::new(pool);
+        let sha1 = a_sha();
+        let sha2 = Oid::new("2222222222222222222222222222222222222222".to_string()).unwrap();
+
+        repo.upsert_reference(Uuid::new_v4(), repo_id, &sha1, "ACME-123", "jira").await.unwrap();
+        // A real ordering gap the assertion below would miss if this
+        // insert order accidentally matched (repo, sha, reference_text)
+        // creation order -- upserting sha2 (chronologically the later
+        // commit) before adding an unrelated reference to sha1 for a
+        // different task, so "oldest first" is really read off
+        // task_reference.created_at, not insertion order into the vec.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        repo.upsert_reference(Uuid::new_v4(), repo_id, &sha2, "ACME-123", "jira").await.unwrap();
+        repo.upsert_reference(Uuid::new_v4(), repo_id, &sha1, "ACME-999", "jira").await.unwrap();
+        repo.upsert_reference(Uuid::new_v4(), other_repo_id, &sha1, "ACME-123", "jira").await.unwrap();
+
+        let found = repo.list_references_by_text(repo_id, "ACME-123").await.unwrap();
+        assert_eq!(found.len(), 2, "must find both commits referencing ACME-123 in this repo, and no others: {found:?}");
+        assert_eq!(found[0].sha, sha1, "sha1 was referenced first, so it must come first");
+        assert_eq!(found[1].sha, sha2);
+        assert!(found.iter().all(|r| r.repo_id == repo_id), "no row from other_repo_id must leak in: {found:?}");
+
+        assert!(repo.list_references_by_text(repo_id, "NO-SUCH-TASK").await.unwrap().is_empty());
     }
 }

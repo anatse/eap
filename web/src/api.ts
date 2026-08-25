@@ -201,6 +201,9 @@ export interface CommitDiff {
   oid: string;
   parent_oid: string;
   files: FileChange[];
+  /// "Наброски" idea #3: the commit's own full metadata, including its
+  /// full message -- previously this response carried only the diff.
+  commit: CommitInfo;
 }
 
 /// A commit comment (P2-7) -- general (`file_path`/`line` both absent)
@@ -222,6 +225,59 @@ export interface TaskReference {
   tracker_name: string;
   resolved_title?: string;
   url?: string;
+}
+
+/// "Наброски" idea #3 (the AI-agent-metadata half): the same rationale
+/// bundle the `explain_commit` MCP tool already exposes to agents, now
+/// reachable from the web UI too -- a commit's decision records, the MR
+/// it was merged through (if any) with that MR's reviews and its own
+/// decision records, and the commit's task references.
+export interface IndexedCommitInfo {
+  sha: string;
+  author_name: string;
+  author_email: string;
+  author_time: string;
+  message: string;
+}
+
+export interface DecisionRecord {
+  id: string;
+  title: string;
+  body: string;
+  author_subject: string;
+  author_kind: "human" | "agent";
+  confidence?: number;
+  commit_sha?: string;
+  mr_id?: string;
+  created_at: string;
+}
+
+export interface RationaleMergeRequestSummary {
+  id: string;
+  title: string;
+  source_branch: string;
+  target_branch: string;
+  author_subject: string;
+}
+
+export interface RationaleMrReview {
+  reviewer_subject: string;
+  state: "approved" | "changes_requested";
+  author_kind: "human" | "agent";
+  submitted_at: string;
+}
+
+export interface Rationale {
+  /// Null when the commit exists in git but the async commit indexer
+  /// hasn't caught up to it yet -- everything else in the bundle still
+  /// resolves either way.
+  commit?: IndexedCommitInfo;
+  decision_records: DecisionRecord[];
+  /// Only present when the requested commit is itself a real merge commit.
+  merge_request?: RationaleMergeRequestSummary;
+  mr_reviews: RationaleMrReview[];
+  mr_decision_records: DecisionRecord[];
+  task_references: TaskReference[];
 }
 
 export interface CommitComment {
@@ -871,6 +927,25 @@ export async function getCommitDiff(repoId: string, sha: string): Promise<Commit
 export async function listTaskReferences(repoId: string, sha: string): Promise<TaskReference[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/task-references`), "GET task references");
   return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/task-references?reference_text=` -- "Наброски" idea
+/// #4: every commit in this repo whose extracted task reference exactly
+/// matches `referenceText`, oldest first. The reverse of
+/// `listTaskReferences` above.
+export async function searchTaskReferences(repoId: string, referenceText: string): Promise<TaskReference[]> {
+  const res = await expectOk(
+    await apiFetch(`/repos/${repoId}/task-references?reference_text=${encodeURIComponent(referenceText)}`),
+    "GET task reference search",
+  );
+  return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/rationale` -- the full rationale bundle
+/// for one commit ("Наброски" idea #3).
+export async function getRationale(repoId: string, sha: string): Promise<Rationale> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/rationale`), "GET commit rationale");
+  return (await res.json()) as Rationale;
 }
 
 /// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment

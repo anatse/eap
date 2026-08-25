@@ -140,7 +140,8 @@
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
 //! `list_agent_activity`, `index_repository`, `find_code_references`,
 //! `explain_commit`, `record_decision`, `semantic_search_commits`,
-//! `validate_proposed_change`, `resolve_task_references`) — enough to
+//! `validate_proposed_change`, `resolve_task_references`,
+//! `find_task_references`) — enough to
 //! browse, search (both keyword and semantic), propose a real change,
 //! see what agents have done, query real code intelligence, see (or add
 //! to) a commit's own rationale, validate a proposed change in a real
@@ -1830,6 +1831,40 @@ pub struct ResolveTaskReferencesOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindTaskReferencesParams {
+    pub repo_id: Uuid,
+    /// The exact task-reference text to search for -- the same fully
+    /// extracted, normalized text `extract_references` records (e.g. an
+    /// already-known task-tracker key), not a substring or regex.
+    pub reference_text: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TaskReferenceMatch {
+    pub sha: String,
+    pub tracker_name: String,
+    /// Cached at index time -- `None` if resolution hasn't succeeded yet.
+    /// Unlike `resolve_task_references`, this tool never makes a live
+    /// tracker call itself: it can return many matches across a whole
+    /// repo's history, and a live fetch per match has a genuinely
+    /// different performance/reliability profile than one commit's worth
+    /// (the same reasoning that already split `resolve_task_references`
+    /// out of `explain_commit` as its own opt-in tool applies here too).
+    pub resolved_title: Option<String>,
+    pub url: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FindTaskReferencesOutput {
+    pub reference_text: String,
+    /// Oldest first -- the same order `TaskReferenceRepository::
+    /// list_references_by_text` returns, so the first match is genuinely
+    /// "when this task was first touched."
+    pub matches: Vec<TaskReferenceMatch>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecordDecisionParams {
     pub repo_id: Uuid,
     pub title: String,
@@ -2719,6 +2754,65 @@ impl AgentGateway {
         }
 
         Ok(Json(ResolveTaskReferencesOutput { commit_sha: sha.to_string(), references }))
+    }
+
+    /// "Наброски" idea #4 (`tasks/impr_and_errors.md`): the reverse of
+    /// `resolve_task_references` above (which starts from a commit and
+    /// finds its task references) -- starts from task text and finds
+    /// every commit that references it. This is what "so other agents
+    /// understand which tasks are already done from repository history"
+    /// concretely needs: an agent about to start work on a task can check
+    /// here first, rather than having to already know a candidate sha or
+    /// grep commit messages by hand. `Action::Read` only, the same
+    /// standing every other read-shaped tool here has.
+    #[tool(
+        name = "find_task_references",
+        description = "Find every commit in a repo whose extracted task reference matches the given text, oldest first -- lets an agent check whether a task is already done from repository history before starting work on it"
+    )]
+    async fn find_task_references(
+        &self,
+        Parameters(params): Parameters<FindTaskReferencesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<FindTaskReferencesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "find_task_references", None).await?;
+
+        if params.reference_text.trim().is_empty() {
+            return Err(McpError::invalid_request("reference_text must not be empty", None));
+        }
+
+        let refs = self
+            .task_references
+            .list_references_by_text(repo_id, &params.reference_text)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to search task references: {e}"), None))?;
+
+        // Same org-pattern url_template lookup `resolve_task_references`
+        // above (and `apps/server::task_references`'s own REST routes)
+        // already duplicate -- kept in step deliberately, the same real,
+        // small duplication this crate already accepted for the identical
+        // reason there.
+        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
+            Ok(repo) => match repo.org_id {
+                Some(org_id) => match self.task_references.list_patterns(org_id).await {
+                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
+                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
+                },
+                None => Default::default(),
+            },
+            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
+        };
+
+        let matches = refs
+            .into_iter()
+            .map(|r| {
+                let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
+                TaskReferenceMatch { sha: r.sha.to_string(), tracker_name: r.tracker_name, resolved_title: r.resolved_title, url, created_at: r.created_at }
+            })
+            .collect();
+
+        Ok(Json(FindTaskReferencesOutput { reference_text: params.reference_text, matches }))
     }
 
     /// Records one `decision_record` row (`intelligence::RationaleGraph::create_decision_record`)

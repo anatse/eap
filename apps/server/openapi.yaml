@@ -2726,6 +2726,84 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/task-references:
+    get:
+      operationId: searchTaskReferences
+      summary: Every commit in this repo whose extracted reference text exactly matches reference_text ("Наброски" idea #4).
+      description: >
+        The reverse of GET .../commits/{sha}/task-references (which answers
+        "what does *this* commit reference") — answers "which commits
+        reference task X," so another agent (or a human) can tell whether a
+        task is already done from repository history, without already
+        knowing a candidate sha.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: reference_text
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The matching references, oldest commit first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskReferenceResponse"
+        "400":
+          description: reference_text is empty.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/commits/{sha}/rationale:
+    get:
+      operationId: getCommitRationale
+      summary: The full rationale bundle for one commit ("Наброски" idea #3) -- decision records, the MR it merged through, and task references.
+      description: >
+        REST mirror of the explain_commit MCP tool
+        (intelligence::RationaleGraph::rationale_for_commit) -- the same
+        bundle an AI agent already sees over MCP, now reachable from the
+        web UI too. No new data: every field already existed for
+        explain_commit's sake.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: sha
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The rationale bundle.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RationaleResponse"
+        "400":
+          description: Malformed sha.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
   /orgs/{id}/task-reference-patterns:
     get:
       operationId: listTaskReferencePatterns
@@ -4004,7 +4082,7 @@ components:
             $ref: "#/components/schemas/FileChangeResponse"
     CommitDiffResponse:
       type: object
-      required: [oid, parent_oid, files]
+      required: [oid, parent_oid, files, commit]
       properties:
         oid:
           type: string
@@ -4016,6 +4094,116 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FileChangeResponse"
+        commit:
+          allOf:
+            - $ref: "#/components/schemas/CommitInfoResponse"
+          description: The commit's own full metadata, including its full message -- previously only the diff itself was returned here ("Наброски" idea #3).
+    IndexedCommitResponse:
+      type: object
+      required: [sha, author_name, author_email, author_time, message]
+      description: The rationale bundle's own view of the commit index's `IndexedCommit` -- flat author fields, no parent list (genuinely different shape from CommitInfoResponse's git-backend source).
+      properties:
+        sha:
+          type: string
+        author_name:
+          type: string
+        author_email:
+          type: string
+        author_time:
+          type: string
+          format: date-time
+        message:
+          type: string
+    DecisionRecordResponse:
+      type: object
+      required: [id, title, body, author_subject, author_kind, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        body:
+          type: string
+        author_subject:
+          type: string
+        author_kind:
+          type: string
+          enum: [human, agent]
+        confidence:
+          type: number
+          nullable: true
+          description: The recording agent's own self-reported confidence, 0.0-1.0. Null for a row that predates this column.
+        commit_sha:
+          type: string
+          nullable: true
+        mr_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+    MergeRequestSummaryResponse:
+      type: object
+      required: [id, title, source_branch, target_branch, author_subject]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        source_branch:
+          type: string
+        target_branch:
+          type: string
+        author_subject:
+          type: string
+    MrReviewSummaryResponse:
+      type: object
+      required: [reviewer_subject, state, author_kind, submitted_at]
+      properties:
+        reviewer_subject:
+          type: string
+        state:
+          type: string
+          enum: [approved, changes_requested]
+        author_kind:
+          type: string
+          enum: [human, agent]
+        submitted_at:
+          type: string
+          format: date-time
+    RationaleResponse:
+      type: object
+      required: [decision_records, mr_reviews, mr_decision_records, task_references]
+      properties:
+        commit:
+          allOf:
+            - $ref: "#/components/schemas/IndexedCommitResponse"
+          nullable: true
+          description: Null when the commit exists in git but commit_index (the async Kafka-consumer read-model, P2-6) hasn't caught up to it yet -- everything else in this bundle still resolves either way.
+        decision_records:
+          type: array
+          items:
+            $ref: "#/components/schemas/DecisionRecordResponse"
+        merge_request:
+          allOf:
+            - $ref: "#/components/schemas/MergeRequestSummaryResponse"
+          nullable: true
+          description: Only present when the requested commit is itself a real merge commit.
+        mr_reviews:
+          type: array
+          items:
+            $ref: "#/components/schemas/MrReviewSummaryResponse"
+        mr_decision_records:
+          type: array
+          items:
+            $ref: "#/components/schemas/DecisionRecordResponse"
+        task_references:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskReferenceResponse"
     AnnotationRequest:
       type: object
       required: [file, line, message]

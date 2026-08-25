@@ -4,9 +4,12 @@ import { Link, useLocation, useParams } from "react-router";
 import { getCommitDiff, listCheckRuns, type CheckRunInfo, type CommitDiff } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { DiffView } from "@/components/DiffView";
+import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
+import { RationalePanel } from "@/components/RationalePanel";
 
 /// UI-2d: a real, standalone view of one commit's own diff -- commit
 /// rows (`CommitHistoryPage`, the MR Commits tab, the MR Activity feed)
@@ -96,6 +99,28 @@ export function CommitDiffPage() {
         </div>
       )}
 
+      {/* "Наброски" idea #3: the commit's own full message -- previously
+          this page showed only the diff, with no way to read anything
+          past the subject line other than checking out the commit by
+          hand. `subject`/`body` split on the first newline, the same
+          real convention `git log`'s own default format uses. */}
+      {diff &&
+        (() => {
+          const [subject, ...rest] = diff.commit.message.split("\n");
+          const body = rest.join("\n").trim();
+          return (
+            <Card className="mb-4 flex flex-col gap-2 p-4">
+              <div className="text-sm font-medium">
+                <LinkedCommitMessage repoId={repoId} sha={diff.oid} text={subject ?? ""} />
+              </div>
+              {body && <p className="whitespace-pre-wrap font-mono text-xs text-muted-foreground">{body}</p>}
+              <p className="text-xs text-muted-foreground">
+                {diff.commit.author.name} &lt;{diff.commit.author.email}&gt; · {new Date(diff.commit.author_time).toLocaleString()}
+              </p>
+            </Card>
+          );
+        })()}
+
       {/* UI-10: shown only once there's something real to say -- most
           historical commits were never validated, and an empty "No
           checks reported" panel on every one of them would be noise,
@@ -105,6 +130,8 @@ export function CommitDiffPage() {
           <CheckRunsPanel checkRuns={checkRuns} />
         </div>
       )}
+
+      {diff && <RationalePanel repoId={repoId} sha={diff.oid} />}
 
       {diff && <DiffView diff={diff} repoId={repoId} sha={diff.oid} checkRuns={checkRuns} />}
     </div>
