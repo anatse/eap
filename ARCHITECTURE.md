@@ -1193,6 +1193,30 @@ erDiagram
 
 ---
 
+### 4.14 Architecture Model & Conformance
+
+A C4 architecture diagram checked into a repository as a plain markdown/mermaid file is a picture: it can only be looked at, and it drifts silently from the real code within months. What makes it a **model** instead is that every element carries a real binding — a repository, a path glob, a deployment address — so the platform can *compare* the declared architecture against real facts, not just render it.
+
+```mermaid
+flowchart LR
+  yaml["architecture.yaml\n(in the repository, source of truth)"] -->|"imported on push"| proj["Postgres projection\n(arch_model / arch_element / arch_binding / arch_relation)"]
+  proj --> diagram["C4 diagram\n(clickable — element → repo/path)"]
+  proj --> conf["Conformance check"]
+  scip["SCIP index (§4.13, per-repo)"] -->|"L3: intra-repo references"| conf
+  inv["Deployment inventory\n(parsed, WASM-adapter-swappable)"] -->|"L2: inter-service addresses"| conf
+  conf -->|"drift → check run"| gate["Merge Gate (§4.2a)\n(existing — no new integration point)"]
+```
+
+**Two independent fact sources, because they answer different questions.** SCIP (§4.13) sees symbol references *within* a repository — it cannot see that `BILLING_SERVICE` calls `LEDGER_SERVICE` over HTTP, because no symbol connects them. The deployment inventory can: a service's own connection string names another service's real address, which the platform already has to know per `DEPLOYMENT_UNIT`. Conformance therefore runs two independent comparisons (L3 against SCIP, L2 against inventory addresses) rather than one, and neither is optional for the other's sake.
+
+**The `crates/plugin` boundary applies here exactly as designed, not as "an app store."** The instinct to make this whole capability a WASM plugin (à la a GitHub App) runs directly into §4.5's own design: the WASM host has **zero host imports**, which is what makes its sandboxing real. The model needs the org-hierarchy authorization (§4.4a), the Merge Gate (§4.2a), and the job-lease scheduler (§4.3) — none reachable from a no-import sandbox. The plugin boundary instead sits between the **normalized model** (core, needs all three) and the **inventory dialect** (a WASM adapter, pure bytes-in/bytes-out, no different from any other §4.5 use) — swapping *how a vendor's inventory format is read*, never anything downstream of that.
+
+**Findings are reported, never enforced by conviction.** Default `conclusion = neutral` on the `architecture/conformance` check run — visible, non-blocking — with an explicit opt-in for a repository to make it gate the Merge Gate. A repository with no SCIP index reports "not checked," never a false "clean."
+
+**Full design, all 20 accepted decisions, and the security requirements this section is bound by:** `tasks/architecture-model-plan.md` (§8 decisions, §10 security requirements) — companion reviews in `tasks/architecture-model-feasibility-review.md`, `tasks/architecture-model-test-plan.md`, `tasks/architecture-model-security-review.md`. Task tracking in `tasks/phase-8-architecture-model.md` / `tasks/phase-8-context.md` per this project's own `IMPLEMENTATION_PRINCIPLES.md` §5.
+
+---
+
 ## 5. Technology Stack Matrix
 
 | Domain | Crate / Tool | Why |
@@ -1305,6 +1329,7 @@ workspace/
         mirror/            # scheduled push/pull mirrors to/from external git remotes
         intelligence/      # Phase 7 — code-intel graph, embeddings, rationale/provenance read-models; Embedder/InferenceProvider/VectorIndex traits (§4.13)
         agentgw/           # Phase 7 — MCP server, agent principals & capability tokens, ACL-filtered retrieval (§4.13)
+        architecture/      # Phase 8 — C4 model projection, glob-bound elements, L2/L3 conformance checking (§4.14)
     apps/
         server/            # composition root: wires all crates into the running platform
         ci-controller/      # OPTIONAL, Phase 6 only — not built unless external CI/CD proves insufficient (§4.2a)
@@ -1366,3 +1391,5 @@ Each phase is shippable on its own — Phase 0 is already a usable single-node G
 - **[Phase 7] Permission-leaking retrieval is the sharpest risk in the agent substrate (§4.13).** A semantic/graph index that answers queries without re-applying casbin ACLs will happily surface code across permission boundaries — a data breach wearing a "search result." The `AclFilter` on every retrieval path is a correctness requirement, and needs its own adversarial test suite (a low-privilege principal must never retrieve a snippet it couldn't `git show`), not just a feature flag.
 - **[Phase 7] AI-content trust & provenance** — inferred summaries/rationale must be labeled and never silently promoted to ground truth (§4.13); and agent-authored changes need immutable provenance from day one, because retrofitting "who wrote this" onto history is impossible. Both are governance gates enterprises will audit.
 - **[Phase 7] Embedding/inference cost & freshness at scale** — full re-embedding of a large monorepo per push is cost-prohibitive; the index must be incremental (changed-chunks only) and cost-bounded, and its freshness lag is an SLO like search (§4.8). Keep the whole layer model-agnostic (`Embedder`/`InferenceProvider`/`VectorIndex` traits) so a provider or price change is a config swap, not a rewrite.
+- **[Phase 8] Inventory-derived findings can leak secrets — the sharpest risk in the conformance layer (§4.14).** Deployment inventories routinely embed credentials in connection strings; a naive L2 fact-extraction that stores or quotes a raw config value turns a `neutral` check-run into a credential leak visible to everyone with read on the target repository — a strictly *wider* audience than whoever could already read the source inventory file. Every inventory-derived value must pass through one normalization boundary (strip userinfo/query before either storage or comparison — normalizing only the stored side silently breaks L2 matching instead of leaking, which is its own, quieter failure mode) before it can appear anywhere, including a WASM adapter's own output (§4.5) — the plugin sandbox's lack of host imports says nothing about what its return value contains. Full requirement set: `tasks/architecture-model-plan.md` §10.
+- **[Phase 8] SCIP-index authenticity cannot be verified.** The platform cannot recompute an uploaded SCIP index to confirm it matches the real commit — a write-capable CI credential can upload a fabricated index and have L3 conformance report clean regardless of the real code. This is an accepted, named limit, not a gap to quietly promise away: L3 conformance catches accidental drift, not adversarial evasion by someone who already holds `write`. Recording the uploader identity and asserting the target sha genuinely exists in the repo bounds the blast radius without pretending to close it.

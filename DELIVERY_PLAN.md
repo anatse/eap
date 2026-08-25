@@ -38,6 +38,7 @@ flowchart LR
   P3 --> P5["Phase 5 (epic)\nGeo-Replication"]
   P2 -.->|"only if Jenkins/ArgoCD prove insufficient"| P6["Phase 6 (epic, optional)\nIn-House Pipeline Engine"]
   P3 --> P7["Phase 7 (epic)\nCode Intelligence & Agent Substrate"]
+  P7 --> P8["Phase 8 (epic)\nArchitecture Model & Conformance"]
   UI["UI Workstream (continuous, P0→)"] -.-> P0
   IMP["Migration & Import (epic, ~P2–P3)"] -.-> P2
   P2 -.->|"cheap early wins: MCP-over-REST, provenance tags"| P7
@@ -219,3 +220,22 @@ flowchart LR
 - Model-agnosticism proven: swapping the embedding/inference provider is a config change (identical suite re-run), with `model_id` recorded on every stored vector for reproducible re-indexing.
 - AI-inferred content is distinguishable from human-authored ground truth in the data model and the UI.
 - Deleting the entire `intelligence`/`agentgw` layer leaves the git platform fully functional (proves zero coupling into git — the §4.13 / §4.1 invariant).
+
+## Phase 8 — Architecture Model & Conformance *(epic, `ARCHITECTURE.md` §4.14)*
+
+**Why:** a C4 architecture description that is just a diagram in a markdown file drifts from the real code within months, silently — nobody notices because nothing checks it. This epic makes the description a queryable model instead: every element carries a real binding to a repository/path-glob/deployment address, so the model can be **compared against the code and the deployment inventory**, not just looked at. Full design in `tasks/architecture-model-plan.md` (20 accepted decisions, §8), with companion `tasks/architecture-model-feasibility-review.md`, `tasks/architecture-model-test-plan.md` (99 test cases), and `tasks/architecture-model-security-review.md` (14 security requirements, §10 of the plan) — this section is the compass-level summary; those files are the source of truth for implementation detail.
+
+**Sub-capabilities, phased so each lands working on its own (`tasks/architecture-model-plan.md` §6):**
+- **8a — Model & diagram.** `architecture.yaml` in the repository is the source of truth; a Postgres projection is rebuilt on every push (the same event-fed read-model shape §4.8/§4.13 already use). A C4 diagram renders from the projection with elements clickable through to the bound repository/path. New crate `architecture` (§4.1's "domain-specific table, not routed through `metadata`" convention, same as `intelligence`/`secrets`).
+- **8b — Editing.** A web editor writes back through a real MR (reuses `propose_file_change`'s underlying git primitives, exposed as a new REST route since that MCP tool itself is agent-only), with optimistic-concurrency protection against a stale edit silently clobbering someone else's.
+- **8c — Deployment view.** `ENVIRONMENT`/`DEPLOYMENT_UNIT` entities turn the model into a real deployment diagram — which version of which component is on which stand — sourced from a parsed inventory file, later reconciled against a CD-reported version.
+- **8d — Conformance.** The reason this epic exists: a scheduled + push-triggered job compares the model's declared relations against two independent fact sources — SCIP references (L3, intra-repository, reuses Phase 7B's existing index) and inventory-derived service addresses (L2, inter-service, the one genuinely new fact source this epic adds) — and publishes drift as a `architecture/conformance` check run through the existing Merge Gate (§4.2a), same as any other check. Defaults to non-blocking (`neutral`); an operator opts into blocking.
+- **8e — Diverse inventories.** A WASM adapter contract (reusing the existing `crates/plugin` sandbox, §4.5 — deliberately *not* a new "app" concept, since the sandbox's whole safety property is having no host imports at all) turns a vendor-specific inventory format into the platform's own normalized shape, swapping the built-in parser for a customer's real format without touching the trust boundary.
+
+**A genuine architectural correction made while designing this epic, worth recording here:** the original framing considered making the whole feature a WASM plugin, mirroring "GitHub Apps." That doesn't fit this platform's own plugin design — `crates/plugin`'s WASM host is deliberately built with **zero host imports**, which is exactly what makes its sandboxing real (§4.5); the model needs the org-hierarchy authorization, the Merge Gate, and the job-lease scheduler, none of which a no-import sandbox can reach. The boundary instead runs between the **normalized model** (core, reuses those three) and the **inventory dialect** (plugin, pure bytes-in/bytes-out) — only 8e sits behind it, not the epic.
+
+**Exit criteria (broken into per-slice DoDs in `tasks/phase-8-architecture-model.md` as each is scheduled):**
+- A real `architecture.yaml`, pushed to a real repository, produces a real projection and a clickable diagram — proven end to end, not just unit-tested (`tasks/architecture-model-test-plan.md` part C's own acceptance walkthrough).
+- A genuine architectural drift (an undeclared reference introduced in a real MR) is caught by a real check run and, with blocking enabled, genuinely refuses the merge — then a real fix (declaring the relation) makes the same MR pass.
+- Every KRIT/ВЫС security requirement in `tasks/architecture-model-plan.md` §10 has a passing negative test (`tasks/architecture-model-test-plan.md` part D) — inventory secrets never surface in a finding, the diagram renderer cannot be used for XSS or mermaid-syntax injection, decompression of an uploaded SCIP index cannot exhaust memory.
+- Deleting the `architecture` crate and its routes leaves the rest of the platform fully functional — the same zero-coupling invariant every other read-model layer in this plan already proves.

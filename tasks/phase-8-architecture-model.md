@@ -1,0 +1,96 @@
+# Phase 8 — Architecture Model & Conformance
+
+**Goal (`DELIVERY_PLAN.md`'s own scope, `ARCHITECTURE.md` §4.14):** turn a C4 architecture
+description from a picture into a model — every element bound to a real repository/path-glob/
+deployment address, so the platform can compare the declared architecture against real facts
+(SCIP references, deployment inventory) instead of only rendering it. Scheduled 2026-08-25 by
+the user's own explicit call, after four rounds of review (architect → developer →
+tester → security → architect sweep).
+
+**Entry criteria met:** Phase 1 (org hierarchy, `is_project`), Phase 2 (Merge Gate, check-run
+API), Phase 7B (SCIP index, `intelligence::index_scip_bytes`/`find_occurrences`) all `DONE`/
+`TESTED`.
+
+**Design documents — read before touching any row below:**
+- `tasks/architecture-model-plan.md` — the plan itself. §8 is the decision register (20
+  accepted decisions), §10 the security requirements (14, three phase-blocking), §11 the
+  architectural sweep across all four review passes.
+- `tasks/architecture-model-feasibility-review.md`, `tasks/architecture-model-test-plan.md`
+  (99 test cases by phase), `tasks/architecture-model-security-review.md` — the three review
+  passes that produced §8/§10/§11 above.
+- `tasks/architecture-model-phase-1a-prompt.md` — the standing brief for whoever picks up 8a.
+
+**Five sub-capabilities, per `DELIVERY_PLAN.md`'s own IDs — each becomes its own top-level row
+here, decomposed into sub-tasks once actually started** (same "decompose an XL only when work
+begins" convention `tasks/phase-7-code-intelligence.md` already set):
+- **8a** — Model & diagram (`architecture.yaml`, projection, clickable C4 render)
+- **8b** — Editing (web editor, writes back through a real MR)
+- **8c** — Deployment view (`ENVIRONMENT`/`DEPLOYMENT_UNIT`, inventory parsing)
+- **8d** — Conformance (L2/L3 drift, `architecture/conformance` check run)
+- **8e** — Diverse inventories (WASM adapter contract)
+
+**Entry check for 8a — a real contradiction found before any code was written (2026-08-25,
+recorded in full in `tasks/phase-8-context.md`):** §8.12/§8.18 of the plan cite
+`apps/server/src/codeowners.rs::route()` as the precedent for both the glob **syntax** to
+extract *and* the **overlap-resolution policy** to reuse. Those are two different axes.
+`codeowners.rs::route()` resolves overlapping matches by **last-line-in-file wins** — proven
+deliberately by its own test, `later_line_wins_even_between_two_equally_specific_rules` — not
+by pattern length. `branch_protection::matching_rule`'s **longest-pattern-wins** (what §8.18
+actually wants for `arch_binding`) is a *different* function, modeled on `branch_protection`,
+not extracted from `codeowners.rs` at all. What genuinely extracts cleanly from
+`codeowners.rs` is one level lower: `pattern_covers_path`, the "does this one glob match this
+one path" primitive — real per-pattern matching, no precedence policy attached. Task 8a-4
+below reflects the corrected scope; `1a-M1`'s test description in the test-plan is superseded
+by this row's own DoD (fixed there too, see the context log entry).
+
+**Status legend:** `TODO` → `DOING` → `TESTING` → `TESTED` → `DONE` · `BLOCKED`
+**Context & decisions:** kept separately in [`phase-8-context.md`](./phase-8-context.md).
+
+---
+
+## Tasks
+
+### 8a — Model & diagram
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8a-1 | New crate `architecture` — skeleton, workspace wiring | TODO | Compiles, `cargo test -p architecture` runs (0 tests). `Cargo.toml` by the `crates/intelligence`/`crates/secrets` template — depends on `common` only for now; `metadata`/`git` added when a later row actually needs them, not speculatively. |
+| 8a-2 | `architecture.yaml` parser | TODO | Tests `1a-P1`..`1a-P7` + the parser-side security tests `S-16`..`S-19` (YAML-bomb/depth/size/element-count limits) green together — limits are part of the parser's own DoD, not a follow-up pass. Uses a maintained YAML crate, not `serde_yaml` (plan §10.7 — `serde_yaml` is archived, dev-dependency-only today). |
+| 8a-3 | Glob-match primitive: extract `pattern_covers_path` from `codeowners.rs` | TODO | `1a-M1` (corrected scope: proves the extracted primitive reproduces `codeowners.rs`'s own fixture suite's per-pattern match results, **not** `route()`'s file-order precedence), `1a-M2`..`1a-M4`. `codeowners.rs` calls the extracted function afterward; no second copy of the matching logic remains anywhere. |
+| 8a-4 | `arch_binding` overlap resolution — longest pattern wins | TODO | New function modeled on `branch_protection::matching_rule` (not on `codeowners::route`, per the entry-check note above). `1a-I8`. |
+| 8a-5 | Import `architecture.yaml` on push → Postgres projection | TODO | Migration for `arch_source`/`arch_model`/`arch_element`/`arch_binding`/`arch_relation` (plan §2). `RepositoryUpdated` consumer, same shape `task_reference` extraction already uses. Tests `1a-I1`..`1a-I7`. |
+| 8a-6 | Diagram renderer — flowchart-under-C4 with post-processed SVG links | TODO | The named component from plan §11.4: synthetic node ids → mermaid source → render → SVG walk → `<a>` injected by the platform, never `href` from file content. `securityLevel: "strict"` stays untouched. Tests `S-8`..`S-12` (all four are phase-blocking per plan §10.3/§10.4 — this row isn't done without them). |
+| 8a-7 | Three-tier authorization + REST read route | TODO | Plan §2.2: shape/bindings/deployment-data are three separate `read` checks, applied identically wherever the model is read (this row's own REST route now; MCP and the UI later reuse the same check, not a parallel one). Tests `1a-R1`..`1a-R3`, `S-26`..`S-29`. |
+
+### 8b — Editing
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8b | Web editor, writes back through a real MR | TODO | Full slice deferred to its own decomposition when started. Needs a new REST write route (`propose_file_change`'s underlying git primitives are MCP-only today — plan §11 finding); CAS on `source_sha` (plan §2.1); branch-name validation (§10.11). Tests `1b-W1`..`1b-W6`, `S-22`, `S-23`. |
+
+### 8c — Deployment view
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8c | `ENVIRONMENT`/`DEPLOYMENT_UNIT`, inventory parsing, `address` normalization boundary | TODO | Full slice deferred. The normalization boundary built here (plan §11.1) is later reused by 8d's L2 comparison and 8e's plugin output — build it once, correctly, not per-caller. Tests `2-E1`..`2-E6`, `S-1`..`S-4`, `S-30`. |
+
+### 8d — Conformance
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8d | L2 (inventory) + L3 (SCIP) drift, `architecture/conformance` check run | TODO | Full slice deferred. Pure sverka function lives in the `architecture` crate (no I/O — plan §11.6, modeled on `merge_gate::evaluate`); coordination (git reads, SCIP query, check-run publish, lease) lives in `apps/server`. Blocked on: 8a (model), 8c (inventory + normalization). Delivery condition from plan §11.3 — L3 is only meaningful where CI indexes *every* commit; say this to whoever schedules the row, don't discover it at demo time. Tests: all `3-L3-*`, `3-L2-*`, `3-C*`, `3-S*`, plus security `S-5`..`S-7`, `S-13`..`S-15`, `S-20`, `S-25`. |
+
+### 8e — Diverse inventories
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8e | WASM adapter contract for inventory dialects | TODO | Full slice deferred. Adapter output goes through the same normalization boundary 8c builds (plan §10.12) — no separate trust decision for plugin-sourced data. Tests `4-P1`..`4-P5`, `S-24`. |
+
+---
+
+**Ordering:** 8a first — the model and diagram are the only slice with standalone value and no
+dependency on anything else in this phase. 8c before 8d (conformance needs the inventory
+parser and the normalization boundary it defines). 8b is independent of 8c/8d and can be taken
+in parallel by a different session once 8a's projection exists. 8e last, deliberately — it
+only replaces 8c's built-in parser with a swappable one, and doing it before a first real
+customer inventory format is known is speculative.
