@@ -61,7 +61,14 @@ pub struct SymbolOccurrence {
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Task 8d-4c: `Serialize` (tagged, flattened into the parent `Finding`)
+/// is what lets `apps/server::architecture_conformance` drop a `Vec<Finding>`
+/// straight into a check run's own `details: serde_json::Value` with no
+/// hand-built JSON shadowing this enum's real shape — the same reasoning
+/// `ElementKind`'s own `Serialize` derive already established for this
+/// crate's REST responses.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum FindingKind {
     /// A real edge exists in the code between two elements that the
     /// model never declared a relation between.
@@ -77,8 +84,9 @@ pub enum FindingKind {
     OrphanedElement { element: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Finding {
+    #[serde(flatten)]
     pub kind: FindingKind,
 }
 

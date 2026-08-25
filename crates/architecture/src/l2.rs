@@ -58,14 +58,18 @@ pub struct ConfigReference {
     pub address: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Task 8d-4c: same `Serialize` reasoning as `l3::FindingKind`'s own doc
+/// — the coordinator drops these straight into a check run's `details`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum L2FindingKind {
     UndeclaredRelation { from: String, to: String, environment: String },
     DeadRelation { from: String, to: String, environment: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct L2Finding {
+    #[serde(flatten)]
     pub kind: L2FindingKind,
 }
 

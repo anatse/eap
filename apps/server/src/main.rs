@@ -12,6 +12,7 @@
 
 mod agent_tools;
 mod architecture_api;
+mod architecture_conformance;
 mod architecture_import;
 mod audit;
 mod authn;

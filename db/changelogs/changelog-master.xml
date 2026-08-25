@@ -62,4 +62,5 @@
     <include file="0048-arch-deployment.sql" relativeToChangelogFile="true"/>
     <include file="0049-environment-import-error.sql" relativeToChangelogFile="true"/>
     <include file="0050-deployment-reference.sql" relativeToChangelogFile="true"/>
+    <include file="0051-architecture-conformance-setting.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

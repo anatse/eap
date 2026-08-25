@@ -22,6 +22,7 @@
 //! phase specifically: `tasks/phase-8-context.md`.
 
 mod address;
+mod conformance_setting;
 mod deployment_store;
 mod diagram;
 mod inventory;

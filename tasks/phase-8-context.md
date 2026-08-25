@@ -962,3 +962,83 @@ intended. `cargo build --workspace` and `make lint` both stay clean (the 16-diag
 
 **Next:** `8d-4c` (blocking setting + the core conformance work function) — the first sub-task
 that actually calls `evaluate_l2`/`evaluate_l3` and publishes a real check run.
+
+### 2026-08-25 — `8d-4c`: the core conformance work function, and three real decisions found while writing it
+
+`architecture_conformance_setting` (`0051-architecture-conformance-setting.sql`) is its own tiny
+table — `repo_id` primary key, one `blocking` boolean, absence means `false`. The plan's own
+first instinct (§8.3) was to wait for a future org→repo-inheriting moderation setting ("item 6")
+and fold this in there; that mechanism doesn't exist anywhere in this codebase, so blocking this
+row on it would block real, shippable work on speculative infrastructure — the same call this
+phase already made for `deployment_reference` not waiting on a CD-ingestion channel that doesn't
+exist either.
+
+**Model resolution never reads `ArchitectureStore::get_model` — always a fresh git read at the
+exact `sha` under check.** This turned out to be a real simplification, not just a workaround for
+the MR case the entry check flagged: reading fresh is correct for *every* caller (push, sweep, MR
+alike), so there's no second "stored" code path to keep in sync with this one. `3-C5`/`3-C6`
+(kept paired, per the test plan's own instruction) prove this holds: `3-C5`'s branch moves code
+*and* updates `architecture.yaml`'s glob together, and comes back with zero findings — this only
+holds if the model was read from *that* branch, since the stored baseline (still declaring the
+old glob) would produce a real orphaned-path finding on the moved file. `3-C6`'s branch moves the
+same code without updating the model — still declares the old glob — and does still produce a
+finding, whether the model comes from the branch or the stored baseline (both say "old"); it's
+`3-C5` that's the actual proof the fresh-read decision holds, `3-C6` is the "not just always
+green" control.
+
+**A real, load-bearing bug caught before it shipped: `model_modified` must not compare
+`environments`.** First draft compared the *whole* fresh-parsed `Model` (`elements` + `relations`
++ `environments`, all three derive `PartialEq`) against `get_model`'s own returned model.
+`get_model`'s own doc (from `8c-5`) already says it never round-trips `environments` — 
+`replace_model` never persists that field, so `get_model` always returns `environments: vec![]`
+regardless of what's actually declared. Comparing the full struct would have made
+`S-13`'s own `model_modified` flag read `true` for *every single check* on *any* repo that
+declares any environment at all, unconditionally — a false positive with nothing to do with the
+MR actually under review, the exact kind of bug that erodes trust in a "was this touched"
+indicator the moment someone notices it's always on. Fixed by comparing only `elements`/
+`relations` — the two fields that are genuinely comparable, since `environments` has no real
+stored baseline to compare against in the first place. Found by re-reading `store.rs::get_model`'s
+own doc while wiring this up, not by a failing test — worth naming, since nothing in `S-13`'s own
+fixture (a repo with no `environments:` section at all) would ever have caught this.
+
+**The plan's own casual word "neutral" (§8.3/§8.9/A6) is never the literal `CheckConclusion::Neutral`
+in this module — confirmed and enforced by the tests, not just asserted in a comment.** The entry
+check already worked out *why* (`merge_gate::aggregate_check_state` treats any non-`Success`
+conclusion as blocking); this row is where that decision actually gets exercised. `3-C1`'s own
+test name in the plan literally says "conclusion neutral" — the test function here is named
+`..._and_stay_mergeable_by_default` instead and asserts `CheckConclusion::Success`, with a doc
+comment explaining the rename is deliberate, not a drift from the test plan's own intent (the
+*property* — "stays mergeable by default, with the finding visible" — is exactly what plan §8.3
+asks for; the literal enum variant name in the plan's own prose just doesn't survive contact with
+`merge_gate`'s real behavior). Extended the same reasoning to a malformed `architecture.yaml` at
+the checked sha (parse error, or invalid UTF-8): also `Success`, never `Neutral`, matching §8.20's
+own "an unconfigured/broken check must not punish the author" posture rather than inventing a
+third code path.
+
+**A repo without a SCIP index (`L3Report::IndexMissing`) empties only L3's own contribution to
+the finding list — it does not force the whole check to `Success` by fiat.** `3-L2-7` (already
+shipped, `8d-2`) is explicit that L2 runs independently of L3; nothing in the test plan says a
+missing SCIP index should mask a real L2 finding. `3-C7`'s own fixture has no deployment data
+either, so its check comes back `Success` simply because total findings are zero — not because of
+a special-case override that would have silently suppressed a real L2 finding in a repo that
+*does* have deployment data but no SCIP index yet.
+
+**Findings serialize directly — `FindingKind`/`L2Finding` now derive `serde::Serialize`
+(`#[serde(tag = "type", rename_all = "snake_case")]`, flattened into their parent struct)** —
+the same reasoning `ElementKind`'s own `Serialize` derive already established for this crate's
+REST responses, avoiding a hand-built JSON shadow of these enums inside `apps/server`.
+
+**Visibility filtering (`3-C8`, plan §A8/§8.10) is deliberately not this row's job.** There is no
+`Claims`/caller at publish time — this runs from a background trigger. Findings go into `details`
+unfiltered; per-caller redaction is whichever future route serves a check run's own `details`
+back to a human, `8d-4f`'s own scope (matching `architecture_api.rs`'s existing
+`binding_is_visible` precedent, not a second implementation of the same rule).
+
+**No production caller yet, by design — `#[allow(dead_code)]` on the whole module**, the same
+shape `architecture_api.rs::any_repo_readable` already used for "the mechanism is ready and
+tested, the real caller is a separate, not-yet-built task." `8d-4d` (push trigger) and `8d-4e`
+(scheduled sweep) are that caller; the `#[allow(dead_code)]` comes off once either lands.
+
+**Next:** `8d-4d` (push trigger — a `RepositoryUpdated` consumer calling `run_and_publish`,
+resolving an open MR on the pushed branch via `find_open_by_source` and publishing against the
+MR's own head sha from the event itself, not a fresh `resolve_branch_tip` call, to avoid a race).
