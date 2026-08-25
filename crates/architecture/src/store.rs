@@ -66,7 +66,11 @@ pub struct StoredModel {
 
 #[derive(Clone)]
 pub struct ArchitectureStore {
-    db_pool: PgPool,
+    /// `pub(crate)` rather than private — `deployment_store.rs`'s own
+    /// `impl ArchitectureStore` block (a second file, same struct, `8c-4`)
+    /// needs it too; both live in this one crate, so there's no real
+    /// encapsulation this buys by staying field-private one file over.
+    pub(crate) db_pool: PgPool,
 }
 
 impl ArchitectureStore {

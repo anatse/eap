@@ -25,6 +25,7 @@
 //! phase specifically: `tasks/phase-8-context.md`.
 
 mod address;
+mod deployment_store;
 mod diagram;
 mod inventory;
 mod overlap;
@@ -33,6 +34,7 @@ mod store;
 mod yaml_errors;
 
 pub use address::normalize_address;
+pub use deployment_store::{StoredDeploymentUnit, VersionSource};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
 pub use overlap::owning_element;

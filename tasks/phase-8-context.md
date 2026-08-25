@@ -571,3 +571,50 @@ correctly scoped to what this parser's own flat schema can actually construct.
 
 **Next:** `8c-4` (`environment`/`deployment_unit` schema + `ArchitectureStore` read/write
 methods, round-trip tested against real Postgres — `2-E1`).
+
+---
+
+## 2026-08-25 — `8c-4`: the schema, a second `impl ArchitectureStore` block, and one real skip case
+
+**`environment` scoped by `org_id`, `deployment_unit` scoped by `element_id`'s own FK to
+`arch_element`** — exactly the plan's own §2 sketch, and it reuses `arch_element`'s existing
+`(repo_id, name)` uniqueness rather than inventing a second element identity: an inventory
+entry names an element by string, the store resolves it to the real `arch_element.id` the same
+`(repo_id, name)` lookup `8a-5`'s own schema already makes possible.
+
+**A second `impl ArchitectureStore` block, in its own file (`deployment_store.rs`), not grown
+into `store.rs`.** `db_pool` moved from private to `pub(crate)` to make this legal — a
+one-line, crate-internal-only visibility widening, not a real encapsulation loss (both files
+live in the same crate). Matches this crate's own established "one focused file per concern"
+convention (`parser.rs`/`diagram.rs`/`address.rs`/`inventory.rs`/`yaml_errors.rs` each already
+split the identical way) rather than letting `store.rs` grow into two unrelated concerns living
+in one file just because they share a struct.
+
+**The one real design decision: an inventory entry naming an unknown element is silently
+skipped, not an import error.** Justified by the plan's own words, not invented here — §4's
+finding-type table lists exactly this ("в инвентаре есть сервис, которого нет в модели" /
+"stand discrepancy") as a real, *expected* `8d` finding. Failing the whole import over it would
+throw away every other real, valid entry in the same file for a fact the system is supposed to
+eventually surface as a finding, not treat as corruption — the same "accept the file, record
+what's wrong, don't block on it" posture `8a-5`'s own `1a-I2`/§8.15 already established for
+`architecture.yaml` itself, applied here to a different kind of mismatch. Proven with its own
+test (`an_inventory_entry_naming_an_unknown_element_is_skipped_not_an_import_error`) rather than
+left as an implicit consequence of the `SELECT ... fetch_optional` + `continue` shape someone
+would have to re-derive by reading the code.
+
+**`VersionSource::Cd` exists in the Rust enum with no writer yet** — the schema column already
+commits to supporting a future CD-reported version (plan §8.4), so the enum needs to be *able*
+to round-trip a `"cd"` value correctly today (tested directly:
+`version_source_round_trips_through_its_db_string`) even though nothing in this phase's own
+scope ever constructs one. Building a real CD-report ingestion route now would be the
+speculative half of that same decision — not done, and not needed for `8c-4`'s own DoD.
+
+**Clippy note:** `get_deployment_units`'s own raw tuple return type from `sqlx::query_as`
+tripped `clippy::type_complexity` — a genuinely new lint category, not a repeat of the
+`result_large_err` baseline `8a-7` already matched. Fixed for real (a named `DeploymentUnitRow`
+type alias, clippy's own suggested remedy) rather than suppressed, since there was no existing
+codebase pattern to match the way `authorize_shape`'s `#[allow(...)]` matched one in `8a-7` —
+workspace clippy count stayed at its unchanged 16-warning baseline.
+
+**Next:** `8c-5` (import consumer — inventory on push → `deployment_unit` projection, wiring
+`8c-1`..`8c-4` together against real git/Postgres — `2-E2`..`2-E6`).
