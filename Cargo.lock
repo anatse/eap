@@ -2570,6 +2570,7 @@ name = "git"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bstr",
  "chrono",
  "common",
  "gix",
@@ -7470,7 +7471,6 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.23.1",
- "bstr",
  "chrono",
  "common",
  "figment",

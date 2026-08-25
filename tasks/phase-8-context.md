@@ -154,3 +154,50 @@ mechanism be run and watched instead of trusted.
 
 **Next:** `8a-3` (extract `pattern_covers_path` from `codeowners.rs`, corrected scope per the
 entry-check finding above).
+
+---
+
+## 2026-08-25 — `8a-3`: where the extracted primitive lives, and what stayed behind
+
+**Home chosen: `crates/git/src/glob.rs`, not `common`.** `pattern_covers_path` needs
+`gix::glob::Pattern` (re-exported `gix_glob`), and `crates/git` already depends on `gix` for
+everything else git-shaped — `crates/common` has no git-flavored dependency today and adding
+one there for a single function would pull gitoxide into every crate in the workspace that
+depends on `common` (which is nearly all of them), not just the two that actually need glob
+matching. `git`'s own module doc already frames the crate as "refs, packs, protocol, object
+graph" — gitignore/CODEOWNERS-style pattern matching is the same family of "git-shaped
+operation" §6 already argues for reusing gitoxide on, so it fits without stretching the crate's
+own stated scope. Confirmed this doesn't trip `xtask lint-deps`: the forbidden-edges rule
+constrains what `git` itself may depend on (never `auth`/`metadata`), not who may depend on
+`git` — `architecture` depending on `git` for `8a-4` is unconstrained by that rule.
+
+**What moved, what stayed.** Only the "does this one pattern cover this one path" check moved.
+`codeowners.rs::route()`'s own precedence policy (last matching line in the file wins) stayed
+exactly where it was — it was never a candidate for extraction; conflating it with the glob
+primitive is the whole contradiction this phase's entry-check finding was about. `route()` also
+kept its own `Pattern::from_bytes_without_negation` call (`apps/server` keeps its direct
+`gix-glob` dependency for the `Pattern` type itself) — only the covers-path *check* is shared,
+not pattern construction, since `git`'s `glob` module intentionally exposes no policy or
+parsing surface, just the primitive.
+
+**Verified as a real refactor, not just "it compiles."** Ran `codeowners.rs`'s existing 9 tests
+after the extraction — all 9 pass unchanged, proving the extraction preserved behavior exactly
+rather than merely relying on the new module's own tests to vouch for it.
+
+**`1a-M4` (negation) actually checked, not assumed.** The plan's own `1a-M4` fixture
+description is conditional — "if gitignore semantics include `!` ... otherwise a test that `!`
+is rejected." `codeowners.rs`'s module doc already asserts negation isn't supported
+(`from_bytes_without_negation`), but nothing in the existing fixture suite actually exercised
+that claim. Added `a_leading_bang_is_matched_literally_not_as_negation` to `git::glob`'s own
+test module and ran it rather than trusting the doc comment: confirmed `!*.rs` does **not**
+invert to "match everything except `.rs`" (`src/main.rs` stays uncovered) and instead matches a
+path that genuinely starts with a literal `!` (`!weird.rs` is covered) — the doc comment's claim
+holds, now backed by a real assertion instead of prose alone.
+
+**Housekeeping:** `apps/server`'s `bstr = "1.13.0"` dependency became dead once its only use
+(inside the now-moved `pattern_covers_path`) left the crate — removed from
+`apps/server/Cargo.toml` rather than left as an unused declared dependency; `gix-glob` stayed,
+since `codeowners.rs` still constructs `Pattern` values directly.
+
+**Next:** `8a-4` (`arch_binding` overlap resolution, longest pattern wins — new code modeled on
+`branch_protection::matching_rule`, built on top of `git::glob::pattern_covers_path`).

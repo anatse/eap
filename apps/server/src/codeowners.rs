@@ -8,7 +8,16 @@
 //! than hand-rolling glob semantics, which is exactly the kind of subtle,
 //! easy-to-get-wrong matching logic §6's "use gitoxide for git-shaped
 //! operations" reasoning already argues for reusing rather than
-//! reimplementing.
+//! reimplementing. The "does this one pattern cover this one path" check
+//! itself now lives in [`git::glob::pattern_covers_path`] — extracted
+//! (task 8a-3) once the `architecture` crate needed the identical
+//! primitive for `arch_binding` matching, so exactly one copy of it
+//! exists in the workspace. Only the overlap-resolution *policy* below
+//! (last matching line wins) stays local to this module — it's a
+//! different, CODEOWNERS-specific decision, not shared with
+//! `arch_binding`'s longest-pattern-wins (see
+//! `tasks/phase-8-context.md`'s 2026-08-25 entry for why those were
+//! never the same thing despite an earlier draft plan conflating them).
 //!
 //! **Precedence: the last matching line in the file wins** — GitHub's own
 //! documented rule, and the same "later takes precedence" semantics
@@ -25,8 +34,8 @@
 //! model doesn't have yet (`ARCHITECTURE.md` §4.4a's org tree grants
 //! roles to individual subjects, not named teams).
 
-use bstr::ByteSlice;
-use gix_glob::{pattern::Case, wildmatch, Pattern};
+use git::glob::pattern_covers_path;
+use gix_glob::Pattern;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,36 +67,6 @@ pub fn parse(content: &str) -> Vec<CodeownersRule> {
             Some(CodeownersRule { pattern, owners })
         })
         .collect()
-}
-
-/// Whether `pattern` covers `full_path` — either directly (`full_path`
-/// itself matches, checked as a file), or via a `MUST_BE_DIR` pattern
-/// (trailing `/`, e.g. `/docs/`) matching one of `full_path`'s ancestor
-/// directories, checked as a directory. This second check is the part a
-/// single [`Pattern::matches_repo_relative_path`] call doesn't give for
-/// free: real `.gitignore`/`CODEOWNERS` directory patterns match
-/// everything *underneath* the directory, not just the directory's own
-/// literal path — `gix-ignore`'s own real matcher gets this by walking
-/// the tree top-down and checking each directory as it's entered; this
-/// module has no tree walk (`changed_paths` is a flat list from a diff),
-/// so it recovers the same result by checking every ancestor directory
-/// of each path explicitly instead.
-fn pattern_covers_path(pattern: &Pattern, full_path: &str) -> bool {
-    let matches_one = |candidate: &str, is_dir: bool| {
-        let basename_start = candidate.rfind('/').map(|i| i + 1);
-        pattern.matches_repo_relative_path(candidate.as_bytes().as_bstr(), basename_start, Some(is_dir), Case::Sensitive, wildmatch::Mode::NO_MATCH_SLASH_LITERAL)
-    };
-    if matches_one(full_path, false) {
-        return true;
-    }
-    let mut end = full_path.len();
-    while let Some(slash) = full_path[..end].rfind('/') {
-        if matches_one(&full_path[..slash], true) {
-            return true;
-        }
-        end = slash;
-    }
-    false
 }
 
 /// For each of `changed_paths` that matches at least one rule, the

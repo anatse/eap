@@ -14,6 +14,7 @@
 //! the task expected to build it for real — see each method's doc comment.
 
 mod git_binary;
+pub mod glob;
 pub mod smart_http;
 pub mod ssh_transport;
 

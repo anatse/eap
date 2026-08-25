@@ -17,11 +17,6 @@ auth = { workspace = true }
 axum = "0.8.9"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 base64 = "0.23.0"
-# P2-5: CODEOWNERS pattern matching reuses gix's own gitignore-pattern
-# engine (`gix_glob::Pattern`, the same one `.gitignore` handling itself
-# is built on) rather than hand-rolling glob semantics -- CODEOWNERS'
-# real syntax *is* gitignore syntax (GitHub's own documented spec).
-bstr = "1.13.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 common = { workspace = true }
 gix-glob = "0.27.0"
