@@ -140,16 +140,25 @@ impl ArchitectureStore {
         .await
         .map_err(|e| Error::Other(format!("failed to upsert arch_source: {e}")))?;
 
-        // `arch_element`'s own FK is `ON DELETE CASCADE` from
-        // `arch_source`, but this row survives every replace (only its
-        // columns change above), so the element/binding tree needs its
-        // own explicit clear — `arch_binding` cascades from
-        // `arch_element` in turn, `arch_relation` doesn't reference an
-        // element row at all (by name, not by id) so it's cleared
-        // separately.
-        sqlx::query("DELETE FROM arch_element WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
-            Error::Other(format!("failed to clear the previous element tree: {e}"))
-        })?;
+        // `arch_element` rows are *upserted* by `(repo_id, name)`, not
+        // blindly deleted and reinserted with a fresh id — `deployment_unit`
+        // (`8c-4`) holds a real FK to `arch_element.id`, and a fresh id on
+        // every reimport would cascade-delete every deployment unit on
+        // every single push, even one that never touched an element's own
+        // data (found for real: `an_unparseable_inventory_leaves_the_
+        // previous_deployment_units_and_records_the_error` failed under
+        // this original delete-then-insert scheme, because the *inventory*
+        // push alone still re-runs this whole function and was wiping
+        // `deployment_unit` out from under itself via the cascade). Only
+        // elements that no longer exist in the new model are deleted;
+        // everything else keeps its id across a reimport.
+        let new_names: Vec<&str> = model.elements.iter().map(|e| e.name.as_str()).collect();
+        sqlx::query("DELETE FROM arch_element WHERE repo_id = $1 AND NOT (name = ANY($2))")
+            .bind(repo_id.as_uuid())
+            .bind(&new_names as &[&str])
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to clear elements no longer in the model: {e}")))?;
         sqlx::query("DELETE FROM arch_relation WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
             Error::Other(format!("failed to clear the previous relations: {e}"))
         })?;
@@ -160,18 +169,28 @@ impl ArchitectureStore {
         // no second pass to backfill `parent_id` after the fact.
         let mut name_to_id: HashMap<&str, Uuid> = HashMap::new();
         for element in &model.elements {
-            let id = Uuid::new_v4();
             let parent_id = element.parent.as_deref().and_then(|p| name_to_id.get(p).copied());
-            sqlx::query("INSERT INTO arch_element (id, repo_id, name, kind, parent_id) VALUES ($1, $2, $3, $4, $5)")
-                .bind(id)
-                .bind(repo_id.as_uuid())
-                .bind(&element.name)
-                .bind(element.kind.as_db_str())
-                .bind(parent_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Other(format!("failed to insert element {}: {e}", element.name)))?;
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO arch_element (id, repo_id, name, kind, parent_id) VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (repo_id, name) DO UPDATE SET kind = EXCLUDED.kind, parent_id = EXCLUDED.parent_id \
+                 RETURNING id",
+            )
+            .bind(Uuid::new_v4())
+            .bind(repo_id.as_uuid())
+            .bind(&element.name)
+            .bind(element.kind.as_db_str())
+            .bind(parent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to upsert element {}: {e}", element.name)))?;
             name_to_id.insert(&element.name, id);
+
+            // Bindings have no external FK depending on their own id, so
+            // a full per-element delete-then-insert is still the simplest
+            // correct approach here — nothing references `arch_binding.id`.
+            sqlx::query("DELETE FROM arch_binding WHERE element_id = $1").bind(id).execute(&mut *tx).await.map_err(|e| {
+                Error::Other(format!("failed to clear previous bindings for {}: {e}", element.name))
+            })?;
 
             for binding in &element.bindings {
                 sqlx::query("INSERT INTO arch_binding (id, element_id, repo, path_glob) VALUES ($1, $2, $3, $4)")

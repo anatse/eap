@@ -113,6 +113,14 @@ impl ArchitectureStore {
         .await
         .map_err(|e| Error::Other(format!("failed to clear the previous deployment units: {e}")))?;
 
+        // Mirrors `store.rs::replace_model`'s own "success clears the
+        // previous error" behavior for `arch_source.parse_error`.
+        sqlx::query("UPDATE environment SET last_import_error = NULL WHERE id = $1")
+            .bind(environment_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to clear the environment's own import error: {e}")))?;
+
         for entry in entries {
             let element_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM arch_element WHERE repo_id = $1 AND name = $2")
                 .bind(repo_id.as_uuid())
@@ -143,6 +151,72 @@ impl ArchitectureStore {
         }
 
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the deployment units: {e}")))?;
+        Ok(())
+    }
+
+    /// Records that this environment's own inventory file failed to
+    /// parse on the most recent import attempt, leaving whatever
+    /// `deployment_unit` rows it already had completely untouched —
+    /// `2-E6`, the same §8.15/`1a-I2` discipline `arch_source.
+    /// parse_error` already established, applied to a different file.
+    pub async fn record_environment_import_error(&self, environment_id: Uuid, error: &str) -> Result<()> {
+        sqlx::query("UPDATE environment SET last_import_error = $1 WHERE id = $2")
+            .bind(error)
+            .bind(environment_id)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to record an environment import error: {e}")))?;
+        Ok(())
+    }
+
+    /// Removes every `deployment_unit` row this repo's own elements have
+    /// on `environment_id` — the honest response to an environment's
+    /// inventory file disappearing from the default branch (`2-E5`):
+    /// leaving the last-known version would show a stand running a
+    /// version that's no longer declared anywhere, the same "an absent
+    /// file is as much a fact as a present one" reasoning
+    /// `store.rs::ArchitectureStore::clear`'s own doc already used for
+    /// `architecture.yaml` itself.
+    pub async fn clear_deployment_units(&self, repo_id: RepoId, environment_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM deployment_unit WHERE environment_id = $1 \
+             AND element_id IN (SELECT id FROM arch_element WHERE repo_id = $2)",
+        )
+        .bind(environment_id)
+        .bind(repo_id.as_uuid())
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to clear deployment units for a removed inventory file: {e}")))?;
+        Ok(())
+    }
+
+    /// Overwrites one existing deployment unit's `deployed_version` with
+    /// a CD-reported one, flipping `version_source` to `Cd` (plan §8.4:
+    /// "first inventory, then CD" — a CD report, whenever and however it
+    /// arrives, always wins over the inventory-sourced value). No route
+    /// or consumer calls this yet — nothing in this codebase ingests a
+    /// CD report today, and the plan itself never designs that channel
+    /// (`tasks/phase-8-context.md`'s 2026-08-25, `8c-5` entry) — this is
+    /// the real, tested mechanism (`2-E3`) a future ingestion path
+    /// reuses rather than reimplements, the same "mechanism now, live
+    /// caller later" precedent `8a-7`'s own `any_repo_readable` set.
+    /// Only updates a row that already exists (an inventory import must
+    /// have declared this `(element, environment)` pair first) — a CD
+    /// report about a service/stand combination nothing ever deployed is
+    /// not this function's problem to invent a row for.
+    pub async fn report_cd_version(&self, repo_id: RepoId, environment_id: Uuid, element_name: &str, version: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE deployment_unit SET deployed_version = $1, version_source = 'cd' \
+             WHERE environment_id = $2 \
+             AND element_id = (SELECT id FROM arch_element WHERE repo_id = $3 AND name = $4)",
+        )
+        .bind(version)
+        .bind(environment_id)
+        .bind(repo_id.as_uuid())
+        .bind(element_name)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record a CD-reported version for {element_name:?}: {e}")))?;
         Ok(())
     }
 
@@ -273,5 +347,69 @@ mod tests {
         let first = store.ensure_environment(org_id, "prod").await.unwrap();
         let second = store.ensure_environment(org_id, "prod").await.unwrap();
         assert_eq!(first, second, "the same (org_id, name) must resolve to the same environment row every time");
+    }
+
+    async fn last_import_error(store: &ArchitectureStore, environment_id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT last_import_error FROM environment WHERE id = $1").bind(environment_id).fetch_one(&store.db_pool).await.unwrap()
+    }
+
+    /// `2-E3`: a CD-reported version overwrites the inventory-sourced one
+    /// and flips `version_source` to `Cd` -- the store-level mechanism
+    /// plan §8.4 names, with no live ingestion route yet (see this
+    /// module's own doc on `report_cd_version`).
+    #[tokio::test]
+    async fn a_cd_report_overwrites_the_inventory_version_and_flips_version_source_to_cd() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
+
+        store.report_cd_version(repo_id, prod_id, "Billing", "1.4.3-hotfix").await.unwrap();
+
+        let units = store.get_deployment_units(repo_id).await.unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].deployed_version.as_deref(), Some("1.4.3-hotfix"));
+        assert_eq!(units[0].version_source, Some(VersionSource::Cd));
+        // The address itself is inventory-only information -- a CD
+        // version report must not touch it.
+        assert_eq!(units[0].address.as_deref(), Some("a:1"));
+    }
+
+    /// `2-E5`: a disappeared inventory file must not leave the last
+    /// known version showing -- the stand no longer declares it
+    /// anywhere.
+    #[tokio::test]
+    async fn clearing_deployment_units_removes_the_stale_row_not_just_its_version() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
+        assert_eq!(store.get_deployment_units(repo_id).await.unwrap().len(), 1);
+
+        store.clear_deployment_units(repo_id, prod_id).await.unwrap();
+        assert!(store.get_deployment_units(repo_id).await.unwrap().is_empty(), "a removed inventory file must not leave a stale row behind");
+    }
+
+    /// `2-E6`: a broken inventory file records its own error and leaves
+    /// the previous `deployment_unit` rows for that environment
+    /// untouched -- the same §8.15/`1a-I2` discipline for a different
+    /// file.
+    #[tokio::test]
+    async fn recording_an_environment_import_error_leaves_previous_deployment_units_untouched() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
+
+        store.record_environment_import_error(prod_id, "line 3: unexpected mapping").await.unwrap();
+
+        assert_eq!(last_import_error(&store, prod_id).await, Some("line 3: unexpected mapping".to_string()));
+        let units = store.get_deployment_units(repo_id).await.unwrap();
+        assert_eq!(units.len(), 1, "a broken inventory file must not wipe the previous good deployment units");
+        assert_eq!(units[0].deployed_version.as_deref(), Some("1.4.2"));
+
+        // A later successful import must clear the recorded error.
+        store.replace_deployment_units(repo_id, prod_id, &entries, "ref2", "digest2").await.unwrap();
+        assert_eq!(last_import_error(&store, prod_id).await, None, "a successful reimport must clear the previous error, same as arch_source.parse_error");
     }
 }

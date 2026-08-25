@@ -89,7 +89,7 @@ Kustomize (those are what 8e's plugin dialects exist to read instead).
 | 8c-2 | `architecture.yaml`'s new `environments:` section | DONE | Parser extension (`crates/architecture/src/parser.rs`): `environments: [{name, inventory_path}]`, validated the same way `elements`/`relations` already are (`MAX_ENVIRONMENTS`, `deny_unknown_fields`, no silent duplicates, non-empty `inventory_path`). Not part of `ArchitectureStore`'s own round-trip contract — a parse-time input `8c-5`'s import step reads directly, not `arch_element`-family state. |
 | 8c-3 | Built-in inventory YAML format + parser | DONE | Own minimal schema (`services: [{element, address, version}]`), real resource limits matching `8a-2`'s own discipline (smaller ceilings — one environment's service list, not a whole model), `S-3` enforced by construction (`InventoryEntry` has no field for raw content at all). Shares `yaml_errors::classify_yaml_error` with `parser.rs` rather than a second copy of the `WithSnippet`/`AliasError` unwrapping. |
 | 8c-4 | `environment`/`deployment_unit` schema + store | DONE | Migration `0048-arch-deployment.sql` (`environment` project-scoped by `org_id`, `deployment_unit` repo-scoped through `element_id`'s FK). `ArchitectureStore` methods in a new `deployment_store.rs` (`ensure_environment`, `replace_deployment_units`, `get_deployment_units`), round-trip tested against real Postgres. `2-E1` real and green; an inventory entry naming an unknown element is silently skipped, per plan §4's own "stand discrepancy" finding type — proven with its own test. |
-| 8c-5 | Import consumer — inventory on push → `deployment_unit` projection | TODO | Own step (or a shared pass with `8a-5`'s consumer — decide when this row starts, not speculatively now) reading each declared environment's inventory file, applying `8c-1`'s normalization, writing `deployment_unit` rows. `2-E2`..`2-E6`, real Postgres + real git. |
+| 8c-5 | Import consumer — inventory on push → `deployment_unit` projection | DONE | Extends `architecture_import.rs`'s own `import()` (same push, same trigger, not a second consumer) — after `replace_model` succeeds, each declared environment's inventory is read, hashed, and parsed independently (`2-E2`, `2-E5`, `2-E6`, all real Postgres + real git). `2-E3` (CD override) proven at the store level (`8c-4`'s own `report_cd_version`, no live ingestion route exists to trigger it from). `2-E4` (config-vs-fact as a *finding*) correctly deferred to `8d` — findings don't exist as a concept until the sverka engine does. **Found and fixed a real pre-existing bug in `8a-5`'s own `replace_model` along the way**: it deleted and reinserted every `arch_element` row with a fresh id on *every* reimport, which cascade-deleted every `deployment_unit` row on every push, even one that never touched an element's own data — caught by `2-E6`'s own test actually failing, not by inspection. Fixed to upsert elements by `(repo_id, name)`, preserving id across a reimport; only elements no longer in the model are deleted. |
 
 ### 8d — Conformance
 
@@ -118,5 +118,15 @@ links, and reads back through a three-tier-authorized REST route — the full "s
 slice `tasks/architecture-model-plan.md` scoped for phase 1a. Seven commits, real Postgres/git/
 Kafka/authorizer throughout, clippy at the workspace's own unchanged 16-warning baseline the
 whole way. One real, named gap carried forward: `S-12` (mermaid `securityLevel: "strict"` never
-weakened) has no automated frontend test — `web/` has no JS test runner today. 8b/8c/8d/8e are
-unstarted; next up per the ordering above is 8c (or 8b in parallel).
+weakened) has no automated frontend test — `web/` has no JS test runner today.
+
+**8c — DONE (2026-08-25), all five rows.** Address normalization boundary, `environments:`
+declared in `architecture.yaml`, a built-in inventory YAML parser, the `environment`/
+`deployment_unit` schema and store, and the import consumer wiring it all together on push.
+Five commits, real Postgres/git throughout, clippy unchanged. Along the way, `8c-5`'s own tests
+found and fixed a real, pre-existing correctness bug in `8a-5`'s `replace_model` (see `8c-5`'s
+own row and the context log's 2026-08-25 `8c-5` entry) — `arch_element` ids are now stable
+across a reimport, which `deployment_unit`'s FK depends on. `2-E4` (config-vs-fact as a
+*finding*) is correctly deferred to `8d`, not attempted here. 8b/8d/8e are unstarted; `8d`
+(conformance) is next per the ordering note above — it needs both `8a` (model) and `8c`
+(inventory + normalization), both now done.

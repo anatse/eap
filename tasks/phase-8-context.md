@@ -618,3 +618,62 @@ workspace clippy count stayed at its unchanged 16-warning baseline.
 
 **Next:** `8c-5` (import consumer — inventory on push → `deployment_unit` projection, wiring
 `8c-1`..`8c-4` together against real git/Postgres — `2-E2`..`2-E6`).
+
+---
+
+## 2026-08-25 — `8c-5`: the import consumer, and a real bug in already-shipped `8a-5` code
+
+**Rides the same push `architecture_import.rs` already consumes, not a second consumer.**
+After `replace_model` succeeds, `import_environments` loops `model.environments` and, for each,
+independently: reads the declared `inventory_path` blob at the pushed commit, hashes it
+(`config_digest` — provenance only, the raw bytes are never stored, `S-3`), and either replaces
+that environment's `deployment_unit` rows (`2-E2`), clears them if the file has disappeared
+(`2-E5`), or records a per-environment parse error and leaves the previous rows untouched
+(`2-E6`) — the same three-way split `import`'s own `architecture.yaml` handling already uses,
+run once per environment. An org-less repo skips this step entirely (`environment.org_id` is
+`NOT NULL`, and there's no project node to scope one to) — the same "policy needs an org"
+precedent `indexer.rs`'s own task-reference extraction already established, reused rather than
+re-litigated.
+
+**`2-E3` (CD overrides the inventory version) and `2-E4` (the two sources disagreeing surfaces
+as a finding) needed two different real answers, not the same shortcut for both.** Neither has
+a live route: nothing in this plan designs a CD-report ingestion channel at all (checked before
+assuming otherwise — grepped the whole plan for "CD"/"deployed_version", found only the §8.4
+*priority rule*, "inventory first, then CD," never a mechanism for how a CD report reaches the
+platform). For `2-E3`, the store-level mechanism (`8c-4`'s `report_cd_version`) is real,
+tested, and reusable the moment a real ingestion route exists — the same "mechanism now, live
+caller later" precedent `8a-7`'s own `any_repo_readable` set. For `2-E4`, there is no equivalent
+shortcut: "the two sources disagreed" is a *finding*, and findings are `8d`'s own output type —
+nothing to attach that fact to exists yet (the schema only ever holds *one* current
+`deployed_version`, overwritten by whichever source wrote last, by design — §8.4's own "CD
+wins" rule requires that overwrite). Correctly left for `8d`, not stubbed.
+
+**A real, pre-existing bug in already-shipped `8a-5` code, found by a new test actually
+failing, not by inspection.** `an_unparseable_inventory_leaves_the_previous_deployment_units_
+and_records_the_error` asserted the previous good `deployment_unit` row survives a broken
+inventory push — and it didn't; `deployment_units(&pool, repo_id).await` came back empty.
+Traced to `replace_model` (`8a-5`, written before `deployment_unit` existed to depend on it):
+every reimport deleted **every** `arch_element` row for the repo and reinserted them with a
+**fresh** `Uuid::new_v4()` id, even for an element whose name — and therefore whose real
+identity — hadn't changed at all. `deployment_unit.element_id` is a real FK to `arch_element.id`
+with `ON DELETE CASCADE`; the inventory-only push in the failing test still re-ran the whole
+`import()` function (a new commit sha, `§9`'s own "reimport by fact" rule), which still called
+`replace_model` for the *unchanged* `architecture.yaml` content, which still deleted and
+recreated "Billing" with a new id, which cascade-deleted the very `deployment_unit` row the test
+had just written. This wasn't a one-off theoretical concern: it meant **every** push to a repo
+with a declared model — regardless of what actually changed — silently wiped every deployment
+unit ever recorded for it.
+
+**Fixed at the root, in `store.rs::replace_model` itself, not worked around in the caller.**
+`arch_element` rows are now upserted by `(repo_id, name)` (`INSERT ... ON CONFLICT (repo_id,
+name) DO UPDATE ... RETURNING id`) — an element keeps its id across a reimport as long as its
+name does, matching the identity a caller (this consumer, `deployment_unit`'s own FK) actually
+needs stable. Only elements no longer present in the new model are deleted (`WHERE NOT (name =
+ANY($new_names))`). Bindings stay a full per-element delete-then-insert — nothing else holds an
+FK to `arch_binding.id`, so there was no equivalent bug to fix there. Reran `8a-5`'s and `8a-7`'s
+own full test suites after the change (not just the one that caught it) — all green unchanged,
+confirming the fix didn't alter any externally-visible behavior those rows already depended on.
+
+**Next:** `8d` (L2/L3 conformance — the sverka engine, `architecture/conformance` check run).
+Both of its stated dependencies (`8a`'s model, `8c`'s inventory + normalization boundary) are
+now `DONE`.

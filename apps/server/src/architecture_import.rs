@@ -38,6 +38,7 @@ use common::{Oid, RepoId};
 use git::GitBackend;
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -126,7 +127,7 @@ async fn import(deps: &ArchitectureImportDeps, payload: &[u8]) -> HandlerOutcome
         return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a real oid: {}", event.new));
     };
 
-    let blob = match deps.git_backend.read_blob_at_path(repo_id, new_oid, ARCHITECTURE_FILE_PATH).await {
+    let blob = match deps.git_backend.read_blob_at_path(repo_id, new_oid.clone(), ARCHITECTURE_FILE_PATH).await {
         Ok(blob) => blob,
         Err(e) => return HandlerOutcome::Retry(format!("failed to read {ARCHITECTURE_FILE_PATH} for repo {repo_id}: {e}")),
     };
@@ -149,15 +150,96 @@ async fn import(deps: &ArchitectureImportDeps, payload: &[u8]) -> HandlerOutcome
     };
 
     match architecture::parse(&content) {
-        Ok(model) => match deps.store.replace_model(repo_id, org_id, &event.new, &model).await {
-            Ok(()) => HandlerOutcome::Handled,
-            Err(e) => HandlerOutcome::Retry(format!("failed to store the architecture model for repo {repo_id}: {e}")),
-        },
+        Ok(model) => {
+            if let Err(e) = deps.store.replace_model(repo_id, org_id, &event.new, &model).await {
+                return HandlerOutcome::Retry(format!("failed to store the architecture model for repo {repo_id}: {e}"));
+            }
+            // 8c-5: each declared environment's own inventory file rides
+            // the same push -- an org-less repo has no project node to
+            // scope an `environment` row to (`environment.org_id` is
+            // `NOT NULL`), so this step is skipped entirely for one, the
+            // same "policy needs an org" precedent `indexer.rs`'s own
+            // task-reference extraction already established.
+            if let Some(org_id) = org_id {
+                if let Err(e) = import_environments(deps, repo_id, org_id, new_oid, &model.environments).await {
+                    return HandlerOutcome::Retry(e);
+                }
+            }
+            HandlerOutcome::Handled
+        }
         // §8.15/1a-I2: a broken file on push is recorded, never rejected,
         // never treated as a reason to retry -- the parse itself will
         // never succeed on the next attempt any more than this one.
         Err(parse_err) => record_error(deps, repo_id, org_id, &event.new, &parse_err.to_string()).await,
     }
+}
+
+/// One environment at a time, each independently: read its own
+/// declared inventory file, hash it (`config_digest` — provenance only,
+/// never the content itself, plan §10.1/`S-3`), and either replace its
+/// `deployment_unit` rows (`2-E2`), clear them if the file has
+/// disappeared (`2-E5`), or record a parse error and leave the previous
+/// rows untouched (`2-E6`) — the same three-way "fact, not history"
+/// split `import`'s own `architecture.yaml` handling already uses,
+/// applied once per environment instead of once per repo.
+async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Uuid, commit_oid: Oid, environments: &[architecture::Environment]) -> Result<(), String> {
+    for env in environments {
+        let environment_id = deps
+            .store
+            .ensure_environment(org_id, &env.name)
+            .await
+            .map_err(|e| format!("failed to ensure environment {:?} for repo {repo_id}: {e}", env.name))?;
+
+        let blob = deps
+            .git_backend
+            .read_blob_at_path(repo_id, commit_oid.clone(), &env.inventory_path)
+            .await
+            .map_err(|e| format!("failed to read inventory {:?} for repo {repo_id}: {e}", env.inventory_path))?;
+
+        let Some(bytes) = blob else {
+            deps.store
+                .clear_deployment_units(repo_id, environment_id)
+                .await
+                .map_err(|e| format!("failed to clear deployment units for environment {:?}, repo {repo_id}: {e}", env.name))?;
+            continue;
+        };
+
+        let content = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                deps.store
+                    .record_environment_import_error(environment_id, &format!("{:?} is not valid UTF-8: {e}", env.inventory_path))
+                    .await
+                    .map_err(|e| format!("failed to record an inventory import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+                continue;
+            }
+        };
+
+        // `sha2` 0.11's own digest output doesn't implement `LowerHex`
+        // the way 0.10's did -- hex-encoded by hand, the same posture
+        // `main.rs`'s own equivalent call site already takes.
+        let digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(content.as_bytes());
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        match architecture::parse_inventory(&content) {
+            Ok(entries) => {
+                let inventory_ref = format!("{repo_id}:{commit_oid}:{}", env.inventory_path);
+                deps.store
+                    .replace_deployment_units(repo_id, environment_id, &entries, &inventory_ref, &digest)
+                    .await
+                    .map_err(|e| format!("failed to store deployment units for environment {:?}, repo {repo_id}: {e}", env.name))?;
+            }
+            Err(parse_err) => {
+                deps.store
+                    .record_environment_import_error(environment_id, &parse_err.to_string())
+                    .await
+                    .map_err(|e| format!("failed to record an inventory import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn record_error(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Option<Uuid>, source_sha: &str, message: &str) -> HandlerOutcome {
@@ -247,6 +329,48 @@ mod tests {
         rev_parse(work, "HEAD").await
     }
 
+    /// [`setup`]'s org-scoped sibling — task `8c-5`'s own tests need a
+    /// real `org_id` on the repo (`environment.org_id` is `NOT NULL`,
+    /// and `import`'s own inventory step skips entirely for an org-less
+    /// repo). `repository.org_id` carries no FK to `organization` at the
+    /// DB level (confirmed by reading `db/changelogs/0002-repoid-uuid-
+    /// and-org-scoping.sql`, not assumed), so a real `organization` row
+    /// isn't needed just to satisfy referential integrity here.
+    async fn setup_with_org() -> (ArchitectureImportDeps, RepoId, std::path::PathBuf, std::path::PathBuf, Uuid) {
+        let (deps, repo_id, bare_path, work) = setup().await;
+        let org_id = Uuid::new_v4();
+        let pool = test_support::ephemeral_db_pool().await;
+        sqlx::query("UPDATE repository SET org_id = $1 WHERE id = $2").bind(org_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        (deps, repo_id, bare_path, work, org_id)
+    }
+
+    /// [`commit_and_push`]'s general sibling — writes (or removes)
+    /// several files in one commit, needed once a test has to push both
+    /// `architecture.yaml` and a declared inventory file together
+    /// (task `8c-5`'s own tests).
+    async fn commit_and_push_files(work: &std::path::Path, bare_path: &std::path::Path, branch: &str, files: &[(&str, Option<&str>)], message: &str) -> String {
+        for (path, content) in files {
+            let file = work.join(path);
+            match content {
+                Some(c) => {
+                    if let Some(parent) = file.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    std::fs::write(&file, c).unwrap();
+                }
+                None => {
+                    if file.exists() {
+                        std::fs::remove_file(&file).unwrap();
+                    }
+                }
+            }
+        }
+        run_git(&["add", "-A"], work).await;
+        run_git(&["commit", "-m", message, "--allow-empty"], work).await;
+        run_git(&["push", bare_path.to_str().unwrap(), &format!("HEAD:refs/heads/{branch}")], work).await;
+        rev_parse(work, "HEAD").await
+    }
+
     async fn arch_source_row(pool: &sqlx::PgPool, repo_id: RepoId) -> Option<(String, Option<String>, Option<String>)> {
         sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
             "SELECT source_sha, last_good_sha, parse_error FROM arch_source WHERE repo_id = $1",
@@ -255,6 +379,25 @@ mod tests {
         .fetch_optional(pool)
         .await
         .unwrap()
+    }
+
+    /// `(element, address, deployed_version, version_source, environment_name)`.
+    async fn deployment_units(pool: &sqlx::PgPool, repo_id: RepoId) -> Vec<(String, Option<String>, Option<String>, Option<String>, String)> {
+        sqlx::query_as(
+            "SELECT e.name, d.address, d.deployed_version, d.version_source, env.name \
+             FROM deployment_unit d \
+             JOIN arch_element e ON e.id = d.element_id \
+             JOIN environment env ON env.id = d.environment_id \
+             WHERE e.repo_id = $1 ORDER BY e.name",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn environment_import_error(pool: &sqlx::PgPool, org_id: Uuid, name: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT last_import_error FROM environment WHERE org_id = $1 AND name = $2").bind(org_id).bind(name).fetch_one(pool).await.unwrap()
     }
 
     async fn element_names(pool: &sqlx::PgPool, repo_id: RepoId) -> Vec<String> {
@@ -391,5 +534,91 @@ mod tests {
         assert!(last_good_sha.is_none(), "there has never been a successful import for this repo");
         assert!(parse_error.is_some());
         assert!(element_names(&pool, repo_id).await.is_empty(), "a broken first import must leave no elements, not an empty model presented as though it were intentional");
+    }
+
+    const WITH_PROD_ENV: &str = "elements:\n  - name: Billing\n    kind: component\nenvironments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n";
+    const PROD_INVENTORY_V1: &str = "services:\n  - element: Billing\n    address: \"postgres://svc:pass@billing-db:5432\"\n    version: \"1.4.2\"\n";
+    const PROD_INVENTORY_V2: &str = "services:\n  - element: Billing\n    address: \"postgres://billing-db:5432\"\n    version: \"1.4.3\"\n";
+    const PROD_INVENTORY_BROKEN: &str = "services:\n  - {element: Billing, address: \"a:1\", region: us-east-1}\n";
+
+    /// `2-E2`: reading a real inventory file on push sets
+    /// `version_source` to `inventory` and stores the normalized
+    /// address (credentials stripped, plan §10.1) plus the declared
+    /// version.
+    #[tokio::test]
+    async fn reading_the_version_from_a_real_inventory_file_sets_version_source_inventory() {
+        let (deps, repo_id, bare_path, work, _org_id) = setup_with_org().await;
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(WITH_PROD_ENV)), ("deploy/prod.yaml", Some(PROD_INVENTORY_V1))], "declare prod").await;
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha };
+        let outcome = import(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let units = deployment_units(&pool, repo_id).await;
+        assert_eq!(units.len(), 1, "{units:?}");
+        let (element, address, version, source, environment) = &units[0];
+        assert_eq!(element, "Billing");
+        assert_eq!(address.as_deref(), Some("postgres://billing-db:5432"), "credentials must be stripped before storage, plan §10.1");
+        assert_eq!(version.as_deref(), Some("1.4.2"));
+        assert_eq!(source.as_deref(), Some("inventory"));
+        assert_eq!(environment, "prod");
+    }
+
+    /// `2-E5`: an inventory file that disappears from the repo must not
+    /// leave the stand showing a version that's no longer declared
+    /// anywhere.
+    #[tokio::test]
+    async fn an_inventory_file_that_disappeared_from_the_repo_does_not_silently_keep_the_last_known_version() {
+        let (deps, repo_id, bare_path, work, _org_id) = setup_with_org().await;
+        let sha1 = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(WITH_PROD_ENV)), ("deploy/prod.yaml", Some(PROD_INVENTORY_V1))], "declare prod").await;
+        let event1 = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha1.clone() };
+        assert!(matches!(import(&deps, &serde_json::to_vec(&event1).unwrap()).await, HandlerOutcome::Handled));
+
+        let pool = test_support::ephemeral_db_pool().await;
+        assert_eq!(deployment_units(&pool, repo_id).await.len(), 1, "sanity: the deployment unit must exist before the file disappears");
+
+        // `architecture.yaml` still declares the `prod` environment (and
+        // therefore still expects `deploy/prod.yaml` to exist) -- only
+        // the inventory file itself is removed.
+        let sha2 = commit_and_push_files(&work, &bare_path, "main", &[("deploy/prod.yaml", None)], "remove prod inventory").await;
+        let event2 = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: sha1, new: sha2 };
+        let outcome = import(&deps, &serde_json::to_vec(&event2).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        assert!(deployment_units(&pool, repo_id).await.is_empty(), "a disappeared inventory file must clear the stand's own deployment units, not leave the last-known version showing");
+    }
+
+    /// `2-E6`: a broken inventory file records its own error and leaves
+    /// the previous deployment units for that environment untouched —
+    /// the same §8.15/`1a-I2` discipline for a different file.
+    #[tokio::test]
+    async fn an_unparseable_inventory_leaves_the_previous_deployment_units_and_records_the_error() {
+        let (deps, repo_id, bare_path, work, org_id) = setup_with_org().await;
+        let sha1 = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(WITH_PROD_ENV)), ("deploy/prod.yaml", Some(PROD_INVENTORY_V1))], "declare prod").await;
+        let event1 = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha1.clone() };
+        assert!(matches!(import(&deps, &serde_json::to_vec(&event1).unwrap()).await, HandlerOutcome::Handled));
+
+        let sha2 = commit_and_push_files(&work, &bare_path, "main", &[("deploy/prod.yaml", Some(PROD_INVENTORY_BROKEN))], "break prod inventory").await;
+        let event2 = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: sha1, new: sha2.clone() };
+        let outcome = import(&deps, &serde_json::to_vec(&event2).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "a broken inventory file on push must not be rejected, got {outcome:?}");
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let units = deployment_units(&pool, repo_id).await;
+        assert_eq!(units.len(), 1, "the previous good deployment unit must survive a broken inventory push untouched: {units:?}");
+        assert_eq!(units[0].2.as_deref(), Some("1.4.2"), "the version must still be the last *good* one");
+
+        let error = environment_import_error(&pool, org_id, "prod").await;
+        assert!(error.is_some(), "the inventory parse failure must be recorded");
+
+        // A later successful import must clear the recorded error and
+        // pick up the new facts, matching `PROD_INVENTORY_V2`'s own
+        // 1.4.3 -- proves the error isn't a permanent, one-way flag.
+        let sha3 = commit_and_push_files(&work, &bare_path, "main", &[("deploy/prod.yaml", Some(PROD_INVENTORY_V2))], "fix prod inventory").await;
+        let event3 = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: sha2, new: sha3 };
+        assert!(matches!(import(&deps, &serde_json::to_vec(&event3).unwrap()).await, HandlerOutcome::Handled));
+        assert!(environment_import_error(&pool, org_id, "prod").await.is_none());
+        let units_after = deployment_units(&pool, repo_id).await;
+        assert_eq!(units_after[0].2.as_deref(), Some("1.4.3"));
     }
 }
