@@ -48,6 +48,20 @@ pub fn pattern_covers_path(pattern: &Pattern, full_path: &str) -> bool {
     false
 }
 
+/// Convenience wrapper around [`pattern_covers_path`] for a caller that
+/// only has the glob as a plain string (e.g. `arch_binding.path_glob`)
+/// and would otherwise need to depend on `gix`'s own pattern type just
+/// to construct one. An unparseable glob covers nothing rather than
+/// panicking or propagating a parse error — the same "skip, don't
+/// reject" posture `codeowners.rs::route()` already takes for a pattern
+/// it can't parse.
+pub fn glob_covers_path(glob: &str, full_path: &str) -> bool {
+    match Pattern::from_bytes_without_negation(glob.as_bytes()) {
+        Some(pattern) => pattern_covers_path(&pattern, full_path),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +123,12 @@ mod tests {
         let p = pattern("!*.rs");
         assert!(!pattern_covers_path(&p, "src/main.rs"), "a `!`-prefixed pattern must not act as negation and match every non-.rs file");
         assert!(pattern_covers_path(&p, "!weird.rs"), "treated literally, `!*.rs` covers a path that genuinely starts with `!`");
+    }
+
+    #[test]
+    fn glob_covers_path_matches_a_string_glob_and_refuses_an_unparseable_one() {
+        assert!(glob_covers_path("src/**/generated/*", "src/a/generated/file.rs"));
+        assert!(!glob_covers_path("src/**/generated/*", "src/other.rs"));
+        assert!(!glob_covers_path("", "anything"), "an empty glob matches nothing rather than panicking");
     }
 }

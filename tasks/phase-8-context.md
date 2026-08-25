@@ -201,3 +201,38 @@ since `codeowners.rs` still constructs `Pattern` values directly.
 
 **Next:** `8a-4` (`arch_binding` overlap resolution, longest pattern wins — new code modeled on
 `branch_protection::matching_rule`, built on top of `git::glob::pattern_covers_path`).
+
+---
+
+## 2026-08-25 — `8a-4`: `owning_element`, and the whole-repo-binding edge case
+
+**Shape decided: `owning_element(elements, repo, path) -> Option<&Element>`,** in a new
+`crates/architecture/src/overlap.rs`, mirroring `branch_protection::matching_rule`'s own
+signature and `max_by_key(pattern.len())` approach exactly (`1a-I8`'s own name calls it a
+"zerkalo" — mirror — of `matching_rule_prefers_the_more_specific_pattern`, and the test by that
+name here is a deliberate line-for-line analog). Returns the `Element`, not the specific
+`Binding` that matched — the only currently-scheduled caller (an eventual `8d` conformance
+check, not built yet) needs "which element owns this path," and adding the binding to the
+return shape before any caller asks for it would be exactly the speculative-design
+`IMPLEMENTATION_PRINCIPLES.md` warns against.
+
+**Added `git::glob::glob_covers_path(glob: &str, path: &str) -> bool`** as a thin wrapper
+around `pattern_covers_path` for a caller — `architecture`, here — that only has the glob as a
+plain `Option<String>` field and would otherwise need `gix::glob::Pattern` construction
+duplicated in a second crate for no reason. An unparseable glob string covers nothing (`None`
+from `Pattern::from_bytes_without_negation` maps to `false`) rather than erroring — same
+posture `codeowners.rs::route()` already takes for a pattern it can't parse, kept consistent
+across both callers now that they share the module.
+
+**The one real design decision in this task: how `path_glob: None` (the whole-repo binding)
+competes for "longest pattern."** Its effective length for the `max_by_key` comparison is the
+empty string's, `0` — meaning it always loses to any real glob on the same repo, however the
+two bindings are ordered in the input, and only wins when no narrower binding covers the path
+at all. Tested explicitly (`a_whole_repo_binding_loses_to_any_real_glob_on_the_same_repo`,
+`a_whole_repo_binding_still_wins_when_nothing_else_covers_the_path`) rather than left as an
+implicit consequence of `unwrap_or("")` someone would have to re-derive by reading the code —
+this is exactly the kind of interaction `branch_protection`'s own fixture suite didn't need to
+cover (it has no "whole repo" equivalent), so it isn't free from that precedent and needed its
+own case.
+
+**Next:** `8a-5` (import `architecture.yaml` on push → Postgres projection).

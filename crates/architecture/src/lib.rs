@@ -24,6 +24,8 @@
 //! security requirements, §11 architectural sweep). Decision log for this
 //! phase specifically: `tasks/phase-8-context.md`.
 
+mod overlap;
 mod parser;
 
+pub use overlap::owning_element;
 pub use parser::{Binding, Element, ElementKind, Model, ParseError, Relation, parse};
