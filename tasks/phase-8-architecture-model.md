@@ -111,7 +111,38 @@ zero occurrences" *in the pure function's own return type*, not left to a caller
 | 8d-1 | L3 pure sverka — SCIP def↔ref self-join vs `arch_relation` | DONE | `crates/architecture/src/l3.rs`, no I/O. Reuses `overlap::owning_element` (8a-4) for path→element attribution — `3-L3-8` is `8.18` applied at the sverka level, the same function, not a second one. `L3Report::IndexMissing` vs `Findings(vec![])` in the return type itself (`3-L3-6`). All 8 tests real and green; one (`3-L3-3`) caught its own fixture under-specifying an element's own file presence, spuriously tripping `OrphanedElement` alongside — fixed in the test, not the production code. |
 | 8d-2 | L2 pure sverka — resolved inventory addresses vs `arch_relation` | DONE | `crates/architecture/src/l2.rs`, same "no I/O" discipline. Takes already-normalized `Target`/`ConfigReference` facts — matched by address (`8.17`), never guessed at when unmatched (`3-L2-4`/`3-L2-5`), scoped to one environment per call so stand isolation is structural. **Where `references` (a service's own outbound config addresses) actually comes from in production is real, separate work, correctly deferred to `8d-4`** — `8c-3`'s inventory format only models an element's own inbound address today, not what its config points *at*; extending it is 8d-4's job, not this pure function's. Tests `3-L2-1`..`7`, plus one extra (`DeadRelation`) mirroring L3's own coverage. |
 | 8d-3 | SCIP ingestion route — `POST /repos/{id}/commits/{sha}/code-index` | DONE | `apps/server/src/code_index.rs`, new `flate2` dependency. Streaming gzip decompression aborts mid-chunk on either the absolute uncompressed-size ceiling or an anomalous compression-ratio ceiling (§10.2) — never after full materialization. Commit-sha-exists check via `GitBackend::list_tree` at the root (`S-15`). Uploader provenance in `agent_provenance`, same shape `agentgw::record_provenance` uses (`S-14`) — real `outcome` CHECK-constraint vocabulary discovered and matched (`'completed'`/`'error: %'`), not invented. Path normalization added to `intelligence::index_scip_bytes` itself, not duplicated in the route (`S-25`). All of `3-S1`..`5`, `S-5`..`S-7`, `S-14`, `S-15`, `S-25` real and green; three genuine bugs caught by running the tests, not by inspection — see context log. |
-| 8d-4 | Coordination — lease-scheduled + push-triggered `architecture/conformance` check run | TODO | `apps/server`, modeled on `check_runs.rs`'s own upsert-then-outbox-publish shape and `mirror_scheduler`/`gc::spawn_scheduler`'s lease pattern. MR-branch-aware model read (`8.19`), collapse-on-burst (`10.8`), `neutral`-by-default with an opt-in blocking setting (`8.3`). Blocked on `8d-1`, `8d-2`, `8d-3` all landing first — this row is where they're actually wired together and exercised end to end. Tests `3-C1`..`10`, `S-13`, `S-20`. |
+**Entry check for 8d-4 — genuinely a separate large task, not a wire-up (2026-08-25, full
+research in `tasks/phase-8-context.md`):** a real research pass before writing code found the
+task table's own one-line DoD understated the scope. Decomposed into six rows rather than
+attempted as one:
+
+- `merge_gate::evaluate` has **no "required checks" concept at all** — any `CheckRun` whose
+  `conclusion != Success` flips the whole gate to `Failing`. "Neutral by default" (plan §8.3)
+  therefore has to *cash out* as `CheckConclusion::Success` when the new blocking setting is
+  off (findings still visible via `details`), and `CheckConclusion::Failure` only when blocking
+  is on and real findings exist — a real semantic decision, made and recorded in `8d-4c`'s own
+  row, not left implicit.
+- `l2::evaluate`'s own `ConfigReference` (an element's *outbound* config addresses) has **no
+  producer anywhere** — `8c-3`'s inventory format only ever modeled an element's own *inbound*
+  address. This is close to `8c-3`'s own size, not a detail (`8d-4a`).
+- No existing method answers "is there an open MR for this pushed branch" (`8d-4d`), "every
+  SCIP occurrence for `(repo_id, commit_sha)`" or "every repo with an architecture model"
+  (`8d-4b`) — all real, missing primitives.
+- `ArchitectureStore::get_model` only ever reflects the **default-branch** projection; plan
+  §8.19's own "read the model from the MR's branch" requirement means an MR-triggered check
+  reads `architecture.yaml` fresh off the MR's own tip via git, bypassing that store read
+  entirely (`8d-4c`).
+- Coalescing a push burst into one run (§10.8/`S-20`) has **no existing precedent** anywhere in
+  this codebase — real new work, not a `lease.rs` call site (`8d-4e`).
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8d-4a | L2 config-reference source | DONE | Extends `8c-3`'s inventory YAML (`services: [{..., references: [...]}]`) + parser (already-normalized, unparseable entries dropped, `MAX_REFERENCES_PER_SERVICE`) + new `deployment_reference` table (`0050-deployment-reference.sql`), written in the same transaction as `deployment_unit` from the same import. `ArchitectureStore::get_deployment_references`. All real, green. |
+| 8d-4b | New read-side lookups | TODO | `ArchitectureStore::list_repos_with_model`, `CodeIntelIndex::list_occurrences_for_commit`, `MergeRequestRepository::find_open_by_source` — small, mechanical additions to already-shipped crates, each real and tested on its own. |
+| 8d-4c | Blocking setting + the core conformance work function | TODO | New repo-scoped blocking column (plan §11.5, deliberately minimal, not folded into `branch_protection`). The actual "read model (stored, or fresh from an MR branch tip) + SCIP occurrences + L2 targets/references → `evaluate_l3`/`evaluate_l2` → publish `architecture/conformance`" function, modeled on `verify_trigger.rs`'s own direct `upsert_check_run` call (no HTTP, no `Claims`). Resolves the `neutral`-vs-`blocking` conclusion semantics from the entry check above. Tests `3-C1`, `3-C5`, `3-C6`, `3-C7`, `S-13`. |
+| 8d-4d | Push trigger | TODO | `RepositoryUpdated` consumer calling `8d-4c`'s work function; resolves an open MR on the pushed branch (`find_open_by_source`, `8d-4b`) and publishes against the MR's own head, not the default branch (`8.9`). Tests `3-C4`. |
+| 8d-4e | Lease-scheduled sweep + burst coalescing | TODO | `mirror_scheduler`/`gc::spawn_scheduler`'s own lease pattern, new job kind. Real coalesce mechanism for §10.8/`S-20` (no existing primitive — built here). Tests `3-C9`, `3-C10` (a direct copy of `three_concurrent_scheduler_replicas_sync_a_mirror_exactly_once_per_tick`), `S-20`. |
+| 8d-4f | End-to-end: merge gate + visibility | TODO | `3-C2`/`3-C3` (blocking on/off actually changes whether `merge_gate::evaluate` refuses), `3-C8` (a finding on an element the caller can't read is omitted — same `8.10` posture as everywhere else in this phase). |
 
 **Delivery condition, not a detail (plan §11.3):** L3 is only meaningful on a commit CI actually
 indexed — if indexing isn't wired into every CI run, L3 on an MR degrades to "almost never

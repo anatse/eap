@@ -113,6 +113,22 @@ impl ArchitectureStore {
         .await
         .map_err(|e| Error::Other(format!("failed to clear the previous deployment units: {e}")))?;
 
+        // 8d-4a: `deployment_reference` rides the same import, the same
+        // transaction, and the same "scoped to this environment alone"
+        // replace discipline as `deployment_unit` itself -- one entry's
+        // own `element`/`address`/`version` and its own `references` are
+        // facts from the identical inventory row, so there is no reason
+        // for them to live in two separate write passes.
+        sqlx::query(
+            "DELETE FROM deployment_reference WHERE environment_id = $1 \
+             AND element_id IN (SELECT id FROM arch_element WHERE repo_id = $2)",
+        )
+        .bind(environment_id)
+        .bind(repo_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to clear the previous deployment references: {e}")))?;
+
         // Mirrors `store.rs::replace_model`'s own "success clears the
         // previous error" behavior for `arch_source.parse_error`.
         sqlx::query("UPDATE environment SET last_import_error = NULL WHERE id = $1")
@@ -148,6 +164,17 @@ impl ArchitectureStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to insert a deployment unit for {:?}: {e}", entry.element)))?;
+
+            for reference in &entry.references {
+                sqlx::query("INSERT INTO deployment_reference (id, element_id, environment_id, address) VALUES ($1, $2, $3, $4)")
+                    .bind(Uuid::new_v4())
+                    .bind(element_id)
+                    .bind(environment_id)
+                    .bind(reference)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to insert a deployment reference for {:?}: {e}", entry.element)))?;
+            }
         }
 
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the deployment units: {e}")))?;
@@ -253,6 +280,28 @@ impl ArchitectureStore {
             })
             .collect())
     }
+
+    /// Every `deployment_reference` row for this repo's own elements,
+    /// across every environment — `(element_name, environment_name,
+    /// address)`, already normalized. Task 8d-4c's own job to turn these
+    /// into `architecture::ConfigReference` facts scoped to one
+    /// environment at a time for `l2::evaluate`; this method itself
+    /// stays a flat read, the same "no route reads this yet, write now,
+    /// consumer comes later" split `8a-5` already established.
+    pub async fn get_deployment_references(&self, repo_id: RepoId) -> Result<Vec<(String, String, String)>> {
+        sqlx::query_as(
+            "SELECT e.name, env.name, r.address \
+             FROM deployment_reference r \
+             JOIN arch_element e ON e.id = r.element_id \
+             JOIN environment env ON env.id = r.environment_id \
+             WHERE e.repo_id = $1 \
+             ORDER BY e.name, env.name, r.address",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read deployment_reference: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -295,8 +344,8 @@ mod tests {
         let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
         let stage_id = store.ensure_environment(org_id, "stage").await.unwrap();
 
-        let prod_entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing.internal:8443".to_string()), version: Some("1.4.2".to_string()) }];
-        let stage_entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing-stage.internal:8443".to_string()), version: Some("1.5.0-rc1".to_string()) }];
+        let prod_entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing.internal:8443".to_string()), version: Some("1.4.2".to_string()), references: vec![] }];
+        let stage_entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing-stage.internal:8443".to_string()), version: Some("1.5.0-rc1".to_string()), references: vec![] }];
         store.replace_deployment_units(repo_id, prod_id, &prod_entries, "repo:sha1:deploy/prod.yaml", "digest-prod").await.unwrap();
         store.replace_deployment_units(repo_id, stage_id, &stage_entries, "repo:sha1:deploy/stage.yaml", "digest-stage").await.unwrap();
 
@@ -315,7 +364,7 @@ mod tests {
         assert_eq!(stage.deployed_version.as_deref(), Some("1.5.0-rc1"));
 
         // Re-import prod alone with a different fact -- stage must be untouched.
-        let prod_entries_v2 = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing.internal:8443".to_string()), version: Some("1.4.3".to_string()) }];
+        let prod_entries_v2 = vec![InventoryEntry { element: "Billing".to_string(), address: Some("https://billing.internal:8443".to_string()), version: Some("1.4.3".to_string()), references: vec![] }];
         store.replace_deployment_units(repo_id, prod_id, &prod_entries_v2, "repo:sha2:deploy/prod.yaml", "digest-prod-2").await.unwrap();
 
         let units_after = store.get_deployment_units(repo_id).await.unwrap();
@@ -331,8 +380,8 @@ mod tests {
         let (store, repo_id, org_id) = store_with_one_element().await;
         let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
         let entries = vec![
-            InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: None },
-            InventoryEntry { element: "GhostService".to_string(), address: Some("b:2".to_string()), version: None },
+            InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: None, references: vec![] },
+            InventoryEntry { element: "GhostService".to_string(), address: Some("b:2".to_string()), version: None, references: vec![] },
         ];
         store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
 
@@ -361,7 +410,7 @@ mod tests {
     async fn a_cd_report_overwrites_the_inventory_version_and_flips_version_source_to_cd() {
         let (store, repo_id, org_id) = store_with_one_element().await;
         let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
-        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()), references: vec![] }];
         store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
 
         store.report_cd_version(repo_id, prod_id, "Billing", "1.4.3-hotfix").await.unwrap();
@@ -382,7 +431,7 @@ mod tests {
     async fn clearing_deployment_units_removes_the_stale_row_not_just_its_version() {
         let (store, repo_id, org_id) = store_with_one_element().await;
         let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
-        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()), references: vec![] }];
         store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
         assert_eq!(store.get_deployment_units(repo_id).await.unwrap().len(), 1);
 
@@ -398,7 +447,7 @@ mod tests {
     async fn recording_an_environment_import_error_leaves_previous_deployment_units_untouched() {
         let (store, repo_id, org_id) = store_with_one_element().await;
         let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
-        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()) }];
+        let entries = vec![InventoryEntry { element: "Billing".to_string(), address: Some("a:1".to_string()), version: Some("1.4.2".to_string()), references: vec![] }];
         store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
 
         store.record_environment_import_error(prod_id, "line 3: unexpected mapping").await.unwrap();
@@ -411,5 +460,41 @@ mod tests {
         // A later successful import must clear the recorded error.
         store.replace_deployment_units(repo_id, prod_id, &entries, "ref2", "digest2").await.unwrap();
         assert_eq!(last_import_error(&store, prod_id).await, None, "a successful reimport must clear the previous error, same as arch_source.parse_error");
+    }
+
+    /// `8d-4a`: `deployment_reference` rides the same import as
+    /// `deployment_unit` and is independently replaceable the same way.
+    #[tokio::test]
+    async fn deployment_references_round_trip_and_are_replaced_with_deployment_units() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let entries = vec![InventoryEntry {
+            element: "Billing".to_string(),
+            address: Some("https://billing.internal:8443".to_string()),
+            version: Some("1.4.2".to_string()),
+            references: vec!["postgres://ledger-db:5432".to_string(), "redis://cache.internal:6379".to_string()],
+        }];
+        store.replace_deployment_units(repo_id, prod_id, &entries, "ref", "digest").await.unwrap();
+
+        let mut refs = store.get_deployment_references(repo_id).await.unwrap();
+        refs.sort();
+        assert_eq!(
+            refs,
+            vec![
+                ("Billing".to_string(), "prod".to_string(), "postgres://ledger-db:5432".to_string()),
+                ("Billing".to_string(), "prod".to_string(), "redis://cache.internal:6379".to_string()),
+            ]
+        );
+
+        // Re-importing with fewer references must not leave the old ones behind.
+        let fewer = vec![InventoryEntry {
+            element: "Billing".to_string(),
+            address: Some("https://billing.internal:8443".to_string()),
+            version: Some("1.4.2".to_string()),
+            references: vec!["postgres://ledger-db:5432".to_string()],
+        }];
+        store.replace_deployment_units(repo_id, prod_id, &fewer, "ref2", "digest2").await.unwrap();
+        let refs_after = store.get_deployment_references(repo_id).await.unwrap();
+        assert_eq!(refs_after, vec![("Billing".to_string(), "prod".to_string(), "postgres://ledger-db:5432".to_string())]);
     }
 }

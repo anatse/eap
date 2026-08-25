@@ -33,6 +33,10 @@ const MAX_YAML_EVENTS: usize = 20_000;
 const MAX_YAML_ANCHORS: usize = 64;
 const MAX_YAML_ALIASES: usize = 64;
 const MAX_SERVICES: usize = 500;
+/// Matches `parser.rs`'s own `MAX_BINDINGS_PER_ELEMENT` reasoning — a
+/// tripwire against a malicious/corrupted file, not a real ceiling any
+/// legitimate service's own config is expected to approach.
+const MAX_REFERENCES_PER_SERVICE: usize = 50;
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +52,12 @@ struct RawService {
     address: String,
     #[serde(default)]
     version: Option<String>,
+    /// Task 8d-4a: the addresses *this* service's own config points at
+    /// (plan §4's own worked example — `LEDGER_URL` in `Billing`'s
+    /// config) — the L2 sverka fact `8c-3`'s original inbound-only
+    /// `address` field never captured. See this module's own doc.
+    #[serde(default)]
+    references: Vec<String>,
 }
 
 /// One service's normalized facts, ready to become a `deployment_unit`
@@ -64,6 +74,13 @@ pub struct InventoryEntry {
     /// address a future L2 comparison could ever use.
     pub address: Option<String>,
     pub version: Option<String>,
+    /// Already normalized (`crate::normalize_address`), same boundary
+    /// `address` itself goes through — an entry that fails to normalize
+    /// is dropped from this list rather than failing the whole service,
+    /// the same "skip, don't reject" posture an unresolvable value
+    /// already gets elsewhere in this crate (e.g. `git::glob`'s own
+    /// unparseable-pattern handling).
+    pub references: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +99,9 @@ pub enum InventoryError {
 
     #[error("two services in one inventory file both declare element {element:?}")]
     DuplicateElement { element: String },
+
+    #[error("service {element:?} declares {actual} references, over the {limit} limit")]
+    TooManyReferences { element: String, limit: usize, actual: usize },
 }
 
 /// Parses `content` (one environment's inventory file) into its
@@ -120,10 +140,19 @@ pub fn parse_inventory(content: &str) -> Result<Vec<InventoryEntry>, InventoryEr
         if !seen.insert(service.element.clone()) {
             return Err(InventoryError::DuplicateElement { element: service.element });
         }
+        if service.references.len() > MAX_REFERENCES_PER_SERVICE {
+            return Err(InventoryError::TooManyReferences {
+                element: service.element,
+                limit: MAX_REFERENCES_PER_SERVICE,
+                actual: service.references.len(),
+            });
+        }
+        let references = service.references.iter().filter_map(|r| crate::normalize_address(r)).collect();
         entries.push(InventoryEntry {
             element: service.element,
             address: crate::normalize_address(&service.address),
             version: service.version,
+            references,
         });
     }
     Ok(entries)
@@ -146,10 +175,35 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                InventoryEntry { element: "Billing".to_string(), address: Some("postgres://billing-db:5432".to_string()), version: Some("1.4.2".to_string()) },
-                InventoryEntry { element: "Ledger".to_string(), address: Some("https://ledger.internal:8443".to_string()), version: None },
+                InventoryEntry { element: "Billing".to_string(), address: Some("postgres://billing-db:5432".to_string()), version: Some("1.4.2".to_string()), references: vec![] },
+                InventoryEntry { element: "Ledger".to_string(), address: Some("https://ledger.internal:8443".to_string()), version: None, references: vec![] },
             ]
         );
+    }
+
+    #[test]
+    fn a_services_own_references_are_normalized_the_same_way_its_own_address_is() {
+        let yaml = "services:\n  - element: Billing\n    address: \"https://billing.internal:8443\"\n    references:\n      - \"postgres://svc:pass@ledger-db:5432\"\n      - \"redis://cache.internal:6379/0\"\n";
+        let entries = parse_inventory(yaml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].references, vec!["postgres://ledger-db:5432".to_string(), "redis://cache.internal:6379".to_string()]);
+    }
+
+    #[test]
+    fn an_unnormalizable_reference_is_dropped_not_kept_as_garbage() {
+        let yaml = "services:\n  - element: Billing\n    address: \"a:1\"\n    references:\n      - \"\"\n      - \"real:2\"\n";
+        let entries = parse_inventory(yaml).unwrap();
+        assert_eq!(entries[0].references, vec!["real:2".to_string()]);
+    }
+
+    #[test]
+    fn a_service_exceeding_the_reference_limit_is_refused() {
+        let mut yaml = String::from("services:\n  - element: Billing\n    address: \"a:1\"\n    references:\n");
+        for i in 0..(MAX_REFERENCES_PER_SERVICE + 1) {
+            yaml.push_str(&format!("      - \"host{i}:80\"\n"));
+        }
+        let err = parse_inventory(&yaml).unwrap_err();
+        assert!(matches!(&err, InventoryError::TooManyReferences { element, .. } if element == "Billing"), "{err:?}");
     }
 
     #[test]
@@ -163,7 +217,7 @@ mod tests {
     fn an_unparseable_address_keeps_the_entry_with_no_address_rather_than_failing_the_whole_file() {
         let yaml = "services:\n  - {element: Billing, address: \"\"}\n";
         let entries = parse_inventory(yaml).unwrap();
-        assert_eq!(entries, vec![InventoryEntry { element: "Billing".to_string(), address: None, version: None }]);
+        assert_eq!(entries, vec![InventoryEntry { element: "Billing".to_string(), address: None, version: None, references: vec![] }]);
     }
 
     #[test]

@@ -812,3 +812,119 @@ constraint's own documented wildcard clause.
 
 **Next:** `8d-4` (coordination — lease-scheduled + push-triggered `architecture/conformance`
 check run, wiring `8d-1`, `8d-2`, and `8d-3` together against real infra end to end).
+
+---
+
+## 2026-08-25 — `8d-4` entry check: a full research pass before writing a line of code
+
+Before starting, spawned a dedicated research pass (not code) over five existing subsystems
+`8d-4` would need to build on. The task table's own one-line DoD undersold the real scope —
+recorded here in full since it changed the shape of the work into six rows, not one.
+
+**`merge_gate::evaluate`/`aggregate_check_state` (`apps/server/src/merge_gate.rs`) has no
+"required checks" concept.** Every `CheckRun` row for `(repo_id, sha)` folds into one
+`CheckState` with `Failing` winning over everything else the moment *any* row's `conclusion !=
+Success` — there is no per-context allowlist, no `branch_protection` field naming which checks
+actually gate a merge. This means literally publishing `CheckConclusion::Neutral` (the plan's
+own casual word for "visible, non-blocking") would still flip the gate to `Failing` and block
+every merge, contradicting `3-C1`/`3-C3`'s own stated intent. Resolved (decision recorded for
+`8d-4c` to implement): the check-run's own `conclusion` must depend on the *new* blocking
+setting, not be a fixed value — `Success` when blocking is off (findings still visible via
+`details`), `Failure` only when blocking is on and real findings exist. This is a real product
+decision, made explicit here rather than discovered as a bug once `3-C1`/`3-C2`/`3-C3` are
+written.
+
+**A precedent for a background, non-HTTP check-run writer already exists and is the right
+model: `verify_trigger.rs`.** It calls `CheckRunRepository::upsert_check_run` directly — no
+`Claims`, no `authorize()`, no HTTP request in the loop at all — exactly the shape `8d-4c`'s own
+push/schedule-triggered publish needs (there is no human caller to authenticate as). One real
+asymmetry worth deciding deliberately, not copying by accident: the REST route
+(`check_runs.rs::report_check_run`) additionally publishes `CheckRunCompleted` via the outbox;
+`verify_trigger.rs`'s direct-write path does not. `8d-4c` decides this for itself rather than
+silently inheriting whichever behavior gets copied first.
+
+**`Annotation`/`NewAnnotation` (`file_path, line, message`) don't fit L3/L2 findings.** Those
+are relational (`UndeclaredRelation { from, to }`, `DeadRelation`, plus L2's own `environment`
+field) — no single file+line. `details: serde_json::Value` (already free-form JSON on
+`CheckRun`, already how `verify_trigger.rs`/`check_runs.rs` carry arbitrary summary content) is
+the right carrier for the finding list; `annotations` stays reserved for genuinely
+file+line-shaped findings (`OrphanedPath` could use it; the relation-shaped ones can't
+meaningfully).
+
+**`l2::evaluate`'s own `ConfigReference` has no producer anywhere in this codebase.** `8c-3`'s
+inventory format only ever modeled an element's own *inbound* address (`deployment_unit.
+address`) — nothing captures what a service's own config *points at*. This is real, separate
+work close to `8c-3`'s own original size, not a data-plumbing detail — its own row, `8d-4a`,
+before the coordination work that consumes it.
+
+**`ArchitectureStore::get_model` only ever reflects the default-branch projection — reading it
+for an MR-triggered check is a real, named trap, not a shortcut.** Plan §8.19/§A3's own
+decision ("model comes from the MR's own branch, or any correct refactor MR is red until the
+model lands in a *separate* MR") means `8d-4c` must read `architecture.yaml` fresh off the MR's
+source-branch tip via `git_backend.read_blob_at_path` + `architecture::parse` — the exact two
+calls `architecture_import.rs::import` already makes for the push path — and never call
+`get_model` for this specific check. `3-C5`/`3-C6` are the test-plan's own paired proof this
+needs to hold together (the test plan's own words: keeping them together is what stops the
+first from going green for the wrong reason).
+
+**No existing method answers "is there an open MR for this pushed branch," "every SCIP
+occurrence for one commit," or "every repo with an architecture model."** `MergeRequestRepository`
+has `list_for_target_repo` (wrong direction — a push lands on the *source* side) and
+`find_by_merge_commit` (wrong key). `CodeIntelIndex::find_occurrences` is query/LIKE-based, not
+a flat per-commit listing. `ArchitectureStore` has no "list repos with an `arch_source` row" the
+way `MirrorRepository::list_all_mirrors`/`MetadataRepository::list_all_repository_ids` already
+exist for their own sweeps. All three are real, small, mechanical additions — `8d-4b`, done
+before the coordination logic that needs them, each tested on its own.
+
+**Coalescing a push burst into one run (plan §10.8/`S-20`) has no existing precedent — real new
+work, not a `lease.rs` call site.** `try_acquire`'s own dedup only protects against the *same
+tick* firing on multiple nodes simultaneously; it does nothing for a *rapid sequence* of
+triggers on one repo. Grepped the whole codebase for "coalesce"/"debounce"/"collapse" — no hits
+that address this. `8d-4e` builds this fresh, deliberately not disguised as reusing something
+that doesn't actually exist yet.
+
+**`3-C10` has an exact, named precedent to copy, per the test plan's own words**
+("копия теста `three_concurrent_scheduler_replicas_sync_a_mirror_exactly_once_per_tick`") —
+that test (`apps/server/src/main.rs`, ~line 11243) calibrates a real single-run cost first, then
+proves three concurrent `run_once`-equivalent calls only ever do the real work once. `8d-4e`'s
+own version needs an analogous real, injected work-counter (no upstream HTTP server to count
+requests against here, unlike the mirror case) rather than a timing guess.
+
+**Next:** `8d-4a` (L2 config-reference source — extends `8c-3`'s inventory format, mirrors
+`8c-4`'s own `deployment_unit` shape for the new table).
+
+---
+
+## 2026-08-25 — `8d-4a`: `deployment_reference`, written in the same transaction as `deployment_unit`
+
+**One new field, `services[].references: Vec<String>`, in `8c-3`'s already-shipped inventory
+YAML** — additive (`#[serde(default)]`), so every existing inventory file stays valid.
+Normalized through the identical `crate::normalize_address` boundary the service's own
+`address` field already goes through (§10.1's own "one function, called from every side"
+requirement, now genuinely two call sites inside this one parser); an entry that fails to
+normalize is dropped from the list, not kept as garbage or made to fail the whole service —
+matching the "skip, don't reject" posture this crate already applies to an unresolvable glob or
+address elsewhere.
+
+**`deployment_reference` is its own table, not a column, because the relationship is
+genuinely one-to-many** — plan §4's own worked example already implies it (`Billing`'s config
+plausibly names `LEDGER_URL` *and* `CACHE_URL` in the same file), and a single `TEXT` column on
+`deployment_unit` couldn't hold that without inventing a delimiter convention (as of
+`0050-deployment-reference.sql`).
+
+**Written in the *same* transaction as `deployment_unit`, not a second store call from the
+import consumer.** Both facts come from the identical `InventoryEntry` the import step already
+holds in memory; splitting the write into two separate `ArchitectureStore` calls would mean two
+separate delete-then-insert passes over the same import, doubling the transaction count for no
+real benefit and reopening a (smaller) version of the exact race `8c-5`'s own "reimport by
+fact" discipline exists to avoid.
+
+**Deliberately just the data plane — `l2::evaluate`'s own `ConfigReference` still has no
+caller.** `get_deployment_references` reads flat `(element, environment, address)` rows; turning
+those into the `ConfigReference` shape `l2::evaluate` actually takes (scoped to one environment
+at a time, alongside `Target`s built from `get_deployment_units`) is `8d-4c`'s own job, per the
+entry-check's own scoping — this row stops at "the fact now exists and can be read back," the
+same "write now, read/consume comes later" split every other row in this phase has kept to.
+
+**Next:** `8d-4b` (new read-side lookups — `ArchitectureStore::list_repos_with_model`,
+`CodeIntelIndex::list_occurrences_for_commit`, `MergeRequestRepository::find_open_by_source`).
