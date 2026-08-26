@@ -165,9 +165,44 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
         }
     }
 
+    // Task 8f-1/8f-2: key-set identity, source-granularity (`config_key`
+    // has no per-file column, see `0054`'s own migration comment) --
+    // read fresh from Postgres at check time, the same "stored fact,
+    // not re-derived from git" posture `deployment_units`/
+    // `deployment_references` above already take.
+    let config_key_summary = deps.architecture.get_config_key_summary(repo_id).await?;
+    let mut identity_findings = Vec::new();
+    for env in &model.environments {
+        let mut by_layer: std::collections::BTreeMap<i32, (String, std::collections::BTreeSet<String>)> = std::collections::BTreeMap::new();
+        for (env_name, source_path, layer_index, key) in &config_key_summary {
+            if env_name != &env.name {
+                continue;
+            }
+            by_layer.entry(*layer_index).or_insert_with(|| (source_path.clone(), std::collections::BTreeSet::new())).1.insert(key.clone());
+        }
+        // Every layer is compared against the same single placeholder
+        // `path` -- source-granularity means there is exactly one
+        // "corresponding file" per environment (see `identity.rs`'s own
+        // doc on `LayerKeys.path`), not the finer per-file matching this
+        // module's own eventual git-backed data could support.
+        let layer_keys: Vec<architecture::LayerKeys> = by_layer
+            .into_iter()
+            .map(|(layer_index, (source_path, keys))| architecture::LayerKeys { source_ref: source_path, layer_index: layer_index as usize, path: "sources".to_string(), keys })
+            .collect();
+        identity_findings.extend(architecture::compare_layers(&env.name, &layer_keys));
+    }
+
     let blocking = deps.architecture.is_blocking(repo_id).await?;
-    let has_findings = !l3_findings.is_empty() || !l2_findings.is_empty();
-    let conclusion = if blocking && has_findings { CheckConclusion::Failure } else { CheckConclusion::Success };
+    let blocking_kinds = deps.architecture.blocking_kinds(repo_id).await?;
+    // `None` (no row, or a row that never opted into per-kind blocking)
+    // means every kind blocks -- the exact pre-`8f-2` behavior, proven
+    // by a test on a pre-migration-shaped row (`blocking_kinds` itself
+    // is a fresh column, so every row that predates this migration is
+    // already in this state).
+    let kind_blocks = |kind: &str| -> bool { blocking_kinds.as_ref().is_none_or(|kinds| kinds.iter().any(|k| k == kind)) };
+    let has_blocking_findings =
+        blocking && ((kind_blocks("l3") && !l3_findings.is_empty()) || (kind_blocks("l2") && !l2_findings.is_empty()) || (kind_blocks("identity") && !identity_findings.is_empty()));
+    let conclusion = if has_blocking_findings { CheckConclusion::Failure } else { CheckConclusion::Success };
 
     // `3-C8`/plan §A8: every element name any finding below names, mapped
     // to its own binding repos -- captured from *this exact* model (never
@@ -186,6 +221,13 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
         "element_repos": element_repos,
         "l3": { "status": l3_status, "findings": l3_findings },
         "l2": { "environments": l2_environment_status, "findings": l2_findings },
+        // `8f-2` (§5.3's own honesty requirement): this compares
+        // layer-vs-layer as committed to git, never a stand against the
+        // real built distribution artifact after templating -- a
+        // genuinely narrower claim than the real product's own
+        // `checkIdentityParamsFail`, stated here rather than left to be
+        // discovered at a demo.
+        "identity": { "scope": "layer-vs-layer as committed to git, not the built distribution after templating", "findings": identity_findings },
     });
     publish(deps, repo_id, sha, conclusion, details).await
 }
@@ -542,5 +584,116 @@ mod tests {
         let check_run = run_and_publish(&deps, repo_id, &oid).await.unwrap();
         assert_eq!(check_run.details["l3"]["status"], "index_missing");
         assert_eq!(check_run.conclusion, Some(CheckConclusion::Success), "an unconfigured SCIP index must never block, even with blocking on: {:?}", check_run.details);
+    }
+
+    // ------------------------------------------------------------------
+    // 8f-2: identity findings + per-kind blocking
+    // ------------------------------------------------------------------
+
+    /// Seeds real `environment_source`/`config_key` rows directly
+    /// (the same "author the row directly" shortcut `insert_occurrence`
+    /// already takes for SCIP data in this file) -- two layers for
+    /// `prod`, the first declaring `a`+`b`, the second only `b`, a real
+    /// `MissingKey` by `identity::compare_layers`'s own rules.
+    async fn seed_a_missing_key_identity_finding(deps: &ConformanceDeps, repo_id: RepoId, org_id: uuid::Uuid) {
+        let env_id = deps.architecture.ensure_environment(org_id, "prod").await.unwrap();
+        let source = |path: &str, layer_index: i32| architecture::NewEnvironmentSource {
+            repo_id: None,
+            git_ref: None,
+            path: path.to_string(),
+            overlay: None,
+            dialect: "properties".to_string(),
+            layer_index,
+            source_ref: format!("repo:sha:{path}"),
+            content_digest: "digest".to_string(),
+        };
+        let source_ids = deps.architecture.replace_environment_sources(env_id, repo_id, &[source("deploy/defaults", 0), source("deploy/prod", 1)]).await.unwrap();
+        deps.architecture
+            .insert_config_keys(
+                repo_id,
+                env_id,
+                &[
+                    architecture::NewConfigKey { source_id: source_ids[0], element: None, key: "a".to_string(), value_digest: "d1".to_string(), layer_index: 0 },
+                    architecture::NewConfigKey { source_id: source_ids[0], element: None, key: "b".to_string(), value_digest: "d2".to_string(), layer_index: 0 },
+                    architecture::NewConfigKey { source_id: source_ids[1], element: None, key: "b".to_string(), value_digest: "d2".to_string(), layer_index: 1 },
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn model_with_prod_environment() -> &'static str {
+        "environments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n"
+    }
+
+    #[tokio::test]
+    async fn a_real_identity_finding_is_published_under_its_own_details_key() {
+        let (deps, repo_id, _repo_path, bare_path, work) = setup().await;
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(model_with_prod_environment()))], "declare prod").await;
+        let oid = Oid::new(sha).unwrap();
+
+        let org_id = uuid::Uuid::new_v4();
+        let pool = test_support::ephemeral_db_pool().await;
+        sqlx::query("UPDATE repository SET org_id = $1 WHERE id = $2").bind(org_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        seed_a_missing_key_identity_finding(&deps, repo_id, org_id).await;
+
+        let check_run = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        let findings = check_run.details["identity"]["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{:?}", check_run.details["identity"]);
+        assert_eq!(findings[0]["type"], "missing_key");
+        assert_eq!(findings[0]["key"], "a");
+        assert_eq!(check_run.conclusion, Some(CheckConclusion::Success), "no blocking setting was ever set -- must stay mergeable despite the real finding");
+    }
+
+    /// `8f-2`'s own DoD: existing rows (boolean `blocking` only, no
+    /// `blocking_kinds`) behave exactly as before this column existed --
+    /// every kind blocks.
+    #[tokio::test]
+    async fn a_pre_migration_shaped_setting_row_still_blocks_on_every_kind() {
+        let (deps, repo_id, repo_path, bare_path, work) = setup().await;
+        let yaml = format!("elements:\n  - name: Billing\n    kind: component\n    bindings:\n      - repo: \"{repo_path}\"\n        path_glob: \"src/billing/**\"\n");
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(&yaml))], "declare Billing, no relation").await;
+        let oid = Oid::new(sha.clone()).unwrap();
+        let pool = test_support::ephemeral_db_pool().await;
+        insert_occurrence(&pool, repo_id, &sha, "src/billing/main.rs", "sym1", false).await;
+        insert_occurrence(&pool, repo_id, &sha, "other/lib.rs", "sym1", true).await;
+
+        // `set_blocking` alone -- no `set_blocking_kinds` call -- is
+        // exactly the pre-8f-2 row shape.
+        deps.architecture.set_blocking(repo_id, true).await.unwrap();
+
+        let check_run = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        assert!(!check_run.details["l3"]["findings"].as_array().unwrap().is_empty(), "sanity: a real l3 finding must exist for this test to mean anything: {:?}", check_run.details);
+        assert_eq!(check_run.conclusion, Some(CheckConclusion::Failure), "a pre-migration boolean-only row must still block on any kind, unchanged: {:?}", check_run.details);
+    }
+
+    #[tokio::test]
+    async fn blocking_kinds_narrows_which_kind_of_finding_actually_blocks_the_merge() {
+        let (deps, repo_id, repo_path, bare_path, work) = setup().await;
+        let yaml = format!("elements:\n  - name: Billing\n    kind: component\n    bindings:\n      - repo: \"{repo_path}\"\n        path_glob: \"src/billing/**\"\n{}", model_with_prod_environment());
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(&yaml))], "declare Billing and prod").await;
+        let oid = Oid::new(sha.clone()).unwrap();
+
+        let org_id = uuid::Uuid::new_v4();
+        let pool = test_support::ephemeral_db_pool().await;
+        sqlx::query("UPDATE repository SET org_id = $1 WHERE id = $2").bind(org_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        insert_occurrence(&pool, repo_id, &sha, "src/billing/main.rs", "sym1", false).await;
+        insert_occurrence(&pool, repo_id, &sha, "other/lib.rs", "sym1", true).await;
+        seed_a_missing_key_identity_finding(&deps, repo_id, org_id).await;
+
+        deps.architecture.set_blocking(repo_id, true).await.unwrap();
+        deps.architecture.set_blocking_kinds(repo_id, Some(&["l2".to_string()])).await.unwrap();
+
+        // Real l3 and identity findings both exist, but only "l2" is a
+        // blocking kind, and l2 itself has no findings here.
+        let check_run = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        assert!(!check_run.details["l3"]["findings"].as_array().unwrap().is_empty());
+        assert!(!check_run.details["identity"]["findings"].as_array().unwrap().is_empty());
+        assert_eq!(check_run.conclusion, Some(CheckConclusion::Success), "l3/identity findings exist but only l2 is configured to block: {:?}", check_run.details);
+
+        // Widening the configured kinds to include l3 must now block.
+        deps.architecture.set_blocking_kinds(repo_id, Some(&["l2".to_string(), "l3".to_string()])).await.unwrap();
+        let check_run2 = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        assert_eq!(check_run2.conclusion, Some(CheckConclusion::Failure), "l3 is now a blocking kind and has a real finding: {:?}", check_run2.details);
     }
 }

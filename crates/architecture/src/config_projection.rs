@@ -299,6 +299,32 @@ impl ArchitectureStore {
             .await
             .map_err(|e| Error::Other(format!("failed to read config_key: {e}")))
     }
+
+    /// Every `config_key` row for this repo's own declared environments,
+    /// across every environment — `(environment name, the declaring
+    /// source's own path, layer_index, key)`. `8f-2`'s own read for
+    /// `identity::compare_layers`: one `environment_source` row's own
+    /// `path` stands in for "which layer," matching `l2.rs`'s own
+    /// established pattern of reading a *stored* deployment fact fresh
+    /// from Postgres at check time rather than re-deriving it from git
+    /// (identity findings are source-granularity, not the finer
+    /// per-file granularity `identity.rs`'s own `LayerKeys` can in
+    /// principle express — `config_key` has no per-file column by
+    /// design, see `0054`'s own migration comment).
+    pub async fn get_config_key_summary(&self, repo_id: RepoId) -> Result<Vec<(String, String, i32, String)>> {
+        sqlx::query_as(
+            "SELECT env.name, es.path, ck.layer_index, ck.key \
+             FROM config_key ck \
+             JOIN environment_source es ON es.id = ck.source_id \
+             JOIN environment env ON env.id = ck.environment_id \
+             WHERE es.declaring_repo_id = $1 \
+             ORDER BY env.name, ck.layer_index, ck.key",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the config_key summary: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -463,5 +489,34 @@ mod tests {
         // CASCADE` must take the old config_key rows with it.
         store.replace_environment_sources(env_id, repo_id, &[source("a.yaml", 0)]).await.unwrap();
         assert!(store.get_config_keys(env_id).await.unwrap().is_empty(), "config_key rows must not outlive the environment_source they came from");
+    }
+
+    #[tokio::test]
+    async fn config_key_summary_names_the_declaring_sources_own_path_per_layer() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let env_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let source_ids = store.replace_environment_sources(env_id, repo_id, &[source("deploy/defaults", 0), source("deploy/prod", 1)]).await.unwrap();
+        store
+            .insert_config_keys(
+                repo_id,
+                env_id,
+                &[
+                    NewConfigKey { source_id: source_ids[0], element: None, key: "a".to_string(), value_digest: "d".to_string(), layer_index: 0 },
+                    NewConfigKey { source_id: source_ids[1], element: None, key: "a".to_string(), value_digest: "d2".to_string(), layer_index: 1 },
+                    NewConfigKey { source_id: source_ids[1], element: None, key: "b".to_string(), value_digest: "d3".to_string(), layer_index: 1 },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let summary = store.get_config_key_summary(repo_id).await.unwrap();
+        assert_eq!(
+            summary,
+            vec![
+                ("prod".to_string(), "deploy/defaults".to_string(), 0, "a".to_string()),
+                ("prod".to_string(), "deploy/prod".to_string(), 1, "a".to_string()),
+                ("prod".to_string(), "deploy/prod".to_string(), 1, "b".to_string()),
+            ]
+        );
     }
 }

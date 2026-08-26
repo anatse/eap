@@ -1790,3 +1790,49 @@ baseline, zero new.
 **Next:** `8e-9` (WASM dialect adapter — explicitly "take last, only against a real customer
 file"), then `8f-2`/`8f-3` (per-kind blocking, visibility/redaction — both need real wiring into
 `apps/server`, unlike every pure-function row so far).
+
+## 2026-08-26 — `8f-2` landed: identity wired into the check run, per-kind blocking
+
+`run_and_publish` now computes identity findings too, using a new `get_config_key_summary`
+(`config_key` → `environment_source` → `environment`) read fresh from Postgres at check time —
+the same "stored fact, not re-derived from git" posture `deployment_units`/`deployment_references`
+already established for L2. Published under a new `"identity"` details key alongside `"l2"`/`"l3"`,
+with an explicit `"scope"` string carrying §5.3's own honesty limit into the actual check-run
+text, not left implicit.
+
+**A real, deliberate scope narrowing, stated rather than silently absent**: `config_key` has no
+per-file column (by design — `0054`'s own migration comment), so this wiring can only feed
+`identity::compare_layers` source-granularity data. `MissingKey`/`ExtraKey` work correctly at
+that granularity (proven by a real test). `DuplicateKeyAcrossFiles` — which genuinely needs
+per-file data to mean anything — stays fully implemented and tested in `identity.rs` itself
+(`8f-1`) but is unreachable from this wiring today; recorded here explicitly rather than
+discovered later as a silent gap. Closing it would mean persisting per-file `config_key` rows (a
+real schema extension) or re-deriving them from git at check time (a real, separate performance
+question) — neither attempted here, both out of this row's own scope.
+
+**One real bug found and fixed while wiring this, not before**: `IdentityFindingKind` (`8f-1`)
+was missing `#[serde(tag = "type", rename_all = "snake_case")]` — every sibling finding-kind enum
+(`L2FindingKind`, `FindingKind`) already carries this, and the omission only became visible once
+an identity finding was actually serialized into a check run's own `details` for the first time.
+Fixed in this row's own commit rather than a separate "fix 8f-1" one, since it was found and
+fixed in the course of the same work, not discovered independently later.
+
+**Per-kind blocking**: `blocking_kinds` (`None` — no row, or a row that never opted in — means
+every kind blocks) is a genuine refinement *of* `blocking`, not independent from it: `blocking =
+false` still means nothing blocks regardless of `blocking_kinds`. Proven with a test on a
+literal pre-migration-shaped row (boolean only, `set_blocking_kinds` never called) showing
+identical behavior to before this column existed, and a second test showing `blocking_kinds`
+genuinely narrows which finding *kind* fails the merge (an l3 finding present but not blocking,
+then blocking once `l3` is added to the configured kinds).
+
+**Verification, all real:** `cargo test -p architecture` — 158 passed (4 new `conformance_setting`
+tests, 1 new `config_projection` test). `cargo test -p server -- architecture` — 30 passed (3 new
+`architecture_conformance` tests, every pre-existing test in that file unchanged and still
+green). `cargo build --workspace` clean. `make lint` — 16 pre-existing baseline, zero new.
+
+**Next:** `8f-3` (visibility/redaction for identity findings — `redact_details_for_caller` needs
+to cover the new `"identity"` key; the real design question there is that identity findings
+currently carry no structured repo identity to redact against, only opaque `declared_in`/
+`absent_from`/etc strings — likely needs `LayerKeys`/`IdentityFindingKind` to carry a real
+`RepoId` or repo name alongside the path, not solved yet), then `8e-9` (WASM adapter, explicitly
+lowest priority).

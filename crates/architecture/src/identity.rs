@@ -52,6 +52,7 @@ pub struct LayerKeys {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum IdentityFindingKind {
     MissingKey { key: String, declared_in: String, absent_from: String, environment: String },
     ExtraKey { key: String, present_in: String, no_longer_declared_in: String, environment: String },
