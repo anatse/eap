@@ -1465,3 +1465,43 @@ pre-existing `result_large_err` baseline in unrelated `apps/server` files, zero 
 (`{repo?, ref?, path, overlay?, dialect}`) + a `rules` field, with `inventory_path: X` desugaring
 backward-compatibly to a one-source `builtin`-dialect list. Proceeding autonomously per the
 user's "start implementation" instruction, one commit per row, real tests throughout.
+
+## 2026-08-26 — `8e-2` landed: `environments[].sources[]` + `rules`
+
+`crates/architecture/src/parser.rs`'s `Environment` (public type) replaced its old
+`inventory_path: String` field with `sources: Vec<EnvironmentSource>` (`{repo, git_ref, path,
+overlay, dialect}`, ordered — precedence low-to-high per the correction doc §3) plus a `rules:
+Option<String>`. The wire format (`RawEnvironment`) accepts either spelling — legacy
+`inventory_path: X` or explicit `sources:` — and refuses both together or neither
+(`EnvironmentHasBothInventoryPathAndSources`/`EnvironmentMissingSources`); `desugar_sources`
+turns `inventory_path: X` into the exact one-source, same-repo, `builtin`-dialect list it always
+implied, proven identical to a hand-written equivalent by a new test
+(`inventory_path_and_an_equivalent_hand_written_sources_list_produce_the_identical_model`) — so
+every `architecture.yaml` written before this task parses into the byte-identical `Model` it
+always did.
+
+**Deliberately out of scope for this row** (left for `8e-3`..`8e-8`, named explicitly in the
+code so nobody mistakes silence for an oversight): resolving a source's `repo` string to a real
+`RepoId` (needs `org_id`, which this pure parser doesn't have — `8e-8`'s job), reading any
+dialect other than the built-in one, reading more than one source per environment, and actually
+interpreting `overlay`/`rules`. `apps/server/src/architecture_import.rs::import_environments`
+was updated only enough to keep compiling and behaving identically for every environment that
+still uses the one-source/`builtin`/same-repo shape (`single_builtin_source` guard); any
+environment using the new multi-source/non-builtin/cross-repo shape gets a clear, named,
+non-retrying import error rather than being silently misread or crashing the importer.
+
+**Verification, all real:** `cargo test -p architecture` — 86 passed (7 new tests: the
+identical-desugaring proof, a full layered multi-repo/multi-dialect/`rules` example, both
+missing/both-given rejections, empty-path/empty-dialect rejections, the `MAX_SOURCES_PER_ENVIRONMENT`
+limit; one old test's assertion updated from the now-retired `EmptyInventoryPath` to
+`EmptySourcePath`). `cargo test -p server` scoped to `architecture_import`/`architecture_conformance*`/
+merge-gate/visibility — 27 passed; one run under `--test-threads` default parallelism hit a single
+pre-existing flake in `architecture_conformance_trigger::a_push_to_the_default_branch_runs_even_with_no_open_mr`
+that passed clean both in isolation and on every re-run since — a test-infra timing issue
+unrelated to this change, not investigated further (out of this row's scope). `cargo build
+--workspace` clean. `make lint` — same 16 pre-existing `result_large_err` diagnostics, zero new.
+
+**Next:** `8e-3`..`8e-6` — four independent pure functions (`dialect.rs`, `layers.rs`,
+`rules.rs`, `resolve.rs`), any order or in parallel; then `8e-7`/`8e-8` (schema + the real
+multi-source import pipeline, which is what finally makes `single_builtin_source`'s guard
+obsolete).

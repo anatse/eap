@@ -40,5 +40,5 @@ pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
 pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, L2Report, Target as L2Target};
 pub use l3::{evaluate as evaluate_l3, Finding, FindingKind, L3Report, SymbolOccurrence};
 pub use overlap::owning_element;
-pub use parser::{Binding, Element, ElementKind, Environment, Model, ParseError, Relation, parse};
+pub use parser::{Binding, Element, ElementKind, Environment, EnvironmentSource, Model, ParseError, Relation, parse};
 pub use store::{ArchitectureStore, StoredModel};

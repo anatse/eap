@@ -182,6 +182,18 @@ async fn import(deps: &ArchitectureImportDeps, payload: &[u8]) -> HandlerOutcome
 /// rows untouched (`2-E6`) — the same three-way "fact, not history"
 /// split `import`'s own `architecture.yaml` handling already uses,
 /// applied once per environment instead of once per repo.
+///
+/// **Task 8e-2's own scope line**: `architecture::Environment` can now
+/// declare an arbitrary layered, multi-repo, multi-dialect `sources`
+/// stack (`tasks/architecture-model-8e-correction.md` §3) — but decoding
+/// more than one dialect, resolving a `repo`/`ref` cross-reference, and
+/// overlaying layers are `8e-3`..`8e-8`'s own jobs, not this row's. Until
+/// they land, this function keeps doing exactly what it always did:
+/// [`single_builtin_source`] accepts only the one shape every
+/// `inventory_path`-spelled (or hand-written equivalent) environment
+/// desugars to, and any environment using the new multi-source/
+/// non-builtin/cross-repo shape gets a clear, named import error instead
+/// of being silently misread.
 async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Uuid, commit_oid: Oid, environments: &[architecture::Environment]) -> Result<(), String> {
     for env in environments {
         let environment_id = deps
@@ -190,11 +202,22 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
             .await
             .map_err(|e| format!("failed to ensure environment {:?} for repo {repo_id}: {e}", env.name))?;
 
+        let source = match single_builtin_source(env) {
+            Ok(s) => s,
+            Err(message) => {
+                deps.store
+                    .record_environment_import_error(environment_id, &message)
+                    .await
+                    .map_err(|e| format!("failed to record an inventory import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+                continue;
+            }
+        };
+
         let blob = deps
             .git_backend
-            .read_blob_at_path(repo_id, commit_oid.clone(), &env.inventory_path)
+            .read_blob_at_path(repo_id, commit_oid.clone(), &source.path)
             .await
-            .map_err(|e| format!("failed to read inventory {:?} for repo {repo_id}: {e}", env.inventory_path))?;
+            .map_err(|e| format!("failed to read inventory {:?} for repo {repo_id}: {e}", source.path))?;
 
         let Some(bytes) = blob else {
             deps.store
@@ -208,7 +231,7 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
             Ok(s) => s,
             Err(e) => {
                 deps.store
-                    .record_environment_import_error(environment_id, &format!("{:?} is not valid UTF-8: {e}", env.inventory_path))
+                    .record_environment_import_error(environment_id, &format!("{:?} is not valid UTF-8: {e}", source.path))
                     .await
                     .map_err(|e| format!("failed to record an inventory import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
                 continue;
@@ -225,7 +248,7 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
         };
         match architecture::parse_inventory(&content) {
             Ok(entries) => {
-                let inventory_ref = format!("{repo_id}:{commit_oid}:{}", env.inventory_path);
+                let inventory_ref = format!("{repo_id}:{commit_oid}:{}", source.path);
                 deps.store
                     .replace_deployment_units(repo_id, environment_id, &entries, &inventory_ref, &digest)
                     .await
@@ -240,6 +263,22 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
         }
     }
     Ok(())
+}
+
+/// The only source shape this importer can read today: exactly one
+/// source, in the same repo, at the same commit, in the `builtin`
+/// dialect `8c`'s own `parse_inventory` speaks — i.e. exactly what
+/// `inventory_path: X` (or a hand-written one-source equivalent)
+/// desugars to. Anything else names itself in the returned message
+/// rather than being guessed at.
+fn single_builtin_source(env: &architecture::Environment) -> Result<&architecture::EnvironmentSource, String> {
+    match env.sources.as_slice() {
+        [source] if source.dialect == "builtin" && source.repo.is_none() && source.git_ref.is_none() => Ok(source),
+        _ => Err(format!(
+            "environment {:?} declares a multi-source, non-builtin, or cross-repo inventory shape, which the importer does not read yet (task 8e-8)",
+            env.name
+        )),
+    }
 }
 
 async fn record_error(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Option<Uuid>, source_sha: &str, message: &str) -> HandlerOutcome {

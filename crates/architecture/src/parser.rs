@@ -59,6 +59,13 @@ const MAX_RELATIONS: usize = 5_000;
 /// to scale anywhere near `MAX_ELEMENTS`; the limit exists for the same
 /// "tripwire, not a real ceiling" reason the others do.
 const MAX_ENVIRONMENTS: usize = 50;
+/// Task 8e-2 (`tasks/architecture-model-8e-correction.md` §3/§6): a real
+/// stand layers a handful of config sources (distribution defaults, a
+/// per-subsystem stand repo, operator overrides, `common` globals, a
+/// sector overlay) — nothing in the corrected design expects this to
+/// scale past a dozen or so; same tripwire reasoning as the other limits
+/// in this block.
+const MAX_SOURCES_PER_ENVIRONMENT: usize = 20;
 
 // ---------------------------------------------------------------------
 // Wire shape — what `architecture.yaml` actually deserializes into.
@@ -83,14 +90,55 @@ struct RawFile {
 /// resolved the same way §8.11 resolved the identical problem for
 /// `architecture.yaml` itself, a small declaration in the file the
 /// platform already parses, not a second discovery mechanism.
-/// `inventory_path` is repo-relative, the same convention `path_glob`
-/// already uses, read the same way `architecture.yaml` itself is (a git
-/// blob at the pushed commit — `8c-5`'s own job, not this module's).
+///
+/// **Task 8e-2's own correction** (`tasks/architecture-model-8e-correction.md`
+/// §3/§6): a real stand is not one file — it's an ordered, layered stack
+/// of config sources across possibly several repos and dialects. This is
+/// modeled as `sources: [RawSource]`, precedence low-to-high (later
+/// entries win on overlap — the actual merge/overlay policy is `8e-4`'s
+/// job, this module only carries the ordered list through).
+/// `inventory_path: X` is kept as sugar for the pre-8e shape (single
+/// file, same repo, the built-in dialect `8c`'s own parser already
+/// speaks) — see [`desugar_sources`] — so every `architecture.yaml`
+/// written before this task keeps parsing byte-for-byte identically.
+/// The two spellings are mutually exclusive: declaring both is a real
+/// authoring mistake (which one wins?), not something to silently
+/// prefer one of.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEnvironment {
     name: String,
-    inventory_path: String,
+    #[serde(default)]
+    inventory_path: Option<String>,
+    #[serde(default)]
+    sources: Vec<RawSource>,
+    /// Path (repo-relative, same repo as `architecture.yaml`) to a
+    /// declarative reconciliation-rules file — carried through
+    /// unvalidated here; reading and interpreting it is `8e-5`'s job.
+    #[serde(default)]
+    rules: Option<String>,
+}
+
+/// One layer of a stand's config stack (plan correction §3: `{repo?,
+/// ref?, path, overlay?, dialect}`). `repo`/`ref` default to
+/// "this repo, this commit" when absent — cross-repo source resolution
+/// is `8e-8`'s job (it needs `org_id`, which this pure parser doesn't
+/// have). `overlay` is an opaque provenance label (e.g. a sector name);
+/// nothing in this module interprets it. `dialect` names which decoder
+/// (`8e-3`'s `dialect.rs`) reads this file — required, not defaulted:
+/// unlike the legacy single-file shape, an explicit source with no
+/// stated dialect is an authoring mistake, not an inferable default.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSource {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(rename = "ref", default)]
+    git_ref: Option<String>,
+    path: String,
+    #[serde(default)]
+    overlay: Option<String>,
+    dialect: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -151,10 +199,27 @@ pub struct Model {
 /// naming, e.g. "canary"/"qa", is not this parser's business to
 /// restrict; `8c-4`'s schema doesn't need a fixed enum to be useful, and
 /// no test in this phase's own suite asks for one).
+///
+/// `sources` is never empty after a successful parse — every
+/// [`RawEnvironment`] desugars to at least one [`EnvironmentSource`]
+/// (task 8e-2; see [`desugar_sources`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Environment {
     pub name: String,
-    pub inventory_path: String,
+    pub sources: Vec<EnvironmentSource>,
+    pub rules: Option<String>,
+}
+
+/// One layer of a stand's config stack — see [`RawSource`] for what
+/// each field means; this is its validated, always-non-empty-`path`
+/// counterpart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentSource {
+    pub repo: Option<String>,
+    pub git_ref: Option<String>,
+    pub path: String,
+    pub overlay: Option<String>,
+    pub dialect: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,8 +289,20 @@ pub enum ParseError {
     #[error("two environments share the name {name:?} — names must be unique")]
     DuplicateEnvironmentName { name: String },
 
-    #[error("environment {name:?} has an empty inventory_path")]
-    EmptyInventoryPath { name: String },
+    #[error("environment {name:?} declares neither inventory_path nor sources — a stand needs at least one config source")]
+    EnvironmentMissingSources { name: String },
+
+    #[error("environment {name:?} declares both inventory_path and sources — pick one spelling")]
+    EnvironmentHasBothInventoryPathAndSources { name: String },
+
+    #[error("environment {name:?} declares {actual} sources, over the {limit} limit")]
+    TooManySources { name: String, limit: usize, actual: usize },
+
+    #[error("environment {name:?} has a source with an empty path")]
+    EmptySourcePath { name: String },
+
+    #[error("environment {name:?} has a source with an empty dialect")]
+    EmptySourceDialect { name: String },
 }
 
 /// Parses and validates `content` as `architecture.yaml`. An empty (or
@@ -316,13 +393,43 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
         if !seen_env_names.insert(e.name.clone()) {
             return Err(ParseError::DuplicateEnvironmentName { name: e.name });
         }
-        if e.inventory_path.trim().is_empty() {
-            return Err(ParseError::EmptyInventoryPath { name: e.name });
+        let sources = desugar_sources(&e.name, e.inventory_path, e.sources)?;
+        if sources.len() > MAX_SOURCES_PER_ENVIRONMENT {
+            return Err(ParseError::TooManySources { name: e.name, limit: MAX_SOURCES_PER_ENVIRONMENT, actual: sources.len() });
         }
-        environments.push(Environment { name: e.name, inventory_path: e.inventory_path });
+        for s in &sources {
+            if s.path.trim().is_empty() {
+                return Err(ParseError::EmptySourcePath { name: e.name });
+            }
+            if s.dialect.trim().is_empty() {
+                return Err(ParseError::EmptySourceDialect { name: e.name });
+            }
+        }
+        environments.push(Environment { name: e.name, sources, rules: e.rules });
     }
 
     Ok(Model { elements, relations, environments })
+}
+
+/// Task 8e-2's own compatibility bridge: `inventory_path: X` (pre-8e,
+/// still the common case) desugars to a one-element `sources` list —
+/// same repo, same commit, the built-in dialect `8c`'s own inventory
+/// parser already speaks — so every `architecture.yaml` written before
+/// this task keeps parsing into the identical `Model` it always did.
+/// Declaring both spellings on the same environment is refused rather
+/// than silently preferring one; declaring neither is refused too, not
+/// treated as "no sources" (an environment with no source is not a
+/// meaningful stand declaration).
+fn desugar_sources(name: &str, inventory_path: Option<String>, raw_sources: Vec<RawSource>) -> Result<Vec<EnvironmentSource>, ParseError> {
+    match (inventory_path, raw_sources.is_empty()) {
+        (Some(_), false) => Err(ParseError::EnvironmentHasBothInventoryPathAndSources { name: name.to_string() }),
+        (Some(path), true) => Ok(vec![EnvironmentSource { repo: None, git_ref: None, path, overlay: None, dialect: "builtin".to_string() }]),
+        (None, false) => Ok(raw_sources
+            .into_iter()
+            .map(|s| EnvironmentSource { repo: s.repo, git_ref: s.git_ref, path: s.path, overlay: s.overlay, dialect: s.dialect })
+            .collect()),
+        (None, true) => Err(ParseError::EnvironmentMissingSources { name: name.to_string() }),
+    }
 }
 
 /// Depth-first flatten of the `children:` nesting into `out`, stamping
@@ -391,10 +498,109 @@ relations:
         assert_eq!(
             model.environments,
             vec![
-                Environment { name: "prod".to_string(), inventory_path: "deploy/prod.yaml".to_string() },
-                Environment { name: "stage".to_string(), inventory_path: "deploy/stage.yaml".to_string() },
+                Environment {
+                    name: "prod".to_string(),
+                    sources: vec![EnvironmentSource {
+                        repo: None,
+                        git_ref: None,
+                        path: "deploy/prod.yaml".to_string(),
+                        overlay: None,
+                        dialect: "builtin".to_string()
+                    }],
+                    rules: None,
+                },
+                Environment {
+                    name: "stage".to_string(),
+                    sources: vec![EnvironmentSource {
+                        repo: None,
+                        git_ref: None,
+                        path: "deploy/stage.yaml".to_string(),
+                        overlay: None,
+                        dialect: "builtin".to_string()
+                    }],
+                    rules: None,
+                },
             ]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // 8e-2: `environments[].sources[]` + `rules`
+    // (`tasks/architecture-model-8e-correction.md` §3/§6)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn inventory_path_and_an_equivalent_hand_written_sources_list_produce_the_identical_model() {
+        let legacy = "environments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n";
+        let spelled_out = "environments:\n  - name: prod\n    sources:\n      - path: deploy/prod.yaml\n        dialect: builtin\n";
+        assert_eq!(parse(legacy).unwrap(), parse(spelled_out).unwrap(), "the two spellings must desugar to the identical Model");
+    }
+
+    #[test]
+    fn a_layered_stand_declares_an_ordered_multi_repo_multi_dialect_source_stack_plus_a_rules_file() {
+        let yaml = "environments:\n  - name: prod\n    rules: deploy/prod-rules.yaml\n    sources:\n      - path: defaults/component.yml\n        dialect: yaml\n      - repo: stand-prod\n        ref: main\n        path: prod/prod.conf\n        dialect: properties\n      - repo: common\n        path: global.yml\n        overlay: eu-sector\n        dialect: yaml\n";
+        let model = parse(yaml).unwrap();
+        let env = &model.environments[0];
+        assert_eq!(env.rules.as_deref(), Some("deploy/prod-rules.yaml"));
+        assert_eq!(
+            env.sources,
+            vec![
+                EnvironmentSource { repo: None, git_ref: None, path: "defaults/component.yml".to_string(), overlay: None, dialect: "yaml".to_string() },
+                EnvironmentSource {
+                    repo: Some("stand-prod".to_string()),
+                    git_ref: Some("main".to_string()),
+                    path: "prod/prod.conf".to_string(),
+                    overlay: None,
+                    dialect: "properties".to_string()
+                },
+                EnvironmentSource {
+                    repo: Some("common".to_string()),
+                    git_ref: None,
+                    path: "global.yml".to_string(),
+                    overlay: Some("eu-sector".to_string()),
+                    dialect: "yaml".to_string()
+                },
+            ],
+            "source order is precedence order (plan correction §3) and must survive parsing untouched"
+        );
+    }
+
+    #[test]
+    fn an_environment_declaring_neither_inventory_path_nor_sources_is_rejected() {
+        let yaml = "environments:\n  - name: prod\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::EnvironmentMissingSources { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn an_environment_declaring_both_inventory_path_and_sources_is_rejected() {
+        let yaml = "environments:\n  - name: prod\n    inventory_path: a.yaml\n    sources:\n      - path: b.yaml\n        dialect: yaml\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::EnvironmentHasBothInventoryPathAndSources { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn a_source_with_an_empty_path_is_rejected() {
+        let yaml = "environments:\n  - name: prod\n    sources:\n      - path: \"\"\n        dialect: yaml\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::EmptySourcePath { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn a_source_with_an_empty_dialect_is_rejected() {
+        let yaml = "environments:\n  - name: prod\n    sources:\n      - path: a.yaml\n        dialect: \"\"\n";
+        let err = parse(yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::EmptySourceDialect { name } if name == "prod"), "{err:?}");
+    }
+
+    #[test]
+    fn an_environment_with_more_sources_than_the_limit_is_rejected() {
+        let mut yaml = "environments:\n  - name: prod\n    sources:\n".to_string();
+        for i in 0..(MAX_SOURCES_PER_ENVIRONMENT + 1) {
+            yaml.push_str(&format!("      - path: s{i}.yaml\n        dialect: yaml\n"));
+        }
+        let err = parse(&yaml).unwrap_err();
+        assert!(matches!(&err, ParseError::TooManySources { name, .. } if name == "prod"), "{err:?}");
     }
 
     #[test]
@@ -414,7 +620,7 @@ relations:
     fn an_environment_with_an_empty_inventory_path_is_rejected() {
         let yaml = "environments:\n  - name: prod\n    inventory_path: \"\"\n";
         let err = parse(yaml).unwrap_err();
-        assert!(matches!(&err, ParseError::EmptyInventoryPath { name } if name == "prod"), "{err:?}");
+        assert!(matches!(&err, ParseError::EmptySourcePath { name } if name == "prod"), "{err:?}");
     }
 
     #[test]
