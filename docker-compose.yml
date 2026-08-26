@@ -256,3 +256,5 @@ volumes:
   redpanda_data:
   minio_data:
   openobserve_data:
+
+# verified by 8g live check
