@@ -1704,6 +1704,59 @@ paths:
             current tip (reload and retry), or `branch` already exists
             (a concurrent save, or a genuine name collision) — retry
             with a different branch name.
+  /repos/{id}/architecture/sources/edit:
+    post:
+      operationId: proposeSourceEdit
+      summary: Propose an edit to one of this repo's own declared environment sources through a real MR.
+      description: >
+        `propose_architecture_edit`'s own git plumbing, generalized to
+        any `path` — but only one this repository's own currently-
+        declared, same-repo `environments[].sources[]` actually names
+        (checked fresh against the real, stored `environment_source`
+        rows, never trusted from the caller). A cross-repo source is
+        visible on `GET .../architecture` but never editable from this
+        route — a real, named scope boundary, not an oversight.
+
+
+        Same CAS/branch-validation/branch-protection/MR-creation
+        contract as `POST .../architecture/edits` — see that route's
+        own description for the details, all identical here.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProposeSourceEditRequest"
+      responses:
+        "201":
+          description: The proposed edit's own new commit, branch, and the real MR opened from it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposeArchitectureEditResponse"
+        "400":
+          description: >
+            Empty title, `branch` fails validation, or `path` doesn't
+            name one of this repository's own currently-declared,
+            same-repo environment sources.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository, or the branch-creation step matches a protected pattern requiring `admin`.
+        "409":
+          description: >
+            Either `source_sha` no longer matches the default branch's
+            current tip (reload and retry), or `branch` already exists.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -3907,6 +3960,15 @@ components:
         kind:
           type: string
           nullable: true
+        protocol:
+          type: string
+          nullable: true
+        port:
+          type: string
+          nullable: true
+        data:
+          type: string
+          nullable: true
     ArchitectureDiagramNode:
       type: object
       required: [id, href, element_name]
@@ -3931,9 +3993,46 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ArchitectureDiagramNode"
+    ArchitectureSource:
+      type: object
+      required: [path, dialect, layer_index, visible, editable]
+      properties:
+        path:
+          type: string
+        dialect:
+          type: string
+        layer_index:
+          type: integer
+          description: Precedence order within this environment, lowest first.
+        git_ref:
+          type: string
+          nullable: true
+        repo:
+          type: string
+          nullable: true
+          description: 'Present only for a *visible*, cross-repo source; `null` for a same-repo one (implicitly this repository) or an unreadable cross-repo one.'
+        visible:
+          type: boolean
+          description: Whether the caller may read the repo this source actually lives in — always true for a same-repo source.
+        editable:
+          type: boolean
+          description: True only for a same-repo source. A cross-repo source is never editable from `POST .../architecture/sources/edit`, visible or not.
+        last_import_error:
+          type: string
+          nullable: true
+    ArchitectureEnvironment:
+      type: object
+      required: [name, sources]
+      properties:
+        name:
+          type: string
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureSource"
     ArchitectureResponse:
       type: object
-      required: [source_sha, elements, relations, diagram]
+      required: [source_sha, elements, relations, diagram, environments]
       properties:
         source_sha:
           type: string
@@ -3951,6 +4050,33 @@ components:
             $ref: "#/components/schemas/ArchitectureRelation"
         diagram:
           $ref: "#/components/schemas/ArchitectureDiagram"
+        environments:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArchitectureEnvironment"
+    ProposeSourceEditRequest:
+      type: object
+      required: [source_sha, path, content, branch, title]
+      properties:
+        source_sha:
+          type: string
+          description: CAS anchor — must equal the value `GET .../architecture` returned as `source_sha` when this edit was loaded.
+        path:
+          type: string
+          description: Must name one of this repository's own currently-declared, same-repo environment sources.
+        content:
+          type: string
+          description: The full, replacement content of the source file.
+        branch:
+          type: string
+          description: The new branch's name. Validated (plan §10.11) — control characters, `..`, and other real git ref-name violations are refused, never sanitized.
+        title:
+          type: string
+          description: The proposed commit's message and the opened MR's title.
+        description:
+          type: string
+          default: ""
+          description: The opened MR's description.
     ProposeArchitectureEditRequest:
       type: object
       required: [source_sha, content, branch, title]

@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_resolved_l2_edge_that_is_declared_in_the_model_produces_no_finding() {
-        let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }]);
+        let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None, protocol: None, port: None, data: None }]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
         assert_eq!(findings(evaluate(&m, "prod", &targets, &refs)), vec![]);
@@ -244,7 +244,7 @@ mod tests {
     fn a_stand_with_no_deployment_data_at_all_reports_sources_missing_not_dead_relations() {
         let m = model(
             vec![element("Billing"), element("Ledger")],
-            vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }],
+            vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None, protocol: None, port: None, data: None }],
         );
         assert_eq!(evaluate(&m, "prod", &[], &[]), L2Report::SourcesMissing);
     }
@@ -256,7 +256,7 @@ mod tests {
     /// with zero references."
     #[test]
     fn a_stand_with_targets_but_no_references_still_reports_a_real_dead_relation() {
-        let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }]);
+        let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None, protocol: None, port: None, data: None }]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         assert_eq!(
             findings(evaluate(&m, "prod", &targets, &[])),

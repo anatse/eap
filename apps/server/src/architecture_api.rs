@@ -69,6 +69,9 @@ pub struct RelationResponse {
     pub from: String,
     pub to: String,
     pub kind: Option<String>,
+    pub protocol: Option<String>,
+    pub port: Option<String>,
+    pub data: Option<String>,
 }
 
 /// Task 8b: one `architecture::DiagramNode`, plus its own `node_href`
@@ -89,6 +92,41 @@ pub struct DiagramResponse {
     pub nodes: Vec<DiagramNodeResponse>,
 }
 
+/// Real user feedback on the live architecture UI: `environments:` in
+/// `architecture.yaml` declared stands that were otherwise invisible —
+/// a name with no visible content, sources that "look like dead links."
+/// This is the real, already-imported `environment_source` data
+/// (`8e`/`8f`), not a second discovery mechanism — `path`/`dialect`/
+/// `layer_index`/`git_ref` are exactly what `architecture.yaml` itself
+/// declared, `repo`/`visible`/`editable` are this route's own read-time
+/// facts about *where* that source actually lives. Deliberately no
+/// decoded config *values* here — `config_key` never stores them
+/// (§10.1), only keys and digests; showing real values would need a
+/// fresh git read+decode at request time, real, separate work.
+#[derive(Debug, Serialize)]
+pub struct SourceResponse {
+    pub path: String,
+    pub dialect: String,
+    pub layer_index: i32,
+    pub git_ref: Option<String>,
+    /// `None` for a same-repo source (the common case, and the only
+    /// kind this route ever marks `editable`). `Some(name)` for a
+    /// cross-repo source whose target repo the caller can actually
+    /// read — `None` again (with `visible: false`) when they can't,
+    /// the same "the fact of a binding survives, its own repo name
+    /// doesn't" posture `BindingResponse` already established.
+    pub repo: Option<String>,
+    pub visible: bool,
+    pub editable: bool,
+    pub last_import_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnvironmentResponse {
+    pub name: String,
+    pub sources: Vec<SourceResponse>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ArchitectureResponse {
     pub source_sha: String,
@@ -96,6 +134,7 @@ pub struct ArchitectureResponse {
     pub elements: Vec<ElementResponse>,
     pub relations: Vec<RelationResponse>,
     pub diagram: DiagramResponse,
+    pub environments: Vec<EnvironmentResponse>,
 }
 
 /// Tier 1: `read` on the model's own project node, or — for an org-less
@@ -180,7 +219,12 @@ pub async fn get_architecture(State(state): State<AppState>, headers: HeaderMap,
         }
         elements.push(ElementResponse { name: element.name.clone(), kind: element.kind, parent: element.parent.clone(), bindings });
     }
-    let relations = stored.model.relations.iter().map(|r| RelationResponse { from: r.from.clone(), to: r.to.clone(), kind: r.kind.clone() }).collect();
+    let relations = stored
+        .model
+        .relations
+        .iter()
+        .map(|r| RelationResponse { from: r.from.clone(), to: r.to.clone(), kind: r.kind.clone(), protocol: r.protocol.clone(), port: r.port.clone(), data: r.data.clone() })
+        .collect();
 
     // Task 8b: the same `stored.model` `elements`/`relations` were just
     // built from, rendered through `8a-6`'s own diagram module -- never
@@ -194,5 +238,45 @@ pub async fn get_architecture(State(state): State<AppState>, headers: HeaderMap,
         nodes: rendered.nodes.into_iter().map(|n| DiagramNodeResponse { href: architecture::node_href(&n.id), id: n.id, element_name: n.element_name }).collect(),
     };
 
-    Json(ArchitectureResponse { source_sha: stored.source_sha, parse_error: stored.parse_error, elements, relations, diagram }).into_response()
+    let environments = match environment_responses(&state, &claims, repo_id).await {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
+    };
+
+    Json(ArchitectureResponse { source_sha: stored.source_sha, parse_error: stored.parse_error, elements, relations, diagram, environments }).into_response()
+}
+
+/// Every environment this repo's own `architecture.yaml` declares
+/// sources for, grouped by name in declared (layer) order. A same-repo
+/// source (`repo_id` absent, or equal to `repo_id`) is always visible
+/// and editable; a cross-repo one is gated the same way an element
+/// binding already is — `read` on the target repository — but checked
+/// directly against the real `RepoId` this row already carries rather
+/// than round-tripping through `binding_is_visible`'s own name-based
+/// resolution, which exists for a *raw config string* (`Binding.repo`),
+/// not a value this table already stores as a resolved foreign key.
+async fn environment_responses(state: &AppState, claims: &Claims, repo_id: RepoId) -> Result<Vec<EnvironmentResponse>, common::Error> {
+    let rows = state.architecture.get_environment_sources_for_repo(repo_id).await?;
+
+    let mut by_env: std::collections::BTreeMap<String, Vec<SourceResponse>> = std::collections::BTreeMap::new();
+    for (env_name, source) in rows {
+        let response = match source.repo_id {
+            None => SourceResponse { path: source.path, dialect: source.dialect, layer_index: source.layer_index, git_ref: source.git_ref, repo: None, visible: true, editable: true, last_import_error: source.last_import_error },
+            Some(source_repo_id) if source_repo_id == repo_id => {
+                SourceResponse { path: source.path, dialect: source.dialect, layer_index: source.layer_index, git_ref: source.git_ref, repo: None, visible: true, editable: true, last_import_error: source.last_import_error }
+            }
+            Some(source_repo_id) => {
+                let can_read = state.authorizer.enforce(claims, Resource::Repository(source_repo_id), Action::Read).await.is_ok();
+                if can_read {
+                    let name = state.metadata.get_repository(source_repo_id).await.ok().map(|r| r.path.to_string());
+                    SourceResponse { path: source.path, dialect: source.dialect, layer_index: source.layer_index, git_ref: source.git_ref, repo: name, visible: true, editable: false, last_import_error: source.last_import_error }
+                } else {
+                    SourceResponse { path: source.path, dialect: source.dialect, layer_index: source.layer_index, git_ref: source.git_ref, repo: None, visible: false, editable: false, last_import_error: None }
+                }
+            }
+        };
+        by_env.entry(env_name).or_default().push(response);
+    }
+
+    Ok(by_env.into_iter().map(|(name, sources)| EnvironmentResponse { name, sources }).collect())
 }

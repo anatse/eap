@@ -214,7 +214,7 @@ mod tests {
     fn a_reference_between_two_components_declared_as_a_relation_produces_no_finding() {
         let a = element("A", "src/a/**");
         let b = element("B", "src/b/**");
-        let m = model(vec![a, b], vec![crate::Relation { from: "A".to_string(), to: "B".to_string(), kind: None }]);
+        let m = model(vec![a, b], vec![crate::Relation { from: "A".to_string(), to: "B".to_string(), kind: None, protocol: None, port: None, data: None }]);
         let occs = vec![occ("sym1", true, "src/b/lib.rs"), occ("sym1", false, "src/a/main.rs")];
         assert_eq!(findings(evaluate(&m, REPO, Some(&occs))), vec![]);
     }
@@ -232,7 +232,7 @@ mod tests {
     fn a_declared_relation_with_no_reference_left_in_code_is_a_dead_relation_finding() {
         let a = element("A", "src/a/**");
         let b = element("B", "src/b/**");
-        let m = model(vec![a, b], vec![crate::Relation { from: "A".to_string(), to: "B".to_string(), kind: None }]);
+        let m = model(vec![a, b], vec![crate::Relation { from: "A".to_string(), to: "B".to_string(), kind: None, protocol: None, port: None, data: None }]);
         // `sym2` in A's own file keeps A from *also* being flagged
         // orphaned (it has no files in this occurrence set otherwise) --
         // isolates this test to the one property it's named for: no

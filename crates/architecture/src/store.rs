@@ -205,12 +205,15 @@ impl ArchitectureStore {
         }
 
         for relation in &model.relations {
-            sqlx::query("INSERT INTO arch_relation (id, repo_id, from_name, to_name, kind) VALUES ($1, $2, $3, $4, $5)")
+            sqlx::query("INSERT INTO arch_relation (id, repo_id, from_name, to_name, kind, protocol, port, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
                 .bind(Uuid::new_v4())
                 .bind(repo_id.as_uuid())
                 .bind(&relation.from)
                 .bind(&relation.to)
                 .bind(&relation.kind)
+                .bind(&relation.protocol)
+                .bind(&relation.port)
+                .bind(&relation.data)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to insert relation {}->{}: {e}", relation.from, relation.to)))?;
@@ -272,15 +275,15 @@ impl ArchitectureStore {
             })
             .collect();
 
-        let relations = sqlx::query_as::<_, (String, String, Option<String>)>(
-            "SELECT from_name, to_name, kind FROM arch_relation WHERE repo_id = $1 ORDER BY from_name, to_name",
+        let relations = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>, Option<String>)>(
+            "SELECT from_name, to_name, kind, protocol, port, data FROM arch_relation WHERE repo_id = $1 ORDER BY from_name, to_name",
         )
         .bind(repo_id.as_uuid())
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read arch_relation: {e}")))?
         .into_iter()
-        .map(|(from, to, kind)| Relation { from, to, kind })
+        .map(|(from, to, kind, protocol, port, data)| Relation { from, to, kind, protocol, port, data })
         .collect();
 
         // `environments:` declarations are a parse-time input to 8c-5's
@@ -393,7 +396,14 @@ mod tests {
                 Element { name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![Binding { repo: "billing-api".to_string(), path_glob: Some("src/charge/**".to_string()) }] },
                 Element { name: "ChargeHandler".to_string(), kind: ElementKind::Component, parent: Some("Billing".to_string()), bindings: vec![] },
             ],
-            relations: vec![Relation { from: "Billing".to_string(), to: "ChargeHandler".to_string(), kind: Some("contains".to_string()) }],
+            relations: vec![Relation {
+                from: "Billing".to_string(),
+                to: "ChargeHandler".to_string(),
+                kind: Some("contains".to_string()),
+                protocol: Some("in-process".to_string()),
+                port: None,
+                data: Some("charge requests".to_string()),
+            }],
             environments: vec![],
         };
         store.replace_model(repo_id, Some(org_id), "sha1", &model).await.unwrap();

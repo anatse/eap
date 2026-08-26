@@ -151,84 +151,132 @@ pub async fn propose_architecture_edit(State(state): State<AppState>, headers: H
         Ok(claims) => claims,
         Err(response) => return response,
     };
-
-    if let Err(msg) = validate_branch_name(&req.branch) {
-        return (StatusCode::BAD_REQUEST, msg).into_response();
+    match propose_file_edit(&state, &claims, repo_id, ARCHITECTURE_FILE_PATH, &req.source_sha, req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Err(response) => response,
     }
-    if req.title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, "title must not be empty").into_response();
-    }
+}
 
-    let current = match state.architecture.current_source_sha(repo_id).await {
+/// Task 8e/8f real user feedback: `environments[].sources[]` were
+/// declared but unreachable from the UI — "стенды даже не ссылки на
+/// инвентори." Same MR mechanism [`propose_architecture_edit`] already
+/// uses, generalized to any `path` — but only one this repo's own
+/// currently-declared `environment_source` rows actually name (checked
+/// against [`architecture::ArchitectureStore::get_environment_sources_for_repo`]
+/// fresh, not trusted from the client) and only when that source is
+/// same-repo (`repo_id` absent, or this repo) — a cross-repo source is
+/// shown (`architecture_api.rs::SourceResponse`) but never editable
+/// from this route, v1's own real, named scope boundary. Refuses any
+/// other `path` outright — this is not a general "write any file"
+/// route.
+#[derive(Debug, Deserialize)]
+pub struct ProposeSourceEditRequest {
+    pub source_sha: String,
+    pub path: String,
+    pub content: String,
+    pub branch: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+pub async fn propose_source_edit(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(req): Json<ProposeSourceEditRequest>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let sources = match state.architecture.get_environment_sources_for_repo(repo_id).await {
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
-    if current.as_deref() != Some(req.source_sha.as_str()) {
-        return (
-            StatusCode::CONFLICT,
-            format!("the architecture model has changed since source_sha {:?} was loaded (now {current:?}) -- reload and retry", req.source_sha),
-        )
-            .into_response();
+    let is_same_repo_source = sources.iter().any(|(_, source)| source.path == req.path && source.repo_id.is_none_or(|r| r == repo_id));
+    if !is_same_repo_source {
+        return (StatusCode::BAD_REQUEST, format!("{:?} is not one of this repository's own currently-declared, same-repo environment sources", req.path)).into_response();
     }
-    let base_oid = match Oid::new(req.source_sha.clone()) {
-        Ok(oid) => oid,
-        Err(e) => return error_response(e),
+
+    match propose_file_edit(&state, &claims, repo_id, &req.path, &req.source_sha, req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// The shared git plumbing both edit routes above use: CAS against
+/// [`architecture::ArchitectureStore::current_source_sha`] (the default
+/// branch's own current tip — used both as the CAS anchor and as the
+/// git `base` this edit is built against, `architecture_edit.rs`'s own
+/// module doc explains why that's exactly right for *any* file in this
+/// repo, not just `architecture.yaml`), a real commit, branch
+/// protection, and a real MR. `path` is the caller's own choice —
+/// `propose_architecture_edit` always passes `ARCHITECTURE_FILE_PATH`;
+/// `propose_source_edit` has already validated its own `path` against a
+/// real, currently-declared source before this function ever runs.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+async fn propose_file_edit(
+    state: &AppState,
+    claims: &Claims,
+    repo_id: RepoId,
+    path: &str,
+    source_sha: &str,
+    content: Vec<u8>,
+    branch: &str,
+    title: &str,
+    description: &str,
+) -> Result<ProposeArchitectureEditResponse, Response> {
+    if let Err(msg) = validate_branch_name(branch) {
+        return Err((StatusCode::BAD_REQUEST, msg).into_response());
+    }
+    if title.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "title must not be empty").into_response());
+    }
+
+    let current = state.architecture.current_source_sha(repo_id).await.map_err(error_response)?;
+    if current.as_deref() != Some(source_sha) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("the architecture model has changed since source_sha {source_sha:?} was loaded (now {current:?}) -- reload and retry"),
+        )
+            .into_response());
+    }
+    let base_oid = Oid::new(source_sha.to_string()).map_err(error_response)?;
+
+    let default_branch = match state.git_backend.resolve_head(repo_id).await.map_err(error_response)? {
+        Some(branch) => branch,
+        None => return Err((StatusCode::CONFLICT, "this repository has no commits yet").into_response()),
     };
 
-    let default_branch = match state.git_backend.resolve_head(repo_id).await {
-        Ok(Some(branch)) => branch,
-        Ok(None) => return (StatusCode::CONFLICT, "this repository has no commits yet").into_response(),
-        Err(e) => return error_response(e),
-    };
-
-    let ops = [FileOp::Write { path: ARCHITECTURE_FILE_PATH.to_string(), mode: FileMode::Regular, content: req.content.clone().into_bytes() }];
-    let new_tree = match state.git_backend.write_tree_with_files(repo_id, base_oid.clone(), &ops).await {
-        Ok(tree) => tree,
-        Err(e) => return error_response(e),
-    };
+    let ops = [FileOp::Write { path: path.to_string(), mode: FileMode::Regular, content }];
+    let new_tree = state.git_backend.write_tree_with_files(repo_id, base_oid.clone(), &ops).await.map_err(error_response)?;
     let signature = Signature { name: claims.display_name().to_string(), email: format!("{}@platform.local", claims.subject) };
-    let commit = match state.git_backend.create_commit(repo_id, new_tree, &[base_oid], signature, &req.title).await {
-        Ok(commit) => commit,
-        Err(e) => return error_response(e),
-    };
+    let commit = state.git_backend.create_commit(repo_id, new_tree, &[base_oid], signature, title).await.map_err(error_response)?;
 
-    let refname = format!("refs/heads/{}", req.branch);
+    let refname = format!("refs/heads/{branch}");
     let update = RefUpdate { old: ZERO_OID.to_string(), new: commit.to_string(), refname: refname.clone() };
-    match branch_protection::evaluate_ref_updates(&state, repo_id, &claims.subject, std::slice::from_ref(&update), None).await {
-        Ok(RefUpdateDecision::Allowed) => {}
-        Ok(RefUpdateDecision::Denied(rejection)) => {
-            return (
+    match branch_protection::evaluate_ref_updates(state, repo_id, &claims.subject, std::slice::from_ref(&update), None).await.map_err(error_response)? {
+        RefUpdateDecision::Allowed => {}
+        RefUpdateDecision::Denied(rejection) => {
+            return Err((
                 StatusCode::FORBIDDEN,
                 format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern),
             )
-                .into_response();
+                .into_response());
         }
-        Err(e) => return error_response(e),
     }
 
-    let zero = match Oid::new(ZERO_OID) {
-        Ok(oid) => oid,
-        Err(_) => unreachable!("ZERO_OID is a constant, always valid hex"),
-    };
+    let zero = Oid::new(ZERO_OID).unwrap_or_else(|_| unreachable!("ZERO_OID is a constant, always valid hex"));
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, zero, commit.clone()).await {
-        return match e {
+        return Err(match e {
             Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
             other => {
-                tracing::warn!(error = %other, repo_id = %repo_id, branch = %req.branch, "architecture edit: update_ref failed, branch may already exist");
-                (StatusCode::CONFLICT, format!("failed to create branch {:?} (it may already exist): {other}", req.branch)).into_response()
+                tracing::warn!(error = %other, repo_id = %repo_id, branch = %branch, "file edit: update_ref failed, branch may already exist");
+                (StatusCode::CONFLICT, format!("failed to create branch {branch:?} (it may already exist): {other}")).into_response()
             }
-        };
+        });
     }
 
-    let mr = match state
-        .merge_requests
-        .create(Uuid::new_v4(), repo_id, &default_branch, repo_id, &req.branch, &req.title, &req.description, &claims.subject, false)
-        .await
-    {
-        Ok(mr) => mr,
-        Err(e) => return error_response(e),
-    };
+    let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, &default_branch, repo_id, branch, title, description, &claims.subject, false).await.map_err(error_response)?;
 
-    tracing::info!(actor = %claims.subject, repo_id = %repo_id, branch = %req.branch, mr_id = %mr.id, "architecture edit proposed via a real MR");
-    (StatusCode::CREATED, Json(ProposeArchitectureEditResponse { mr_id: mr.id, branch: req.branch, commit: commit.to_string() })).into_response()
+    tracing::info!(actor = %claims.subject, repo_id = %repo_id, path = %path, branch = %branch, mr_id = %mr.id, "file edit proposed via a real MR");
+    Ok(ProposeArchitectureEditResponse { mr_id: mr.id, branch: branch.to_string(), commit: commit.to_string() })
 }

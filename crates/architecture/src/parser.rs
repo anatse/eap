@@ -167,6 +167,18 @@ struct RawRelation {
     to: String,
     #[serde(default)]
     kind: Option<String>,
+    /// Hand-authored connection metadata (real user feedback: a
+    /// structural `from -> to` relation alone doesn't say what the
+    /// connection actually *is*) -- free text, same "any string, no
+    /// restriction" posture `kind` already has, never derived from real
+    /// inventory (nothing in a config file says what a connection is
+    /// *for*; that's an architect's own documentation intent).
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    port: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
 }
 
 /// `ARCHITECTURE.md` §4.14 / plan §2: `system | container | component`
@@ -243,6 +255,9 @@ pub struct Relation {
     pub from: String,
     pub to: String,
     pub kind: Option<String>,
+    pub protocol: Option<String>,
+    pub port: Option<String>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -381,7 +396,7 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
         if !known_names.contains(r.to.as_str()) {
             return Err(ParseError::UnknownElementInRelation { from: r.from.clone(), to: r.to.clone(), unknown: r.to });
         }
-        relations.push(Relation { from: r.from, to: r.to, kind: r.kind });
+        relations.push(Relation { from: r.from, to: r.to, kind: r.kind, protocol: r.protocol, port: r.port, data: r.data });
     }
 
     if raw.environments.len() > MAX_ENVIRONMENTS {
@@ -483,7 +498,39 @@ relations:
         assert_eq!(billing.bindings, vec![Binding { repo: "billing-api".to_string(), path_glob: Some("src/charge/**".to_string()) }]);
         let handler = model.elements.iter().find(|e| e.name == "ChargeHandler").unwrap();
         assert_eq!(handler.parent.as_deref(), Some("Billing"), "nesting must flatten into a real parent link");
-        assert_eq!(model.relations, vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: Some("calls".to_string()) }]);
+        assert_eq!(
+            model.relations,
+            vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: Some("calls".to_string()), protocol: None, port: None, data: None }]
+        );
+    }
+
+    /// Real user feedback on the live architecture UI: a relation needs
+    /// to say what protocol/port/data flow over it, not just `from ->
+    /// to`. Hand-authored, free text, same posture `kind` already has --
+    /// proven here the same way `kind` itself is (round-trips through
+    /// `parse` unchanged).
+    #[test]
+    fn a_relation_carries_optional_protocol_port_and_data_metadata() {
+        let yaml = "elements:\n  - {name: Billing, kind: container}\n  - {name: Postgres, kind: external_system}\nrelations:\n  - from: Billing\n    to: Postgres\n    kind: connects_to\n    protocol: postgresql\n    port: \"5432\"\n    data: billing records\n";
+        let model = parse(yaml).unwrap();
+        assert_eq!(
+            model.relations,
+            vec![Relation {
+                from: "Billing".to_string(),
+                to: "Postgres".to_string(),
+                kind: Some("connects_to".to_string()),
+                protocol: Some("postgresql".to_string()),
+                port: Some("5432".to_string()),
+                data: Some("billing records".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_relation_with_no_protocol_port_or_data_leaves_them_none() {
+        let yaml = "elements:\n  - {name: Billing, kind: container}\n  - {name: Ledger, kind: container}\nrelations:\n  - {from: Billing, to: Ledger}\n";
+        let model = parse(yaml).unwrap();
+        assert_eq!(model.relations, vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None, protocol: None, port: None, data: None }]);
     }
 
     // ------------------------------------------------------------------

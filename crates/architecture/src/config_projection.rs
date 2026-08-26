@@ -93,6 +93,7 @@ pub struct NewConfigKey {
 }
 
 type EnvironmentSourceRow = (Uuid, Option<Uuid>, Option<String>, String, Option<String>, String, i32, String, String, Option<String>);
+type NamedEnvironmentSourceRow = (String, Uuid, Option<Uuid>, Option<String>, String, Option<String>, String, i32, String, String, Option<String>);
 
 impl ArchitectureStore {
     /// Replaces every `environment_source` row this `declaring_repo_id`
@@ -182,6 +183,40 @@ impl ArchitectureStore {
                 source_ref,
                 content_digest,
                 last_import_error,
+            })
+            .collect())
+    }
+
+    /// Every `environment_source` row *declared by* `repo_id` (i.e.
+    /// `declaring_repo_id = repo_id`), across every environment —
+    /// `(environment name, its own source row)`, ordered by environment
+    /// name then layer index. Mirrors `get_config_key_summary`'s own
+    /// existing JOIN shape (`environment_source` → `environment`) rather
+    /// than requiring an environment-name-to-id lookup, which doesn't
+    /// exist anywhere in this crate. The real read the architecture UI
+    /// needs to stop showing a stand as a bare name with no visible
+    /// content (real user feedback: "стенды даже не ссылки на
+    /// инвентори").
+    pub async fn get_environment_sources_for_repo(&self, repo_id: RepoId) -> Result<Vec<(String, StoredEnvironmentSource)>> {
+        let rows: Vec<NamedEnvironmentSourceRow> = sqlx::query_as(
+            "SELECT env.name, es.id, es.repo_id, es.git_ref, es.path, es.overlay, es.dialect, es.layer_index, es.source_ref, es.content_digest, es.last_import_error \
+             FROM environment_source es \
+             JOIN environment env ON env.id = es.environment_id \
+             WHERE es.declaring_repo_id = $1 \
+             ORDER BY env.name, es.layer_index",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read environment_source for repo {repo_id}: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(env_name, id, source_repo_id, git_ref, path, overlay, dialect, layer_index, source_ref, content_digest, last_import_error)| {
+                (
+                    env_name,
+                    StoredEnvironmentSource { id, repo_id: source_repo_id.map(RepoId::new), git_ref, path, overlay, dialect, layer_index, source_ref, content_digest, last_import_error },
+                )
             })
             .collect())
     }
@@ -534,5 +569,45 @@ mod tests {
 
         let summary = store.get_config_key_summary(repo_id).await.unwrap();
         assert_eq!(summary, vec![("prod".to_string(), "deploy/defaults".to_string(), 0, "a".to_string(), Some(repo_id.as_uuid()))]);
+    }
+
+    #[tokio::test]
+    async fn environment_sources_for_repo_names_which_environment_each_source_belongs_to() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let prod_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let stage_id = store.ensure_environment(org_id, "stage").await.unwrap();
+        store.replace_environment_sources(prod_id, repo_id, &[source("deploy/defaults", 0), source("deploy/prod", 1)]).await.unwrap();
+        store.replace_environment_sources(stage_id, repo_id, &[source("deploy/stage", 0)]).await.unwrap();
+
+        let mut all = store.get_environment_sources_for_repo(repo_id).await.unwrap();
+        all.sort_by(|a, b| (a.0.as_str(), a.1.layer_index).cmp(&(b.0.as_str(), b.1.layer_index)));
+        let shape: Vec<(&str, &str, i32)> = all.iter().map(|(env, s)| (env.as_str(), s.path.as_str(), s.layer_index)).collect();
+        assert_eq!(shape, vec![("prod", "deploy/defaults", 0), ("prod", "deploy/prod", 1), ("stage", "deploy/stage", 0)], "{all:?}");
+    }
+
+    /// A different repo's own independently-declared sources for a
+    /// same-named environment must never leak into this repo's own read
+    /// — the identical scoping property `a_different_repos_own_declared_
+    /// sources_for_the_same_environment_are_untouched_by_this_repos_reimport`
+    /// already proves for the write side, proven here for the read.
+    #[tokio::test]
+    async fn environment_sources_for_repo_is_scoped_to_the_declaring_repo_only() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let other_repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(other_repo_id.as_uuid())
+            .bind(format!("repo-{other_repo_id}"))
+            .bind(format!("/tmp/{other_repo_id}"))
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+
+        let env_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        store.replace_environment_sources(env_id, repo_id, &[source("mine.yaml", 0)]).await.unwrap();
+        store.replace_environment_sources(env_id, other_repo_id, &[source("theirs.yaml", 0)]).await.unwrap();
+
+        let mine = store.get_environment_sources_for_repo(repo_id).await.unwrap();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(mine[0].1.path, "mine.yaml");
     }
 }

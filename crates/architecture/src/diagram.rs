@@ -148,7 +148,7 @@ mod tests {
     fn an_element_name_containing_mermaid_syntax_does_not_alter_the_graph_structure() {
         let evil = element("A\"] --> Evil[\"", ElementKind::Component);
         let normal = element("Normal", ElementKind::Component);
-        let m = model(vec![evil, normal], vec![Relation { from: "A\"] --> Evil[\"".to_string(), to: "Normal".to_string(), kind: None }]);
+        let m = model(vec![evil, normal], vec![Relation { from: "A\"] --> Evil[\"".to_string(), to: "Normal".to_string(), kind: None, protocol: None, port: None, data: None }]);
         let diagram = render(&m);
 
         // A real edge is always its own whole line, `    n<id> --> n<id>`
@@ -170,7 +170,7 @@ mod tests {
     fn element_names_never_appear_as_node_identifiers_in_the_generated_diagram_source() {
         let a = element("Billing", ElementKind::Container);
         let b = element("n0", ElementKind::Component); // deliberately collides with the synthetic scheme itself
-        let m = model(vec![a, b], vec![Relation { from: "Billing".to_string(), to: "n0".to_string(), kind: Some("calls".to_string()) }]);
+        let m = model(vec![a, b], vec![Relation { from: "Billing".to_string(), to: "n0".to_string(), kind: Some("calls".to_string()), protocol: None, port: None, data: None }]);
         let diagram = render(&m);
 
         // Every node/edge line's own identifier must be exactly the

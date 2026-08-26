@@ -991,6 +991,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/architecture", get(architecture_api::get_architecture))
         // Phase 8, 8b: web-editor write path, proposing a new architecture.yaml through a real MR.
         .route("/repos/{id}/architecture/edits", post(architecture_edit::propose_architecture_edit))
+        // Real user feedback: environments[].sources[] editable from within the architecture page too.
+        .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1443,6 +1445,11 @@ mod tests {
             path: "/repos/{id}/architecture/edits",
             body: Some(r#"{"source_sha":"x","content":"x","branch":"x","title":"x"}"#),
         },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/architecture/sources/edit",
+            body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
+        },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -1826,6 +1833,106 @@ mod tests {
         assert_eq!(nodes.len(), 1, "{diagram}");
         assert_eq!(nodes[0]["element_name"], "Billing");
         assert_eq!(nodes[0]["href"], format!("#arch-node-{}", nodes[0]["id"].as_str().unwrap()));
+    }
+
+    /// Real user feedback on the live architecture UI: `environments:`
+    /// declared stands were invisible -- a name with no visible
+    /// content, sources that "look like dead links." A same-repo
+    /// source (the common case, and the only kind an `architecture.yaml`
+    /// declares without an explicit `repo:`) must show up real and
+    /// editable.
+    #[tokio::test]
+    async fn architecture_read_route_lists_a_same_repo_environments_sources_as_editable() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (org_id, ..) = create_test_repo_in_new_org(&state).await;
+        let repo_id = create_repo_in_org(&state, org_id, &format!("svc-{}", Uuid::new_v4().simple())).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        state.architecture.replace_model(repo_id, Some(org_id.as_uuid()), "deadbeef", &architecture::Model::default()).await.unwrap();
+        let env_id = state.architecture.ensure_environment(org_id.as_uuid(), "prod").await.unwrap();
+        let source = architecture::NewEnvironmentSource {
+            repo_id: None,
+            git_ref: None,
+            path: "deploy/prod.conf".to_string(),
+            overlay: None,
+            dialect: "properties".to_string(),
+            layer_index: 0,
+            source_ref: "repo:sha:deploy/prod.conf".to_string(),
+            content_digest: "digest".to_string(),
+        };
+        state.architecture.replace_environment_sources(env_id, repo_id, &[source]).await.unwrap();
+
+        let app = build_app(state);
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/architecture")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let environments = body["environments"].as_array().unwrap();
+        assert_eq!(environments.len(), 1, "{body}");
+        assert_eq!(environments[0]["name"], "prod");
+        let sources = environments[0]["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0]["path"], "deploy/prod.conf");
+        assert_eq!(sources[0]["dialect"], "properties");
+        assert_eq!(sources[0]["repo"], serde_json::Value::Null, "a same-repo source must not name a repo -- it's implicitly this one");
+        assert_eq!(sources[0]["visible"], true);
+        assert_eq!(sources[0]["editable"], true);
+    }
+
+    /// A cross-repo source is gated by the identical `read`-on-target-
+    /// repo rule an element binding already uses -- proven both
+    /// directions with the same three-repo-org fixture shape
+    /// `1a-R1`/`1a-R2`/`8d-4f`/`8f-3` already established. Never
+    /// editable from this route regardless of visibility (v1's own
+    /// real, named scope boundary).
+    #[tokio::test]
+    async fn architecture_read_route_gates_a_cross_repo_environment_source_by_visibility() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (org_id, ..) = create_test_repo_in_new_org(&state).await;
+        let source_repo = create_repo_in_org(&state, org_id, &format!("source-{suffix}")).await;
+        let hidden_repo = create_repo_in_org(&state, org_id, &format!("hidden-{suffix}")).await;
+
+        state.architecture.replace_model(source_repo, Some(org_id.as_uuid()), "deadbeef", &architecture::Model::default()).await.unwrap();
+        let env_id = state.architecture.ensure_environment(org_id.as_uuid(), "prod").await.unwrap();
+        let source = architecture::NewEnvironmentSource {
+            repo_id: Some(hidden_repo),
+            git_ref: None,
+            path: "deploy/prod.conf".to_string(),
+            overlay: None,
+            dialect: "properties".to_string(),
+            layer_index: 0,
+            source_ref: "repo:sha:deploy/prod.conf".to_string(),
+            content_digest: "digest".to_string(),
+        };
+        state.architecture.replace_environment_sources(env_id, source_repo, &[source]).await.unwrap();
+
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        bind_repo_and_invalidate(&state, org_id, hidden_repo, "alice", metadata::Role::Reader, metadata::Effect::Deny).await;
+
+        let bob = authenticated_as(&pool, "bob").await;
+        bind_and_invalidate(&state, org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{source_repo}/architecture")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let alice_source = &body["environments"][0]["sources"][0];
+        assert_eq!(alice_source["visible"], false, "{body}");
+        assert_eq!(alice_source["editable"], false);
+        assert_eq!(alice_source["repo"], serde_json::Value::Null, "the target repo's own name must not leak: {alice_source}");
+        assert_eq!(alice_source["path"], "deploy/prod.conf", "the fact of a declared source survives, same as an element binding's own visibility rule");
+
+        let (status, body) = get_json_as(&app, Some(&bob), &format!("/repos/{source_repo}/architecture")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bob_source = &body["environments"][0]["sources"][0];
+        assert_eq!(bob_source["visible"], true, "{body}");
+        assert_eq!(bob_source["editable"], false, "a cross-repo source is never editable from this route, even when visible");
+        assert!(bob_source["repo"].as_str().is_some(), "a caller who can read the target repo must see its real name: {bob_source}");
     }
 
     /// `3-C8`/plan §A8: the same three-repo visibility fixture
@@ -9680,7 +9787,11 @@ mod tests {
             run_git(&["clone", "--branch", branch, disk_path.to_str().unwrap(), "."], dir).await;
             run_git(&["config", "user.email", "test@example.com"], dir).await;
             run_git(&["config", "user.name", "Test"], dir).await;
-            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            let file_path = work_dir.path().join(file_name);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&file_path, content).unwrap();
             run_git(&["add", file_name], dir).await;
             run_git(&["commit", "-m", &format!("second commit on {branch}")], dir).await;
             run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
@@ -9845,6 +9956,92 @@ mod tests {
 
             let refs = state_git_refs(&app, &alice, repo_id).await;
             assert_eq!(refs, vec!["refs/heads/main".to_string()], "no rejected branch name may have created a real ref: {refs:?}");
+        }
+
+        // ------------------------------------------------------------------
+        // Real user feedback on the live architecture UI: environments[].
+        // sources[] editable from within the architecture page too, not
+        // only architecture.yaml itself. Same MR mechanism as 8b's own
+        // `propose_architecture_edit`, generalized -- `POST
+        // .../architecture/sources/edit`.
+        // ------------------------------------------------------------------
+
+        #[allow(clippy::too_many_arguments)]
+        async fn propose_source_edit(app: &Router, auth: &str, repo_id: RepoId, source_sha: &str, path: &str, content: &str, branch: &str, title: &str) -> (StatusCode, serde_json::Value) {
+            post_json_as(
+                app,
+                Some(auth),
+                &format!("/repos/{repo_id}/architecture/sources/edit"),
+                serde_json::json!({ "source_sha": source_sha, "path": path, "content": content, "branch": branch, "title": title }),
+            )
+            .await
+        }
+
+        /// A real, declared, same-repo source can be edited through this
+        /// route the same way `architecture.yaml` itself can — a real
+        /// commit against the file's own current content, a real new
+        /// branch, a real MR, the default branch never touched.
+        #[tokio::test]
+        async fn editing_a_real_declared_source_opens_a_real_mr() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("source-edit-repo")).await;
+            let arch = "elements:\n  - name: Billing\n    kind: component\nenvironments:\n  - name: prod\n    sources:\n      - path: deploy/prod.conf\n        dialect: properties\n";
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", arch.as_bytes()).await;
+            push_second_commit(&disk_path, "main", "deploy/prod.conf", b"billing.endpoint.http=http://billing:8080\n").await;
+            seed_arch_source(&state, repo_id, &base_sha, arch).await;
+
+            let env_id = state.architecture.ensure_environment(Uuid::new_v4(), "prod").await.unwrap();
+            state
+                .architecture
+                .replace_environment_sources(
+                    env_id,
+                    repo_id,
+                    &[architecture::NewEnvironmentSource {
+                        repo_id: None,
+                        git_ref: None,
+                        path: "deploy/prod.conf".to_string(),
+                        overlay: None,
+                        dialect: "properties".to_string(),
+                        layer_index: 0,
+                        source_ref: "repo:sha:deploy/prod.conf".to_string(),
+                        content_digest: "digest".to_string(),
+                    }],
+                )
+                .await
+                .unwrap();
+
+            let app = build_app(state);
+            let (status, body) =
+                propose_source_edit(&app, &alice, repo_id, &base_sha, "deploy/prod.conf", "billing.endpoint.http=http://billing:9090\n", "edit-prod-conf", "Bump billing port").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert!(body["mr_id"].as_str().is_some(), "{body}");
+
+            let refs = state_git_refs(&app, &alice, repo_id).await;
+            assert!(refs.contains(&"refs/heads/edit-prod-conf".to_string()), "{refs:?}");
+            assert!(refs.contains(&"refs/heads/main".to_string()), "the default branch must still exist, untouched: {refs:?}");
+        }
+
+        /// The whole point of validating `path` against the real,
+        /// currently-declared sources: this is not a general "write any
+        /// file" route. A path that was never declared as a source (even
+        /// a real file that exists in the repo) is refused outright.
+        #[tokio::test]
+        async fn editing_a_path_that_is_not_a_declared_source_is_refused() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("source-edit-repo")).await;
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+            let app = build_app(state);
+
+            let (status, body) = propose_source_edit(&app, &alice, repo_id, &base_sha, "some/random/path.conf", "x=1\n", "edit-random-path", "Edit").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let refs = state_git_refs(&app, &alice, repo_id).await;
+            assert_eq!(refs, vec!["refs/heads/main".to_string()], "an undeclared path must never create a real branch: {refs:?}");
         }
 
         // ------------------------------------------------------------------
