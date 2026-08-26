@@ -182,6 +182,7 @@ version = "0.0.0"
 dependencies = [
  "common",
  "git",
+ "regex",
  "serde",
  "serde-saphyr 1.1.0",
  "serde_json",

@@ -32,6 +32,7 @@ mod l3;
 mod layers;
 mod overlap;
 mod parser;
+mod rules;
 mod store;
 mod yaml_errors;
 
@@ -40,6 +41,10 @@ pub use deployment_store::{StoredDeploymentUnit, VersionSource};
 pub use dialect::{decode as decode_dialect, ConfigDocument, DecodeNote, DocumentFormat};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use layers::{overlay, EffectiveValue, ListStrategy, OverlayPolicy};
+pub use rules::{
+    extract as extract_rules, parse as parse_rules, EndpointRule, ExtractedEndpoint, ExtractedReference, ExtractedVersion, Extracted, ReferenceRule, ResolveSettings, Rule, RulesError,
+    RulesFile, VersionRule,
+};
 pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
 pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, L2Report, Target as L2Target};
 pub use l3::{evaluate as evaluate_l3, Finding, FindingKind, L3Report, SymbolOccurrence};

@@ -1576,3 +1576,35 @@ new diagnostic on the first pass (`ListStrategy`'s manual `Default` impl — cli
 `#[derive(Default)]` + `#[default]`), fixed, back to the 16 pre-existing baseline, zero new.
 
 **Next:** `8e-5`/`8e-6` (`rules.rs`, `resolve.rs`), then `8e-7`/`8e-8`.
+
+## 2026-08-26 — `8e-5` landed: `rules.rs`, declarative extraction
+
+New `crates/architecture/src/rules.rs`: `parse(content) -> Result<RulesFile, RulesError>` (one
+YAML file owns both the `extract:` rule list and the `resolve:` settings §3.4's own worked
+example puts in the same document) + `extract(rules, values: &[EffectiveValue]) -> Extracted`.
+Three rule kinds (`endpoint`/`reference`/`version`); every `key` regex is validated at *parse*
+time to declare a named `element` capture (`endpoint` too, for endpoint rules) — a rule author's
+typo becomes a clear, named error immediately, not a silently-empty extraction forever.
+
+**One real design decision worth recording, because the correction doc's own phrasing could be
+misread as contradicting it:** §3.4 says "the value side always exits through
+`normalize_address`," which reads at first glance like this module's own job. It isn't — §3.5
+states resolution (`${a.b}` substitution) happens *between* extraction and normalization, so a
+freshly-extracted value can still be an unresolved template reference, not yet a real address.
+`rules.rs` therefore returns the raw matched value (`address_raw`); `8e-6`'s resolver runs next,
+and `normalize_address` only ever runs once, at the very end of the pipeline, in `8e-8`'s import
+glue — the same "single point" §10.1 already establishes, just later in a now-longer pipeline
+than the pre-8e design had. Recorded here (and at length in the module's own doc comment) so a
+later pass doesn't "fix" `rules.rs` into calling `normalize_address` prematurely on a template
+string.
+
+**Verification, all real:** `cargo test -p architecture` — 123 passed (11 new `rules` tests,
+including the correction doc's own §3.4 worked example — all four rules plus `resolve:`
+settings — parsed verbatim as a fixture, both missing-named-capture rejections, an invalid-regex
+rejection, the `at`-prefix ConfigMap-`data`-wrapper case, glob-mismatch and non-string-value
+skip behavior). `cargo build --workspace` clean. `make lint` unchanged — 16 pre-existing
+baseline, zero new. New `regex` dependency added (already used elsewhere in the workspace at the
+identical version, e.g. `metadata`, `apps/server`).
+
+**Next:** `8e-6` (`resolve.rs` — the last of the four independent pure functions), then
+`8e-7`/`8e-8`.
