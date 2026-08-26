@@ -27,6 +27,7 @@ mod config_projection;
 mod deployment_store;
 mod dialect;
 mod diagram;
+mod identity;
 mod inventory;
 mod l2;
 mod l3;
@@ -43,6 +44,7 @@ pub use config_projection::{NewConfigKey, NewDeploymentEndpoint, NewEnvironmentS
 pub use deployment_store::{StoredDeploymentUnit, VersionSource};
 pub use dialect::{decode as decode_dialect, ConfigDocument, DecodeNote, DocumentFormat};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
+pub use identity::{compare_layers, IdentityFinding, IdentityFindingKind, LayerKeys};
 pub use layers::{overlay, EffectiveValue, ListStrategy, OverlayPolicy};
 pub use resolve::{resolve, Unresolved};
 pub use rules::{

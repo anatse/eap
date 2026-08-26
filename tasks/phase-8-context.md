@@ -1762,3 +1762,31 @@ proven end-to-end against real git and real Postgres by the three new tests abov
 
 **Next:** `8e-9` (WASM dialect adapter, per-file contract — the last `8e` row), then `8f-1`/
 `8f-2`/`8f-3` (key-set identity, per-kind blocking, visibility/redaction).
+
+## 2026-08-26 — `8f-1` landed: `identity.rs`, key-set sverka
+
+New `crates/architecture/src/identity.rs`: `compare_layers(environment, files: &[LayerKeys]) ->
+Vec<IdentityFinding>`. Pure, no I/O, same discipline as `l2.rs`/`l3.rs` — and, like them when
+they were first written, not yet wired into `run_and_publish`; that wiring (plus per-kind
+blocking) is `8f-2`/`8f-3`'s own job.
+
+**The one real design call this row required, not fully spelled out in the correction doc's own
+sketch:** whether `DuplicateKeyAcrossFiles` should fire for a key re-declared *across* layers (a
+stand overriding a distribution default — the entire point of layering, and something that
+happens on purpose in every normal config) or only *within* one layer (two files at the same
+precedence level, genuinely ambiguous about which one wins). Chose the latter — confirmed by
+re-reading `0054`'s own migration comment (`8e-7`) and `layers.rs`'s own module doc (`8e-4`),
+both of which already said `8f-1` would make exactly this "same layer, two files" distinction,
+so this row honored a commitment made two rows earlier rather than re-deciding it from scratch.
+A test proves the negative case explicitly (`the_same_key_re_declared_across_different_layers_is_not_a_duplicate_finding`)
+so a future reader can't mistake the omission for an oversight.
+
+**Verification, all real:** `cargo test -p architecture` — 154 passed (7 new `identity` tests,
+including one proving comparison happens between *adjacent layers that actually declare a given
+file*, not literal `layer_index + 1` or first-vs-last, via a genuine remove-then-re-add sequence
+across three layers). `cargo build --workspace` clean. `make lint` unchanged — 16 pre-existing
+baseline, zero new.
+
+**Next:** `8e-9` (WASM dialect adapter — explicitly "take last, only against a real customer
+file"), then `8f-2`/`8f-3` (per-kind blocking, visibility/redaction — both need real wiring into
+`apps/server`, unlike every pure-function row so far).
