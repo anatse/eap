@@ -57,6 +57,7 @@ mod rationale;
 mod refs;
 mod region_forwarding;
 mod repos;
+mod repo_stats;
 mod repo_role_bindings;
 mod role_bindings;
 mod code_search_indexer;
@@ -86,8 +87,8 @@ use metadata::{
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
     PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
-    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresRoleBindingRepository,
-    PostgresTaskReferenceRepository, RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
+    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresRepoStarRepository, PostgresRoleBindingRepository,
+    PostgresTaskReferenceRepository, RepoStarRepository, RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -221,6 +222,7 @@ async fn build_state(
         Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
+    let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
     let mirrors: Arc<dyn MirrorRepository> = Arc::new(PostgresMirrorRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
@@ -394,6 +396,7 @@ async fn build_state(
         organizations,
         role_bindings,
         branch_protection,
+        repo_stars,
         mirrors,
         merge_requests,
         mr_reviews,
@@ -960,6 +963,9 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/branches", get(branches::list_branches).post(branches::create_branch))
         .route("/repos/{id}/branches/{name}", axum::routing::delete(branches::delete_branch))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
+        // Backlog item 2: the "about this repository" sidebar API.
+        .route("/repos/{id}/stats", get(repo_stats::get_repo_stats))
+        .route("/repos/{id}/star", post(repo_stats::star_repo).delete(repo_stats::unstar_repo))
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
         // NF-33: "detach" -- see `mirrors::delete_mirror`'s own doc.
         .route("/repos/{id}/mirrors/{mirror_id}", axum::routing::delete(mirrors::delete_mirror))
@@ -1470,6 +1476,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branches", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branches", body: Some(r#"{"name":"x","from":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branches/{name}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/stats", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/star", body: None },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/star", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
@@ -4699,6 +4708,159 @@ mod tests {
         async fn mallory_delete_org_default(app: &Router, auth: &str, org_id: &str, id: &str) -> StatusCode {
             delete_as(app, Some(auth), &format!("/orgs/{org_id}/branch-protection-defaults/{id}")).await.0
         }
+    }
+
+    /// Backlog item 2's own real fixture helper: a fresh repo with an
+    /// arbitrary file set, one real commit, pushed to `main` -- mirrors
+    /// `merge_request_lifecycle::init_branch_with_commit`'s own shape,
+    /// generalized to multiple files in one commit (what a real language-
+    /// breakdown/community-standards test needs, unlike that module's own
+    /// single-file fixtures).
+    async fn setup_repo_with_files(disk_path: &std::path::Path, files: &[(&str, &[u8])]) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        for (path, content) in files {
+            let file_path = work_dir.path().join(path);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&file_path, content).unwrap();
+        }
+        run_git(&["add", "-A"], dir).await;
+        run_git(&["commit", "-m", "init"], dir).await;
+        run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+    }
+
+    /// Backlog item 2, over real HTTP: real byte counts, a real language
+    /// breakdown (percentages of the *classified* bytes, not of every
+    /// byte in the repo -- `Cargo.lock` here is deliberately unclassified
+    /// to prove it's excluded), and a real community-standards checklist
+    /// -- `LICENSE`/`README.md` present, `SECURITY.md`/`CODE_OF_CONDUCT.md`/
+    /// `CONTRIBUTING.md` absent.
+    #[tokio::test]
+    async fn repo_stats_computes_real_size_languages_readme_and_community_standards() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, disk_path) = create_test_repo(&state, &format!("stats-repo-{}", Uuid::new_v4().simple())).await;
+        setup_repo_with_files(
+            &disk_path,
+            &[
+                ("README.md", b"# hi\n" as &[u8]),
+                ("LICENSE", b"MIT\n"),
+                ("src/main.rs", b"fn main() {}\n"),
+                ("Cargo.lock", b"# not a real language\n"),
+            ],
+        )
+        .await;
+        let app = build_app(state);
+
+        let (status, stats) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/stats")).await;
+        assert_eq!(status, StatusCode::OK, "{stats}");
+        assert_eq!(stats["size_bytes"], serde_json::json!(5 + 4 + 13 + 22), "must be the real sum of every file's own real byte count");
+        assert_eq!(stats["fork_count"], serde_json::json!(0));
+        assert_eq!(stats["star_count"], serde_json::json!(0));
+        assert_eq!(stats["starred_by_me"], serde_json::json!(false));
+
+        let community = &stats["community_standards"];
+        assert_eq!(community["readme"], serde_json::json!(true));
+        assert_eq!(community["license"], serde_json::json!(true));
+        assert_eq!(community["security_policy"], serde_json::json!(false));
+        assert_eq!(community["code_of_conduct"], serde_json::json!(false));
+        assert_eq!(community["contributing"], serde_json::json!(false));
+
+        let languages = stats["languages"].as_array().unwrap();
+        assert_eq!(
+            languages.len(),
+            2,
+            "src/main.rs (Rust) and README.md (Markdown) both have a recognized extension; LICENSE and Cargo.lock don't, so they're excluded: {languages:?}"
+        );
+        let rust = languages.iter().find(|l| l["name"] == "Rust").expect("Rust must be classified");
+        assert_eq!(rust["bytes"], serde_json::json!(13));
+    }
+
+    /// The default-branch-has-no-commits-yet case: every number is
+    /// honestly zero/empty/false, not an error -- the same "empty repo is
+    /// a normal state" contract this codebase holds throughout.
+    #[tokio::test]
+    async fn repo_stats_on_an_empty_repository_is_honestly_all_zero() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("empty-stats-repo-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state);
+
+        let (status, stats) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/stats")).await;
+        assert_eq!(status, StatusCode::OK, "{stats}");
+        assert_eq!(stats["size_bytes"], serde_json::json!(0));
+        assert_eq!(stats["languages"], serde_json::json!([]));
+        assert_eq!(stats["community_standards"]["readme"], serde_json::json!(false));
+    }
+
+    /// Star/unstar, over real HTTP: idempotent-by-construction, per-viewer
+    /// (`starred_by_me`), and the total count both a starrer and an
+    /// unrelated viewer see identically.
+    #[tokio::test]
+    async fn starring_and_unstarring_a_repo_round_trips_over_real_http() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let bob = authenticated_as(&state.db_pool, "bob").await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("star-repo-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state);
+
+        let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/star")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (_, alice_view) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/stats")).await;
+        assert_eq!(alice_view["starred_by_me"], serde_json::json!(true));
+        assert_eq!(alice_view["star_count"], serde_json::json!(1));
+
+        let (_, bob_view) = get_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/stats")).await;
+        assert_eq!(bob_view["starred_by_me"], serde_json::json!(false), "starring is per-viewer");
+        assert_eq!(bob_view["star_count"], serde_json::json!(1), "but the total count is the same real number for every viewer");
+
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/star")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/stats")).await;
+        assert_eq!(after["starred_by_me"], serde_json::json!(false));
+        assert_eq!(after["star_count"], serde_json::json!(0));
+    }
+
+    /// Backlog item 2: `PATCH /repos/{id}` grows a `description` field --
+    /// round-trips through `GET /repos/{id}/stats`' own sibling read
+    /// route, `GET /repos/{id}`, and clears back to unset on an empty
+    /// string, the same contract `organization.architecture_doc`'s own
+    /// `PATCH /orgs/{id}` already established.
+    #[tokio::test]
+    async fn repo_description_round_trips_through_patch_and_an_empty_string_clears_it() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (org_id, _disk_path, address) = create_test_repo_in_new_org(&state).await;
+        let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+
+        let (status, patched) =
+            patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "description": "A real description" })).await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["description"], "A real description");
+
+        // No standalone `GET /repos/{id}` route exists -- `list_repos` is
+        // the real, independent re-read that proves the write actually
+        // persisted, not just that this one `RETURNING` clause echoed it
+        // back.
+        let (_, listed) = get_json_as(&app, Some(&alice), &format!("/repos?org_id={org_id}")).await;
+        let fetched = listed.as_array().unwrap().iter().find(|r| r["id"] == serde_json::json!(repo_id.as_uuid())).expect("the repo must be listed");
+        assert_eq!(fetched["description"], "A real description");
+
+        let (status, cleared) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "description": "" })).await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert!(cleared.get("description").is_none(), "an empty string must clear it back to unset (skip_serializing_if omits it): {cleared}");
     }
 
     /// P3-7's real REST route, over real HTTP: `admin` may configure a

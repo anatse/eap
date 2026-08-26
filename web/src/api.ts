@@ -1412,3 +1412,61 @@ export async function proposeSourceEdit(
   await expectOk(res, "POST source edit");
   return (await res.json()) as ProposeArchitectureEditResult;
 }
+
+// ------------------------------------------------------------------
+// Backlog item 2: the "about this repository" sidebar.
+// ------------------------------------------------------------------
+
+export interface LanguageStat {
+  name: string;
+  bytes: number;
+  /// Of the classified bytes only, not of `size_bytes` as a whole.
+  percent: number;
+}
+
+export interface CommunityStandards {
+  readme: boolean;
+  license: boolean;
+  security_policy: boolean;
+  code_of_conduct: boolean;
+  contributing: boolean;
+}
+
+export interface RepoStats {
+  description?: string;
+  size_bytes: number;
+  fork_count: number;
+  star_count: number;
+  starred_by_me: boolean;
+  languages: LanguageStat[];
+  community_standards: CommunityStandards;
+}
+
+/// `GET /repos/{id}/stats` -- everything except the star count/state is
+/// computed live from git on every call, nothing cached.
+export async function getRepoStats(repoId: string): Promise<RepoStats> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/stats`), "GET repo stats");
+  return (await res.json()) as RepoStats;
+}
+
+/// `POST /repos/{id}/star` -- idempotent, requires only `read`.
+export async function starRepo(repoId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/star`, "POST");
+  await expectOk(res, "POST star");
+}
+
+/// `DELETE /repos/{id}/star` -- idempotent.
+export async function unstarRepo(repoId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/star`, "DELETE");
+  await expectOk(res, "DELETE star");
+}
+
+/// `PATCH /repos/{id}` -- requires `admin` on the repo (org-scoped only,
+/// same "no admin distinct from any caller" restriction every other
+/// repo-structural PATCH field already has). An empty string clears the
+/// description back to unset.
+export async function updateRepoDescription(repoId: string, description: string): Promise<{ description?: string }> {
+  const res = await apiMutate(`/repos/${repoId}`, "PATCH", { description });
+  await expectOk(res, "PATCH repo description");
+  return (await res.json()) as { description?: string };
+}

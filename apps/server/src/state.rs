@@ -12,7 +12,7 @@ use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
     BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RoleBindingRepository,
+    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RepoStarRepository, RoleBindingRepository,
     TaskReferenceRepository, TaskTrackerConnector,
 };
 use secrets::SecretStore;
@@ -42,6 +42,10 @@ pub struct AppState {
     /// REST handlers; a separate trait for the same reason `role_bindings`
     /// is one rather than living on `metadata` directly.
     pub branch_protection: Arc<dyn BranchProtectionRepository>,
+    /// `repo_star` rows (backlog item 2) — who starred which repository;
+    /// a separate trait for the same reason `branch_protection` is one
+    /// rather than living on `metadata` directly.
+    pub repo_stars: Arc<dyn RepoStarRepository>,
     /// `mirror_config` rows (P3-7) — pull-mirror settings, read by
     /// `mirror_scheduler`'s periodic sweep and written through
     /// `mirrors.rs`'s REST handler; a separate trait for the same reason

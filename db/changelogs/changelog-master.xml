@@ -71,4 +71,5 @@
     <include file="0057-arch-relation-metadata.sql" relativeToChangelogFile="true"/>
     <include file="0058-merge-request-stacked-on.sql" relativeToChangelogFile="true"/>
     <include file="0059-org-branch-protection-default.sql" relativeToChangelogFile="true"/>
+    <include file="0060-repo-description-and-stars.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

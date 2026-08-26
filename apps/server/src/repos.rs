@@ -129,6 +129,9 @@ pub struct RepoResponse {
     /// the actual "a real push landed" signal), since only that handler
     /// has a real reason to pay for the extra bulk query.
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// Backlog item 2: `None` when never set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -143,6 +146,7 @@ impl From<metadata::Repository> for RepoResponse {
             visibility: repository.visibility.as_str().to_string(),
             archived_at: repository.archived_at,
             updated_at: repository.created_at,
+            description: repository.description,
         }
     }
 }
@@ -164,6 +168,12 @@ pub struct PatchRepoRequest {
     /// decided, per that trait method's own doc.
     #[serde(default)]
     pub default_branch: Option<String>,
+    /// Backlog item 2: absent leaves the description untouched; `""`
+    /// clears it back to unset -- the same "empty string clears" contract
+    /// `organization.architecture_doc`'s own `PATCH /orgs/{id}` already
+    /// established (`orgs::patch_org`, `OrganizationRepository::update_project_fields`).
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -295,6 +305,13 @@ pub async fn patch_repo(
     }
     if let Some(archived) = req.archived {
         repository = match state.metadata.set_repository_archived(repo_id, archived).await {
+            Ok(r) => r,
+            Err(e) => return error_response(e),
+        };
+    }
+    if let Some(description) = &req.description {
+        let description = if description.is_empty() { None } else { Some(description.as_str()) };
+        repository = match state.metadata.set_repository_description(repo_id, description).await {
             Ok(r) => r,
             Err(e) => return error_response(e),
         };

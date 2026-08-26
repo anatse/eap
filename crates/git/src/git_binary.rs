@@ -399,6 +399,35 @@ fn resolve_to_tree<'repo>(repo: &'repo gix::Repository, oid: &Oid) -> Result<gix
         .map_err(|e| Error::Other(format!("failed to resolve {oid} to a tree: {e}")))
 }
 
+/// [`GitBackend::list_files_with_sizes`]'s own real walk -- depth-first,
+/// `prefix` is the path already descended into (empty at the root, so the
+/// first level's own entries get bare names, matching every other path
+/// this crate builds). Loads each blob's real object data once (the same
+/// `entry.object()` [`read_blob_at_path`] already uses) purely to read
+/// its `data.len()` -- content itself is dropped immediately, never
+/// collected, so memory use stays one file at a time regardless of
+/// repository size.
+fn collect_files_with_sizes(tree: &gix::Tree<'_>, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()> {
+    for entry in tree.iter() {
+        let entry = entry.map_err(|e| Error::Other(format!("failed to decode a tree entry under {prefix:?}: {e}")))?;
+        let name = entry.filename().to_string();
+        let full_path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+
+        let object = entry.object().map_err(|e| Error::Other(format!("failed to load the object at {full_path:?}: {e}")))?;
+        if entry.mode().is_tree() {
+            let subtree = object.try_into_tree().map_err(|e| Error::Other(format!("object at {full_path:?} is not a real tree: {e}")))?;
+            collect_files_with_sizes(&subtree, &full_path, out)?;
+        } else if entry.mode().is_blob() {
+            out.push((full_path, object.data.len() as u64));
+        }
+        // Anything else (a symlink, a commit/submodule entry) contributes
+        // neither a size nor a language -- silently skipped, matching
+        // `list_tree`'s own "only files and directories are meaningful
+        // here" posture.
+    }
+    Ok(())
+}
+
 /// A path is treated as binary using the same heuristic `git` itself uses
 /// by default (`core.autocrlf`/`.gitattributes` binary markers aside,
 /// which this doesn't consult): the presence of a NUL byte anywhere in
@@ -839,6 +868,16 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             });
         }
         Ok(Some(entries))
+    }
+
+    async fn list_files_with_sizes(&self, id: RepoId, commit_or_tree: Oid) -> Result<Vec<(String, u64)>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let root_tree = resolve_to_tree(&repo, &commit_or_tree)?;
+
+        let mut files = Vec::new();
+        collect_files_with_sizes(&root_tree, "", &mut files)?;
+        Ok(files)
     }
 
     async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>> {
@@ -3514,6 +3553,22 @@ mod tests {
 
         let result = backend.list_tree(id, c1, "does/not/exist").await.unwrap();
         assert_eq!(result, None, "a nonexistent path is the normal case, not an error");
+    }
+
+    /// Backlog item 2: every real file, at every depth, with its real
+    /// blob size -- proven against the exact byte counts the fixture's
+    /// own `std::fs::write` calls wrote, not just "some positive number."
+    #[tokio::test]
+    async fn list_files_with_sizes_walks_every_depth_with_real_byte_counts() {
+        let (backend, id, c1) = ui1a_fixture_repo().await;
+
+        let mut files = backend.list_files_with_sizes(id, c1).await.unwrap();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![("README.md".to_string(), 5), ("src/main.rs".to_string(), 13), ("src/nested/deep.rs".to_string(), 8)],
+            "must recurse into every subdirectory, with each file's own real content length"
+        );
     }
 
     #[tokio::test]

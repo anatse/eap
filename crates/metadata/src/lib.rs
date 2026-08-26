@@ -31,6 +31,7 @@ pub mod merge_request;
 pub mod mirror;
 pub mod mr_review;
 pub mod organization;
+pub mod repo_star;
 pub mod role_binding;
 pub mod task_reference;
 pub mod task_tracker;
@@ -56,6 +57,7 @@ pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
 pub use mr_review::{required_approvals_satisfied, required_human_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
+pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
@@ -139,6 +141,10 @@ pub struct Repository {
     /// `Write` (only) in `CasbinAuthorizer::enforce` — `Admin` stays live
     /// so an archived repository can still be unarchived.
     pub archived_at: Option<DateTime<Utc>>,
+    /// Backlog item 2: a free-text repository description, shown on the
+    /// "about this repository" sidebar. `None` (the default) means never
+    /// set — distinct from `Some(String::new())` (deliberately cleared).
+    pub description: Option<String>,
 }
 
 /// One `ORG_ROLE_BINDING` that applies to a repository — either attached
@@ -293,6 +299,10 @@ pub trait MetadataRepository: Send + Sync {
     /// actually happened, not a client's clock.
     async fn set_repository_archived(&self, id: RepoId, archived: bool) -> Result<Repository>;
 
+    /// Backlog item 2: sets (or, given `None`, clears) a repository's
+    /// description.
+    async fn set_repository_description(&self, id: RepoId, description: Option<&str>) -> Result<Repository>;
+
     /// NF-37: whether any *other* repository's `fork_network_id` points
     /// at `id` — the one fact `repos::delete_repo` needs to refuse
     /// deleting a repository forks still depend on. `fork_network_id` is
@@ -338,8 +348,18 @@ impl PostgresMetadataRepository {
     }
 }
 
-type RepositoryRow =
-    (Uuid, Option<Uuid>, String, String, DateTime<Utc>, Option<Uuid>, Option<Uuid>, String, Option<DateTime<Utc>>);
+type RepositoryRow = (
+    Uuid,
+    Option<Uuid>,
+    String,
+    String,
+    DateTime<Utc>,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    Option<DateTime<Utc>>,
+    Option<String>,
+);
 
 fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
     Ok(Repository {
@@ -352,6 +372,7 @@ fn row_to_repository(row: RepositoryRow) -> Result<Repository> {
         fork_network_id: row.6.map(RepoId::new),
         visibility: RepoVisibility::parse(&row.7)?,
         archived_at: row.8,
+        description: row.9,
     })
 }
 
@@ -366,7 +387,7 @@ impl MetadataRepository for PostgresMetadataRepository {
     ) -> Result<Repository> {
         let row: RepositoryRow = sqlx::query_as(
             "INSERT INTO repository (id, org_id, path, disk_path) VALUES ($1, $2, $3, $4) \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
         )
         .bind(id.as_uuid())
         .bind(org_id)
@@ -381,7 +402,7 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn get_repository(&self, id: RepoId) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
-            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at \
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description \
              FROM repository WHERE id = $1",
         )
         .bind(id.as_uuid())
@@ -497,7 +518,7 @@ impl MetadataRepository for PostgresMetadataRepository {
         let row: RepositoryRow = sqlx::query_as(
             "INSERT INTO repository (id, org_id, path, disk_path, fork_parent_id, fork_network_id) \
              VALUES ($1, $2, $3, $4, $5, $6) \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
         )
         .bind(id.as_uuid())
         .bind(org_id)
@@ -514,7 +535,7 @@ impl MetadataRepository for PostgresMetadataRepository {
 
     async fn list_fork_network(&self, network_id: RepoId) -> Result<Vec<Repository>> {
         let rows: Vec<RepositoryRow> = sqlx::query_as(
-            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at \
+            "SELECT id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description \
              FROM repository WHERE id = $1 OR fork_network_id = $1 ORDER BY created_at",
         )
         .bind(network_id.as_uuid())
@@ -559,7 +580,7 @@ impl MetadataRepository for PostgresMetadataRepository {
     async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
             "UPDATE repository SET visibility = $2 WHERE id = $1 \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
         )
         .bind(id.as_uuid())
         .bind(visibility.as_str())
@@ -575,10 +596,24 @@ impl MetadataRepository for PostgresMetadataRepository {
         // a caller-supplied timestamp -- see the trait doc.
         let row: Option<RepositoryRow> = sqlx::query_as(
             "UPDATE repository SET archived_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1 \
-             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at",
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
         )
         .bind(id.as_uuid())
         .bind(archived)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        row_to_repository(row.ok_or_else(|| Error::NotFound(format!("repository {id}")))?)
+    }
+
+    async fn set_repository_description(&self, id: RepoId, description: Option<&str>) -> Result<Repository> {
+        let row: Option<RepositoryRow> = sqlx::query_as(
+            "UPDATE repository SET description = $2 WHERE id = $1 \
+             RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
+        )
+        .bind(id.as_uuid())
+        .bind(description)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;

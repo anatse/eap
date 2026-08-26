@@ -324,6 +324,19 @@ pub trait GitBackend: Send + Sync {
     /// is a normal case, not an error" contract: `Ok(None)` when `path`
     /// doesn't exist, or resolves to a file rather than a directory.
     async fn list_tree(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<TreeEntry>>>;
+    /// Backlog item 2 (the "about this repository" sidebar): every real
+    /// file (not directory) reachable from `commit_or_tree`'s own root,
+    /// recursively, with its real blob size in bytes — the language
+    /// breakdown and total repository size the sidebar shows both derive
+    /// from this one walk. In-process via `gix`, same reasoning as
+    /// [`list_tree`](Self::list_tree)/[`read_blob_at_path`](Self::read_blob_at_path):
+    /// no subprocess, no shelling out to `git ls-tree`. Errors, rather than
+    /// an empty result, on an oid that doesn't resolve to a real tree —
+    /// same contract [`diff_tree`](Self::diff_tree) already has; a caller
+    /// resolves a real branch/commit tip first (`resolve_head`/a real ref
+    /// lookup), same as it already must for every other tree-shaped read
+    /// here.
+    async fn list_files_with_sizes(&self, id: RepoId, commit_or_tree: Oid) -> Result<Vec<(String, u64)>>;
     /// Implemented for P2-6 — every commit reachable from `include` but
     /// not from `exclude` (`exclude = None` walks the whole history from
     /// `include`), each with full metadata, via `gix`'s in-process

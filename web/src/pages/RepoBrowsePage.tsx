@@ -13,6 +13,7 @@ import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { Markdown } from "@/components/Markdown";
 import { ReadmePreview } from "@/components/ReadmePreview";
 import { RefSwitcher } from "@/components/RefSwitcher";
+import { RepoStatsSidebar } from "@/components/RepoStatsSidebar";
 import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -422,6 +423,16 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
               </Alert>
             )}
           </div>
+
+          {/* Backlog item 2: the "about this repository" sidebar, only at
+              the repo's own root -- GitHub's own convention, and the one
+              place a viewer arriving fresh at a repository actually looks
+              for this, not three directories deep into a file browse. */}
+          {mode === "tree" && path === "" && (
+            <div className="hidden w-72 shrink-0 lg:block">
+              <RepoStatsSidebar repoId={repoId} />
+            </div>
+          )}
         </div>
       )}
 

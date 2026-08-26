@@ -893,6 +893,80 @@ paths:
           description: Authenticated, but lacks write on this repository, or the branch is protected against force-pushes/deletes.
         "404":
           description: No such branch on this repository.
+  /repos/{id}/stats:
+    get:
+      operationId: getRepoStats
+      summary: The "about this repository" sidebar — real size, language breakdown, README presence, fork count, star count, and a community-standards checklist (backlog item 2).
+      description: >
+        Everything here except the star count/state is computed live from
+        git on every request, nothing cached (`GitBackend::list_files_with_sizes`,
+        one in-process tree walk). A repository whose default branch has
+        no commits yet gets the honest all-zero/all-false answer, not an
+        error.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The stats.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoStatsResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/star:
+    post:
+      operationId: starRepo
+      summary: Star this repository (a per-viewer bookmark, no bearing on the repository itself).
+      description: Idempotent — starring an already-starred repository is a silent no-op. Requires `read`, not `write` (participation, not a structural change).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Starred (or already was).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    delete:
+      operationId: unstarRepo
+      summary: Unstar this repository.
+      description: Idempotent — unstarring a never-starred repository is a silent no-op.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Unstarred (or already wasn't starred).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
   /repos/{id}/mirrors:
     get:
       operationId: listMirrors
@@ -3547,7 +3621,7 @@ components:
           nullable: true
         visibility:
           type: string
-          enum: [private, internal]
+          enum: [private, internal, public]
         archived_at:
           type: string
           format: date-time
@@ -3611,11 +3685,12 @@ components:
           description: The root of this repository's fork network (P1-8). Absent for a non-fork repository.
         visibility:
           type: string
-          enum: [private, internal]
+          enum: [private, internal, public]
           description: >
-            NF-9. `private` (default): governed strictly by ORG_ROLE_BINDINGs.
-            `internal`: any authenticated caller may read it, regardless of
-            binding. No `public` value yet — see NF-36 (anonymous read).
+            NF-9/NF-36. `private` (default): governed strictly by
+            ORG_ROLE_BINDINGs. `internal`: any authenticated caller may
+            read it, regardless of binding. `public`: any caller may read
+            it, authenticated or not.
         archived_at:
           type: string
           format: date-time
@@ -3632,16 +3707,24 @@ components:
             every other repo-returning response (create/patch/fork/import)
             reports its own creation time, the honest answer for a
             response built the moment the repo itself came into being.
+        description:
+          type: string
+          nullable: true
+          description: >
+            Backlog item 2: a free-text repository description, shown on
+            the "about this repository" sidebar (`GET /repos/{id}/stats`).
+            Absent/null when never set.
     PatchRepoRequest:
       type: object
       description: >
-        NF-9/NF-9b (visibility/archived), NF-16 (default_branch). All
-        fields optional and independently applicable — a caller may flip
-        any subset in one request; an absent field leaves it untouched.
+        NF-9/NF-9b (visibility/archived), NF-16 (default_branch), backlog
+        item 2 (description). All fields optional and independently
+        applicable — a caller may flip any subset in one request; an
+        absent field leaves it untouched.
       properties:
         visibility:
           type: string
-          enum: [private, internal]
+          enum: [private, internal, public]
         archived:
           type: boolean
         default_branch:
@@ -3650,6 +3733,61 @@ components:
             The branch's short name (e.g. "main", not "refs/heads/main")
             to make this repository's real default. Must already exist —
             a 400 otherwise.
+        description:
+          type: string
+          description: >-
+            Absent leaves the description untouched; an empty string
+            clears it back to unset.
+    LanguageStat:
+      type: object
+      required: [name, bytes, percent]
+      properties:
+        name:
+          type: string
+        bytes:
+          type: integer
+        percent:
+          type: number
+          description: Of the classified bytes only (files with a recognized language), not of `size_bytes` as a whole.
+    CommunityStandards:
+      type: object
+      required: [readme, license, security_policy, code_of_conduct, contributing]
+      properties:
+        readme:
+          type: boolean
+        license:
+          type: boolean
+        security_policy:
+          type: boolean
+        code_of_conduct:
+          type: boolean
+        contributing:
+          type: boolean
+    RepoStatsResponse:
+      type: object
+      required: [size_bytes, fork_count, star_count, starred_by_me, languages, community_standards]
+      properties:
+        description:
+          type: string
+          nullable: true
+          description: Convenience mirror of `RepoResponse.description` -- absent/null when never set.
+        size_bytes:
+          type: integer
+          description: The real sum of every file's own real blob size at the default branch's current tip.
+        fork_count:
+          type: integer
+          description: Direct forks of this repository (not the whole transitive fork network).
+        star_count:
+          type: integer
+        starred_by_me:
+          type: boolean
+          description: Whether the authenticated caller has starred this repository.
+        languages:
+          type: array
+          items:
+            $ref: "#/components/schemas/LanguageStat"
+        community_standards:
+          $ref: "#/components/schemas/CommunityStandards"
     TreeEntryResponse:
       type: object
       required: [name, oid, is_dir]
