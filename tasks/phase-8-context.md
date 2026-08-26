@@ -1942,3 +1942,36 @@ clean. `make lint` caught and fixed one real new warning (a collapsible `if` in
 `tasks/architecture-model-8e-correction.md` §6 is done. Real, separate future work, named but not
 attempted here: the per-org adapter install/registry/audit machinery that would let an installed
 adapter actually participate in a live import.
+
+## 2026-08-26 — live-verifying `8e-9` on `dogfood` found and fixed a real bug
+
+Rebuilt+restarted the live server with the `8e-9` code and checked the real database — the
+architecture.yaml had already been imported by the *previous* server process (still running the
+pre-`list_source_files` binary, since it hadn't been restarted since `8e-8`'s own last restart),
+so `environment_source` rows existed with the right `path`/`dialect`/`layer_index` but an
+empty-string content digest and zero `config_key` rows for both declared sources — the exact
+signature `list_files_recursive`'s old directory-only behavior would leave for a `path` naming a
+single file. Pushed a trivial follow-up commit to force a fresh import under the now-current
+binary — `docker-compose.yml` (the sole `dev` source) then imported correctly (a real content
+digest, 74 real `config_key` rows), but `web/.env.development` still came back empty.
+
+That second file turned out to be a genuinely different, more interesting bug: `git ls-files`
+confirmed it was **never actually committed to the repository at all** — it matches this repo's
+own blanket `.env.*` `.gitignore` pattern, which sweeps up every `.env.*`-named file including
+this one, despite its own header comment describing it as real, meant-to-be-shared dev defaults
+(`"UI-1b: dev-mode defaults, pinned explicitly rather than left to src/config.ts's own fallback
+values"`), not a personal override. The automated parity tests never caught this because they
+read the file straight off local disk (`std::fs::read`), never through git — a real gap between
+"the file exists on my machine" and "the file exists in the repository" that only a genuine
+live-against-git verification surfaces. Left the `.gitignore` pattern itself alone — that's a
+real, separate hygiene question for the user to decide on, not something to fix unilaterally —
+and instead replaced the phantom source with `docker-compose.demo.yml` as its own second
+environment (`"demo"`, not a second layer of `"dev"` — they're genuinely different deployment
+modes per `DEMO.md`, not one stand with two config layers), a file that actually is committed.
+Re-verified live: both `dev` (74 keys) and `demo` (108 keys) now import with real content digests
+and real extracted `config_key` rows.
+
+**Worth naming plainly**: this is exactly the kind of finding the whole `8e`/`8f` correction was
+motivated by in the first place — a config-reference assumption that looked right until checked
+against a real file. Caught here because the task's own live-verification discipline was applied
+literally, not skipped because the automated test suite was already green.
