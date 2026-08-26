@@ -5,15 +5,21 @@
 # repo depends on but doesn't itself contain, matching plan §8.2's own
 # reasoning for that kind.
 #
-# `dev` is the one real environment this repo's own `docker-compose.yml`
-# / `docker-compose.demo.yml` actually stand up locally -- its own
-# `sources:` point at real files already committed here, not fabricated
-# fixtures: `docker-compose.yml` itself (a plain `yaml`-dialect source,
-# and a real proof that a source's own `path` can name one file
+# Two real, independently real stands this repo already defines, each
+# its own real Compose file -- not layers of one stand (they're
+# genuinely different deployment modes: `dev` runs the app itself via
+# `cargo run` against infra-only containers; `demo` packages the app as
+# two real published images and brings up the whole thing in one
+# command, see `DEMO.md`), so two `environments:`, not one with two
+# `sources:`. Both point at real files already committed here, and both
+# are a real proof that a source's own `path` can name one file
 # directly, not only a directory -- `8e-9`'s own dogfooding found and
-# fixed this gap) and `web/.env.development` (a real `properties`-dialect
-# `.env` file, the same file `web/vite.config.ts` reads at dev-server
-# startup).
+# fixed this gap (a third candidate source, `web/.env.development`, was
+# tried first and dropped: it turned out to be swept up by this repo's
+# own blanket `.env.*` gitignore pattern alongside genuinely personal
+# overrides, despite its own header comment describing it as a real,
+# meant-to-be-shared set of dev defaults -- a real, separate finding,
+# left for the user to decide on rather than fixed here).
 elements:
   - name: EnterpriseGitPlatform
     kind: system
@@ -79,5 +85,9 @@ environments:
     sources:
       - path: docker-compose.yml
         dialect: yaml
-      - path: web/.env.development
-        dialect: properties
+  # The self-contained public demo bundle (`DEMO.md`) -- the app itself
+  # as two published container images, not run from source.
+  - name: demo
+    sources:
+      - path: docker-compose.demo.yml
+        dialect: yaml
