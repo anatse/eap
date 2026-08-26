@@ -1,7 +1,18 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowRight, Info, Lock, Network, Pencil } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
-import { type ArchitectureElementInfo, type ArchitectureInfo, getArchitecture, getBlob, isNotFound, proposeArchitectureEdit } from "@/api";
+import {
+  type ArchitectureElementInfo,
+  type ArchitectureEnvironmentInfo,
+  type ArchitectureInfo,
+  type ArchitectureRelationInfo,
+  type ArchitectureSourceInfo,
+  getArchitecture,
+  getBlob,
+  isNotFound,
+  proposeArchitectureEdit,
+  proposeSourceEdit,
+} from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { ArchitectureDiagram } from "@/components/ArchitectureDiagram";
 import { Badge } from "@/components/ui/badge";
@@ -26,7 +37,11 @@ export function RepoArchitecturePage() {
 
   const [arch, setArch] = useState<ArchitectureInfo | null | "not-found">(null);
   const [error, setError] = useState<string | null>(null);
-  const [editOpen, setEditOpen] = useState(false);
+  // Task 8g: one dialog instance, parameterized by which declared source
+  // is being edited -- "architecture.yaml" for the top-level "Edit"
+  // button, or a specific environment source's own path for one of
+  // `EnvironmentsSection`'s own "Edit" buttons. `null` means closed.
+  const [editingPath, setEditingPath] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -71,7 +86,7 @@ export function RepoArchitecturePage() {
           </BreadcrumbList>
         </Breadcrumb>
         {arch && arch !== "not-found" && !arch.parse_error && (
-          <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
+          <Button variant="outline" size="sm" onClick={() => setEditingPath("architecture.yaml")}>
             <Pencil className="size-3.5" />
             Edit
           </Button>
@@ -103,28 +118,43 @@ export function RepoArchitecturePage() {
         </Card>
       )}
 
-      {arch && arch !== "not-found" && <ArchitectureModel arch={arch} />}
-
       {arch && arch !== "not-found" && (
-        <EditArchitectureDialog repoId={repoId} sourceSha={arch.source_sha} open={editOpen} onOpenChange={setEditOpen} />
+        <ArchitectureModel arch={arch} onEditSource={setEditingPath} />
+      )}
+
+      {arch && arch !== "not-found" && editingPath !== null && (
+        <EditArchitectureDialog
+          repoId={repoId}
+          sourceSha={arch.source_sha}
+          path={editingPath}
+          open={editingPath !== null}
+          onOpenChange={(open) => setEditingPath(open ? editingPath : null)}
+        />
       )}
     </div>
   );
 }
 
-/// Task 8b: proposes a new `architecture.yaml` through a real MR. Loads
-/// the *raw* file text lazily on open via the existing blob route
-/// (`getBlob` — no new read endpoint needed; `GET .../architecture`
+/// Task 8b/8g: proposes a new version of a declared file through a real
+/// MR. Loads the *raw* file text lazily on open via the existing blob
+/// route (`getBlob` — no new read endpoint needed; `GET .../architecture`
 /// itself only ever returns the *parsed* shape). `sourceSha` is the CAS
 /// anchor this dialog was opened with — if the model changed underneath
 /// it, the backend's own `409` message (surfaced via `expectOk`) already
 /// says so in plain language; this dialog just displays it and lets the
 /// user retry after reloading the page.
-function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { repoId: string; sourceSha: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+///
+/// Generalized (8g) to any `path`, not just `architecture.yaml` — an
+/// environment source (e.g. `docker-compose.yml`) goes through the
+/// separate `POST .../architecture/sources/edit` route instead, since
+/// only that route validates `path` against this repo's own declared
+/// sources; `architecture.yaml` keeps using the original route (it isn't
+/// itself a declared `environment_source`).
+function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }: { repoId: string; sourceSha: string; path: string; open: boolean; onOpenChange: (open: boolean) => void }) {
   const navigate = useNavigate();
   const [content, setContent] = useState<string | null>(null);
   const [branch, setBranch] = useState("");
-  const [title, setTitle] = useState("Update architecture.yaml");
+  const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -133,18 +163,18 @@ function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { rep
     if (!open) return;
     setError(null);
     setContent(null);
-    setBranch(`architecture-edit-${Date.now().toString(36)}`);
-    setTitle("Update architecture.yaml");
+    setBranch(`edit-${path.replace(/[^a-zA-Z0-9]+/g, "-")}-${Date.now().toString(36)}`);
+    setTitle(`Update ${path}`);
     setDescription("");
     void (async () => {
       try {
-        const blob = await getBlob(repoId, "architecture.yaml");
+        const blob = await getBlob(repoId, path);
         if (isNotFound(blob)) {
           setError(blob.reason);
           return;
         }
         if (blob.is_binary || blob.content === undefined) {
-          setError("architecture.yaml is reported as binary or empty of readable content -- can't be edited here.");
+          setError(`${path} is reported as binary or empty of readable content -- can't be edited here.`);
           return;
         }
         setContent(blob.content);
@@ -152,14 +182,17 @@ function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { rep
         setError(String(e));
       }
     })();
-  }, [open, repoId]);
+  }, [open, repoId, path]);
 
   async function submit() {
     if (content === null) return;
     setSubmitting(true);
     setError(null);
     try {
-      const result = await proposeArchitectureEdit(repoId, { sourceSha, content, branch, title, description });
+      const result =
+        path === "architecture.yaml"
+          ? await proposeArchitectureEdit(repoId, { sourceSha, content, branch, title, description })
+          : await proposeSourceEdit(repoId, { sourceSha, path, content, branch, title, description });
       onOpenChange(false);
       navigate(`/repos/${repoId}/merge-requests/${result.mr_id}`);
     } catch (e) {
@@ -173,7 +206,7 @@ function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { rep
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Edit architecture.yaml</DialogTitle>
+          <DialogTitle>Edit {path}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           {content === null && !error && <Skeleton className="h-64 w-full rounded-lg" />}
@@ -210,9 +243,9 @@ function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { rep
   );
 }
 
-function ArchitectureModel({ arch }: { arch: ArchitectureInfo }) {
+function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onEditSource: (path: string) => void }) {
   const nodeByElement = new Map(arch.diagram.nodes.map((n) => [n.element_name, n]));
-  const relationsByElement = new Map<string, { from: string; to: string; kind: string | null }[]>();
+  const relationsByElement = new Map<string, ArchitectureRelationInfo[]>();
   for (const relation of arch.relations) {
     for (const key of [relation.from, relation.to]) {
       const list = relationsByElement.get(key) ?? [];
@@ -254,11 +287,13 @@ function ArchitectureModel({ arch }: { arch: ArchitectureInfo }) {
           />
         ))}
       </div>
+
+      {arch.environments.length > 0 && <EnvironmentsSection environments={arch.environments} onEdit={onEditSource} />}
     </div>
   );
 }
 
-function ElementCard({ element, anchorId, relations }: { element: ArchitectureElementInfo; anchorId?: string; relations: { from: string; to: string; kind: string | null }[] }) {
+function ElementCard({ element, anchorId, relations }: { element: ArchitectureElementInfo; anchorId?: string; relations: ArchitectureRelationInfo[] }) {
   return (
     <Card id={anchorId} className="scroll-mt-4 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -292,7 +327,7 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
       {relations.length > 0 && (
         <ul className="mt-2 flex flex-col gap-1 border-t pt-2">
           {relations.map((relation, i) => (
-            <li key={i} className="flex items-center gap-1.5 text-xs">
+            <li key={i} className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className={relation.from === element.name ? "font-medium" : "text-muted-foreground"}>{relation.from}</span>
               <ArrowRight className="size-3 text-muted-foreground" />
               <span className={relation.to === element.name ? "font-medium" : "text-muted-foreground"}>{relation.to}</span>
@@ -301,6 +336,17 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
                   {relation.kind}
                 </Badge>
               )}
+              {relation.protocol && (
+                <Badge variant="secondary" className="text-[10px]">
+                  {relation.protocol}
+                </Badge>
+              )}
+              {relation.port && (
+                <Badge variant="secondary" className="text-[10px]">
+                  :{relation.port}
+                </Badge>
+              )}
+              {relation.data && <span className="text-[10px] text-muted-foreground italic">{relation.data}</span>}
             </li>
           ))}
         </ul>
@@ -313,5 +359,78 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
         </p>
       )}
     </Card>
+  );
+}
+
+/// Task 8g: real per-stand inventory, listed in layer order (as the
+/// server already returns it — lowest precedence first). Addresses the
+/// real user report that a stand used to show as a bare name with no
+/// visible content ("стенды даже не ссылки на инвентори") and that
+/// inventory couldn't be edited from within the architecture page.
+function EnvironmentsSection({ environments, onEdit }: { environments: ArchitectureEnvironmentInfo[]; onEdit: (path: string) => void }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-1.5 text-sm font-medium">
+        <Layers className="size-4 text-muted-foreground" />
+        Environments
+      </div>
+      {environments.map((env) => (
+        <Card key={env.name} className="p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">{env.name}</span>
+            <Badge variant="outline" className="text-xs">
+              {env.sources.length} source{env.sources.length === 1 ? "" : "s"}
+            </Badge>
+          </div>
+          {env.sources.length === 0 ? (
+            <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Info className="size-3" />
+              No sources declared for this environment.
+            </p>
+          ) : (
+            <ul className="mt-2 flex flex-col gap-2 border-t pt-2">
+              {env.sources.map((source, i) => (
+                <SourceRow key={i} source={source} onEdit={onEdit} />
+              ))}
+            </ul>
+          )}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function SourceRow({ source, onEdit }: { source: ArchitectureSourceInfo; onEdit: (path: string) => void }) {
+  if (!source.visible) {
+    return (
+      <li className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <Lock className="size-3" />
+        <span>a repository you can't read</span>
+      </li>
+    );
+  }
+  return (
+    <li className="flex flex-wrap items-center gap-2 text-xs">
+      <span className="font-mono">{source.path}</span>
+      <Badge variant="outline" className="text-[10px]">
+        {source.dialect}
+      </Badge>
+      {source.repo && <span className="text-muted-foreground">in {source.repo}</span>}
+      {source.git_ref && <span className="text-muted-foreground">@{source.git_ref}</span>}
+      {source.last_import_error && (
+        <span className="flex items-center gap-1 text-destructive">
+          <AlertCircle className="size-3" />
+          {source.last_import_error}
+        </span>
+      )}
+      {source.editable ? (
+        <Button variant="ghost" size="sm" className="h-6 px-2 text-[10px]" onClick={() => onEdit(source.path)}>
+          <Pencil className="size-3" />
+          Edit
+        </Button>
+      ) : (
+        <span className="text-muted-foreground">not editable here</span>
+      )}
+    </li>
   );
 }

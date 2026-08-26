@@ -1227,6 +1227,31 @@ export interface ArchitectureRelationInfo {
   from: string;
   to: string;
   kind: string | null;
+  protocol: string | null;
+  port: string | null;
+  data: string | null;
+}
+
+/// Task 8g: a real, declared `environment_source` row for one stand.
+/// `visible: false` means this source names a repo the caller can't
+/// read (the same redaction posture `ArchitectureBindingInfo` already
+/// uses) -- `repo`/`path`/`dialect` still show, `last_import_error`
+/// does not (it can leak content shape). `editable` is only ever true
+/// for a same-repo source (v1 scope) -- see `proposeSourceEdit`.
+export interface ArchitectureSourceInfo {
+  path: string;
+  dialect: string;
+  layer_index: number;
+  git_ref: string | null;
+  repo: string | null;
+  visible: boolean;
+  editable: boolean;
+  last_import_error: string | null;
+}
+
+export interface ArchitectureEnvironmentInfo {
+  name: string;
+  sources: ArchitectureSourceInfo[];
 }
 
 /// Matches `ArchitectureDiagramNode` (`components/ArchitectureDiagram.tsx`)
@@ -1244,6 +1269,7 @@ export interface ArchitectureInfo {
   elements: ArchitectureElementInfo[];
   relations: ArchitectureRelationInfo[];
   diagram: { mermaid_source: string; nodes: ArchitectureDiagramNodeInfo[] };
+  environments: ArchitectureEnvironmentInfo[];
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
@@ -1281,5 +1307,25 @@ export async function proposeArchitectureEdit(
     description: args.description ?? "",
   });
   await expectOk(res, "POST architecture edit");
+  return (await res.json()) as ProposeArchitectureEditResult;
+}
+
+/// `POST /repos/{id}/architecture/sources/edit` (task 8g) -- same shape
+/// and CAS contract as `proposeArchitectureEdit`, generalized to any
+/// same-repo declared `environment_source` path (the backend refuses a
+/// `path` that isn't one of this repo's own declared sources).
+export async function proposeSourceEdit(
+  repoId: string,
+  args: { sourceSha: string; path: string; content: string; branch: string; title: string; description?: string },
+): Promise<ProposeArchitectureEditResult> {
+  const res = await apiMutate(`/repos/${repoId}/architecture/sources/edit`, "POST", {
+    source_sha: args.sourceSha,
+    path: args.path,
+    content: args.content,
+    branch: args.branch,
+    title: args.title,
+    description: args.description ?? "",
+  });
+  await expectOk(res, "POST source edit");
   return (await res.json()) as ProposeArchitectureEditResult;
 }
