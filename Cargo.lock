@@ -184,6 +184,7 @@ dependencies = [
  "git",
  "serde",
  "serde-saphyr 1.1.0",
+ "serde_json",
  "sqlx",
  "test-support",
  "thiserror 2.0.20",

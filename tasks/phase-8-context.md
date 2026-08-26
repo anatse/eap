@@ -1505,3 +1505,41 @@ unrelated to this change, not investigated further (out of this row's scope). `c
 `rules.rs`, `resolve.rs`), any order or in parallel; then `8e-7`/`8e-8` (schema + the real
 multi-source import pipeline, which is what finally makes `single_builtin_source`'s guard
 obsolete).
+
+## 2026-08-26 — `8e-3` landed: `dialect.rs`, the five built-in dialects
+
+New `crates/architecture/src/dialect.rs`: `decode(path, dialect, bytes) -> Result<ConfigDocument,
+DecodeNote>`, pure, no I/O, one function per real dialect named in the correction doc §3.2 —
+`properties` (`.conf`, dot-expansion), `yaml`, `json`, `conf_yml`, `ini_inventory`. `builtin` is
+explicitly *not* decoded here — it stays `parse_inventory`'s own pre-8e format, and `decode`
+refuses it by name so the boundary is never ambiguous.
+
+**Two decisions worth recording because they weren't spelled out in the correction doc's own
+worked examples:**
+- `conf_yml`'s "БЕЗ ВЛОЖЕННОСТИ" (no nesting) claim (`migration-fp-conf.md` §2.2.3) reads, on
+  inspection, as "no *extra* nesting beyond what the YAML itself states" — i.e. `conf_yml` never
+  applies `properties`' own dot-expansion to a literal dotted key. Both facts are now proven by
+  one test decoding the identical key `a.b.c` under both dialects: `conf_yml` keeps it as one
+  flat `"a.b.c"` string key, `properties` genuinely nests it three levels deep. Without that
+  contrast the two dialects would have been structurally identical and the row's own DoD
+  ("proving it does not nest") would have had nothing real to test.
+- `serde_json`'s `Value` deserialization has no built-in recursion-depth budget the way
+  `serde_saphyr` (already used for `yaml`/`conf_yml`, with an explicit budget matching
+  `parser.rs`'s own established discipline) does — a `[[[[...` bomb well within the 256 KiB file
+  cap could reach thousands of nesting levels and overflow the stack *before* any of this
+  module's own checks ever ran. Added a linear, string-aware bracket-depth pre-scan that runs
+  over the raw bytes before `serde_json::from_slice` is ever called — the identical "checked
+  before a single byte is handed to the parser" posture `parser.rs`'s own size check documents,
+  applied to a real gap this task surfaced in a library the crate hadn't used directly before.
+
+**Verification, all real:** `cargo test -p architecture` — 102 passed (16 new `dialect` tests,
+covering every dialect's happy path, its own named failure modes, the `conf_yml`/`properties`
+contrast, the JSON bomb, the `builtin`-is-refused-here boundary, and non-UTF-8/oversized input
+for every dialect). `cargo build --workspace` clean. `make lint` caught one real new diagnostic
+on the first pass (a complex nested `HashMap` type in `decode_ini_inventory`'s local variable) —
+fixed with a `HostEntry` type alias, back to the 16 pre-existing `result_large_err` baseline,
+zero new. New `serde_json` dependency added to `crates/architecture/Cargo.toml` (previously only
+`apps/server` depended on it directly).
+
+**Next:** `8e-4`/`8e-5`/`8e-6` (`layers.rs`, `rules.rs`, `resolve.rs` — the remaining three
+independent pure functions, any order), then `8e-7`/`8e-8`.

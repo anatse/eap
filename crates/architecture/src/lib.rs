@@ -24,6 +24,7 @@
 mod address;
 mod conformance_setting;
 mod deployment_store;
+mod dialect;
 mod diagram;
 mod inventory;
 mod l2;
@@ -35,6 +36,7 @@ mod yaml_errors;
 
 pub use address::normalize_address;
 pub use deployment_store::{StoredDeploymentUnit, VersionSource};
+pub use dialect::{decode as decode_dialect, ConfigDocument, DecodeNote, DocumentFormat};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
 pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, L2Report, Target as L2Target};
