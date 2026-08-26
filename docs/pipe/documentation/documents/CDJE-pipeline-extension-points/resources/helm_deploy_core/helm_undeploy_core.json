@@ -1,0 +1,40 @@
+{
+  "parameters": {
+    "CHARTS": "{{ applications.keys() | join(' ') }}",
+    "RELEASE_NAME_TEMPLATE": "{{ releaseNameTemplate | default('%s') }}",
+    "COMMON_SCRIPTS_DIR": "{{ pipeline_repo }}/resources/ru/mycompany/extensions_source/cmd",
+    "delay": "5",
+    "serial": [
+      "{{ 1 if env['Тип развертывания'] is defined and env['Тип развертывания'].startswith('плавная раскатка в Kubernetes/OpenShift') else '100%' }}"
+    ],
+    "groups_multiClusters": true,
+    "allowedSecrets_multiClusters": true
+  },
+  "jenkinsProtocol": true,
+  "run": {
+    "ansible": [
+      {
+        "role": "{{common_scripts_dir}}/command",
+        "parameters": {
+          "COMMON_ARGS": "--no-hooks --install --skip-crds --wait --wait-for-jobs",
+          "command_list": [
+            ". $COMMON_SCRIPTS_DIR/k8s/common/log.sh",
+            ". $COMMON_SCRIPTS_DIR/k8s/helm/helm_helpers.sh",
+            "auth=\"--kube-apiserver=$openshiftCluster --kube-token=$(get_cluster_token \"$currentCluster\") --namespace=$openshiftProjectName --kube-insecure-skip-tls-verify\"",
+            "for chart in $CHARTS;do",
+            "    if [[ -n $CHART_FILTER_REGEX ]] && [[ ! $chart =~ $CHART_FILTER_REGEX ]];then continue; fi",
+            "    helm uninstall $auth $(printf \"$RELEASE_NAME_TEMPLATE\" $chart ) &",
+            "    pid=$! && PID_LIST+=\"$pid \" && debug \"PID процесса удаления релиза '$(printf \"$RELEASE_NAME_TEMPLATE\" $chart )': $pid\"",
+            "done",
+            "if [[ -n $PID_LIST ]]; then",
+            "   for pid in $PID_LIST; do",
+            "       debug \"Старт ожидания pid '$pid'\" && wait \"$pid\" || RC=1",
+            "   done",
+            "fi",
+            "if [[ $RC == 1 ]];then exit 1; fi"
+          ]
+        }
+      }
+    ]
+  }
+}

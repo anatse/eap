@@ -1,0 +1,10 @@
+name: Этап 1
+service_data: {}
+steps:
+  - name: Этап1_Шаг1
+    type: Cmd
+    service_data:
+      hidden: "true"
+      enabled: "forced"
+    step_params:
+      command: echo {{stage1_step1}}

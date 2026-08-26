@@ -1,0 +1,38 @@
+{
+  "common": {
+    "vendor": {
+      "filenames": [
+        "*ibm*.jar"
+      ],
+      "paths": [
+        "**package/bh/data-dictionary-load-web.jar",
+        "**/bh/**/mock-mmt-cloud-26.2.2.jar"
+      ],
+      "dir": [
+        "**/package/conf",
+        "**/__MACOSX"
+      ],
+      "hashes": {
+        "<...>": "spring"
+      }
+    },
+    "party": {
+      "filenames": [
+        "core*.jar"
+      ],
+      "paths": [
+      ],
+      "dir": [
+        "**/pl/**/lang"
+      ],
+      "hashes": {
+      }
+    }
+  },
+  "java": {
+    "useMavenCentral": true,
+    "getLicenses": true
+  },
+  "include": ["*.zip","*.war","*.ear", "*.tar*", "*.jar", "*.js"],
+  "exclude": ["*jar-with-dependencies.jar"]
+}

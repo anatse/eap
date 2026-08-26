@@ -1,0 +1,323 @@
+enable: true
+description: 'Очистка чек сумм liquibase'
+withJobs:
+  - deploy
+failJobOnError: true
+jenkinsArtifacts: true
+visible: true
+allowedSecrets:
+  - DB
+  - db
+  - gateway_client_cer
+  - gateway_client_key
+  - gateway_client_keystore
+  - ssl.jdbc.keyStorePassword
+  - ssl.jdbc.trustStorePassword
+  - ssl.jdbc.KeyStoreFromFile
+  - ssl.jdbc.TrustStoreFromFile
+  - TRUST_STORE_PASSWORD
+  - KEY_STORE_PASSWORD
+whenSelected: [ ]
+parameters:
+  SLEEP_TIME: 5
+  DB_SCRIPTS: "%{ dbscripts | to_json | string }%"
+  LIQ_DATABASECHANGELOG: "{{ database_change_log_custom | default('LIQ_DATABASECHANGELOG')  }}"
+  LIQ_DATABASECHANGELOGLOCK: "{{ database_change_log_lock_custom | default('LIQ_DATABASECHANGELOGLOCK') }}"
+  LIQ_MAIN_CLASS: "{{ custom_liq_class | default('liquibase.integration.commandline.Main') }}"
+  LIQ_UNZIP_DIR: "{{ distr_unpack_dir | default('/tmp/liquibase') + '/dbscripts/' }}"
+  LIQ_LOG_PATH: "{{ playbook_dir }}/log"
+  LIQ: "{{ scripts_hub }}/liquibase/install.sh"
+  LIQ_DEFAULT_LOG_LEVEL: "{{ liquibase_log_level | default('INFO') }}"
+  LIQ_LIST_NAMES: "0001_changelog;0002_changelog;0003_changelog;0004_changelog;0005_changelog;0006_changelog;0007_changelog;0008_changelog;0009_changelog;0010_changelog;0011_changelog;0012_changelog;0013_changelog;0015_changelog;0016_changelog"
+  KEY_STORE_PATH: "%{ lookup('env', 'WORKSPACE')+'/'+lookup('custom_vars', 'ssl.jdbc.KeyStoreFromFile') if lookup('custom_vars', 'ssl.jdbc.KeyStoreFromFile',default='Not Found') != 'Not Found' else 'Not Found' }%"
+  TRUST_STORE_PATH: "%{ lookup('env', 'WORKSPACE')+'/'+lookup('custom_vars', 'ssl.jdbc.TrustStoreFromFile') if lookup('custom_vars', 'ssl.jdbc.TrustStoreFromFile',default='Not Found') != 'Not Found' else 'Not Found' }%"
+  LIQ_DB_LIST_IS_PARALLEL: "{{ liq_db_list_is_parallel | default('false') }}"
+group_vars:
+  default:
+    vars:
+      custom_censored: false
+      liq_commands: |
+        checkSslMode(){
+          local url="$1"
+          if  grep -q "ssl=true\|PROTOCOL=TCPS\|PROTOCOL=tcps" <<< "$url" ; then
+            echo "Включен TCPS для БД: $url"
+            export TRUST_STORE_PASSWORD=%{ '$'+'{' }%TRUST_STORE_PASSWORD:-$ssl_jdbc_trustStorePassword}
+            export KEY_STORE_PASSWORD=%{ '$'+'{' }%KEY_STORE_PASSWORD:-$ssl_jdbc_keyStorePassword}
+            if [ -z "$TRUST_STORE_PATH" ] || [[ "$TRUST_STORE_PATH" == 'Not Found' ]]; then
+              echo "TRUST_STORE_PATH не задан."
+              if [ -z "$KEY_STORE_PATH" ] || [[ "$KEY_STORE_PATH" == 'Not Found' ]]; then
+                  echo "KEY_STORE_PATH не задан."
+                  if [ ! -z "$gateway_client_keystore" ]; then
+                     echo "Создание trust jks сертификата из  gateway_client_keystore"
+        
+                    if [ -z "$TRUST_STORE_PASSWORD" ]; then
+                      echo "TRUST_STORE_PASSWORD буден с генерирован"
+                      export TRUST_STORE_PASSWORD=$(date +%s | sha256sum | base64 | head -c 8)
+                    fi
+        
+                    export TRUST_STORE_PATH="$(pwd)/trustStore.jks"
+        
+                    gateway_client_keystore_path="$(pwd)/gateway_client_keystore.pem"
+                    echo "$gateway_client_keystore" | base64 -d > "$gateway_client_keystore_path"
+        
+                    awk 'split_after == 1 {n++;split_after=0} /-----END CERTIFICATE-----/ {split_after=1} {print > "ca_cert_" n ".pem"}' < "%{ '$'+'{' }%gateway_client_keystore_path}"
+                    for cert in ca_cert_*; do keytool -noprompt -import -file $cert -alias $cert -keystore %{ '$'+'{' }%TRUST_STORE_PATH} -deststoretype JKS -storepass %{ '$'+'{' }%TRUST_STORE_PASSWORD} ; done
+        
+                    rm -rf ca_cert_* "%{ '$'+'{' }%gateway_client_keystore_path}"
+        
+                   fi
+        
+                else
+                  export TRUST_STORE_PATH=%{ '$'+'{' }%KEY_STORE_PATH}
+                  export TRUST_STORE_PASSWORD=%{ '$'+'{' }%KEY_STORE_PASSWORD}
+                fi
+        
+            fi
+        
+        
+            if [ -z "$KEY_STORE_PATH" ] || [[ "$KEY_STORE_PATH" == 'Not Found' ]]; then
+              echo "KEY_STORE_PATH не задан."
+        
+              if [ -z "$KEY_STORE_PASSWORD" ]; then
+
+                echo "KEY_STORE_PASSWORD буден с генерирован"
+                export KEY_STORE_PASSWORD=$(date +%s | sha256sum | base64 | head -c 8)
+              fi
+        
+        
+        
+              if [ ! -z "$gateway_client_cer" ] && [ ! -z "$gateway_client_key" ] && [ ! -z "$gateway_client_keystore" ]; then
+                echo "Создание jks сертификата из gateway_client_cer и gateway_client_key"
+                gateway_client_cert_path="$(pwd)/gateway_client_cert.pem"
+                gateway_client_key_path="$(pwd)/gateway_client_key.pem"
+                gateway_client_keystore_path="$(pwd)/gateway_client_keystore.pem"
+        
+                echo "$gateway_client_cer" | base64 -d > "$gateway_client_cert_path"
+                echo "$gateway_client_key" | base64 -d > "$gateway_client_key_path"
+                echo "$gateway_client_keystore" | base64 -d > "$gateway_client_keystore_path"
+                export KEY_STORE_PATH="$(pwd)/client_desktop.jks"
+        
+                openssl pkcs12 -export -in %{ '$'+'{' }%gateway_client_cert_path} -inkey %{ '$'+'{' }%gateway_client_key_path} -out %{ '$'+'{' }%KEY_STORE_PATH/.jks/.p12} -name client_desktop -CAfile %{ '$'+'{' }%gateway_client_keystore_path} -caname root -passout pass:%{ '$'+'{' }%KEY_STORE_PASSWORD}
+                keytool -importkeystore -deststorepass %{ '$'+'{' }%KEY_STORE_PASSWORD} -destkeypass %{ '$'+'{' }%KEY_STORE_PASSWORD} -destkeystore %{ '$'+'{' }%KEY_STORE_PATH} -deststoretype JKS -srckeystore %{ '$'+'{' }%KEY_STORE_PATH/.jks/.p12} -srcstoretype PKCS12 -srcstorepass %{ '$'+'{' }%KEY_STORE_PASSWORD} -alias client_desktop
+        
+                rm -f "$gateway_client_cert_path" "$gateway_client_key_path" "$gateway_client_keystore_path" "%{ '$'+'{' }%KEY_STORE_PATH/.jks/.p12}"
+        
+              fi
+            fi
+          fi
+        }
+        
+        # Общий вызов liquibase/install.sh из script_hub
+        executeLiquibaseCommand(){
+              local index="$1"
+              ([ ! -z  "$2" ] &&  [[ "$2" != '' ]] ) && declare condition="$2" 
+              ([ ! -z  "$3" ] &&  [[ "$3" != '' ]]) && declare post_callback="$3" 
+              local extra_params="$4"
+              local LIQUIBASE_LOG_FILE_CUSTOM="$5"
+              local status=true
+              if [[ %{'$'+'{'}%DB_VARS["$index,URL"]} != 'db_list' ]]; then
+                [ ! -z "$LIQUIBASE_LOG_FILE_CUSTOM" ] && ext_params="--log_file $LIQUIBASE_LOG_FILE_CUSTOM $extra_params" || ext_params=$extra_params
+                checkSslMode "%{'$'+'{'}%DB_VARS["$index,URL"]}"
+                [ -z "$condition" ] && status=true
+        
+                if [ ! -z "$condition" ]; then
+                  ("$condition" "$index") && status=true || status=false 
+                fi 
+        
+                [[ $status == true ]] && $LIQ -u %{'$'+'{'}%DB_VARS["$index,USERNAME"]} -p %{'$'+'{'}%DB_VARS["$index,PASSWORD"]} --url %{'$'+'{'}%DB_VARS["$index,URL"]} --schema %{'$'+'{'}%DB_VARS["$index,SCHEMA"]} --action "$TYPE" %{'$'+'{'}%DB_VARS["$index,DEFINITIONS"]} $ext_params
+                [ -z  "$post_callback" ] || "$post_callback" "$index" "$LIQUIBASE_LOG_FILE_CUSTOM"
+        
+              else
+                  local count_db_list=%{'$'+'{'}%DB_VARS["$index,DB_LIST_COUNT"]}
+                  PID_LIST=()
+                  for db_list_i in $( seq 0 $(( count_db_list -1 ))); do
+                    declare params="$db_list_i"
+                    local LIQ_DB_LIST_USERNAME=%{'$'+'{'}%DB_VARS["$index,DB_LIST_USERNAME_$db_list_i"]}
+                    local LIQ_DB_LIST_PASSWORD="%{'$'+'{'}%DB_VARS["$index,DB_LIST_PASSWORD_$db_list_i"]}"
+                    local LIQ_DB_LIST_URL="%{'$'+'{'}%DB_VARS["$index,DB_LIST_URL_$db_list_i"]}"
+                    local LIQ_DB_LIST_SCHEMA="%{'$'+'{'}%DB_VARS["$index,DB_LIST_SСHEMA_$db_list_i"]}"
+                    if [[ %{'$'+'{'}%LIQ_DB_LIST_SCHEMA} == 'null' ]]; then
+                      local LIQ_DB_LIST_SCHEMA=%{'$'+'{'}%DB_VARS["$index,SCHEMA"]}
+                    fi 
+                    checkSslMode "%{'$'+'{'}%LIQ_DB_LIST_URL}"
+                    [ -z "$condition" ] && status=true
+        
+                    if [ ! -z "$condition" ]; then
+                      ("$condition" "$index" "$params") && status=true || status=false 
+                    fi 
+                    [ ! -z "$LIQUIBASE_LOG_FILE_CUSTOM" ] && local LIQUIBASE_LOG_FILE_CUSTOM_DB_LIST=%{'$'+'{'}%LIQUIBASE_LOG_FILE_CUSTOM/service_command/service_command_$params} && ext_params="--log_file $LIQUIBASE_LOG_FILE_CUSTOM_DB_LIST $extra_params" || ext_params=$extra_params
+                    if [[ $is_parallel == true  || $is_parallel == 'true'  ]];then
+                      if [[ $status == true ]]; then 
+                         $LIQ -u %{'$'+'{'}%LIQ_DB_LIST_USERNAME} -p %{'$'+'{'}%LIQ_DB_LIST_PASSWORD} --url %{'$'+'{'}%LIQ_DB_LIST_URL} --schema %{'$'+'{'}%LIQ_DB_LIST_SCHEMA} --action "$TYPE" %{'$'+'{'}%DB_VARS["$index,DEFINITIONS"]} $ext_params &
+                         pid=$! && PID_LIST+=("$pid") && echo "Запущен LIQ на базе данных %{'$'+'{'}%LIQ_DB_LIST_URL} для скрипта %{'$'+'{'}%DB_VARS["$index,FILE"]} на БД  %{'$'+'{'}%LIQ_DB_LIST_URL} c командой $TYPE, pid $pid" 
+                         DB_VARS["$index,DB_LIST_PID_$pid"]="$params"
+                      fi
+                    else 
+                      [[ $status == true ]] && $LIQ -u %{'$'+'{'}%LIQ_DB_LIST_USERNAME} -p %{'$'+'{'}%LIQ_DB_LIST_PASSWORD} --url %{'$'+'{'}%LIQ_DB_LIST_URL} --schema %{'$'+'{'}%LIQ_DB_LIST_SCHEMA} --action "$TYPE" %{'$'+'{'}%DB_VARS["$index,DEFINITIONS"]} $ext_params
+                      [ -z "$post_callback" ] || "$post_callback" "$index" "$LIQUIBASE_LOG_FILE_CUSTOM_DB_LIST" "$params"
+                    fi
+                  done
+                  for pid in "%{'$'+'{'}%PID_LIST[@]}"; do
+                      echo "Старт ожидания pid '$pid'" && wait "$pid" || RC=1
+                      local params=%{'$'+'{'}%DB_VARS["$index,DB_LIST_PID_$pid"]}
+                      [ ! -z "$LIQUIBASE_LOG_FILE_CUSTOM" ] && LIQUIBASE_LOG_FILE_CUSTOM_DB_LIST=%{'$'+'{'}%LIQUIBASE_LOG_FILE_CUSTOM/service_command/service_command_$params}
+                      [ ! -z "$post_callback" ] && "$post_callback" "$index" "$LIQUIBASE_LOG_FILE_CUSTOM_DB_LIST" "$params"                                                          
+                  done
+                  if [[ $RC == 1 ]];then exit 1; fi
+              fi 
+        
+        }
+        
+        # Вызов liquibase/install.sh из script_hub c --action clearCheckSums
+        commandClearCheckSums(){
+              local TYPE='clearCheckSums'
+              local index="$1"
+              local params="$2"
+              local is_parallel=%{'$'+'{'}%LIQ_DB_LIST_IS_PARALLEL:-false}
+              echo "debug: Выполнение  команды  $TYPE на базе данных %{ '$'+'{' }%DB_VARS["$index,URL"]} для скрипта %{ '$'+'{' }%DB_VARS["$index,FILE"]}" 
+              executeLiquibaseCommand "$index" '' '' "$params"
+        }
+      
+
+      init_liq_env: |
+        # Вспомогательные функции по склейке строк
+          joinByString() {
+            local separator="$1"
+            shift
+            local first="$1"
+            shift
+            printf "%s" "$first" "%{ '$'+'{' }%@/#/$separator}"
+        }
+        # Вспомогательные функции по обработки параметра db_list
+        processDbList(){
+          local item="$1" 
+          local index="$2"
+          local db_list_i=0
+          readarray -t db_list < <(echo $item | jq -c -r '.db_list[]')
+        
+          for db_list_item in "%{ '$'+'{' }%db_list[@]}"; do
+            if [ "$( jq 'has("enabled")' <<< $db_list_item )" == "true" ]; then
+              if [ "$( echo $db_list_item | jq -r '.enabled' )" == "true" ]; then
+                DB_VARS["$index,DB_LIST_URL_$db_list_i"]=$(echo $db_list_item | jq -r '.url')
+                DB_VARS["$index,DB_LIST_USERNAME_$db_list_i"]=$(echo $db_list_item | jq -r '.username')
+                DB_VARS["$index,DB_LIST_SСHEMA_$db_list_i"]=$(echo $db_list_item | jq -r '.schema')
+                DB_VARS["$index,DB_LIST_PASSWORD_$db_list_i"]=$(echo $db_list_item | jq -r '.password')
+                local db_list_i=$((db_list_i+1))
+              fi
+            fi
+          done
+          DB_VARS["$index,DB_LIST_COUNT"]=$db_list_i
+        }
+        
+        # Вспомогательные функции по обработки параметра definitions
+        processDefinitions(){
+            local item="$1" 
+            local index="$2"
+            readarray -t definitions < <(echo $item | jq -r '.definitions[]')
+            join_definitions=$(joinByString ';-D' "%{ '$'+'{' }%definitions[@]}")
+            if [ ! -z "$join_definitions" ]; then
+              join_definitions="--java_property -D$join_definitions"
+            fi
+            DB_VARS["$index,DEFINITIONS"]=$join_definitions
+        }
+        
+        # Вспомогательные функции по обработки параметра dirs_include
+        processDirsInclude(){
+          local item="$1" 
+          local index="$2"
+          readarray -t dirs_include < <(echo $item | jq -r '.dirs_include[]')
+          join_dirs_include=$(joinByString ';' "%{ '$'+'{' }%dirs_include[@]}")
+          DB_VARS["$index,DIRS_SCRIPTS"]=$join_dirs_include
+        }
+        
+        # Валидация dbscripts в формате json
+        validate_dbscripts(){
+          if jq -e . >/dev/null 2>&1 <<<"$1"; then
+            echo "debug: Переменная dbscripts из distrib.yml валидна"
+            return 0
+          else
+            echo "Ошибка валидации dbscripts из distrib.yml, не удалось прочитать его как JSON" >> /dev/stderr
+            return 1
+          fi
+        }
+        
+        
+        # Вычитывание dbscripts в формате json в переменную окружения 
+        processDbScriptsEnv(){
+          local json_data="%{ '$'+'{' }%1//\\\"/\\\\\\\"}"
+          local i=0
+          # Объявление глобальной переменной для хранения данных с параметрами подключения к БД и скриптов для выполнения Liquibase
+          declare -gA DB_VARS
+          validate_dbscripts "$json_data"
+          echo "debug: обработка dbscripts начата"
+          while read item; do
+            DB_VARS["$i,URL"]=$(echo "$item" | jq -r '.url' )
+            DB_VARS["$i,USERNAME"]=$(echo "$item" | jq -r '.username')
+            DB_VARS["$i,PASSWORD"]=$(echo "$item" | jq -r '.password')
+            DB_VARS["$i,FILE"]=$(echo "$item" | jq -r '.file')
+            DB_VARS["$i,SCHEMA"]=$(echo "$item" | jq -r '.schema')
+            DB_VARS["$i,NO_DB_SUFFIX"]=$(echo $item | jq -r '.no_db_suffix')
+            DB_VARS["$i,ROLLBACK_ADD_RAW"]=$(echo "$item" | jq -r '.liq_rollback_add_raw')
+        
+            # Проверка на наличие списка баз данных
+            if [ "$( jq 'has("db_list")' <<< $item )" == "true" ]; then
+              echo "debug: обработка dbscripts db_list"
+              # заменяем параметр url на db_list
+              DB_VARS["$i,URL"]='db_list'
+              processDbList "$item" "$i"
+            fi
+        
+            # Проверка на наличие параметра definitions
+            if [ "$( jq 'has("definitions")' <<< $item )" == "true" ]; then
+              echo "debug: обработка dbscripts definitions"
+              processDefinitions "$item" "$i"
+            fi
+        
+            # проверка на наличие параметра dirs_include
+            if [ "$( jq 'has("dirs_include")' <<< $item )" == "true" ]; then
+              echo "debug: обработка dbscripts dirs_include"
+              processDirsInclude "$item" "$i"
+            fi
+        
+            local i=$((i+1))
+          done <<< "$(echo "$json_data" | jq -c -r '.[]')"
+          echo "debug: обработка dbscripts завершена"
+        }
+        # Валидация url для подключения к БД
+        validateUrl(){
+            if [ -z "$1" ] ; then
+              echo "Url для подключения БД не задан, либо пустой" > /dev/stderr
+              return 1
+          fi
+        }
+        
+        # установка параметров исполнения среды
+        initUserVars(){
+          local index="$1"
+          local db_file=$(basename %{'$'+'{'}%DB_VARS["$index,FILE"]})
+          # Вычисляем Tag для фиксации состояния БД
+          DB_VARS["$index,TAG"]=$(echo "$DISTRIB_VERSION" | sed -r 's/[,]+/_/g')_$(basename %{'$'+'{'}%db_file})
+          # Вычисляем путь к рабочей директории  (workflow dir)
+          DB_VARS["$index,SCRIPT_PATH"]="$LIQ_UNZIP_DIR/$(basename %{'$'+'{'}%db_file} .zip)"
+          validateUrl "%{'$'+'{'}%DB_VARS["$index,URL"]}"
+          # Вычисляем путь к zip файлу cо скриптами для выполнения Liquibase
+          DB_VARS["$index,ZIP_DB_SCRIPTS"]="{{ distr_unpack_dir }}/%{'$'+'{'}%DB_VARS["$index,FILE"]}"
+        }
+
+run:
+  ansible:
+    role: '{{ common_scripts_dir }}/command'
+    parameters:
+      module_name: 'Очистка ЧекСуммы БД'
+      command_list:
+        - set -e
+        - chmod 0755 $LIQ
+        - "%{ init_liq_env }%"
+        - "%{ liq_commands }%"
+        - processDbScriptsEnv "$DB_SCRIPTS"
+        - len=$(echo $DB_SCRIPTS | jq '. | length')
+        - for i in $( seq 0 $(( len - 1 ))); do
+        -   initUserVars "$i"
+        -   commandClearCheckSums "$i" "--workflow-zip %{ '$'+'{' }%DB_VARS["$i,ZIP_DB_SCRIPTS"]} --workflow-zip-mode 'delete'"
+        -   echo "Выполнен Очистка Чек Суммы %{ '$'+'{' }%DB_VARS["$i,FILE"]} на базе данных %{ '$'+'{' }%DB_VARS["$i,URL"]}" | tee -a "$ARTIFACTS_DIR/$DIGITAL_REPORT"
+        - done

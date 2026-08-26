@@ -1,0 +1,211 @@
+jobs_properties:
+  [
+      "FOR_STARTMANAGER":
+    {
+      "url": "https://jenkins.<domain-name>/<project-name>/",
+      "subUrl": "UNIMON/Tengri/deploy_agent_test",
+      "pass": "${JENKINS_PASS_DELTA}",
+      "user": "CAB-SA-TGRDPNSD",
+      "standType": "IFT",
+      "agentName": "unimon",
+      "FPName": "STARTMANAGER",
+      "properties":
+      {
+        "CONFIG_DIR": "{{config_dir}}",
+        "SUBSYSTEM": "UNIMON_CLIENT_TENGRI_ALPHA_NEXUS2",
+        "COMPONENTS": "Основное приложение UNIMON_CLIENT_TENGRI_ALPHA_NEXUS2",
+        "DISTRIB_VERSION": "D-04.000.00-2859_client",
+        "OSE_CLUSTERS": "universal",
+        "PARAMS": "BRANCH:R4,OPENSHIFT_DEPLOY:true,OPENSHIFT_EGRESS_SERVICE:true,OPENSHIFT_EGRESS_GATEWAY:true,OPENSHIFT_EGRESS_SERVICEENTRY:true,OPENSHIFT_EGRESS_VIRTUALSERVICE:true,OPENSHIFT_EGRESS_ENVOYFILTER:true,OPENSHIFT_EGRESS_DSR:true",
+        "DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER]",
+        "DEPLOY_TO_OSE_NAMESPACE_FIELD": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_FIELD]",
+        "DEPLOY_TO_OSE_NAMESPACE_INCLUDE_OR_EXCLUDE_FILES": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_INCLUDE_OR_EXCLUDE_FILES]",
+        "DEPLOY_TO_OSE_NAMESPACE_TOKEN": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_TOKEN]",
+        "DEPLOY_TO_OSE_NAMESPACE_SECRET_RESOURCES": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_SECRET_RESOURCES]",
+      },
+    },
+      "FOR_STARTMANAGER2":
+    {
+      "url": "https://jenkins.<domain-name>/<project-name>/",
+      "subUrl": "UNIMON/Tengri/deploy_agent_test",
+      "pass": "${JENKINS_PASS_DELTA}",
+      "user": "CAB-SA-TGRDPNSD",
+      "standType": "PSI",
+      "agentName": "unimon",
+      "FPName": "STARTMANAGER",
+      "properties":
+      {
+        "CONFIG_DIR": "{{config_dir}}",
+        "SUBSYSTEM": "UNIMON_CLIENT_TENGRI_ALPHA_NEXUS2",
+        "COMPONENTS": "Основное приложение UNIMON_CLIENT_TENGRI_ALPHA_NEXUS2",
+        "DISTRIB_VERSION": "D-04.000.00-2859_client",
+        "OSE_CLUSTERS": "universal",
+        "PARAMS": "BRANCH:R4,OPENSHIFT_DEPLOY:true,OPENSHIFT_EGRESS_SERVICE:true,OPENSHIFT_EGRESS_GATEWAY:true,OPENSHIFT_EGRESS_SERVICEENTRY:true,OPENSHIFT_EGRESS_VIRTUALSERVICE:true,OPENSHIFT_EGRESS_ENVOYFILTER:true,OPENSHIFT_EGRESS_DSR:true",
+        "DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER": "$[unimon_agent2_DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER]",
+        "DEPLOY_TO_OSE_NAMESPACE_FIELD": "$[unimon_agent2_DEPLOY_TO_OSE_NAMESPACE_FIELD]",
+        "DEPLOY_TO_OSE_NAMESPACE_INCLUDE_OR_EXCLUDE_FILES": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_INCLUDE_OR_EXCLUDE_FILES]",
+        "DEPLOY_TO_OSE_NAMESPACE_TOKEN": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_TOKEN]",
+        "DEPLOY_TO_OSE_NAMESPACE_SECRET_RESOURCES": "$[unimon_agent_DEPLOY_TO_OSE_NAMESPACE_SECRET_RESOURCES]",
+      },
+    },
+  ]
+installer.jenkins.nexus.jenkinsCred: NEXUS_TENGRI_TGRSPNSD
+installer.nexus.full.url: https://nexus.<domain-name>/nexus/content/repositories/Nexus_PROD/
+installer.secrets.jenkinsCred: <...>
+scenarioGitCred: NEXUS_TENGRI_TGRDPNSD
+installer.mode: dev
+
+# common properties
+config_dir: "unimon_agent_pvm4"
+rollout_type: "test"
+# ======== properties for UNIMON ======== #
+unimon_agent_DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER: |
+  {
+    "openshiftCluster": "https://api.dev-gen1-ds.<host>:<port>",
+    "openshiftSATokenCred": "ose_token_cred_ift",
+    "openshiftProjectName": "i-as-tengri-solution",
+    "openshiftAppsDomain": "apps.dev-gen1-ds.<host>",
+    "openshiftWebConsole": "https://console-openshift-console.apps.dev-gen1-ds.<host>/k8s/cluster/projects",
+    "dockerRegistry": "registry.<host>",
+    "openshiftRoutersFQDN": [
+        "< IP_ADDRESS >"
+    ]
+  }
+unimon_agent_DEPLOY_TO_OSE_NAMESPACE_FIELD: |
+  {
+    "fp_repo/conf/custom_property.conf.yml": {
+      "UNIMON_LOGGER_PPRB_ENABLE": false,
+      "UNIMON_LOGGER_<project-name>_ENABLE": true,
+      "UNIMON_FEDERATE_METRICS_ENABLE": true
+    },
+    "distrib_repo/conf/distrib.yml": {
+      "pipeline-extras": {
+        "deploy-common-secrets": "false",
+        "filter-istio-se": "false"
+      },
+      "secrets": [],
+      "istio-secrets": []
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.all.conf": {
+      "agent.ose.istio.all.common.egressAppSelector": "egressgateway-umon",
+      "agent.ose.istio.all.common.egressIstioSelector": "egressgateway-umon",
+      "audit.enabled": "false",
+      "istio-control-plane-project": "control-panel-synapse-ift",
+      "istio-envoy-image": "registry.redhat.io\\/openshift-service-mesh\\/proxyv2-<...>",
+      "istio.egress.caCertificate.name": "root.crt",
+      "istio.egress.privateKey.name": "tls.key",
+      "istio.egress.clientCertificate.name": "tls.crt",
+      "unimon.custom.ose.deployment.spec.template.spec.containers.image.registry": "registry.<host>",
+      "kubernetes.address": "<...>",
+      "logger.fluent-bit.docker.image.path": "\\/tengri\\/fluent-bit@<...>",
+      "logger.fluent-bit.docker.executable.file.path": "\\/opt\\/td-agent-bit\\/bin\\/td-agent-bit",
+      "logger.labels.standid": "IFT_INT",
+      "logger.pprb.host": "",
+      "logger.pprb.endpoint": "",
+      "logger.pprb.port": "",
+      "logger.pprb.vs.port": "443",
+      "logger.<project-name>.kafka.bootstrap.servers": "tvlss-tgr000029.<host>:<port>,tvlss-tgr000033.<host>:<port>,tvlss-tgr000034.<host>:<port>,tvlss-tgr000035.<host>:<port>,tvlss-tgr000036.<host>:<port>,tvlss-tgr000037.<host>:<port>",
+      "logger.<project-name>.kafka.topic.name": "Tengri.unimon_logs",
+      "logger.<project-name>.kafka.security.protocol": "SSL",
+      "kafka.broker.port": "<...>",
+      "unimon.common.secret.name": "secret-${fpi-name}.${distrib.release.version}"
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.unimon-agent.conf": {
+      "TENANT": "Tengri",
+      "unimon-agent.sidecar.istio.exclude.outbound.ports": "2020,3000,8080,8081,443,9080,9081",
+      "unimon-agent.scraping.federate.enable": "enabled_federate",
+      "monitoring.imagePullSecrets.name": "nexus3"
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.unimon-sender.conf": {
+      "unimon-sender.openshift.autoscaling.minReplicas": "1",
+      "kafka.bootstrap.servers": "tvlss-tgr000029.<host>:<port>,tvlss-tgr000033.<host>:<port>,tvlss-tgr000034.<host>:<port>,tvlss-tgr000035.<host>:<port>,tvlss-tgr000036.<host>:<port>,tvlss-tgr000037.<host>:<port>",
+      "kafka.topic": "Tengri.unimon_default_metrics",
+      "kafka.ssl.enabled": "true",
+      "unimon.server.enable": "false"
+    }
+  }
+
+unimon_agent_DEPLOY_TO_OSE_NAMESPACE_INCLUDE_OR_EXCLUDE_FILES: |
+  {
+    "exclude": [
+        "distrib_repo/conf/k8s/base/istio/deployments/egress/egress-dc.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-dsr-unimon-server.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-ef-ott-auth.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-ott-logback-config.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-se-http-server.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-se-tcp-ott.yaml",
+        "distrib_repo/conf/k8s/base/istio/config/egress/egress-vs-unimon-server.yaml",
+        "distrib_repo/conf/k8s/base/secrets/unimon-client-passwords.yaml",
+        "distrib_repo/conf/k8s/base/secrets/unimon-logger-kafka-certs.yaml",
+        "distrib_repo/conf/k8s/base/secrets/unimon-sender-kafka-certs.yaml"
+    ]
+  }
+unimon_agent_DEPLOY_TO_OSE_NAMESPACE_TOKEN: ""
+unimon_agent_DEPLOY_TO_OSE_NAMESPACE_SECRET_RESOURCES: "tengri_unimon_kafka_secrets_delta_pvm4"
+unimon_agent_SECRETS_AUTO_CREATION: "disable_secrets"
+
+unimon_agent2_DEPLOY_TO_OSE_NAMESPACE_MULTICLUSTER: |
+  {
+    "openshiftCluster": "https://api.dev-gen.<host>:<port>",
+    "openshiftSATokenCred": "idevgen-tengri-unimon",
+    "openshiftProjectName": "idevgen-tengri-unimon",
+    "openshiftAppsDomain": "apps.dev-gen.<host>",
+    "openshiftWebConsole": "https://console-openshift-console.apps.dev-gen.<host>/k8s/cluster/projects",
+    "dockerRegistry": "registry.<host>",
+    "openshiftRoutersFQDN": [
+        "< IP_ADDRESS >"
+    ]
+  }
+unimon_agent2_DEPLOY_TO_OSE_NAMESPACE_FIELD: |
+  {
+    "fp_repo/conf/custom_property.conf.yml": {
+      "UNIMON_LOGGER_PPRB_ENABLE": false,
+      "UNIMON_LOGGER_<project-name>_ENABLE": true,
+      "UNIMON_FEDERATE_METRICS_ENABLE": true
+    },
+    "distrib_repo/conf/distrib.yml": {
+      "pipeline-extras": {
+        "deploy-common-secrets": "false",
+        "filter-istio-se": "false"
+      },
+      "secrets": [],
+      "istio-secrets": []
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.all.conf": {
+      "agent.ose.istio.all.common.egressAppSelector": "egressgateway-umon",
+      "agent.ose.istio.all.common.egressIstioSelector": "egressgateway-umon",
+      "audit.enabled": "false",
+      "istio-control-plane-project": "idevgen-control-panel-synapse",
+      "istio-envoy-image": "registry.redhat.io\\/openshift-service-mesh\\/proxyv2-<...>",
+      "istio.egress.caCertificate.name": "root.crt",
+      "istio.egress.privateKey.name": "tls.key",
+      "istio.egress.clientCertificate.name": "tls.crt",
+      "unimon.custom.ose.deployment.spec.template.spec.containers.image.registry": "registry.<host>",
+      "kubernetes.address": "<...>",
+      "logger.fluent-bit.docker.image.path": "\\/tengri\\/fluent-bit@<...>",
+      "logger.fluent-bit.docker.executable.file.path": "\\/opt\\/td-agent-bit\\/bin\\/td-agent-bit",
+      "logger.labels.standid": "IFT_INT",
+      "logger.pprb.host": "",
+      "logger.pprb.endpoint": "",
+      "logger.pprb.port": "",
+      "logger.pprb.vs.port": "443",
+      "logger.<project-name>.kafka.bootstrap.servers": "tvlss-tgr000029.<host>:<port>,tvlss-tgr000033.<host>:<port>,tvlss-tgr000034.<host>:<port>,tvlss-tgr000035.<host>:<port>,tvlss-tgr000036.<host>:<port>,tvlss-tgr000037.<host>:<port>",
+      "logger.<project-name>.kafka.topic.name": "Tengri.unimon_logs",
+      "logger.<project-name>.kafka.security.protocol": "SSL",
+      "kafka.broker.port": "<...>",
+      "unimon.common.secret.name": "secret-${fpi-name}.${distrib.release.version}"
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.unimon-agent.conf": {
+      "TENANT": "Tengri",
+      "unimon-agent.sidecar.istio.exclude.outbound.ports": "<...>,<...>,<...>",
+      "unimon-agent.scraping.federate.enable": "enabled_federate",
+      "monitoring.imagePullSecrets.name": "nexus3"
+    },
+    "fp_repo/conf/config/parameters/opm_unimon.unimon-sender.conf": {
+      "unimon-sender.openshift.autoscaling.minReplicas": "1",
+      "kafka.bootstrap.servers": "tvlss-tgr000029.<host>:<port>,tvlss-tgr000033.<host>:<port>,tvlss-tgr000034.<host>:<port>,tvlss-tgr000035.<host>:<port>,tvlss-tgr000036.<host>:<port>,tvlss-tgr000037.<host>:<port>",
+      "kafka.topic": "Tengri.unimon_default_metrics",
+      "kafka.ssl.enabled": "true",
+      "unimon.server.enable": "false"
+    }
+  }

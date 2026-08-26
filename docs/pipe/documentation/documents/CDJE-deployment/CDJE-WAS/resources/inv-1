@@ -1,0 +1,40 @@
+# Файл inventory
+[all:vars]
+# Имя кластера
+was_cluster_name="EFS_Clu"
+was_server_name="server1"
+[dmgr]
+{ HOST_NAME_1 } ansible_host={ HOST_NAME_1 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
+{ HOST_NAME_2 } ansible_host={ HOST_NAME_2 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
+[local]
+localhost ansible_connection=local
+[nginx_mm]
+{ HOST_NAME_3 } ansible_host={ HOST_NAME_3 } ansible_user="{{ NGINX_IAG_SSH_USER }}" ansible_ssh_pass="{{ NGINX_IAG_SSH_PASS }}"
+{ HOST_NAME_4 } ansible_host={ HOST_NAME_4 } ansible_user="{{ NGINX_IAG_SSH_USER }}" ansible_ssh_pass="{{ NGINX_IAG_SSH_PASS }}"
+[nginx_was_mm]
+{ HOST_NAME_1 } ansible_host={ HOST_NAME_1 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
+{ HOST_NAME_2 } ansible_host={ HOST_NAME_2 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
+[wmq_QMGR_INNER_P2_1]
+{ HOST_NAME_5 } ansible_host={ HOST_NAME_5 } ansible_user="{{ MQ_SSH_USER }}" ansible_ssh_pass="{{ MQ_SSH_PASS }}"
+[wmq_QMGR_INNER_P2_2]
+{ HOST_NAME_6 } ansible_host={ HOST_NAME_6 } ansible_user="{{ MQ_SSH_USER }}" ansible_ssh_pass="{{ MQ_SSH_PASS }}"
+[wmq_QMGR_INTER_P2_1]
+{ HOST_NAME_7 } ansible_host={ HOST_NAME_7 } ansible_user="{{ MQ_SSH_USER }}" ansible_ssh_pass="{{ MQ_SSH_PASS }}"
+[wmq_QMGR_INTER_P2_2]
+{ HOST_NAME_8 } ansible_host={ HOST_NAME_8 } ansible_user="{{ MQ_SSH_USER }}" ansible_ssh_pass="{{ MQ_SSH_PASS }}"
+
+[hosts:children]
+dmgr
+local
+nginx_mm
+wmq_QMGR_INNER_P2_1
+wmq_QMGR_INNER_P2_2
+wmq_QMGR_INTER_P2_1
+wmq_QMGR_INTER_P2_2
+[secure:children]
+dmgr
+local
+wmq_QMGR_INNER_P2_1
+wmq_QMGR_INNER_P2_2
+wmq_QMGR_INTER_P2_1
+wmq_QMGR_INTER_P2_2

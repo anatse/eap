@@ -1,0 +1,39 @@
+parameters:
+  DU_LIST: '{{ applications.keys() | join('','') }}'
+  TIMEOUT: '{{ openshiftWaitForDeploySeconds }}'
+  SCRIPT_DIR: '{{ pipeline_repo }}/resources/ru/mycompany/extensions_source/cmd/k8s'
+  MANIFEST_DIR: '{{ processedDistribPath }}/package/conf/k8s'
+  default_k8s_template: true
+  groups_multiClusters: true
+  allowedSecrets_multiClusters: true
+jenkinsProtocol: true
+run:
+  ansible:
+    - role: '{{common_scripts_dir}}/command'
+      parameters:
+        command_list:
+          - |
+            . $SCRIPT_DIR/common/tool.sh
+            python3 $SCRIPT_DIR/pvdot_rollout/pvdot_k8s_rollout.py \
+                --token="$(get_k8s_cluster_token)" \
+                --server=$openshiftCluster \
+                --namespace=$openshiftProjectName \
+                --dir=$MANIFEST_DIR/$currentCluster \
+                --du-list=$DU_LIST \
+                --timeout=$TIMEOUT 
+
+dryrun:
+  ansible:
+    - role: '{{common_scripts_dir}}/command'
+      parameters:
+        command_list:
+          - |
+            . $SCRIPT_DIR/common/tool.sh
+            python3 $SCRIPT_DIR/pvdot_rollout/pvdot_k8s_rollout.py \
+              --token="$(get_k8s_cluster_token)" \
+              --server=$openshiftCluster \
+              --namespace=$openshiftProjectName \
+              --dir=$MANIFEST_DIR/$currentCluster \
+              --du-list=$DU_LIST \
+              --timeout=$TIMEOUT \
+              --dry_run

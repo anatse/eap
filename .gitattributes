@@ -5,4 +5,5 @@
 *.doc binary
 *.jar binary
 *.xlsx binary
+*.zip binary
 vendor/**/* binary

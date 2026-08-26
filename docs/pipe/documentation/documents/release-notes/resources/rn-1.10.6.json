@@ -1,0 +1,92 @@
+{
+  "release_id": "DOT.93",
+  "product_name": "Platform V DevOps Tools",
+  "product_code": "DOT",
+  "release_name": "Platform V DevOps Tools 1.10.6",
+  "version_number": "1.10.6",
+  "components": [
+    {
+      "id": "7569612157333602305",
+      "code": "CDJE",
+      "version": "1.10.6",
+      "product": {
+        "id": "DOT",
+        "name": "Platform V DevOps Tools"
+      },
+      "product_release_id": "DOT.93"
+    }
+  ],
+  "scope": {
+    "DOT": {
+      "changes": [
+        {
+          "id": "7569892815295348737",
+          "key": "CRPV-103877",
+          "name": "Доработка KAFKA_UPDATE_FP",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-103877",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-32791",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        }
+      ],
+      "bugs": [
+        {
+          "id": "7569892444461793283",
+          "key": "SBTSUPPORT-65132",
+          "name": "Не работает публикация RN",
+          "task_kind": "bug",
+          "issue_type": null,
+          "link": "https://jira.sberbank.ru/browse/SBTSUPPORT-65132",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "sberproject"
+        },
+        {
+          "id": "7569892573310812161",
+          "key": "SBTSUPPORT-62484",
+          "name": "Устранена проблема, возникающая при скачивании репозитория приложения, если ветка содержит в названии символ \"/\"",
+          "task_kind": "bug",
+          "issue_type": null,
+          "link": "https://jira.sberbank.ru/browse/SBTSUPPORT-62484",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "sberproject"
+        },
+        {
+          "id": "7569892676390027265",
+          "key": "SBTSUPPORT-65844",
+          "name": "Неправильно сформированная ссылка в логе и статусе сборки",
+          "task_kind": "bug",
+          "issue_type": null,
+          "link": "https://jira.sberbank.ru/browse/SBTSUPPORT-65844",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "sberproject"
+        }
+      ],
+      "cve": []
+    }
+  }
+}

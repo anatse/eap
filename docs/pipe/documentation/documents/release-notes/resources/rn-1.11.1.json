@@ -1,0 +1,230 @@
+{
+  "release_id": "DOT.94",
+  "product_name": "Platform V DevOps Tools",
+  "product_code": "DOT",
+  "release_name": "Platform V DevOps Tools 1.11.1",
+  "version_number": "1.11.1",
+  "components": [
+    {
+      "id": "7576964829833854977",
+      "code": "CIJE",
+      "version": "1.11.1",
+      "product": {
+        "id": "DOT",
+        "name": "Platform V DevOps Tools"
+      },
+      "product_release_id": "DOT.94"
+    },
+    {
+      "id": "7576964829833854978",
+      "code": "CDJE",
+      "version": "1.11.1",
+      "product": {
+        "id": "DOT",
+        "name": "Platform V DevOps Tools"
+      },
+      "product_release_id": "DOT.94"
+    },
+    {
+      "id": "7576964829833854979",
+      "code": "DTDS",
+      "version": "1.11.1",
+      "product": {
+        "id": "DOT",
+        "name": "Platform V DevOps Tools"
+      },
+      "product_release_id": "DOT.94"
+    }
+  ],
+  "scope": {
+    "DOT": {
+      "changes": [
+        {
+          "id": "7576969434038796289",
+          "key": "CRPV-86789",
+          "name": "Реализовать средства автоматизации, позволяющие сопоставить ФП и группы K8S-кластеров",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-86789",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-29845",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576971465797009411",
+          "key": "CRPV-40416",
+          "name": "Доработать multiClusters",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-40416",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-26475",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576971689135308801",
+          "key": "CRPV-104255",
+          "name": "Механизм добавления пользовательских полей в графический интерфейс Jenkins",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-104255",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-33110",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576969434038796291",
+          "key": "CRPV-40330",
+          "name": "Доработать отображение списка OSE_CLUSTERS интерфейс джобы деплоя",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-40330",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-26477",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576971465797009409",
+          "key": "CRPV-100196",
+          "name": "Лишний вывод в точке расширения",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-100196",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-32450",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576972027226750977",
+          "key": "CRPV-16290",
+          "name": "Добавление синтетической переменной мультикластера",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-16290",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-18281",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": "ПО / Software",
+          "source": "jira"
+        },
+        {
+          "id": "7576972027226750979",
+          "key": "CRPV-66199",
+          "name": "[CIJE] Оптимизация скачивания репозиториев на этапе \"Получение конфигурации проекта\"",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-66199",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-29132",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        },
+        {
+          "id": "7576972027226750981",
+          "key": "CRPV-104142",
+          "name": "Версионирование - Сборка образов с дистрибутивом",
+          "task_kind": "evolution",
+          "issue_type": "Epic",
+          "link": "https://dzo.sw.sbc.space/jira/browse/CRPV-104142",
+          "components": null,
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": "CRPLTFRM-32977",
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "jira"
+        }
+      ],
+      "bugs": [
+        {
+          "id": "7576969154865922049",
+          "key": "STS-169639",
+          "name": "Дефект документации",
+          "task_kind": "bug",
+          "issue_type": "bug_sts",
+          "link": "https://portal.works.prod.sbt/swtr/units/current/unit/STS-169639",
+          "components": [
+            "None - Нет Компонента"
+          ],
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": "Документация / Documentation",
+          "source": "tasktracker"
+        },
+        {
+          "id": "7576968261751406593",
+          "key": "SBTSUPPORT - 25713",
+          "name": "Ошибка в примере настройки гибкого удаления ресурсов из K8S",
+          "task_kind": "bug",
+          "issue_type": null,
+          "link": "https://support.sbertech.ru/sd/operator/#uuid:serviceCall$47395787",
+          "components": [
+            "CDJE"
+          ],
+          "counterpart": "SBTSUPPORT-66083",
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": null,
+          "source": "sberproject"
+        },
+        {
+          "id": "7576969154865922051",
+          "key": "STS-174747",
+          "name": "[DTDS] Распаковка дистрибутива не проходит без дополнительного параметра newMode: false",
+          "task_kind": "bug",
+          "issue_type": "bug_sts",
+          "link": "https://portal.works.prod.sbt/swtr/units/current/unit/STS-174747",
+          "components": [
+            "DTDS"
+          ],
+          "counterpart": null,
+          "bug_codes": null,
+          "sigma_origin": null,
+          "tech_debt": null,
+          "deviation_type": null,
+          "defect_type": "Документация / Documentation",
+          "source": "tasktracker"
+        }
+      ],
+      "cve": []
+    }
+  }
+}
