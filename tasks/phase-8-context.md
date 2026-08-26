@@ -1608,3 +1608,41 @@ identical version, e.g. `metadata`, `apps/server`).
 
 **Next:** `8e-6` (`resolve.rs` — the last of the four independent pure functions), then
 `8e-7`/`8e-8`.
+
+## 2026-08-26 — `8e-6` landed: `resolve.rs`. All four pure functions (`8e-3`..`8e-6`) done
+
+New `crates/architecture/src/resolve.rs`: `resolve(raw, values: &[EffectiveValue], settings) ->
+Result<serde_json::Value, Unresolved>`. Three narrow syntaxes only, matched by precise regexes,
+never a real template engine — anything else that merely *looks* Jinja-shaped (`| bool`, a
+`groups['web']` index, `{% if %}` control flow) is refused as `Unresolved::UnsupportedConstruct`
+rather than silently left looking resolved or half-guessed at. This is the row the correction
+doc's own §1 called out as the reason the shipped `l2.rs` "would resolve nothing on real data" —
+a real address is usually two chained `lookup()` calls into a different file entirely, and this
+module is what makes that chain actually resolvable.
+
+**One real design call worth recording:** an empty `ResolveSettings.syntaxes` (the common case —
+no `resolve:` section written at all) enables all three built-in syntaxes rather than none. The
+alternative (empty = strict, nothing ever resolves) would silently produce zero resolutions for
+every customer who never bothered to write a `resolve:` block, which is the common case, not the
+exception — a footgun this module avoids by treating "unspecified" as "the sensible default,"
+matching the same posture `8e-2`'s own `inventory_path: X` desugaring already established for
+"the customer didn't opt into the new shape, give them the old behavior for free."
+
+**Verification, all real:** `cargo test -p architecture` — 141 passed (18 new `resolve` tests,
+including `R1.7-yaml-migration.md` §3.1 and §3.2's own worked examples transcribed verbatim, the
+correction doc's own §1 `ledger.host`/`ledger.port` two-placeholder example, a direct
+self-reference and a two-hop cycle, a chain exceeding `max_depth`, every unsupported-construct
+case named in the row's own DoD, a disabled-syntax-stays-literal case, and one true end-to-end
+test chaining a real `layers::overlay()` output straight into `resolve()`). `cargo build
+--workspace` clean. `make lint` — 16 pre-existing baseline, zero new, clean on the very first
+pass (no fix-up needed this time).
+
+This closes all four independent pure-function rows (`8e-3` `dialect.rs`, `8e-4` `layers.rs`,
+`8e-5` `rules.rs`, `8e-6` `resolve.rs`) — every piece of the corrected inventory model now exists
+as a tested, composable pure function. **Next:** `8e-7` (schema: `environment_source`,
+`deployment_endpoint`, `config_key` tables, `deployment_reference` alterations,
+`architecture_conformance_setting.blocking_kinds`) and `8e-8` (rework
+`apps/server/src/architecture_import.rs` into the real multi-source pipeline — decode → overlay
+→ extract → resolve → normalize → store — which is what finally retires
+`single_builtin_source`'s guard from `8e-2`). Both need all four pure functions, which now
+exist.
