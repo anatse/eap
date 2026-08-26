@@ -54,27 +54,51 @@ relations:
   - from: web
     to: server
     kind: calls
+    protocol: https
+    port: "8080"
+    data: REST API calls, session/PAT auth
   - from: server
     to: PgBouncer
     kind: connects_to
+    protocol: postgresql
+    port: "6432"
+    data: pooled SQL queries
   - from: PgBouncer
     to: Postgres
     kind: connects_to
+    protocol: postgresql
+    port: "5432"
+    data: pooled SQL queries
   - from: server
     to: Redpanda
     kind: produces_and_consumes
+    protocol: kafka
+    port: "9092"
+    data: domain events (RepositoryUpdated, etc.)
   - from: server
     to: Keycloak
     kind: verifies_tokens_via
+    protocol: https
+    port: "8081"
+    data: JWT verification (JWKS), OIDC login
   - from: server
     to: MinIO
     kind: stores_blobs_in
+    protocol: https
+    port: "9000"
+    data: blob content (S3 API)
   - from: server
     to: Vault
     kind: encrypts_secrets_via
+    protocol: https
+    port: "8200"
+    data: envelope-encryption key material (Transit engine)
   - from: server
     to: OpenObserve
     kind: sends_logs_to
+    protocol: otlp/grpc
+    port: "5081"
+    data: logs and traces
 
 environments:
   # The `docker-compose.yml`-based local stand -- `k8s/dev-stack/` stands
