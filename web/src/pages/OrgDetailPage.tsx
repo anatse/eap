@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertCircle, Building2 } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { getOrg, type OrgSummary } from "@/api";
+import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
@@ -66,6 +67,8 @@ export function OrgDetailPage() {
           <ProjectPanel org={org} onUpdated={setOrg} />
           <Separator />
           <RoleBindingsPanel orgId={org.id} />
+          <Separator />
+          <OrgBranchProtectionDefaultsPanel orgId={org.id} />
           <Separator />
           <TaskReferencePatternsPanel orgId={org.id} />
           <Separator />

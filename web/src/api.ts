@@ -119,6 +119,30 @@ export interface BranchProtectionRule {
   allowed_pushers: string[];
 }
 
+export interface OrgBranchProtectionDefault {
+  id: string;
+  org_id: string;
+  pattern: string;
+  block_direct_push: boolean;
+  block_force_push: boolean;
+  required_approvals: number;
+  allowed_pushers: string[];
+}
+
+/// One entry of `GET /repos/{id}/branch-protection`'s own `inherited`
+/// list -- an org-level default this repo would apply, unless
+/// `shadowed_by_repo_rule` says a rule in `rules` already overrides it
+/// for the identical pattern.
+export interface InheritedBranchProtectionRule extends OrgBranchProtectionDefault {
+  org_path: string;
+  shadowed_by_repo_rule: boolean;
+}
+
+export interface BranchProtectionListing {
+  rules: BranchProtectionRule[];
+  inherited: InheritedBranchProtectionRule[];
+}
+
 export interface MergeRequestInfo {
   id: string;
   target_repo_id: string;
@@ -804,9 +828,11 @@ export async function deleteTaskReferencePattern(orgId: string, patternId: strin
 }
 
 /// `GET /repos/{id}/branch-protection` -- requires `admin` on the repo.
-export async function listBranchProtectionRules(repoId: string): Promise<BranchProtectionRule[]> {
+/// Returns this repo's own rules *and* any org-level default it inherits
+/// (backlog item 6).
+export async function listBranchProtectionRules(repoId: string): Promise<BranchProtectionListing> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/branch-protection`), "GET branch protection");
-  return (await res.json()) as BranchProtectionRule[];
+  return (await res.json()) as BranchProtectionListing;
 }
 
 /// `POST /repos/{id}/branch-protection` -- requires `admin` on the repo.
@@ -836,6 +862,38 @@ export async function createBranchProtectionRule(
 export async function deleteBranchProtectionRule(repoId: string, ruleId: string): Promise<void> {
   const res = await apiMutate(`/repos/${repoId}/branch-protection/${ruleId}`, "DELETE");
   await expectOk(res, "DELETE branch protection");
+}
+
+/// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.
+export async function listOrgBranchProtectionDefaults(orgId: string): Promise<OrgBranchProtectionDefault[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/branch-protection-defaults`), "GET org branch protection defaults");
+  return (await res.json()) as OrgBranchProtectionDefault[];
+}
+
+/// `POST /orgs/{id}/branch-protection-defaults` -- requires `admin` on
+/// the org. A repository under this org's own subtree inherits this
+/// default for `pattern` unless it declares its own rule for the
+/// identical pattern (backlog item 6).
+export async function createOrgBranchProtectionDefault(
+  orgId: string,
+  opts: { pattern: string; blockDirectPush?: boolean; blockForcePush?: boolean; requiredApprovals?: number; allowedPushers?: string[] },
+): Promise<OrgBranchProtectionDefault> {
+  const res = await apiMutate(`/orgs/${orgId}/branch-protection-defaults`, "POST", {
+    pattern: opts.pattern,
+    block_direct_push: opts.blockDirectPush ?? false,
+    block_force_push: opts.blockForcePush ?? true,
+    required_approvals: opts.requiredApprovals ?? 0,
+    allowed_pushers: opts.allowedPushers ?? [],
+  });
+  await expectOk(res, "POST org branch protection default");
+  return (await res.json()) as OrgBranchProtectionDefault;
+}
+
+/// `DELETE /orgs/{id}/branch-protection-defaults/{ruleId}` -- requires
+/// `admin` on the org.
+export async function deleteOrgBranchProtectionDefault(orgId: string, ruleId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/branch-protection-defaults/${ruleId}`, "DELETE");
+  await expectOk(res, "DELETE org branch protection default");
 }
 
 /// `GET /repos/{id}/merge-requests` -- every MR against this repo (as

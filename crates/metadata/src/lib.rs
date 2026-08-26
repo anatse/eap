@@ -43,7 +43,8 @@ use std::fmt;
 use uuid::Uuid;
 
 pub use branch_protection::{
-    matching_rule, BranchProtection, BranchProtectionRepository, PostgresBranchProtectionRepository,
+    matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
+    OrgBranchProtectionDefault, PostgresBranchProtectionRepository,
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use commit_comment::{CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};

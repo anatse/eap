@@ -10,7 +10,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use common::{Error, RepoId, Result};
+use common::{Error, OrgId, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -85,6 +85,27 @@ pub fn matching_rule<'a>(rules: &'a [BranchProtection], ref_name: &str) -> Optio
     rules.iter().filter(|r| r.matches(branch_name)).max_by_key(|r| r.pattern.len())
 }
 
+/// An org-level default (backlog item, `tasks/impr_and_errors.md`'s own
+/// "Наброски" list item 6 — moderation settings "на нескольких уровнях, с
+/// возможностью наследования или переопределения"). Same shape as
+/// [`BranchProtection`], `org_id` instead of `repo_id` — a repository
+/// under this org's own subtree inherits it unless the repository
+/// declares its own rule for the identical `pattern` (see
+/// [`PostgresBranchProtectionRepository::list_effective_rules`]'s own doc
+/// for the exact resolution).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgBranchProtectionDefault {
+    pub id: Uuid,
+    pub org_id: OrgId,
+    pub pattern: String,
+    pub block_direct_push: bool,
+    pub block_force_push: bool,
+    pub required_approvals: i32,
+    pub required_human_approvals: i32,
+    pub allowed_pushers: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[async_trait]
 pub trait BranchProtectionRepository: Send + Sync {
     /// `id` is caller-generated, same reasoning as `RoleBindingRepository`:
@@ -111,6 +132,87 @@ pub trait BranchProtectionRepository: Send + Sync {
     async fn delete_rule(&self, repo_id: RepoId, id: Uuid) -> Result<()>;
 
     async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>>;
+
+    /// `id` is caller-generated, same reasoning as [`create_rule`](Self::create_rule).
+    #[allow(clippy::too_many_arguments)]
+    async fn create_org_default(
+        &self,
+        id: Uuid,
+        org_id: OrgId,
+        pattern: &str,
+        block_direct_push: bool,
+        block_force_push: bool,
+        required_approvals: i32,
+        required_human_approvals: i32,
+        allowed_pushers: &[String],
+    ) -> Result<OrgBranchProtectionDefault>;
+
+    /// Scoped to `org_id` as well as `id`, same reasoning as
+    /// [`delete_rule`](Self::delete_rule) being scoped to `repo_id`.
+    async fn delete_org_default(&self, org_id: OrgId, id: Uuid) -> Result<()>;
+
+    /// Defaults attached to exactly this org node (not inherited from an
+    /// ancestor, not resolved against any repository) — the admin-facing
+    /// "what has *this* node itself declared" listing.
+    async fn list_org_defaults(&self, org_id: OrgId) -> Result<Vec<OrgBranchProtectionDefault>>;
+
+    /// The **effective** rule set for `repo_id`: every real repo-level
+    /// rule, plus every org-level default inherited from the repo's own
+    /// org ancestor chain (nearest ancestor wins when more than one level
+    /// declares the same `pattern`), **excluding** any org default whose
+    /// `pattern` exactly matches a repo-level rule's own pattern — an
+    /// explicit repo-level rule always overrides an inherited default for
+    /// that same pattern, never merges with it. Feed the result straight
+    /// into [`matching_rule`] exactly as a plain [`list_rules`](Self::list_rules)
+    /// result already is — "most specific pattern wins" composes
+    /// correctly across the repo/org boundary for free, since it has no
+    /// concept of where a rule came from, only how specific its pattern
+    /// is.
+    ///
+    /// Returned org-inherited rows carry `repo_id` set to `repo_id`
+    /// (there is no other value that would make sense for feeding into
+    /// [`matching_rule`]) — callers that need to show a human *where* a
+    /// rule actually came from should use [`list_inherited_defaults`](Self::list_inherited_defaults)
+    /// instead, not try to recover that from this method's own output.
+    ///
+    /// **A real, named v1 scope limit**: the `pre-receive` hook's own
+    /// offline fail-closed guarantee (`storage::BRANCH_PROTECTION_MARKER_FILE`,
+    /// see `crates/git::git_binary`'s own doc) is maintained only for
+    /// repo-level rules, written by `apps/server::branch_protection`'s
+    /// create/delete handlers. An org-level default has no equivalent
+    /// per-repository marker — walking every repository under an org's
+    /// subtree on every default change (and every future repo created
+    /// under it afterward) is real, separate infrastructure this pass
+    /// doesn't build. A repository with *only* an inherited org default
+    /// (no rule of its own) fails **open**, not closed, if the branch-protection
+    /// HTTP check becomes unreachable — the same posture an entirely
+    /// unprotected repository already has today, not a regression, but a
+    /// real limit worth stating plainly rather than silently.
+    async fn list_effective_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>>;
+
+    /// The human/agent-facing counterpart to [`list_effective_rules`](Self::list_effective_rules):
+    /// every org default this repository would inherit, **with the org
+    /// path it came from and whether a repo-level rule shadows it**
+    /// — the two facts [`list_effective_rules`](Self::list_effective_rules)'s
+    /// own `BranchProtection`-shaped output cannot carry. One entry per
+    /// distinct `pattern` (nearest ancestor wins, same resolution), newest
+    /// -- nearest -- first.
+    async fn list_inherited_defaults(&self, repo_id: RepoId) -> Result<Vec<InheritedBranchProtectionDefault>>;
+}
+
+/// One row of [`BranchProtectionRepository::list_inherited_defaults`]'s
+/// own output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritedBranchProtectionDefault {
+    pub default: OrgBranchProtectionDefault,
+    /// The declaring org node's own `ltree` path, e.g. `acme.platform`.
+    pub org_path: String,
+    /// `true` when this repository also has its own rule for the
+    /// identical `pattern` — [`list_effective_rules`](BranchProtectionRepository::list_effective_rules)
+    /// uses that repo-level rule instead, not this one; still listed here
+    /// (not silently dropped) so a viewer can see the override actually
+    /// happened, not just infer its absence.
+    pub shadowed_by_repo_rule: bool,
 }
 
 pub struct PostgresBranchProtectionRepository {
@@ -133,6 +235,22 @@ fn row_to_rule(row: Row) -> BranchProtection {
     BranchProtection {
         id: row.0,
         repo_id: RepoId::new(row.1),
+        pattern: row.2,
+        block_direct_push: row.3,
+        block_force_push: row.4,
+        created_at: row.5,
+        required_approvals: row.6,
+        required_human_approvals: row.7,
+        allowed_pushers: row.8,
+    }
+}
+
+type OrgDefaultRow = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>);
+
+fn row_to_org_default(row: OrgDefaultRow) -> OrgBranchProtectionDefault {
+    OrgBranchProtectionDefault {
+        id: row.0,
+        org_id: OrgId::new(row.1),
         pattern: row.2,
         block_direct_push: row.3,
         block_force_push: row.4,
@@ -201,6 +319,156 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         .map_err(|e| Error::Other(e.to_string()))?;
 
         Ok(rows.into_iter().map(row_to_rule).collect())
+    }
+
+    async fn create_org_default(
+        &self,
+        id: Uuid,
+        org_id: OrgId,
+        pattern: &str,
+        block_direct_push: bool,
+        block_force_push: bool,
+        required_approvals: i32,
+        required_human_approvals: i32,
+        allowed_pushers: &[String],
+    ) -> Result<OrgBranchProtectionDefault> {
+        let row: OrgDefaultRow = sqlx::query_as(
+            "INSERT INTO org_branch_protection_default (id, org_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             RETURNING id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers",
+        )
+        .bind(id)
+        .bind(org_id.as_uuid())
+        .bind(pattern)
+        .bind(block_direct_push)
+        .bind(block_force_push)
+        .bind(required_approvals)
+        .bind(required_human_approvals)
+        .bind(allowed_pushers)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        Ok(row_to_org_default(row))
+    }
+
+    async fn delete_org_default(&self, org_id: OrgId, id: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM org_branch_protection_default WHERE org_id = $1 AND id = $2")
+            .bind(org_id.as_uuid())
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("org branch protection default {id}")));
+        }
+        Ok(())
+    }
+
+    async fn list_org_defaults(&self, org_id: OrgId) -> Result<Vec<OrgBranchProtectionDefault>> {
+        let rows: Vec<OrgDefaultRow> = sqlx::query_as(
+            "SELECT id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers \
+             FROM org_branch_protection_default WHERE org_id = $1 ORDER BY pattern",
+        )
+        .bind(org_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        Ok(rows.into_iter().map(row_to_org_default).collect())
+    }
+
+    async fn list_effective_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>> {
+        let own_rules = self.list_rules(repo_id).await?;
+
+        // Nearest-ancestor-wins, mirroring `MetadataRepository::
+        // list_permissions`'s own `ORDER BY nlevel(o.path) DESC` idiom for
+        // `org_role_binding` inheritance (§4.4a) -- same shape, different
+        // table. A repository with no `org_id` (or whose org has no
+        // ancestor with any default) simply yields zero rows here, not an
+        // error, matching that precedent's own "org-less repo, empty list"
+        // contract.
+        let inherited_rows: Vec<OrgDefaultRow> = sqlx::query_as(
+            "SELECT d.id, d.org_id, d.pattern, d.block_direct_push, d.block_force_push, d.created_at, \
+                    d.required_approvals, d.required_human_approvals, d.allowed_pushers \
+             FROM repository r \
+             JOIN organization ro ON ro.id = r.org_id \
+             JOIN organization o ON o.path @> ro.path \
+             JOIN org_branch_protection_default d ON d.org_id = o.id \
+             WHERE r.id = $1 \
+             ORDER BY nlevel(o.path) DESC, d.pattern",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        let own_patterns: std::collections::HashSet<String> = own_rules.iter().map(|r| r.pattern.clone()).collect();
+        let mut seen_inherited_patterns = std::collections::HashSet::new();
+        let mut effective = own_rules;
+        for row in inherited_rows {
+            let d = row_to_org_default(row);
+            // An exact repo-level rule for this pattern always wins outright
+            // -- never merged with the inherited default, matching this
+            // method's own doc. `seen_inherited_patterns` keeps only the
+            // nearest ancestor's own default when more than one level
+            // declares the identical pattern (rows already arrive
+            // nearest-first).
+            if own_patterns.contains(d.pattern.as_str()) || !seen_inherited_patterns.insert(d.pattern.clone()) {
+                continue;
+            }
+            effective.push(BranchProtection {
+                id: d.id,
+                repo_id,
+                pattern: d.pattern,
+                block_direct_push: d.block_direct_push,
+                block_force_push: d.block_force_push,
+                created_at: d.created_at,
+                required_approvals: d.required_approvals,
+                required_human_approvals: d.required_human_approvals,
+                allowed_pushers: d.allowed_pushers,
+            });
+        }
+        Ok(effective)
+    }
+
+    async fn list_inherited_defaults(&self, repo_id: RepoId) -> Result<Vec<InheritedBranchProtectionDefault>> {
+        let own_rules = self.list_rules(repo_id).await?;
+        let own_patterns: std::collections::HashSet<String> = own_rules.iter().map(|r| r.pattern.clone()).collect();
+
+        type RowWithOrgPath = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>, String);
+        let rows: Vec<RowWithOrgPath> = sqlx::query_as(
+            "SELECT d.id, d.org_id, d.pattern, d.block_direct_push, d.block_force_push, d.created_at, \
+                    d.required_approvals, d.required_human_approvals, d.allowed_pushers, o.path::text \
+             FROM repository r \
+             JOIN organization ro ON ro.id = r.org_id \
+             JOIN organization o ON o.path @> ro.path \
+             JOIN org_branch_protection_default d ON d.org_id = o.id \
+             WHERE r.id = $1 \
+             ORDER BY nlevel(o.path) DESC, d.pattern",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+
+        let mut seen_patterns = std::collections::HashSet::new();
+        let mut inherited = Vec::new();
+        for (id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers, org_path) in rows {
+            let default = row_to_org_default((id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers));
+            // Nearest ancestor wins here too, same as `list_effective_rules`
+            // -- a more distant ancestor's own default for a pattern a
+            // closer org already declares is not itself "inherited" by
+            // this repository, it's shadowed one level before this repo
+            // even enters the picture.
+            if !seen_patterns.insert(default.pattern.clone()) {
+                continue;
+            }
+            let shadowed_by_repo_rule = own_patterns.contains(&default.pattern);
+            inherited.push(InheritedBranchProtectionDefault { default, org_path, shadowed_by_repo_rule });
+        }
+        Ok(inherited)
     }
 }
 
@@ -361,5 +629,180 @@ mod tests {
 
         let err = repos.delete_rule(other_repo, created.id).await.unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "a rule id from a different repo must not be deletable");
+    }
+
+    // ------------------------------------------------------------------
+    // Org-level defaults + `list_effective_rules`'s own inheritance
+    // resolution (backlog item 6).
+    // ------------------------------------------------------------------
+
+    fn unique_path(prefix: &str) -> common::RepoPath {
+        common::RepoPath::new(format!("{prefix}-{}", Uuid::new_v4().simple())).unwrap()
+    }
+
+    /// A `(root_org, child_org, repo_under_child)` fixture — the same
+    /// two-level shape `lib.rs`'s own
+    /// `list_permissions_returns_inherited_bindings_most_specific_first`
+    /// test already established for `org_role_binding` inheritance,
+    /// reused here for the identical reason: proving nearest-ancestor-wins
+    /// needs at least two real org levels between the repo and the root.
+    async fn nested_org_with_repo(pool: &PgPool) -> (OrgId, OrgId, RepoId) {
+        use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
+        use crate::{MetadataRepository, PostgresMetadataRepository};
+        use common::OrgSlug;
+
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let metadata = PostgresMetadataRepository::new(pool.clone());
+        let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
+
+        let root = OrgId::generate();
+        orgs.create_organization(root, None, "Root", slug("root")).await.unwrap();
+        let child = OrgId::generate();
+        orgs.create_organization(child, Some(root), "Child", slug("child")).await.unwrap();
+
+        let repo_id = RepoId::generate();
+        metadata.create_repository(repo_id, unique_path("scoped"), Some(child.as_uuid()), "/data/repos/scoped.git").await.unwrap();
+
+        (root, child, repo_id)
+    }
+
+    /// The human/agent-facing view: names which org path each inherited
+    /// default came from, and flags the one a repo-level rule shadows —
+    /// proven both directions (a real, unshadowed inherited default; a
+    /// real, shadowed one) in the same test, since they're two branches
+    /// of the identical `WHERE` clause in `list_inherited_defaults`'s own
+    /// SQL, not two independent code paths worth separate fixtures.
+    #[tokio::test]
+    async fn list_inherited_defaults_names_the_org_path_and_flags_a_shadowed_pattern() {
+        use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
+        use crate::{MetadataRepository, PostgresMetadataRepository};
+        use common::OrgSlug;
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let metadata = PostgresMetadataRepository::new(pool.clone());
+        let repos = PostgresBranchProtectionRepository::new(pool);
+        let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
+
+        let root = OrgId::generate();
+        let root_org = orgs.create_organization(root, None, "Root", slug("root")).await.unwrap();
+        let repo_id = RepoId::generate();
+        metadata.create_repository(repo_id, unique_path("scoped"), Some(root.as_uuid()), "/data/repos/scoped.git").await.unwrap();
+
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 1, 0, &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[]).await.unwrap();
+
+        let inherited = repos.list_inherited_defaults(repo_id).await.unwrap();
+        assert_eq!(inherited.len(), 2, "both org defaults are listed, even the shadowed one: {inherited:?}");
+
+        let main_entry = inherited.iter().find(|e| e.default.pattern == "main").unwrap();
+        assert_eq!(main_entry.org_path, root_org.path);
+        assert!(main_entry.shadowed_by_repo_rule, "the repo's own 'main' rule shadows this inherited default");
+
+        let release_entry = inherited.iter().find(|e| e.default.pattern == "release/*").unwrap();
+        assert_eq!(release_entry.org_path, root_org.path);
+        assert!(!release_entry.shadowed_by_repo_rule, "no repo-level rule names this pattern");
+    }
+
+    #[tokio::test]
+    async fn create_then_list_then_delete_org_default_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (root, _child, _repo_id) = nested_org_with_repo(&pool).await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        let created = repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 1, &[]).await.unwrap();
+        assert_eq!(created.pattern, "main");
+        assert_eq!(created.required_approvals, 2);
+
+        let listed = repos.list_org_defaults(root).await.unwrap();
+        assert_eq!(listed, vec![created.clone()]);
+
+        repos.delete_org_default(root, created.id).await.unwrap();
+        assert!(repos.list_org_defaults(root).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_no_rules_of_its_own_inherits_the_org_root_default() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[]).await.unwrap();
+
+        let effective = repos.list_effective_rules(repo_id).await.unwrap();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].pattern, "main");
+        assert_eq!(effective[0].required_approvals, 2, "the inherited default's own fields must come through unchanged");
+        assert_eq!(effective[0].repo_id, repo_id, "an inherited row is reported against the repo it applies to, not the org it came from");
+    }
+
+    /// The core inheritance proof: the child org's own default for a
+    /// pattern shadows the root's default for the *same* pattern (nearest
+    /// ancestor wins), while a pattern the child never declares still
+    /// falls through to the root's own default.
+    #[tokio::test]
+    async fn a_closer_org_defaults_pattern_shadows_a_more_distant_ancestors_default_for_the_same_pattern() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (root, child, repo_id) = nested_org_with_repo(&pool).await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), child, "main", false, true, 1, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 3, 0, &[]).await.unwrap();
+
+        let effective = repos.list_effective_rules(repo_id).await.unwrap();
+        assert_eq!(effective.len(), 2, "one effective rule per distinct pattern, not one per declaring org: {effective:?}");
+
+        let main_rule = effective.iter().find(|r| r.pattern == "main").unwrap();
+        assert_eq!(main_rule.required_approvals, 1, "the child org's own default for 'main' must win over the root's");
+        assert!(!main_rule.block_direct_push, "must be the child's own flags, not the root's");
+
+        let release_rule = effective.iter().find(|r| r.pattern == "release/*").unwrap();
+        assert_eq!(release_rule.required_approvals, 3, "a pattern only the root declares still inherits from the root");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_repo_level_rule_overrides_an_inherited_org_default_for_the_identical_pattern() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[]).await.unwrap();
+
+        let effective = repos.list_effective_rules(repo_id).await.unwrap();
+        assert_eq!(effective.len(), 1, "the repo's own rule replaces the inherited default outright, never merges with it: {effective:?}");
+        assert_eq!(effective[0].required_approvals, 0, "must be the repo's own explicit rule, not the inherited default");
+        assert!(!effective[0].block_direct_push);
+        assert!(!effective[0].block_force_push);
+    }
+
+    #[tokio::test]
+    async fn a_repo_level_rule_for_a_different_pattern_does_not_shadow_an_inherited_default() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "hotfix/*", true, true, 0, 0, &[]).await.unwrap();
+
+        let effective = repos.list_effective_rules(repo_id).await.unwrap();
+        assert_eq!(effective.len(), 2, "both the repo's own rule and the unrelated inherited default must be present: {effective:?}");
+        assert!(effective.iter().any(|r| r.pattern == "main" && r.required_approvals == 5));
+        assert!(effective.iter().any(|r| r.pattern == "hotfix/*"));
+    }
+
+    #[tokio::test]
+    async fn an_org_less_repository_has_no_inherited_rules() {
+        use crate::{MetadataRepository, PostgresMetadataRepository};
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let metadata = PostgresMetadataRepository::new(pool.clone());
+        let repo_id = RepoId::generate();
+        metadata.create_repository(repo_id, unique_path("orgless"), None, "/data/repos/orgless.git").await.unwrap();
+        let repos = PostgresBranchProtectionRepository::new(pool);
+
+        assert_eq!(repos.list_effective_rules(repo_id).await.unwrap(), vec![], "no org tree to inherit from -- empty, not an error");
     }
 }

@@ -622,13 +622,13 @@ paths:
             format: uuid
       responses:
         "200":
-          description: The rules.
+          description: >
+            This repository's own rules, plus any org-level default it
+            inherits (backlog item 6).
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/BranchProtectionResponse"
+                $ref: "#/components/schemas/BranchProtectionListResponse"
         "401":
           description: Missing or invalid credentials.
         "403":
@@ -698,6 +698,102 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such rule on this repository.
+  /orgs/{id}/branch-protection-defaults:
+    get:
+      operationId: listOrgBranchProtectionDefaults
+      summary: List an org node's own branch-protection defaults (not inherited ones, not resolved against any repository).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The defaults.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrgBranchProtectionDefaultResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+    post:
+      operationId: createOrgBranchProtectionDefault
+      summary: Add an org-level branch-protection default.
+      description: >
+        Requires `admin` on the org (backlog item 6). A repository under
+        this org's own subtree inherits this default for `pattern` unless
+        it declares its own rule for the identical pattern (nearest
+        ancestor wins when more than one org level declares the same
+        pattern) — see `metadata::branch_protection::
+        PostgresBranchProtectionRepository::list_effective_rules`'s own
+        doc for the exact resolution.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBranchProtectionRequest"
+      responses:
+        "201":
+          description: Default created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgBranchProtectionDefaultResponse"
+        "400":
+          description: Empty pattern.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+  /orgs/{id}/branch-protection-defaults/{rule_id}:
+    delete:
+      operationId: deleteOrgBranchProtectionDefault
+      summary: Remove an org-level branch-protection default.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: rule_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such default on this org.
   /repos/{id}/branches:
     get:
       operationId: listBranches
@@ -4177,6 +4273,58 @@ components:
           type: array
           items:
             type: string
+    OrgBranchProtectionDefaultResponse:
+      type: object
+      required: [id, org_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        pattern:
+          type: string
+        block_direct_push:
+          type: boolean
+        block_force_push:
+          type: boolean
+        required_approvals:
+          type: integer
+        required_human_approvals:
+          type: integer
+        allowed_pushers:
+          type: array
+          items:
+            type: string
+    InheritedBranchProtectionResponse:
+      allOf:
+        - $ref: "#/components/schemas/OrgBranchProtectionDefaultResponse"
+        - type: object
+          required: [org_path, shadowed_by_repo_rule]
+          properties:
+            org_path:
+              type: string
+              description: The declaring org node's own `ltree` path, e.g. `acme.platform`.
+            shadowed_by_repo_rule:
+              type: boolean
+              description: >
+                True when this repository also has its own rule for the
+                identical pattern -- that repo-level rule governs instead,
+                not this inherited default (still listed, not silently
+                dropped, so the override is visible).
+    BranchProtectionListResponse:
+      type: object
+      required: [rules, inherited]
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/BranchProtectionResponse"
+        inherited:
+          type: array
+          items:
+            $ref: "#/components/schemas/InheritedBranchProtectionResponse"
     CreateMirrorRequest:
       type: object
       required: [remote_url]

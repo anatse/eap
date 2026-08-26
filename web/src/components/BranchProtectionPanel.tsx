@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, ShieldPlus, Trash2 } from "lucide-react";
-import { createBranchProtectionRule, deleteBranchProtectionRule, listBranchProtectionRules, type BranchProtectionRule } from "@/api";
+import { AlertCircle, Layers, ShieldPlus, Trash2 } from "lucide-react";
+import {
+  createBranchProtectionRule,
+  deleteBranchProtectionRule,
+  listBranchProtectionRules,
+  type BranchProtectionRule,
+  type InheritedBranchProtectionRule,
+} from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -9,8 +16,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// Branch protection rules for one repo -- `GET/POST/DELETE
 /// /repos/{id}/branch-protection` (P1-7). `admin` on the repo for all
 /// three; a 403 is a real, expected outcome for a caller without it.
+/// Also shows any org-level default this repo *inherits* (backlog item
+/// 6) -- read-only here (managed from the declaring org's own page); a
+/// default a repo-level rule shadows is still listed, flagged, not
+/// silently hidden.
 export function BranchProtectionPanel({ repoId }: { repoId: string }) {
   const [rules, setRules] = useState<BranchProtectionRule[] | null>(null);
+  const [inherited, setInherited] = useState<InheritedBranchProtectionRule[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pattern, setPattern] = useState("");
   const [blockDirectPush, setBlockDirectPush] = useState(false);
@@ -21,7 +33,9 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
 
   async function load() {
     try {
-      setRules(await listBranchProtectionRules(repoId));
+      const listing = await listBranchProtectionRules(repoId);
+      setRules(listing.rules);
+      setInherited(listing.inherited);
     } catch (e) {
       setError(String(e));
     }
@@ -97,6 +111,26 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
             </li>
           ))}
           {rules.length === 0 && <li className="px-3 py-3 text-center text-xs text-muted-foreground">No protection rules on this repo.</li>}
+        </ul>
+      )}
+
+      {inherited.length > 0 && (
+        <ul className="mb-2 divide-y rounded-lg border bg-background">
+          {inherited.map((d) => (
+            <li key={d.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+              <Layers className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate font-mono">{d.pattern}</span>
+              <span className="text-xs text-muted-foreground">from {d.org_path}</span>
+              {d.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no direct push</span>}
+              {d.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no force push</span>}
+              {d.required_approvals > 0 && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{d.required_approvals} approval(s)</span>}
+              {d.shadowed_by_repo_rule && (
+                <Badge variant="outline" className="text-[10px]">
+                  overridden by this repo's own rule
+                </Badge>
+              )}
+            </li>
+          ))}
         </ul>
       )}
 

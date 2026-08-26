@@ -943,6 +943,17 @@ fn build_app(state: AppState) -> Router {
             get(branch_protection::list_rules).post(branch_protection::create_rule),
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
+        // Backlog item 6: org-level branch-protection defaults, inherited
+        // down the org tree unless a repository declares its own rule for
+        // the identical pattern (`branch_protection.rs`'s own module doc).
+        .route(
+            "/orgs/{id}/branch-protection-defaults",
+            get(branch_protection::list_org_defaults).post(branch_protection::create_org_default),
+        )
+        .route(
+            "/orgs/{id}/branch-protection-defaults/{rule_id}",
+            axum::routing::delete(branch_protection::delete_org_default),
+        )
         // NF-16: branch management (`branches.rs`) -- create/delete route
         // through the exact same `branch_protection::evaluate_ref_updates`
         // (NF-14) a real `git push` does.
@@ -1453,6 +1464,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/branch-protection-defaults", body: None },
+        RouteSpec { method: "POST", path: "/orgs/{id}/branch-protection-defaults", body: Some(r#"{"pattern":"main"}"#) },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}/branch-protection-defaults/{rule_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branches", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branches", body: Some(r#"{"name":"x","from":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branches/{name}", body: None },
@@ -4590,7 +4604,8 @@ mod tests {
 
         let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["inherited"], serde_json::json!([]), "no org-level defaults exist yet for this repo's org");
 
         let status = delete_rule_as(&app, &mallory, &repo_id, &rule_id).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "mallory still holds no admin standing on this repo");
@@ -4599,7 +4614,91 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
 
         let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
-        assert!(listed_after.as_array().unwrap().is_empty(), "the deleted rule must be gone");
+        assert!(listed_after["rules"].as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    /// Backlog item 6: org-level branch-protection defaults, over the real
+    /// REST admin API -- authorization (org `admin`, same bar as a
+    /// repo-level rule), the round trip itself, and `GET
+    /// /repos/{id}/branch-protection`'s own `inherited` list actually
+    /// naming the declaring org's path and whether a repo-level rule
+    /// shadows it. The nearest-ancestor-wins/exact-pattern-override
+    /// resolution itself is already exhaustively proven at the
+    /// `metadata::branch_protection` unit-test level; this is the
+    /// real-HTTP proof that the REST surface exposes it correctly, not a
+    /// second copy of that proof.
+    #[tokio::test]
+    async fn org_branch_protection_defaults_admin_api_round_trips_and_the_repo_view_shows_inheritance() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (_, repo) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id })).await;
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        // mallory holds no standing on this org at all -- every one of the
+        // three operations must refuse her.
+        let (status, _) = post_json_as(
+            &app,
+            Some(&mallory),
+            &format!("/orgs/{org_id}/branch-protection-defaults"),
+            serde_json::json!({ "pattern": "main" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/orgs/{org_id}/branch-protection-defaults")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // alice is this org's own auto-granted Owner, so she holds `admin`.
+        let (status, created) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/orgs/{org_id}/branch-protection-defaults"),
+            serde_json::json!({ "pattern": "main", "block_direct_push": true, "required_approvals": 2 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["pattern"], "main");
+        assert_eq!(created["required_approvals"], 2);
+        let default_id = created["id"].as_str().unwrap().to_string();
+
+        let (status, listed) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}/branch-protection-defaults")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        // The repo declared no rule of its own -- `GET .../branch-protection`
+        // must surface the org default under `inherited`, unshadowed.
+        let (status, repo_view) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(repo_view["rules"], serde_json::json!([]));
+        let inherited = repo_view["inherited"].as_array().unwrap();
+        assert_eq!(inherited.len(), 1, "{repo_view}");
+        assert_eq!(inherited[0]["pattern"], "main");
+        assert_eq!(inherited[0]["required_approvals"], 2);
+        assert_eq!(inherited[0]["shadowed_by_repo_rule"], false);
+
+        // Now the repo declares its own rule for the identical pattern --
+        // the org default must still be *listed* as inherited, but flagged
+        // as shadowed (never silently disappear from view).
+        post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection"), serde_json::json!({ "pattern": "main" })).await;
+        let (_, repo_view_2) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
+        assert_eq!(repo_view_2["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(repo_view_2["inherited"][0]["shadowed_by_repo_rule"], true, "{repo_view_2}");
+
+        let status = mallory_delete_org_default(&app, &mallory, &org_id, &default_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/orgs/{org_id}/branch-protection-defaults/{default_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        async fn mallory_delete_org_default(app: &Router, auth: &str, org_id: &str, id: &str) -> StatusCode {
+            delete_as(app, Some(auth), &format!("/orgs/{org_id}/branch-protection-defaults/{id}")).await.0
+        }
     }
 
     /// P3-7's real REST route, over real HTTP: `admin` may configure a
@@ -9480,6 +9579,55 @@ mod tests {
 
             let (_, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(fetched["status"], "open", "a gate-blocked merge must leave the MR open");
+        }
+
+        /// The security-critical proof: an org-level default's own
+        /// `required_approvals` actually governs the Merge Gate for a
+        /// repository that declares no rule of its own -- the same real
+        /// `POST .../merge` path the sibling test above already proves for
+        /// a repo-level rule, here driven by an inherited one instead
+        /// (`apps/server::merge_requests`'s own `list_effective_rules`
+        /// call site, backlog item 6).
+        #[tokio::test]
+        async fn merge_gate_honors_an_inherited_org_level_required_approvals_default() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (org_id, disk_path, address) = create_test_repo_in_new_org(&state).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let repo_id = state.metadata.resolve_org_qualified_path(&address).await.unwrap();
+
+            // A real org-level default, created directly against the trait
+            // -- the REST route's own authorization/round-trip is proven
+            // separately (`org_branch_protection_defaults_admin_api_round_trips_and_the_repo_view_shows_inheritance`);
+            // this test is about enforcement, not the admin API.
+            state.branch_protection.create_org_default(Uuid::new_v4(), org_id, "main", false, true, 2, 0, &[]).await.unwrap();
+
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+            let branch_protection = state.branch_protection.clone();
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.as_str().unwrap_or_default().contains("approvals"), "the reason should name approvals, driven by the inherited org default: {body}");
+
+            // A repo-level rule for the identical pattern overrides the
+            // inherited default outright -- zero required approvals now,
+            // so the merge that was just blocked must succeed unchanged.
+            branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[]).await.unwrap();
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "a repo-level rule for the same pattern must override the inherited org default: {body}");
         }
 
         #[tokio::test]

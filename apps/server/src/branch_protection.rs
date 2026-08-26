@@ -6,11 +6,33 @@
 //! | `GET /repos/{id}/branch-protection` | `admin` on the repo |
 //! | `POST /repos/{id}/branch-protection` | `admin` on the repo |
 //! | `DELETE /repos/{id}/branch-protection/{rule_id}` | `admin` on the repo |
+//! | `GET /orgs/{id}/branch-protection-defaults` | `admin` on the org |
+//! | `POST /orgs/{id}/branch-protection-defaults` | `admin` on the org |
+//! | `DELETE /orgs/{id}/branch-protection-defaults/{rule_id}` | `admin` on the org |
 //!
-//! `admin` (not `write`) for all three, matching the role ladder's own
-//! definition — "structural changes ... inside an org" already covers
-//! creating/moving/renaming; a repo's branch-protection policy is the same
-//! class of structural change, one level down.
+//! `admin` (not `write`) for all three repo routes, matching the role
+//! ladder's own definition — "structural changes ... inside an org" already
+//! covers creating/moving/renaming; a repo's branch-protection policy is the
+//! same class of structural change, one level down. `admin` on the org for
+//! the default routes too, for the identical reason one level up the tree —
+//! not `grant` (`role_bindings.rs`'s own narrower bar), since a branch-
+//! protection default cannot let a principal escalate its own role, unlike
+//! a role binding.
+//!
+//! **Org-level defaults, inherited down the org tree** (backlog item,
+//! `tasks/impr_and_errors.md`'s own "Наброски" list item 6): a repository
+//! under an org's own subtree inherits that org's default for a pattern
+//! unless the repository declares its own rule for the identical pattern —
+//! see [`metadata::branch_protection::PostgresBranchProtectionRepository::list_effective_rules`]'s
+//! own doc for the exact nearest-ancestor-wins resolution, reused
+//! unchanged by both [`evaluate_ref_updates`] and the Merge Gate
+//! (`apps/server::merge_requests`'s own `required_approvals`/
+//! `required_human_approvals` lookup). `GET /repos/{id}/branch-protection`
+//! surfaces both halves separately (`rules`: this repo's own; `inherited`:
+//! what it additionally inherits, each entry naming which org path it
+//! came from and whether a repo-level rule shadows it) — a human/agent
+//! looking at one repository can see the *effective* policy, not just the
+//! rows this repository itself declared.
 //!
 //! **The actual rejection matrix** (direct push / force push / the
 //! `admin`-holder override) is [`evaluate_ref_updates`] below — NF-14,
@@ -111,6 +133,63 @@ impl From<BranchProtection> for BranchProtectionResponse {
     }
 }
 
+/// Same request shape a repo-level rule already uses — an org-level
+/// default has no field a repo-level rule doesn't (no `org_id`; that's the
+/// path's own `{id}`), so this is reused verbatim rather than duplicated.
+pub type CreateOrgBranchProtectionDefaultRequest = CreateBranchProtectionRequest;
+
+#[derive(Debug, Serialize)]
+pub struct OrgBranchProtectionDefaultResponse {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub pattern: String,
+    pub block_direct_push: bool,
+    pub block_force_push: bool,
+    pub required_approvals: i32,
+    pub required_human_approvals: i32,
+    pub allowed_pushers: Vec<String>,
+}
+
+impl From<metadata::OrgBranchProtectionDefault> for OrgBranchProtectionDefaultResponse {
+    fn from(d: metadata::OrgBranchProtectionDefault) -> Self {
+        Self {
+            id: d.id,
+            org_id: d.org_id.as_uuid(),
+            pattern: d.pattern,
+            block_direct_push: d.block_direct_push,
+            block_force_push: d.block_force_push,
+            required_approvals: d.required_approvals,
+            required_human_approvals: d.required_human_approvals,
+            allowed_pushers: d.allowed_pushers,
+        }
+    }
+}
+
+/// One entry of `GET /repos/{id}/branch-protection`'s own `inherited`
+/// list — an org default this repository would apply, named by the org
+/// path it came from, and flagged when a repo-level rule shadows it (the
+/// rule still shows up in `rules` above; this is just the visible
+/// "why doesn't the inherited one apply" answer).
+#[derive(Debug, Serialize)]
+pub struct InheritedBranchProtectionResponse {
+    #[serde(flatten)]
+    pub default: OrgBranchProtectionDefaultResponse,
+    pub org_path: String,
+    pub shadowed_by_repo_rule: bool,
+}
+
+impl From<metadata::InheritedBranchProtectionDefault> for InheritedBranchProtectionResponse {
+    fn from(e: metadata::InheritedBranchProtectionDefault) -> Self {
+        Self { default: OrgBranchProtectionDefaultResponse::from(e.default), org_path: e.org_path, shadowed_by_repo_rule: e.shadowed_by_repo_rule }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BranchProtectionListResponse {
+    pub rules: Vec<BranchProtectionResponse>,
+    pub inherited: Vec<InheritedBranchProtectionResponse>,
+}
+
 fn error_response(e: Error) -> axum::response::Response {
     match e {
         Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
@@ -140,10 +219,19 @@ pub async fn list_rules(State(state): State<AppState>, headers: HeaderMap, Path(
     if let Err(response) = authorize(&state, &headers, repo_id).await {
         return response;
     }
-    match state.branch_protection.list_rules(repo_id).await {
-        Ok(rules) => Json(rules.into_iter().map(BranchProtectionResponse::from).collect::<Vec<_>>()).into_response(),
-        Err(e) => error_response(e),
-    }
+    let rules = match state.branch_protection.list_rules(repo_id).await {
+        Ok(rules) => rules,
+        Err(e) => return error_response(e),
+    };
+    let inherited = match state.branch_protection.list_inherited_defaults(repo_id).await {
+        Ok(inherited) => inherited,
+        Err(e) => return error_response(e),
+    };
+    Json(BranchProtectionListResponse {
+        rules: rules.into_iter().map(BranchProtectionResponse::from).collect(),
+        inherited: inherited.into_iter().map(InheritedBranchProtectionResponse::from).collect(),
+    })
+    .into_response()
 }
 
 pub async fn create_rule(
@@ -265,6 +353,99 @@ pub async fn delete_rule(
 }
 
 // ---------------------------------------------------------------------
+// Org-level defaults (backlog item 6): the same three-verb CRUD shape as
+// the repo-level rules above, `org_id` instead of `repo_id`. No on-disk
+// marker file here -- see `metadata::branch_protection::
+// list_effective_rules`'s own doc for why an org default doesn't get the
+// repo-level rules' offline fail-closed guarantee, a real, named v1 gap.
+// ---------------------------------------------------------------------
+
+/// Authenticates, then requires `admin` on org `id` -- the org-level
+/// mirror of [`authorize`] above.
+#[allow(clippy::result_large_err)]
+async fn authorize_org(state: &AppState, headers: &HeaderMap, id: common::OrgId) -> Result<auth::Claims, axum::response::Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state.authorizer.enforce(&claims, Resource::Organization(id), Action::Admin).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+pub async fn list_org_defaults(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let org_id = common::OrgId::new(id);
+    if let Err(response) = authorize_org(&state, &headers, org_id).await {
+        return response;
+    }
+    match state.branch_protection.list_org_defaults(org_id).await {
+        Ok(defaults) => Json(defaults.into_iter().map(OrgBranchProtectionDefaultResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn create_org_default(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<CreateOrgBranchProtectionDefaultRequest>,
+) -> impl IntoResponse {
+    let org_id = common::OrgId::new(id);
+    let claims = match authorize_org(&state, &headers, org_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    if req.pattern.is_empty() {
+        return error_response(Error::InvalidInput("pattern must not be empty".to_string()));
+    }
+
+    match state
+        .branch_protection
+        .create_org_default(
+            Uuid::new_v4(),
+            org_id,
+            &req.pattern,
+            req.block_direct_push,
+            req.block_force_push,
+            req.required_approvals,
+            req.required_human_approvals,
+            &req.allowed_pushers,
+        )
+        .await
+    {
+        Ok(default) => {
+            // Worth an INFO line for the identical reason `create_rule`'s
+            // own already is: this changes what's allowed to happen to
+            // every repository under this org's own subtree, not just one.
+            tracing::info!(
+                actor = %claims.subject, org_id = %org_id, pattern = %default.pattern,
+                block_direct_push = default.block_direct_push, block_force_push = default.block_force_push,
+                "org-level branch protection default created"
+            );
+            (StatusCode::CREATED, Json(OrgBranchProtectionDefaultResponse::from(default))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn delete_org_default(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, rule_id)): Path<(Uuid, Uuid)>,
+) -> impl IntoResponse {
+    let org_id = common::OrgId::new(id);
+    let claims = match authorize_org(&state, &headers, org_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    match state.branch_protection.delete_org_default(org_id, rule_id).await {
+        Ok(()) => {
+            tracing::info!(actor = %claims.subject, org_id = %org_id, rule_id = %rule_id, "org-level branch protection default deleted");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------
 // Enforcement (NF-14): the shared rejection matrix
 // ---------------------------------------------------------------------
 
@@ -353,7 +534,12 @@ pub async fn evaluate_ref_updates(
     updates: &[RefUpdate],
     quarantine: Option<QuarantineObjectDirs>,
 ) -> common::Result<RefUpdateDecision> {
-    let rules = state.branch_protection.list_rules(repo_id).await?;
+    // `list_effective_rules`, not `list_rules`: also honors any org-level
+    // default this repo inherits (backlog item 6). See that method's own
+    // doc for the one real, named gap this introduces -- the offline
+    // fail-closed marker file below only ever reflects this repo's own
+    // explicit rules, never an inherited default.
+    let rules = state.branch_protection.list_effective_rules(repo_id).await?;
     if rules.is_empty() {
         return Ok(RefUpdateDecision::Allowed);
     }

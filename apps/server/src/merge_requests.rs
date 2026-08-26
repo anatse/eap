@@ -578,7 +578,11 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     };
     let check_state = merge_gate::aggregate_check_state(&checks, Utc::now());
 
-    let rules = match state.branch_protection.list_rules(target_repo_id).await {
+    // `list_effective_rules`, not `list_rules`: an org-level default's own
+    // `required_approvals`/`required_human_approvals` govern the Merge
+    // Gate here too, unless this repo declares its own rule for the
+    // identical pattern (backlog item 6).
+    let rules = match state.branch_protection.list_effective_rules(target_repo_id).await {
         Ok(rules) => rules,
         Err(e) => return error_response(e),
     };
