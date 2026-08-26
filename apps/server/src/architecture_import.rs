@@ -337,14 +337,15 @@ async fn import_multi_source_environment(
             }
         };
 
-        let mut file_paths = Vec::new();
-        let listed = list_files_recursive(deps.git_backend.as_ref(), target_repo_id, &target_oid, &source.path, &mut file_paths).await;
-        if let Err(message) = listed {
-            source_errors.push((layer_index, message));
-            new_sources.push(new_environment_source(source, layer_index, Some(target_repo_id), &target_oid.to_string(), "unresolved"));
-            layers.push(Vec::new());
-            continue;
-        }
+        let file_paths = match list_source_files(deps.git_backend.as_ref(), target_repo_id, &target_oid, &source.path).await {
+            Ok(paths) => paths,
+            Err(message) => {
+                source_errors.push((layer_index, message));
+                new_sources.push(new_environment_source(source, layer_index, Some(target_repo_id), &target_oid.to_string(), "unresolved"));
+                layers.push(Vec::new());
+                continue;
+            }
+        };
 
         let mut docs = Vec::with_capacity(file_paths.len());
         let mut content_digests: Vec<String> = Vec::with_capacity(file_paths.len());
@@ -525,6 +526,31 @@ async fn resolve_ref_to_oid(git_backend: &dyn GitBackend, repo_id: RepoId, rref:
         }
     }
     Oid::new(rref.to_string()).map_err(|_| format!("{rref:?} is not a known ref in repo {repo_id}"))
+}
+
+/// A source's own `path` (`8e-2`'s `EnvironmentSource.path`), resolved:
+/// most stands declare a whole directory (the real product's own
+/// "block"/"sector" convention this design is grounded in), but a real
+/// source can just as validly name one specific file directly — a
+/// repo's own `docker-compose.yml` sitting at the repo root alongside
+/// hundreds of unrelated files, say, where declaring the *whole repo*
+/// as the source would sweep in everything else too. Tries `path` as a
+/// directory first (`list_files_recursive`); if `list_tree` says it
+/// isn't one, falls back to treating `path` itself as a single file,
+/// real content or not. Neither existing is the ordinary "no files
+/// declared here" case, not an error — the same "absence is normal"
+/// contract every `GitBackend` read method already documents.
+async fn list_source_files(git_backend: &dyn GitBackend, repo_id: RepoId, commit_oid: &Oid, path: &str) -> Result<Vec<String>, String> {
+    let is_dir = git_backend.list_tree(repo_id, commit_oid.clone(), path).await.map_err(|e| format!("failed to list {path:?} in repo {repo_id}: {e}"))?.is_some();
+    if is_dir {
+        let mut out = Vec::new();
+        list_files_recursive(git_backend, repo_id, commit_oid, path, &mut out).await?;
+        return Ok(out);
+    }
+    match git_backend.read_blob_at_path(repo_id, commit_oid.clone(), path).await.map_err(|e| format!("failed to read {path:?} in repo {repo_id}: {e}"))? {
+        Some(_) => Ok(vec![path.to_string()]),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// One level of `GitBackend::list_tree` at a time, recursively, into a
@@ -1022,6 +1048,51 @@ extract:
 
         let keys = deps.store.get_config_keys(environment_id).await.unwrap();
         assert!(keys.iter().any(|(key, _, layer_index, _)| key == "billing.endpoint.http" && *layer_index == 1), "the winning layer's own config_key row must exist: {keys:?}");
+    }
+
+    /// A source's own `path` naming one specific file directly, not a
+    /// directory -- a real, ordinary shape (e.g. a repo's own top-level
+    /// `docker-compose.yml`, where declaring the whole repo as the
+    /// source would sweep in every unrelated file too), not just the
+    /// "block/sector directory" convention the other fixtures use.
+    #[tokio::test]
+    async fn a_source_naming_a_single_file_directly_is_read_without_needing_a_directory() {
+        let (deps, repo_id, bare_path, work, org_id) = setup_with_org().await;
+        let arch = "\
+elements:
+  - name: billing
+    kind: component
+environments:
+  - name: prod
+    rules: deploy/rules.yaml
+    sources:
+      - path: single-file.conf
+        dialect: properties
+";
+        let rules = "extract:\n  - endpoint:\n      files: \"single-file.conf\"\n      key: \"^(?P<element>[^.]+)\\\\.endpoint\\\\.(?P<endpoint>[^.]+)$\"\n      value: address\n";
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("architecture.yaml", Some(arch)), ("single-file.conf", Some("billing.endpoint.http=http://billing-onefile:8080\n")), ("deploy/rules.yaml", Some(rules))],
+            "declare a stand whose only source is a single file",
+        )
+        .await;
+
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha };
+        let outcome = import(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let endpoints = deps.store.get_deployment_endpoints(repo_id).await.unwrap();
+        assert_eq!(endpoints.len(), 1, "{endpoints:?}");
+        assert_eq!(endpoints[0].address, "http://billing-onefile:8080");
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let environment_id: Uuid = sqlx::query_scalar("SELECT id FROM environment WHERE org_id = $1 AND name = 'prod'").bind(org_id).fetch_one(&pool).await.unwrap();
+        let sources = deps.store.get_environment_sources(environment_id).await.unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0].path, "single-file.conf");
+        assert!(sources[0].last_import_error.is_none(), "{sources:?}");
     }
 
     /// Per-source error isolation (this row's own DoD): a source naming
