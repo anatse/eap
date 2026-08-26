@@ -1975,3 +1975,51 @@ and real extracted `config_key` rows.
 motivated by in the first place — a config-reference assumption that looked right until checked
 against a real file. Caught here because the task's own live-verification discipline was applied
 literally, not skipped because the automated test suite was already green.
+
+## 2026-08-26 — `8g`: three real user-reported gaps, discussed together before code
+
+After `8e`/`8f` closed, a real 403 on the Architecture page surfaced (the logged-in `demo`
+account had no org-level `Read` binding on org "Unclaimed" — fixed with a real
+`POST /orgs/{id}/role-bindings` grant, no code change), then the edit dialog turned out to be
+unusable (`DialogContent` had no `max-h`/scroll — fixed matching `AgentGrantsPage.tsx`'s own
+precedent), then a real three-part report: relations carry no protocol/port/data metadata, and
+`environments[].sources[]` are declared but invisible/unreachable in the UI ("Разговор шел о
+том, что можно для разных стендов редактировать разные инвентори... стенды даже не ссылки на
+инфентори"). Per the user's own explicit instruction ("Обсудить оба вместе перед кодом"),
+entered `EnterPlanMode` before writing anything — the plan is preserved at
+`/home/tolik/.claude/plans/compiled-honking-marshmallow.md`. See `8g-0`..`8g-3` in
+`phase-8-architecture-model.md` for the DoD detail of each row; summarized here is what live
+verification against `dogfood` actually caught, since that's this phase's own recurring lesson.
+
+**Migration not applied to the live database — caught immediately by live verification, not by
+`cargo test`.** `0057-arch-relation-metadata.sql` was written and committed, but `dogfood`'s own
+Postgres never got `./scripts/migrate.sh` run against it — the first live `GET .../architecture`
+after restarting the rebuilt server 500'd with `column "protocol" does not exist`. Automated
+tests never catch this class of gap (`ephemeral_db_pool` always runs every changelog fresh);
+only hitting the real, already-running dev database the way a user actually would surfaces it.
+Fixed by running the migration for real, then re-verifying.
+
+**Restarting the live server without its real config — a second real gap the first live check
+after the restart caught.** `AppConfig::load()` reads `APP_`-prefixed env vars over baked-in
+defaults (`figment`), and the process I killed had been started with at least two overrides
+neither visible in `Cargo.toml`/`docker-compose.yml` nor recorded anywhere in this session's own
+notes: `APP_TLS_ENABLED=true` (default is `false` — the plain restart came back serving HTTP,
+not the HTTPS `dogfood`'s own git remote and every prior session command actually target) and
+`APP_REPO_ROOT=./demo/data/repos` (default is `./data/repos` — the plain restart came back unable
+to open *any* repository on disk, `gix failed to open ./data/repos/.../<uuid>.git: does not
+appear to be a git repository`, for every single repo, the exact "silently ran against the wrong
+directory" class of bug this project's own `ARCHITECTURE.md` warns `repo_root` is prone to).
+Confirmed the real values by inspecting `/proc/<pid>/environ` of the process before killing it,
+and by cross-checking a repo's own `disk_path` (from `GET /repos`) against where the `.git` dir
+actually lives on disk. Both fixed by restarting with the correct env vars; healthz and a real
+blob read confirmed both before continuing.
+
+**Once genuinely live, the feature itself worked exactly as designed on the first try** — real
+`protocol`/`port`/`data` values pushed onto this project's own `architecture.yaml` rendered as
+badges in a real browser, and editing `docker-compose.yml` through the new generalized
+`EditArchitectureDialog` opened a real MR, confirmed by reading it back over the real API. No
+gap in the actual `8g-1`/`8g-2`/`8g-3` code itself — every real problem this pass surfaced was in
+*restoring the previous live session's own state* after a restart, not in the new code. Worth
+carrying forward as a standing checklist for next time this session (or a future one) restarts
+`dogfood`'s server process: capture `/proc/<pid>/environ`'s `APP_*` vars *before* killing it, not
+after.

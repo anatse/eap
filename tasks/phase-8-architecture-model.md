@@ -190,6 +190,24 @@ Ordering within the corrected plan: `8e-1` first, standalone (bug fix, no depend
 rework). `8e-2` next. `8e-3`..`8e-6` are four independent pure functions — any order, or
 parallel. `8e-7`/`8e-8` need all four. `8f-1` only needs `8e-3`. `8e-9` last.
 
+### 8g — real user-reported gaps, post-`8e`/`8f` (see `/home/tolik/.claude/plans/compiled-honking-marshmallow.md`)
+
+Not part of the original phase-8 plan — three real gaps reported after using the shipped
+architecture UI live: the edit dialog was unusable (no scroll), relations carried no
+protocol/port/data-flow metadata, and `environments[].sources[]` were invisible and unreachable
+in the UI (a stand looked like a bare name; "стенды даже не ссылки на инвентори"). Discussed
+both remaining gaps together before any code (`EnterPlanMode`), per explicit user instruction.
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8g-0 | Edit dialog scroll fix | **DONE** | `DialogContent` gained `max-h-[85vh] overflow-y-auto`, matching `AgentGrantsPage.tsx`'s own precedent. Live-verified with a real Playwright/Keycloak session — dialog now scrolls, close button and all controls reachable. |
+| 8g-1 | Relation `protocol`/`port`/`data` (hand-authored, like `kind`) | **DONE** | `0057-arch-relation-metadata.sql`: three nullable columns on `arch_relation`, no backfill. Threaded through `parser.rs::Relation`/`RawRelation`, `store.rs::replace_model`/`get_model`, `architecture_api.rs::RelationResponse`, `openapi.yaml`. `cargo test -p architecture`: 169 passed. |
+| 8g-2 | `environments[].sources[]` visible + editable | **DONE** | New `ArchitectureStore::get_environment_sources_for_repo` (mirrors `get_config_key_summary`'s own JOIN shape). `GET /repos/{id}/architecture` gained `environments: [{name, sources: [{path, dialect, layer_index, git_ref, repo, visible, editable, last_import_error}]}]` — cross-repo sources gated through `state.authorizer.enforce(..., Action::Read)` directly (not `binding_is_visible`, which is name-based; this data already carries a resolved `RepoId`). New `POST /repos/{id}/architecture/sources/edit`: `architecture_edit.rs`'s git plumbing (CAS, commit, branch protection, MR) factored out of `propose_architecture_edit` into a shared `propose_file_edit(..., path, ...)` helper; the new route validates `path` against this repo's own declared same-repo sources before calling it — refuses any other path. Found and fixed a real, shared test-helper bug along the way: `push_second_commit` didn't `create_dir_all` for a nested path. `cargo test -p server -- architecture`: 36 passed; `-- merge_request_lifecycle`: 37 passed. `make lint`: unchanged, 16 pre-existing baseline, zero new (two new functions needed the same `#[allow(clippy::result_large_err)]`/`#[allow(clippy::too_many_arguments)]` precedent every sibling handler/test-helper already carries). |
+| 8g-3 | Frontend: relation badges + `EnvironmentsSection` | **DONE** | `ElementCard`'s relation list renders `protocol`/`port`/`data` as badges next to `kind` (no new authoring form — typed by hand through the existing YAML dialog, matching `kind`'s own precedent). `EditArchitectureDialog` generalized to any `path` (routes to `proposeArchitectureEdit` for `architecture.yaml`, `proposeSourceEdit` for everything else), reused by a new `EnvironmentsSection` listing each stand's real sources in layer order with a real "Edit" button per editable source. Live-verified against `dogfood` with a real Playwright/Keycloak session: pushed real `protocol`/`port`/`data` values onto this project's own `architecture.yaml` (ports/protocols straight from `docker-compose.yml`) and confirmed the badges render; editing `docker-compose.yml` through the new dialog opened a real MR (confirmed via a direct API read of the created MR). `tsc --noEmit` clean, `make web-lint`/`make web-build` clean. |
+
+This closes the real user report in full — all three points from the 2026-08-26 feedback
+addressed and live-verified, not just unit-tested.
+
 ---
 
 **Ordering:** 8a first — the model and diagram are the only slice with standalone value and no
