@@ -33,8 +33,8 @@
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
-use architecture::ArchitectureStore;
-use common::{Oid, RepoId};
+use architecture::{ArchitectureStore, ConfigDocument, NewConfigKey, NewDeploymentEndpoint, NewEnvironmentSource};
+use common::{Oid, RepoId, RepoPath};
 use git::GitBackend;
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -45,6 +45,12 @@ use uuid::Uuid;
 const MAX_RETRIES: u32 = 5;
 const ARCHITECTURE_IMPORT_DLQ_TOPIC: &str = "architecture-import.dlq";
 const ARCHITECTURE_FILE_PATH: &str = "architecture.yaml";
+/// A real stand's own config directory is a handful of files (the
+/// Qvalidate.md worked example this design is grounded in lists ~29) --
+/// the same "tripwire, not a real ceiling" reasoning `parser.rs`'s own
+/// resource limits document, applied to a directory walk instead of a
+/// single file's own bytes.
+const MAX_FILES_PER_SOURCE: usize = 500;
 
 #[derive(Clone)]
 pub struct ArchitectureImportDeps {
@@ -183,17 +189,19 @@ async fn import(deps: &ArchitectureImportDeps, payload: &[u8]) -> HandlerOutcome
 /// split `import`'s own `architecture.yaml` handling already uses,
 /// applied once per environment instead of once per repo.
 ///
-/// **Task 8e-2's own scope line**: `architecture::Environment` can now
-/// declare an arbitrary layered, multi-repo, multi-dialect `sources`
-/// stack (`tasks/architecture-model-8e-correction.md` §3) — but decoding
-/// more than one dialect, resolving a `repo`/`ref` cross-reference, and
-/// overlaying layers are `8e-3`..`8e-8`'s own jobs, not this row's. Until
-/// they land, this function keeps doing exactly what it always did:
-/// [`single_builtin_source`] accepts only the one shape every
-/// `inventory_path`-spelled (or hand-written equivalent) environment
-/// desugars to, and any environment using the new multi-source/
-/// non-builtin/cross-repo shape gets a clear, named import error instead
-/// of being silently misread.
+/// **Task 8e-8's own dispatch**: the pre-8e "one file, one dialect, same
+/// repo" shape — everything [`single_builtin_source`] accepts — keeps
+/// using exactly the code path below it always did, unchanged, byte for
+/// byte. Anything else (real multi-source, a non-`builtin` dialect, a
+/// cross-repo source) runs [`import_multi_source_environment`], the real
+/// layered pipeline (`tasks/architecture-model-8e-correction.md` §3:
+/// decode → overlay → extract → resolve → normalize → store). The two
+/// paths are kept genuinely separate rather than forced into one: a
+/// `builtin`-dialect file's own `services: [...]` shape already carries
+/// structured element/address/version/reference facts directly — there
+/// is nothing for `dialect.rs`/`rules.rs` to decode or extract, so
+/// unifying the two would only add risk to the already-correct, already-
+/// tested legacy path for zero real benefit.
 async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Uuid, commit_oid: Oid, environments: &[architecture::Environment]) -> Result<(), String> {
     for env in environments {
         let environment_id = deps
@@ -204,11 +212,8 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
 
         let source = match single_builtin_source(env) {
             Ok(s) => s,
-            Err(message) => {
-                deps.store
-                    .record_environment_import_error(environment_id, &message)
-                    .await
-                    .map_err(|e| format!("failed to record an inventory import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+            Err(_) => {
+                import_multi_source_environment(deps, repo_id, org_id, commit_oid.clone(), environment_id, env).await?;
                 continue;
             }
         };
@@ -274,11 +279,288 @@ async fn import_environments(deps: &ArchitectureImportDeps, repo_id: RepoId, org
 fn single_builtin_source(env: &architecture::Environment) -> Result<&architecture::EnvironmentSource, String> {
     match env.sources.as_slice() {
         [source] if source.dialect == "builtin" && source.repo.is_none() && source.git_ref.is_none() => Ok(source),
-        _ => Err(format!(
-            "environment {:?} declares a multi-source, non-builtin, or cross-repo inventory shape, which the importer does not read yet (task 8e-8)",
-            env.name
-        )),
+        _ => Err(format!("environment {:?} does not use the single-file builtin inventory shape", env.name)),
     }
+}
+
+/// The real layered pipeline (task 8e-8): resolve each declared
+/// source's own repo/ref, walk its directory for real files, decode
+/// each through its own dialect (`8e-3`), overlay every layer into one
+/// effective-value map (`8e-4`), extract endpoint/reference/version
+/// facts through the environment's own declarative rules (`8e-5`),
+/// resolve any `${...}`/`{{ lookup(...) }}` reference against that same
+/// effective-value map (`8e-6`), and only then run
+/// `crate::normalize_address` — the single point every address exits
+/// through, per plan §10.1, now reached at the *end* of a longer
+/// pipeline instead of at inventory-parse time.
+///
+/// **Per-source error isolation** (this row's own DoD): a source whose
+/// repo/ref can't be resolved, or whose directory can't be listed,
+/// records its own `environment_source.last_import_error` and is
+/// skipped — every other source in the same environment still
+/// contributes. A single *file* that fails to decode is dropped
+/// silently within its own source (`dialect.rs`'s own documented
+/// posture); an extracted value that can't be resolved is dropped
+/// silently too (`resolve.rs`'s own "skip, don't guess").
+///
+/// **Backward compatibility with `deployment_unit`/`deployment_reference`,
+/// which `l2.rs`/`l3.rs` still read**: reshaping the conformance engine
+/// itself to read the new `deployment_endpoint`/`config_key` tables is
+/// out of this row's own scope (`tasks/architecture-model-8e-correction.md`
+/// §5.2, not yet a staged task). Until it lands, this function also
+/// synthesizes `InventoryEntry` rows from the same resolved, normalized
+/// facts and writes them through the existing, already-tested
+/// `replace_deployment_units` — a multi-source environment's own
+/// conformance checking keeps working today, not only once `l2.rs` is
+/// reshaped.
+async fn import_multi_source_environment(
+    deps: &ArchitectureImportDeps,
+    repo_id: RepoId,
+    org_id: Uuid,
+    commit_oid: Oid,
+    environment_id: Uuid,
+    env: &architecture::Environment,
+) -> Result<(), String> {
+    let mut new_sources = Vec::with_capacity(env.sources.len());
+    let mut layers: Vec<Vec<ConfigDocument>> = Vec::with_capacity(env.sources.len());
+    let mut source_errors: Vec<(usize, String)> = Vec::new();
+
+    for (layer_index, source) in env.sources.iter().enumerate() {
+        let location = resolve_source_location(deps, repo_id, &commit_oid, org_id, source).await;
+        let (target_repo_id, target_oid) = match location {
+            Ok(v) => v,
+            Err(message) => {
+                source_errors.push((layer_index, message));
+                new_sources.push(new_environment_source(source, layer_index, None, "unresolved", "unresolved"));
+                layers.push(Vec::new());
+                continue;
+            }
+        };
+
+        let mut file_paths = Vec::new();
+        let listed = list_files_recursive(deps.git_backend.as_ref(), target_repo_id, &target_oid, &source.path, &mut file_paths).await;
+        if let Err(message) = listed {
+            source_errors.push((layer_index, message));
+            new_sources.push(new_environment_source(source, layer_index, Some(target_repo_id), &target_oid.to_string(), "unresolved"));
+            layers.push(Vec::new());
+            continue;
+        }
+
+        let mut docs = Vec::with_capacity(file_paths.len());
+        let mut content_digests: Vec<String> = Vec::with_capacity(file_paths.len());
+        for path in &file_paths {
+            let blob = deps.git_backend.read_blob_at_path(target_repo_id, target_oid.clone(), path).await;
+            let Ok(Some(bytes)) = blob else {
+                continue;
+            };
+            content_digests.push(hex_sha256(&bytes));
+            match architecture::decode_dialect(path, &source.dialect, &bytes) {
+                Ok(doc) => docs.push(doc),
+                Err(e) => {
+                    tracing::warn!(repo_id = %target_repo_id, path = %path, dialect = %source.dialect, error = %e, "a config file failed to decode; skipped, not failing the whole source");
+                }
+            }
+        }
+        content_digests.sort();
+        let source_digest = hex_sha256(content_digests.join("\n").as_bytes());
+        let source_ref = format!("{target_repo_id}:{target_oid}:{}", source.path);
+
+        new_sources.push(new_environment_source(source, layer_index, Some(target_repo_id), &source_ref, &source_digest));
+        layers.push(docs);
+    }
+
+    let source_ids = deps
+        .store
+        .replace_environment_sources(environment_id, repo_id, &new_sources)
+        .await
+        .map_err(|e| format!("failed to store environment sources for environment {:?}, repo {repo_id}: {e}", env.name))?;
+
+    for (layer_index, message) in source_errors {
+        if let Some(&source_id) = source_ids.get(layer_index) {
+            deps.store
+                .record_environment_source_import_error(source_id, &message)
+                .await
+                .map_err(|e| format!("failed to record a source import error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+        }
+    }
+
+    let effective_values = architecture::overlay(&layers, &architecture::OverlayPolicy::default());
+
+    let rules_file = match &env.rules {
+        None => architecture::RulesFile::default(),
+        Some(rules_path) => match deps.git_backend.read_blob_at_path(repo_id, commit_oid.clone(), rules_path).await {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(content) => match architecture::parse_rules(&content) {
+                    Ok(rules) => rules,
+                    Err(e) => {
+                        deps.store
+                            .record_environment_import_error(environment_id, &format!("{rules_path:?}: {e}"))
+                            .await
+                            .map_err(|e| format!("failed to record a rules parse error for environment {:?}, repo {repo_id}: {e}", env.name))?;
+                        architecture::RulesFile::default()
+                    }
+                },
+                Err(_) => architecture::RulesFile::default(),
+            },
+            _ => architecture::RulesFile::default(),
+        },
+    };
+
+    let extracted = architecture::extract_rules(&rules_file.extract, &effective_values);
+
+    let mut new_endpoints = Vec::new();
+    for endpoint in &extracted.endpoints {
+        let Ok(resolved) = architecture::resolve(&endpoint.address_raw, &effective_values, &rules_file.resolve) else { continue };
+        let Some(raw) = resolved.as_str() else { continue };
+        let Some(address) = architecture::normalize_address(raw) else { continue };
+        new_endpoints.push(NewDeploymentEndpoint { element: endpoint.element.clone(), name: endpoint.endpoint.clone(), address, source_id: None });
+    }
+    deps.store
+        .replace_deployment_endpoints(repo_id, environment_id, &new_endpoints)
+        .await
+        .map_err(|e| format!("failed to store deployment endpoints for environment {:?}, repo {repo_id}: {e}", env.name))?;
+
+    let mut new_config_keys = Vec::with_capacity(effective_values.len());
+    for value in &effective_values {
+        let Some(&source_id) = source_ids.get(value.layer_index) else { continue };
+        new_config_keys.push(NewConfigKey {
+            source_id,
+            element: None,
+            key: value.key.clone(),
+            value_digest: hex_sha256(serde_json::to_string(&value.value).unwrap_or_default().as_bytes()),
+            layer_index: value.layer_index as i32,
+        });
+    }
+    deps.store
+        .insert_config_keys(repo_id, environment_id, &new_config_keys)
+        .await
+        .map_err(|e| format!("failed to store config keys for environment {:?}, repo {repo_id}: {e}", env.name))?;
+
+    // Backward-compat write for `l2.rs`/`l3.rs` -- see this function's
+    // own doc for why.
+    let mut by_element: std::collections::BTreeMap<String, architecture::InventoryEntry> = std::collections::BTreeMap::new();
+    for endpoint in &new_endpoints {
+        let entry = by_element.entry(endpoint.element.clone()).or_insert_with(|| architecture::InventoryEntry { element: endpoint.element.clone(), address: None, version: None, references: vec![] });
+        if endpoint.name == "primary" || entry.address.is_none() {
+            entry.address = Some(endpoint.address.clone());
+        }
+    }
+    for reference in &extracted.references {
+        let Ok(resolved) = architecture::resolve(&reference.address_raw, &effective_values, &rules_file.resolve) else { continue };
+        let Some(raw) = resolved.as_str() else { continue };
+        let Some(address) = architecture::normalize_address(raw) else { continue };
+        by_element
+            .entry(reference.element.clone())
+            .or_insert_with(|| architecture::InventoryEntry { element: reference.element.clone(), address: None, version: None, references: vec![] })
+            .references
+            .push(address);
+    }
+    for version in &extracted.versions {
+        let Ok(resolved) = architecture::resolve(&version.version, &effective_values, &rules_file.resolve) else { continue };
+        let Some(raw) = resolved.as_str() else { continue };
+        by_element.entry(version.element.clone()).or_insert_with(|| architecture::InventoryEntry { element: version.element.clone(), address: None, version: None, references: vec![] }).version = Some(raw.to_string());
+    }
+
+    let entries: Vec<architecture::InventoryEntry> = by_element.into_values().collect();
+    let combined_ref = format!("{repo_id}:{commit_oid}:multi-source[{}]", env.sources.len());
+    let combined_digest = hex_sha256(new_sources.iter().map(|s| s.content_digest.as_str()).collect::<Vec<_>>().join("\n").as_bytes());
+    deps.store
+        .replace_deployment_units(repo_id, environment_id, &entries, &combined_ref, &combined_digest)
+        .await
+        .map_err(|e| format!("failed to store deployment units for environment {:?}, repo {repo_id}: {e}", env.name))?;
+
+    Ok(())
+}
+
+fn new_environment_source(source: &architecture::EnvironmentSource, layer_index: usize, repo_id: Option<RepoId>, source_ref: &str, content_digest: &str) -> NewEnvironmentSource {
+    NewEnvironmentSource {
+        repo_id,
+        git_ref: source.git_ref.clone(),
+        path: source.path.clone(),
+        overlay: source.overlay.clone(),
+        dialect: source.dialect.clone(),
+        layer_index: layer_index as i32,
+        source_ref: source_ref.to_string(),
+        content_digest: content_digest.to_string(),
+    }
+}
+
+/// Resolves a source's own `repo`/`ref` (§8.14: `None` defaults to "this
+/// repo, this commit" when the source is local, or "this repo's own
+/// current default branch" when `repo` names a different repository) —
+/// the repo-name lookup itself reuses the existing name→`RepoId`-within-
+/// `org_id` resolution `architecture_api.rs::binding_is_visible` already
+/// uses, not a second mechanism.
+async fn resolve_source_location(deps: &ArchitectureImportDeps, declaring_repo_id: RepoId, declaring_commit_oid: &Oid, org_id: Uuid, source: &architecture::EnvironmentSource) -> Result<(RepoId, Oid), String> {
+    let target_repo_id = match &source.repo {
+        None => declaring_repo_id,
+        Some(name) => {
+            let path = RepoPath::new(name).map_err(|e| format!("source repo name {name:?} is not a valid repo path: {e}"))?;
+            deps.metadata.resolve_path(path, Some(org_id)).await.map_err(|e| format!("failed to resolve source repo {name:?}: {e}"))?
+        }
+    };
+
+    let target_oid = match &source.git_ref {
+        Some(git_ref) => resolve_ref_to_oid(deps.git_backend.as_ref(), target_repo_id, git_ref).await?,
+        None if target_repo_id == declaring_repo_id => declaring_commit_oid.clone(),
+        None => {
+            let branch = deps
+                .git_backend
+                .resolve_head(target_repo_id)
+                .await
+                .map_err(|e| format!("failed to resolve the default branch for repo {target_repo_id}: {e}"))?
+                .ok_or_else(|| format!("repo {target_repo_id} has no commits yet"))?;
+            resolve_ref_to_oid(deps.git_backend.as_ref(), target_repo_id, &branch).await?
+        }
+    };
+
+    Ok((target_repo_id, target_oid))
+}
+
+async fn resolve_ref_to_oid(git_backend: &dyn GitBackend, repo_id: RepoId, rref: &str) -> Result<Oid, String> {
+    let refs = git_backend.list_refs(repo_id).await.map_err(|e| format!("failed to list refs for repo {repo_id}: {e}"))?;
+    for candidate in [format!("refs/heads/{rref}"), format!("refs/tags/{rref}"), rref.to_string()] {
+        if let Some(r) = refs.iter().find(|r| r.name == candidate) {
+            return Ok(r.target.clone());
+        }
+    }
+    Oid::new(rref.to_string()).map_err(|_| format!("{rref:?} is not a known ref in repo {repo_id}"))
+}
+
+/// One level of `GitBackend::list_tree` at a time, recursively, into a
+/// flat list of file paths (repo-relative, `dir_path`-prefixed) —
+/// `list_tree` is deliberately one level deep only (a file-browser UI's
+/// own need); a config source's own directory can nest several levels
+/// (a real, worked example in this design's own grounding documentation
+/// nests five deep), so this is real, necessary glue, not a convenience
+/// wrapper. `Ok` with no entries (rather than an error) when `dir_path`
+/// doesn't exist — the same "absence is a normal case" contract every
+/// `GitBackend` read method already documents; a source declaring a
+/// path this repo doesn't have is not, by itself, malformed.
+fn list_files_recursive<'a>(git_backend: &'a dyn GitBackend, repo_id: RepoId, commit_oid: &'a Oid, dir_path: &'a str, out: &'a mut Vec<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        let Some(entries) = git_backend.list_tree(repo_id, commit_oid.clone(), dir_path).await.map_err(|e| format!("failed to list {dir_path:?} in repo {repo_id}: {e}"))? else {
+            return Ok(());
+        };
+        for entry in entries {
+            let full_path = if dir_path.is_empty() { entry.name.clone() } else { format!("{dir_path}/{}", entry.name) };
+            if entry.is_dir {
+                list_files_recursive(git_backend, repo_id, commit_oid, &full_path, out).await?;
+            } else {
+                out.push(full_path);
+                if out.len() > MAX_FILES_PER_SOURCE {
+                    return Err(format!("source has more than {MAX_FILES_PER_SOURCE} files"));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
 }
 
 async fn record_error(deps: &ArchitectureImportDeps, repo_id: RepoId, org_id: Option<Uuid>, source_sha: &str, message: &str) -> HandlerOutcome {
@@ -659,5 +941,172 @@ mod tests {
         assert!(environment_import_error(&pool, org_id, "prod").await.is_none());
         let units_after = deployment_units(&pool, repo_id).await;
         assert_eq!(units_after[0].2.as_deref(), Some("1.4.3"));
+    }
+
+    // ------------------------------------------------------------------
+    // 8e-8: the real multi-source pipeline (decode -> overlay -> extract
+    // -> resolve -> normalize -> store).
+    // ------------------------------------------------------------------
+
+    const MULTI_SOURCE_ARCH: &str = "\
+elements:
+  - name: billing
+    kind: component
+environments:
+  - name: prod
+    rules: deploy/rules.yaml
+    sources:
+      - path: deploy/defaults
+        dialect: properties
+      - path: deploy/prod
+        dialect: properties
+";
+
+    const RULES_YAML: &str = "\
+extract:
+  - endpoint:
+      files: \"deploy/**/*.conf\"
+      key:   \"^(?P<element>[^.]+)\\\\.endpoint\\\\.(?P<endpoint>[^.]+)$\"
+      value: address
+";
+
+    /// A real, layered stand: two `.conf` sources declaring the same
+    /// key, a declarative rules file, and a real end-to-end pipeline run
+    /// -- proves the wiring (not the algorithms, which `dialect.rs`/
+    /// `layers.rs`/`rules.rs`/`resolve.rs` already prove on their own):
+    /// the higher-precedence layer's own value wins (`layers.rs`'s own
+    /// default), a real `deployment_endpoint` row is stored, a
+    /// `deployment_unit.address` row exists for `l2.rs`/`l3.rs`'s own
+    /// backward compatibility, and every `environment_source`/
+    /// `config_key` row lands in the right layer order.
+    #[tokio::test]
+    async fn a_real_multi_source_stand_overlays_extracts_and_stores_through_the_whole_pipeline() {
+        let (deps, repo_id, bare_path, work, org_id) = setup_with_org().await;
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[
+                ("architecture.yaml", Some(MULTI_SOURCE_ARCH)),
+                ("deploy/defaults/billing.conf", Some("billing.endpoint.http=http://billing-default:8080\n")),
+                ("deploy/prod/billing.conf", Some("billing.endpoint.http=http://billing-prod:8080\n")),
+                ("deploy/rules.yaml", Some(RULES_YAML)),
+            ],
+            "declare a layered prod stand",
+        )
+        .await;
+
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha };
+        let outcome = import(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let endpoints = deps.store.get_deployment_endpoints(repo_id).await.unwrap();
+        assert_eq!(endpoints.len(), 1, "{endpoints:?}");
+        assert_eq!(endpoints[0].element, "billing");
+        assert_eq!(endpoints[0].name, "http");
+        assert_eq!(endpoints[0].address, "http://billing-prod:8080", "the higher-precedence (later-declared) source must win, matching layers.rs's own default");
+
+        // Backward compat: l2.rs/l3.rs still read deployment_unit.
+        let pool = test_support::ephemeral_db_pool().await;
+        let units = deployment_units(&pool, repo_id).await;
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0].1.as_deref(), Some("http://billing-prod:8080"), "deployment_unit.address must mirror the same resolved, normalized fact");
+
+        let environment_id: Uuid = sqlx::query_scalar("SELECT id FROM environment WHERE org_id = $1 AND name = 'prod'").bind(org_id).fetch_one(&pool).await.unwrap();
+        let sources = deps.store.get_environment_sources(environment_id).await.unwrap();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        assert_eq!(sources[0].path, "deploy/defaults");
+        assert_eq!(sources[0].layer_index, 0);
+        assert_eq!(sources[1].path, "deploy/prod");
+        assert_eq!(sources[1].layer_index, 1);
+
+        let keys = deps.store.get_config_keys(environment_id).await.unwrap();
+        assert!(keys.iter().any(|(key, _, layer_index, _)| key == "billing.endpoint.http" && *layer_index == 1), "the winning layer's own config_key row must exist: {keys:?}");
+    }
+
+    /// Per-source error isolation (this row's own DoD): a source naming
+    /// a repo that doesn't exist must not stop a sibling source in the
+    /// same environment from importing successfully.
+    #[tokio::test]
+    async fn a_source_naming_an_unresolvable_repo_is_isolated_from_its_sibling_source() {
+        let (deps, repo_id, bare_path, work, org_id) = setup_with_org().await;
+        let arch = "\
+elements:
+  - name: billing
+    kind: component
+environments:
+  - name: prod
+    rules: deploy/rules.yaml
+    sources:
+      - repo: nonexistent-repo-name
+        path: deploy/defaults
+        dialect: properties
+      - path: deploy/prod
+        dialect: properties
+";
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("architecture.yaml", Some(arch)), ("deploy/prod/billing.conf", Some("billing.endpoint.http=http://billing-prod:8080\n")), ("deploy/rules.yaml", Some(RULES_YAML))],
+            "declare a stand with one bad source",
+        )
+        .await;
+
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha };
+        let outcome = import(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let endpoints = deps.store.get_deployment_endpoints(repo_id).await.unwrap();
+        assert_eq!(endpoints.len(), 1, "the sibling source's own real data must still land: {endpoints:?}");
+        assert_eq!(endpoints[0].address, "http://billing-prod:8080");
+
+        let pool = test_support::ephemeral_db_pool().await;
+        let environment_id: Uuid = sqlx::query_scalar("SELECT id FROM environment WHERE org_id = $1 AND name = 'prod'").bind(org_id).fetch_one(&pool).await.unwrap();
+        let sources = deps.store.get_environment_sources(environment_id).await.unwrap();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        let bad = sources.iter().find(|s| s.path == "deploy/defaults").unwrap();
+        assert!(bad.last_import_error.is_some(), "the unresolvable source must record its own error: {bad:?}");
+        let good = sources.iter().find(|s| s.path == "deploy/prod").unwrap();
+        assert!(good.last_import_error.is_none(), "a sibling source's own successful import must not be marked as failed");
+    }
+
+    /// `resolve.rs`'s own "skip, don't guess": a reference to a key that
+    /// doesn't exist anywhere in the stand's own effective config must
+    /// simply not appear as a fact, not be stored half-resolved or as a
+    /// literal placeholder string.
+    #[tokio::test]
+    async fn an_unresolvable_reference_is_dropped_not_stored_as_a_literal_placeholder() {
+        let (deps, repo_id, bare_path, work, _org_id) = setup_with_org().await;
+        let arch = "\
+elements:
+  - name: billing
+    kind: component
+environments:
+  - name: prod
+    rules: deploy/rules.yaml
+    sources:
+      - path: deploy/prod
+        dialect: properties
+";
+        let rules = "extract:\n  - endpoint:\n      files: \"deploy/**/*.conf\"\n      key: \"^(?P<element>[^.]+)\\\\.endpoint\\\\.(?P<endpoint>[^.]+)$\"\n      value: address\n";
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[
+                ("architecture.yaml", Some(arch)),
+                ("deploy/prod/billing.conf", Some("billing.endpoint.http={{ lookup('custom_vars','missing.key') }}\n")),
+                ("deploy/rules.yaml", Some(rules)),
+            ],
+            "declare a stand with an unresolvable reference",
+        )
+        .await;
+
+        let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/main".to_string(), old: "0".repeat(40), new: sha };
+        let outcome = import(&deps, &serde_json::to_vec(&event).unwrap()).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        assert!(deps.store.get_deployment_endpoints(repo_id).await.unwrap().is_empty(), "an unresolvable reference must never become a stored fact");
     }
 }
