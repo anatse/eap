@@ -71,6 +71,10 @@ relations:
     kind: sends_logs_to
 
 environments:
+  # The `docker-compose.yml`-based local stand -- `k8s/dev-stack/` stands
+  # up the identical services on a real cluster instead; not yet its own
+  # declared environment here (its own config is Kubernetes manifests,
+  # a shape this design doesn't have a dialect for).
   - name: dev
     sources:
       - path: docker-compose.yml
