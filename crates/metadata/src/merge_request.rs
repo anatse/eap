@@ -73,6 +73,14 @@ pub struct MergeRequest {
     pub updated_at: DateTime<Utc>,
     pub merged_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
+    /// A permanent lineage pointer, set once at creation and never
+    /// mutated (mirrors `repository.fork_parent_id`'s own "stays set even
+    /// though the fork's contents diverge later" precedent) -- **not**
+    /// this MR's current live base; that's `target_repo_id`/
+    /// `target_branch`, which `retarget_stacked_children` moves forward
+    /// each time the referenced MR merges. See `0058`'s own migration
+    /// comment for the full stacking contract.
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 #[async_trait]
@@ -90,6 +98,7 @@ pub trait MergeRequestRepository: Send + Sync {
         description: &str,
         author_subject: &str,
         is_draft: bool,
+        stacked_on_mr_id: Option<Uuid>,
     ) -> Result<MergeRequest>;
 
     async fn get(&self, id: Uuid) -> Result<MergeRequest>;
@@ -144,6 +153,30 @@ pub trait MergeRequestRepository: Send + Sync {
     /// fork, say) — narrowing to "at most one" would be a false
     /// assumption this store has no basis for enforcing.
     async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>>;
+
+    /// Every MR (any status, newest first) whose `stacked_on_mr_id` is
+    /// `parent_mr_id` -- the UI-facing "Stack" list on the parent's own
+    /// detail page. Deliberately **not** status-filtered, unlike
+    /// `find_open_by_source`: a closed/merged child is still real stack
+    /// history a viewer should be able to see, not just the still-open
+    /// tail of the chain.
+    async fn list_children(&self, parent_mr_id: Uuid) -> Result<Vec<MergeRequest>>;
+
+    /// Bulk-retargets every *open* child of `parent_mr_id` onto
+    /// `new_target_repo_id`/`new_target_branch` -- called once, right
+    /// after `parent_mr_id` itself is recorded `merged`
+    /// (`apps/server::merge_requests::merge_merge_request`), with the
+    /// merged MR's own real target, so a child telescopes forward onto
+    /// the next real link in the chain (which may itself be another
+    /// stacked MR, or the true trunk) rather than being left pointing at
+    /// a branch nothing will ever merge again. `WHERE stacked_on_mr_id =
+    /// $1 AND status = 'open'` is itself the concurrency guard (a CAS,
+    /// matching every other transition in this file) -- a child that
+    /// closes/merges between this call being issued and executing simply
+    /// won't match, not a race. Returns the updated rows -- every caller
+    /// needs them, to publish one `MergeRequestUpdated` event per
+    /// retargeted child.
+    async fn retarget_stacked_children(&self, parent_mr_id: Uuid, new_target_repo_id: RepoId, new_target_branch: &str) -> Result<Vec<MergeRequest>>;
 }
 
 pub struct PostgresMergeRequestRepository {
@@ -176,6 +209,7 @@ type Row = (
     DateTime<Utc>,
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
+    Option<Uuid>,
 );
 
 fn row_to_mr(row: Row) -> Result<MergeRequest> {
@@ -195,6 +229,7 @@ fn row_to_mr(row: Row) -> Result<MergeRequest> {
         updated_at: row.12,
         merged_at: row.13,
         closed_at: row.14,
+        stacked_on_mr_id: row.15,
     })
 }
 
@@ -223,13 +258,14 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
         description: &str,
         author_subject: &str,
         is_draft: bool,
+        stacked_on_mr_id: Option<Uuid>,
     ) -> Result<MergeRequest> {
         let query = "INSERT INTO merge_request \
-             (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft, stacked_on_mr_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
         let row: Row = sqlx::query_as(query)
             .bind(id)
             .bind(target_repo_id.as_uuid())
@@ -240,6 +276,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             .bind(description)
             .bind(author_subject)
             .bind(is_draft)
+            .bind(stacked_on_mr_id)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -250,7 +287,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn get(&self, id: Uuid) -> Result<MergeRequest> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
              FROM merge_request WHERE id = $1";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         row_to_mr(row.ok_or_else(|| Error::NotFound(format!("merge request {id}")))?)
@@ -261,7 +298,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             Some(s) => {
                 let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
                      FROM merge_request WHERE target_repo_id = $1 AND status = $2 ORDER BY created_at DESC";
                 sqlx::query_as(query)
                     .bind(target_repo_id.as_uuid())
@@ -273,7 +310,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             None => {
                 let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
                      FROM merge_request WHERE target_repo_id = $1 ORDER BY created_at DESC";
                 sqlx::query_as(query).bind(target_repo_id.as_uuid()).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?
             }
@@ -287,7 +324,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
         let row: Option<Row> =
             sqlx::query_as(query).bind(id).bind(title).bind(description).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -301,7 +338,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' AND is_draft = true \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_mr(row),
@@ -314,7 +351,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_mr(row),
@@ -327,7 +364,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' AND is_draft = false \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
         let row: Option<Row> =
             sqlx::query_as(query).bind(id).bind(merge_commit_oid.as_str()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -339,7 +376,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn find_by_merge_commit(&self, target_repo_id: RepoId, merge_commit_oid: &Oid) -> Result<Option<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
              FROM merge_request WHERE target_repo_id = $1 AND merge_commit_oid = $2";
         let row: Option<Row> = sqlx::query_as(query)
             .bind(target_repo_id.as_uuid())
@@ -353,12 +390,37 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
              FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 AND status = 'open' \
              ORDER BY created_at";
         let rows: Vec<Row> = sqlx::query_as(query)
             .bind(source_repo_id.as_uuid())
             .bind(source_branch)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
+    async fn list_children(&self, parent_mr_id: Uuid) -> Result<Vec<MergeRequest>> {
+        let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id \
+             FROM merge_request WHERE stacked_on_mr_id = $1 ORDER BY created_at DESC";
+        let rows: Vec<Row> = sqlx::query_as(query).bind(parent_mr_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
+    async fn retarget_stacked_children(&self, parent_mr_id: Uuid, new_target_repo_id: RepoId, new_target_branch: &str) -> Result<Vec<MergeRequest>> {
+        let query = "UPDATE merge_request SET target_repo_id = $2, target_branch = $3, updated_at = now() \
+             WHERE stacked_on_mr_id = $1 AND status = 'open' \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
+        let rows: Vec<Row> = sqlx::query_as(query)
+            .bind(parent_mr_id)
+            .bind(new_target_repo_id.as_uuid())
+            .bind(new_target_branch)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -394,7 +456,7 @@ mod tests {
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
 
-        let created = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add feature", "a description", "alice", false).await.unwrap();
+        let created = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add feature", "a description", "alice", false, None).await.unwrap();
         assert_eq!(created.status, MergeRequestStatus::Open);
         assert!(!created.is_draft);
         assert!(created.merge_commit_oid.is_none());
@@ -419,7 +481,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
 
         let updated = repo.update_fields(mr.id, Some("New Title"), None).await.unwrap();
         assert_eq!(updated.title, "New Title");
@@ -435,7 +497,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
         repo.close(mr.id).await.unwrap();
 
         let err = repo.update_fields(mr.id, Some("New Title"), None).await.unwrap_err();
@@ -447,7 +509,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true, None).await.unwrap();
         assert!(mr.is_draft);
 
         let ready = repo.mark_ready(mr.id).await.unwrap();
@@ -462,7 +524,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
 
         let closed = repo.close(mr.id).await.unwrap();
         assert_eq!(closed.status, MergeRequestStatus::Closed);
@@ -477,7 +539,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", true, None).await.unwrap();
 
         let err = repo.merge_into(mr.id, Oid::new("a".repeat(40)).unwrap()).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "a draft must not be mergeable, got {err:?}");
@@ -488,7 +550,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
 
         let oid = Oid::new("b".repeat(40)).unwrap();
         let merged = repo.merge_into(mr.id, oid.clone()).await.unwrap();
@@ -509,7 +571,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
-        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
         let oid = Oid::new("c".repeat(40)).unwrap();
         repo.merge_into(mr.id, oid.clone()).await.unwrap();
 
@@ -531,7 +593,7 @@ mod tests {
         let (target, source) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
 
-        let open_mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        let open_mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
         let found = repo.find_open_by_source(source, "feature").await.unwrap();
         assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), vec![open_mr.id]);
 
@@ -548,10 +610,10 @@ mod tests {
         let (target_b, _) = make_two_repos(&pool).await;
         let repo = PostgresMergeRequestRepository::new(pool);
 
-        let open_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f1", "t", "d", "alice", false).await.unwrap();
-        let to_close_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f2", "t", "d", "alice", false).await.unwrap();
+        let open_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f1", "t", "d", "alice", false, None).await.unwrap();
+        let to_close_a = repo.create(Uuid::new_v4(), target_a, "main", source, "f2", "t", "d", "alice", false, None).await.unwrap();
         repo.close(to_close_a.id).await.unwrap();
-        repo.create(Uuid::new_v4(), target_b, "main", source, "f3", "t", "d", "alice", false).await.unwrap();
+        repo.create(Uuid::new_v4(), target_b, "main", source, "f3", "t", "d", "alice", false, None).await.unwrap();
 
         let open_only = repo.list_for_target_repo(target_a, Some(MergeRequestStatus::Open)).await.unwrap();
         assert_eq!(open_only, vec![open_a]);
@@ -559,5 +621,77 @@ mod tests {
         let all_a = repo.list_for_target_repo(target_a, None).await.unwrap();
         assert_eq!(all_a.len(), 2, "target_a has both an open and a closed MR");
         assert!(all_a.iter().all(|mr| mr.target_repo_id == target_a), "must never include target_b's MR");
+    }
+
+    #[tokio::test]
+    async fn create_with_stacked_on_mr_id_round_trips() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let parent = repo.create(Uuid::new_v4(), target, "main", source, "feature-a", "A", "d", "alice", false, None).await.unwrap();
+
+        let child = repo.create(Uuid::new_v4(), source, "feature-a", source, "feature-b", "B", "d", "alice", false, Some(parent.id)).await.unwrap();
+        assert_eq!(child.stacked_on_mr_id, Some(parent.id));
+
+        let fetched = repo.get(child.id).await.unwrap();
+        assert_eq!(fetched.stacked_on_mr_id, Some(parent.id));
+        assert_eq!(parent.stacked_on_mr_id, None, "the parent itself was created unstacked");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_nonexistent_stacked_on_mr_id() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let err = repo.create(Uuid::new_v4(), target, "main", source, "feature", "T", "d", "alice", false, Some(Uuid::new_v4())).await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "a nonexistent stacked_on_mr_id should fail on the real FK, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn list_children_returns_every_status_newest_first_and_is_empty_for_an_unstacked_mr() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let parent = repo.create(Uuid::new_v4(), target, "main", source, "feature-a", "A", "d", "alice", false, None).await.unwrap();
+
+        assert_eq!(repo.list_children(parent.id).await.unwrap(), vec![], "an unstacked MR has no children");
+
+        let child1 = repo.create(Uuid::new_v4(), source, "feature-a", source, "feature-b", "B", "d", "alice", false, Some(parent.id)).await.unwrap();
+        let child2 = repo.create(Uuid::new_v4(), source, "feature-a", source, "feature-c", "C", "d", "alice", false, Some(parent.id)).await.unwrap();
+        repo.close(child1.id).await.unwrap();
+
+        let children = repo.list_children(parent.id).await.unwrap();
+        assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), vec![child2.id, child1.id], "newest first, regardless of status");
+    }
+
+    #[tokio::test]
+    async fn retarget_stacked_children_only_touches_open_children_and_returns_the_new_rows() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let parent = repo.create(Uuid::new_v4(), target, "main", source, "feature-a", "A", "d", "alice", false, None).await.unwrap();
+        let open_child = repo.create(Uuid::new_v4(), source, "feature-a", source, "feature-b", "B", "d", "alice", false, Some(parent.id)).await.unwrap();
+        let closed_child = repo.create(Uuid::new_v4(), source, "feature-a", source, "feature-c", "C", "d", "alice", false, Some(parent.id)).await.unwrap();
+        repo.close(closed_child.id).await.unwrap();
+
+        let retargeted = repo.retarget_stacked_children(parent.id, target, "main").await.unwrap();
+        assert_eq!(retargeted.iter().map(|c| c.id).collect::<Vec<_>>(), vec![open_child.id], "only the still-open child should move");
+        assert_eq!(retargeted[0].target_repo_id, target);
+        assert_eq!(retargeted[0].target_branch, "main");
+
+        let closed_after = repo.get(closed_child.id).await.unwrap();
+        assert_eq!(closed_after.target_repo_id, source, "a closed child must never be retargeted");
+        assert_eq!(closed_after.target_branch, "feature-a");
+    }
+
+    #[tokio::test]
+    async fn retargeting_an_mr_with_no_open_children_is_an_empty_ok_not_an_error() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let parent = repo.create(Uuid::new_v4(), target, "main", source, "feature-a", "A", "d", "alice", false, None).await.unwrap();
+
+        assert_eq!(repo.retarget_stacked_children(parent.id, target, "main").await.unwrap(), vec![]);
     }
 }

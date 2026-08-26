@@ -275,7 +275,7 @@ async fn propose_file_edit(
         });
     }
 
-    let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, &default_branch, repo_id, branch, title, description, &claims.subject, false).await.map_err(error_response)?;
+    let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, &default_branch, repo_id, branch, title, description, &claims.subject, false, None).await.map_err(error_response)?;
 
     tracing::info!(actor = %claims.subject, repo_id = %repo_id, path = %path, branch = %branch, mr_id = %mr.id, "file edit proposed via a real MR");
     Ok(ProposeArchitectureEditResponse { mr_id: mr.id, branch: branch.to_string(), commit: commit.to_string() })

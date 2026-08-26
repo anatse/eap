@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, CircleDot, GitCommitHorizontal, GitMerge, Loader2, MessageSquare, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, CircleDot, GitCommitHorizontal, GitMerge, Layers, Loader2, MessageSquare, XCircle } from "lucide-react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
   closeMergeRequest,
@@ -15,7 +15,7 @@ import {
   type CheckRunInfo,
   type CommitComment,
   type CommitInfo,
-  type MergeRequestInfo,
+  type MergeRequestDetail,
   type MrDiff,
   type MrReviewInfo,
 } from "@/api";
@@ -56,7 +56,7 @@ export function MergeRequestDetailPage() {
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const activeTab: Tab = (TABS as readonly string[]).includes(searchParams.get("tab") ?? "") ? (searchParams.get("tab") as Tab) : "overview";
 
-  const [mr, setMr] = useState<MergeRequestInfo | null>(null);
+  const [mr, setMr] = useState<MergeRequestDetail | null>(null);
   const [diff, setDiff] = useState<MrDiff | null>(null);
   const [reviews, setReviews] = useState<MrReviewInfo[] | null>(null);
   const [commits, setCommits] = useState<CommitInfo[] | null>(null);
@@ -93,11 +93,16 @@ export function MergeRequestDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, mrId]);
 
-  async function runAction(action: () => Promise<MergeRequestInfo>) {
+  async function runAction(action: () => Promise<unknown>) {
     setActionPending(true);
     setActionError(null);
     try {
-      setMr(await action());
+      await action();
+      // Re-fetch the full detail response, not just the mutation's own
+      // return value -- a merge also retargets this MR's own stacked
+      // children (their `target_branch` moves), which only the detail
+      // route's own fresh `children` list reflects.
+      setMr(await getMergeRequest(repoId, mrId));
       // A merge/close changes what `getMrDiff`/`getMrCommits`/
       // `getMrComments` resolve (the target branch tip moves, or a
       // fork/no-op range starts applying) -- without this, the Diff/
@@ -190,11 +195,46 @@ export function MergeRequestDetailPage() {
                 {mr.author_subject} wants to merge <span className="font-medium">{mr.source_branch}</span> into{" "}
                 <span className="font-medium">{mr.target_branch}</span>
               </p>
+              {mr.stacked_on && (
+                <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Layers className="size-3" />
+                  Stacked on{" "}
+                  <Link to={`/repos/${repoId}/merge-requests/${mr.stacked_on.id}`} className="font-medium underline underline-offset-2">
+                    {mr.stacked_on.title}
+                  </Link>
+                  <Badge variant={STATUS_VARIANT[mr.stacked_on.status] ?? "outline"} className="text-[10px]">
+                    {mr.stacked_on.status}
+                  </Badge>
+                  {mr.stacked_on.status === "closed" && <span>-- its base branch was abandoned without merging</span>}
+                </p>
+              )}
             </div>
             <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"} className="shrink-0">
               {mr.status}
             </Badge>
           </div>
+
+          {mr.children.length > 0 && (
+            <Card className="mb-4 p-3">
+              <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <Layers className="size-3" />
+                Stack
+              </p>
+              <ul className="flex flex-col gap-1.5">
+                {mr.children.map((child) => (
+                  <li key={child.id} className="flex items-center gap-2 text-sm">
+                    <Link to={`/repos/${repoId}/merge-requests/${child.id}`} className="font-medium underline underline-offset-2">
+                      {child.title}
+                    </Link>
+                    <Badge variant={STATUS_VARIANT[child.status] ?? "outline"} className="text-[10px]">
+                      {child.status}
+                    </Badge>
+                    <span className="font-mono text-xs text-muted-foreground">{child.source_branch}</span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
 
           {actionError && (
             <Alert variant="destructive" className="mb-4">
@@ -308,7 +348,7 @@ function OverviewTab({
   onReview,
 }: {
   repoId: string;
-  mr: MergeRequestInfo;
+  mr: MergeRequestDetail;
   reviews: MrReviewInfo[] | null;
   commits: CommitInfo[] | null;
   comments: CommitComment[] | null;

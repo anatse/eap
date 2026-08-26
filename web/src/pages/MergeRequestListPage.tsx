@@ -22,6 +22,10 @@ const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "dest
 const STATUS_FILTERS = ["all", "open", "merged", "closed"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
 
+// `<Select>` can't carry an empty-string item value, so "no stack" gets
+// its own sentinel rather than "".
+const NO_STACK = "__none__";
+
 export function MergeRequestListPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
@@ -166,8 +170,10 @@ function CreateMergeRequestDialog({
   onCreated: (mr: MergeRequestInfo) => Promise<void>;
 }) {
   const [refs, setRefs] = useState<RefInfo[] | null>(null);
+  const [stackOptions, setStackOptions] = useState<MergeRequestInfo[] | null>(null);
   const [sourceBranch, setSourceBranch] = useState("");
   const [targetBranch, setTargetBranch] = useState("");
+  const [stackedOnMrId, setStackedOnMrId] = useState(NO_STACK);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -175,20 +181,28 @@ function CreateMergeRequestDialog({
 
   useEffect(() => {
     if (!open) return;
+    setStackedOnMrId(NO_STACK);
     getRefs(repoId)
       .then(setRefs)
+      .catch((e: unknown) => setError(String(e)));
+    // Same-repo open MRs only, for v1 -- a cross-fork stack base remains
+    // reachable via the REST/MCP routes directly, just not this picker.
+    listMergeRequests(repoId, "open")
+      .then((mrs) => setStackOptions(mrs.filter((mr) => mr.source_repo_id === repoId)))
       .catch((e: unknown) => setError(String(e)));
   }, [open, repoId]);
 
   const branches = (refs ?? []).filter((r) => r.name.startsWith("refs/heads/")).map((r) => r.name.replace("refs/heads/", ""));
+  const stackParent = stackedOnMrId === NO_STACK ? null : (stackOptions ?? []).find((mr) => mr.id === stackedOnMrId);
 
   async function submit() {
     setSubmitting(true);
     setError(null);
     try {
-      const mr = await createMergeRequest(repoId, { sourceBranch, targetBranch, title, description });
+      const mr = await createMergeRequest(repoId, { sourceBranch, targetBranch, title, description, stackedOnMrId: stackParent ? stackParent.id : undefined });
       setTitle("");
       setDescription("");
+      setStackedOnMrId(NO_STACK);
       onOpenChange(false);
       await onCreated(mr);
     } catch (e) {
@@ -219,7 +233,7 @@ function CreateMergeRequestDialog({
               </SelectContent>
             </Select>
             <span className="text-sm text-muted-foreground">→</span>
-            <Select value={targetBranch} onValueChange={setTargetBranch}>
+            <Select value={stackParent ? stackParent.source_branch : targetBranch} onValueChange={setTargetBranch} disabled={stackParent != null}>
               <SelectTrigger size="sm" className="flex-1">
                 <SelectValue placeholder="Target branch" />
               </SelectTrigger>
@@ -232,6 +246,24 @@ function CreateMergeRequestDialog({
               </SelectContent>
             </Select>
           </div>
+          {stackOptions !== null && stackOptions.length > 0 && (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-muted-foreground">Stack on top of (optional)</span>
+              <Select value={stackedOnMrId} onValueChange={setStackedOnMrId}>
+                <SelectTrigger size="sm">
+                  <SelectValue placeholder="No stacking -- target the branch above directly" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NO_STACK}>No stacking</SelectItem>
+                  {stackOptions.map((mr) => (
+                    <SelectItem key={mr.id} value={mr.id}>
+                      {mr.title} ({mr.source_branch})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
           <textarea
             placeholder="Description (optional)"
@@ -246,7 +278,10 @@ function CreateMergeRequestDialog({
           )}
         </div>
         <DialogFooter>
-          <Button onClick={() => void submit()} disabled={submitting || !sourceBranch || !targetBranch || !title || sourceBranch === targetBranch}>
+          <Button
+            onClick={() => void submit()}
+            disabled={submitting || !sourceBranch || !title || (stackParent ? sourceBranch === stackParent.source_branch : !targetBranch || sourceBranch === targetBranch)}
+          >
             {submitting ? "Creating…" : "Create"}
           </Button>
         </DialogFooter>

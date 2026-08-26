@@ -84,6 +84,20 @@
 //! failure at that point only means the MR *row* didn't get to record it,
 //! logged loudly rather than swallowed. Solving this for real is a
 //! distributed-locking concern this task's DoD doesn't ask for.
+//!
+//! **Stacked pull requests.** `stacked_on_mr_id` (task 8g's own successor
+//! backlog item) lets a new MR target another *open* MR's `source_branch`
+//! instead of the repo's real trunk. `create_merge_request` derives
+//! `target_branch` from the parent when this is set — the client's own
+//! `target_branch` is ignored, so the stored link and the actual git base
+//! can never drift apart. When the parent MR merges, every *open* MR
+//! stacked directly on it is bulk-retargeted onto the parent's own real
+//! target (`metadata::MergeRequestRepository::retarget_stacked_children`)
+//! — one hop per merge, so a chain telescopes onto the true trunk over
+//! successive merges without ever needing a recursive update. A parent
+//! that's instead *closed* without merging is left alone — there's no
+//! correct new target to pick — the child's own detail view just surfaces
+//! the parent's real status, so the abandonment is visible, not silent.
 
 use crate::authn;
 use crate::codeowners;
@@ -144,6 +158,7 @@ pub struct MergeRequestResponse {
     pub updated_at: DateTime<Utc>,
     pub merged_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 impl From<MergeRequest> for MergeRequestResponse {
@@ -164,8 +179,42 @@ impl From<MergeRequest> for MergeRequestResponse {
             updated_at: mr.updated_at,
             merged_at: mr.merged_at,
             closed_at: mr.closed_at,
+            stacked_on_mr_id: mr.stacked_on_mr_id,
         }
     }
+}
+
+/// A lightweight nested MR summary for `stacked_on`/`children` on
+/// `MergeRequestDetailResponse` — not `MergeRequestResponse` itself
+/// (avoids an N+1-friendly temptation to reuse the full shape, and a
+/// coincidentally-similar shape isn't the same contract as this
+/// codebase's own `CommitInfoResponse`-vs-`IndexedCommitResponse`
+/// precedent already establishes).
+#[derive(Debug, Serialize)]
+pub struct StackedMrSummaryResponse {
+    pub id: Uuid,
+    pub title: String,
+    pub status: &'static str,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
+/// `GET /repos/{id}/merge-requests/{mr_id}`'s own real response shape —
+/// the flat `MergeRequestResponse` plus, when relevant, the parent this MR
+/// is stacked on and the MRs stacked on top of it. `list_merge_requests`
+/// deliberately keeps returning bare `MergeRequestResponse` (only
+/// `stacked_on_mr_id`, no resolved summary) — resolving parent/children
+/// for every row in a list would be a real N+1, unlike this single-MR route.
+#[derive(Debug, Serialize)]
+pub struct MergeRequestDetailResponse {
+    #[serde(flatten)]
+    pub mr: MergeRequestResponse,
+    pub stacked_on: Option<StackedMrSummaryResponse>,
+    pub children: Vec<StackedMrSummaryResponse>,
+}
+
+fn stacked_summary(mr: &MergeRequest) -> StackedMrSummaryResponse {
+    StackedMrSummaryResponse { id: mr.id, title: mr.title.clone(), status: mr.status.as_str(), source_branch: mr.source_branch.clone(), target_branch: mr.target_branch.clone() }
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +227,12 @@ pub struct CreateMergeRequestRequest {
     pub description: String,
     #[serde(default)]
     pub draft: bool,
+    /// When set, `target_branch` above is ignored and computed instead
+    /// from the referenced (must be `open`, must live in this same repo)
+    /// merge request's own `source_branch` — see this module's own
+    /// "Stacked pull requests" doc paragraph.
+    #[serde(default)]
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 /// Resolves `branch_name`'s tip commit inside `repo_id`, or a clear
@@ -256,14 +311,55 @@ pub async fn create_merge_request(
     if req.title.is_empty() {
         return error_response(Error::InvalidInput("title must not be empty".to_string()));
     }
-    if req.target_branch.is_empty() || req.source_branch.is_empty() {
-        return error_response(Error::InvalidInput("target_branch and source_branch must both be non-empty".to_string()));
+    if req.source_branch.is_empty() {
+        return error_response(Error::InvalidInput("source_branch must not be empty".to_string()));
     }
-    if source_repo_id == target_repo_id && req.source_branch == req.target_branch {
+
+    // Stacking: `target_branch` is derived from the parent MR, not taken
+    // from the client, so the stored link and the actual git base can
+    // never drift apart. See this module's own "Stacked pull requests"
+    // doc paragraph.
+    let target_branch: String = match req.stacked_on_mr_id {
+        Some(parent_id) => {
+            let parent = match state.merge_requests.get(parent_id).await {
+                Ok(p) => p,
+                Err(e) => return error_response(e),
+            };
+            if parent.status != MergeRequestStatus::Open {
+                return error_response(Error::Conflict(format!(
+                    "cannot stack a new merge request on {parent_id} because it is not open (status: {})",
+                    parent.status.as_str()
+                )));
+            }
+            if parent.source_repo_id != target_repo_id {
+                return error_response(Error::InvalidInput(format!(
+                    "stacked_on_mr_id {parent_id}'s source branch lives in a different repository -- open the new merge request against that repository instead"
+                )));
+            }
+            // A cross-fork parent (its own *target* lives in a third
+            // repo): resolving `stacked_on` on the child's own detail
+            // view will expose that parent's title/branch, so the caller
+            // needs `Read` on it too -- otherwise a child MR's detail
+            // page could leak a repo the caller never got standing on.
+            if parent.target_repo_id != target_repo_id {
+                if let Err(response) = authorize(&state, &headers, parent.target_repo_id, Action::Read).await {
+                    return response;
+                }
+            }
+            parent.source_branch.clone()
+        }
+        None => {
+            if req.target_branch.is_empty() {
+                return error_response(Error::InvalidInput("target_branch must not be empty".to_string()));
+            }
+            req.target_branch.clone()
+        }
+    };
+    if source_repo_id == target_repo_id && req.source_branch == target_branch {
         return error_response(Error::InvalidInput("source and target cannot be the same branch of the same repository".to_string()));
     }
 
-    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &req.target_branch).await {
+    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &target_branch).await {
         return error_response(e);
     }
     if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), source_repo_id, &req.source_branch).await {
@@ -272,7 +368,7 @@ pub async fn create_merge_request(
 
     match state
         .merge_requests
-        .create(Uuid::new_v4(), target_repo_id, &req.target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft)
+        .create(Uuid::new_v4(), target_repo_id, &target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft, req.stacked_on_mr_id)
         .await
     {
         Ok(mr) => {
@@ -330,10 +426,22 @@ pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
         return response;
     }
-    match get_owned(&state, repo_id, mr_id).await {
-        Ok(mr) => Json(MergeRequestResponse::from(mr)).into_response(),
-        Err(e) => error_response(e),
-    }
+    let mr = match get_owned(&state, repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+    // Defensive `None` on any error resolving the parent: the FK
+    // guarantees the row exists, but a detail read should never 500 over
+    // this nested-summary convenience.
+    let stacked_on = match mr.stacked_on_mr_id {
+        Some(parent_id) => state.merge_requests.get(parent_id).await.ok().as_ref().map(stacked_summary),
+        None => None,
+    };
+    let children = match state.merge_requests.list_children(mr.id).await {
+        Ok(rows) => rows.iter().map(stacked_summary).collect(),
+        Err(e) => return error_response(e),
+    };
+    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children }).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,6 +670,20 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
             publish_mr_updated(&state, &merged).await;
+            // Stacking: telescope every open child stacked on this MR
+            // onto its own real target. Log-and-continue on failure, same
+            // posture as the outbox/refs-mirror side effects above this
+            // function's own git-level merge -- pure bookkeeping, no
+            // rollback needed (the read paths recompute live regardless).
+            match state.merge_requests.retarget_stacked_children(mr_id, target_repo_id, &merged.target_branch).await {
+                Ok(children) => {
+                    for child in &children {
+                        tracing::info!(actor = %claims.subject, parent_mr_id = %mr_id, child_mr_id = %child.id, new_target_branch = %child.target_branch, "stacked merge request retargeted after its parent merged");
+                        publish_mr_updated(&state, child).await;
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, parent_mr_id = %mr_id, "merge request merged but failed to retarget its stacked children"),
+            }
             (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
         }
         Err(e) => {

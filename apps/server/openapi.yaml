@@ -2235,11 +2235,11 @@ paths:
             format: uuid
       responses:
         "200":
-          description: The merge request.
+          description: The merge request, plus its stacking lineage (parent summary, direct children).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MergeRequestResponse"
+                $ref: "#/components/schemas/MergeRequestDetailResponse"
         "401":
           description: Missing or invalid credentials.
         "403":
@@ -4293,6 +4293,15 @@ components:
         draft:
           type: boolean
           default: false
+        stacked_on_mr_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            Stacked pull requests: when set, target_branch above is ignored
+            and computed instead from the referenced (must be open, must
+            live in this same repository) merge request's own
+            source_branch.
     UpdateMergeRequestRequest:
       type: object
       properties:
@@ -4359,6 +4368,40 @@ components:
           type: string
           format: date-time
           nullable: true
+        stacked_on_mr_id:
+          type: string
+          format: uuid
+          nullable: true
+    StackedMrSummaryResponse:
+      type: object
+      required: [id, title, status, source_branch, target_branch]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        status:
+          type: string
+          enum: [open, merged, closed]
+        source_branch:
+          type: string
+        target_branch:
+          type: string
+    MergeRequestDetailResponse:
+      allOf:
+        - $ref: "#/components/schemas/MergeRequestResponse"
+        - type: object
+          required: [children]
+          properties:
+            stacked_on:
+              allOf:
+                - $ref: "#/components/schemas/StackedMrSummaryResponse"
+              nullable: true
+            children:
+              type: array
+              items:
+                $ref: "#/components/schemas/StackedMrSummaryResponse"
     SubmitReviewRequest:
       type: object
       required: [state]

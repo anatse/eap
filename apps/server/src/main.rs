@@ -8957,9 +8957,18 @@ mod tests {
             assert!(created["merge_commit_oid"].is_null());
             let mr_id = created["id"].as_str().unwrap();
 
-            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            let (status, mut fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched, created);
+            // The single-MR GET returns the richer MergeRequestDetailResponse
+            // (adds `stacked_on`/`children` on top of the flat shape POST and
+            // the list route return) -- stripped here so the rest of this
+            // round-trip can still assert plain equality against `created`.
+            assert_eq!(fetched["stacked_on"], serde_json::Value::Null, "an unstacked MR has no parent");
+            assert_eq!(fetched["children"], serde_json::json!([]), "a freshly created MR has no children");
+            let fetched = fetched.as_object_mut().unwrap();
+            fetched.remove("stacked_on");
+            fetched.remove("children");
+            assert_eq!(serde_json::Value::Object(fetched.clone()), created);
 
             let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
             assert_eq!(status, StatusCode::OK);
@@ -10487,6 +10496,403 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{owners}");
             assert_eq!(owners["required_reviewers"], serde_json::json!(["@global-owner"]));
         }
+
+        // ------------------------------------------------------------------
+        // Stacked pull requests (tasks/impr_and_errors.md's own "Наброски"
+        // backlog): a new MR whose target_branch is another *open* MR's own
+        // source_branch, so the next change can start before the previous
+        // one is reviewed/merged.
+        // ------------------------------------------------------------------
+
+        /// `target_branch` is entirely server-derived when `stacked_on_mr_id`
+        /// is set -- proven by deliberately sending a *wrong* target_branch
+        /// in the request body and asserting the server ignored it.
+        #[tokio::test]
+        async fn create_with_stacked_on_mr_id_ignores_client_supplied_target_branch_and_uses_the_parents_source_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (status, child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({
+                    "source_repo_id": repo_id.as_uuid(),
+                    "source_branch": "feature-c",
+                    "target_branch": "main", // deliberately wrong -- must be ignored
+                    "title": "C",
+                    "stacked_on_mr_id": parent_id,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{child}");
+            assert_eq!(child["target_branch"], "feature-b", "server must derive target_branch from the parent, ignoring the client's own value");
+            assert_eq!(child["stacked_on_mr_id"], serde_json::json!(parent_id));
+        }
+
+        #[tokio::test]
+        async fn create_rejects_stacking_on_a_closed_merge_request() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{parent_id}/close")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+
+        #[tokio::test]
+        async fn create_rejects_stacking_on_an_mr_from_a_different_repository() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("stack-repo-a")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_a, "main", "feature-b", "b.txt", b"b\n").await;
+            let (repo_b, disk_b) = create_test_repo(&state, &unique("stack-repo-b")).await;
+            init_branch_with_commit(&disk_b, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            // Try to stack a new MR against repo_b on an MR whose source
+            // branch actually lives in repo_a.
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_b}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "main", "target_branch": "main", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        /// The single most important proof for this feature: today's
+        /// `diff_tree(target_tip, source_tip)` already does the right thing
+        /// for a stacked MR with zero diff-code changes, since a child
+        /// branch forked from a parent branch's own tip only ever differs
+        /// from it by the child's own commits.
+        #[tokio::test]
+        async fn stacking_diff_and_commits_show_only_the_incremental_change() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b content\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c content\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (status, child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "target_branch": "", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{child}");
+            let child_id = child["id"].as_str().unwrap();
+
+            let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}/diff")).await;
+            assert_eq!(status, StatusCode::OK, "{diff}");
+            let paths: Vec<&str> = diff["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+            assert_eq!(paths, vec!["c.txt"], "a stacked MR's diff must show only its own incremental change, not the parent's: {paths:?}");
+
+            let (status, commits) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}/commits")).await;
+            assert_eq!(status, StatusCode::OK, "{commits}");
+            let messages: Vec<&str> = commits.as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap().trim()).collect();
+            assert_eq!(messages, vec!["commit on feature-c"], "must show only the child's own commit, not the parent's: {messages:?}");
+        }
+
+        #[tokio::test]
+        async fn merging_a_stacked_on_mr_retargets_its_open_child_and_leaves_closed_children_alone() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-d", "d.txt", b"d\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (_, open_child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "target_branch": "", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let open_child_id = open_child["id"].as_str().unwrap();
+
+            let (_, closed_child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-d", "target_branch": "", "title": "D", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let closed_child_id = closed_child["id"].as_str().unwrap();
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{closed_child_id}/close")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{parent_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            let (status, fetched_open_child) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{open_child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_open_child["target_branch"], "main", "an open child must telescope onto the parent's own real target after it merges");
+            assert_eq!(fetched_open_child["target_repo_id"], serde_json::json!(repo_id.as_uuid()));
+
+            let (status, fetched_closed_child) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{closed_child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_closed_child["target_branch"], "feature-b", "a closed child must never be retargeted");
+
+            let (status, branches) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branches")).await;
+            assert_eq!(status, StatusCode::OK);
+            let names: Vec<&str> = branches.as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+            assert!(names.contains(&"refs/heads/feature-b"), "the merged parent's own branch is not deleted (accepted, dangling behavior): {names:?}");
+        }
+
+        #[tokio::test]
+        async fn merging_a_stacked_on_mr_does_not_retarget_when_the_merge_itself_fails() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            // Both branches edit the same line of the same file, differently.
+            branch_off_with_commit(&disk_path, "main", "feature-b", "f.txt", b"b version\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+
+            // Diverge main after feature-b branched off -- a real,
+            // unresolvable conflict for B's own merge.
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), b"main version\n").unwrap();
+            run_git(&["commit", "-am", "diverge main"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            let app = build_app(state);
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (_, child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "target_branch": "", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let child_id = child["id"].as_str().unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{parent_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let (status, fetched_child) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_child["target_branch"], "feature-b", "a failed parent merge must never retarget its child");
+        }
+
+        #[tokio::test]
+        async fn getting_a_stacked_merge_requests_detail_includes_its_parent_summary_and_the_parent_lists_it_as_a_child() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (_, child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "target_branch": "", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let child_id = child["id"].as_str().unwrap();
+
+            let (status, fetched_child) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_child["stacked_on"]["id"], serde_json::json!(parent_id));
+            assert_eq!(fetched_child["stacked_on"]["title"], "B");
+            assert_eq!(fetched_child["stacked_on"]["status"], "open");
+            assert_eq!(fetched_child["children"], serde_json::json!([]));
+
+            let (status, fetched_parent) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{parent_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_parent["stacked_on"], serde_json::Value::Null);
+            let children = fetched_parent["children"].as_array().unwrap();
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0]["id"], serde_json::json!(child_id));
+            assert_eq!(children[0]["title"], "C");
+        }
+
+        /// The passive-surfacing behavior for an abandoned stack (point 4
+        /// of the plan): a parent closed without merging leaves its child's
+        /// own target untouched, but the child's detail view shows the
+        /// parent's real (closed, not merged) status.
+        #[tokio::test]
+        async fn closing_a_stacked_on_mr_without_merging_does_not_retarget_its_child() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            let app = build_app(state);
+
+            let (_, parent) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let parent_id = parent["id"].as_str().unwrap();
+
+            let (_, child) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "target_branch": "", "title": "C", "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let child_id = child["id"].as_str().unwrap();
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{parent_id}/close")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, fetched_child) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_child["target_branch"], "feature-b", "an abandoned (closed, not merged) parent must not retarget its child");
+            assert_eq!(fetched_child["stacked_on"]["status"], "closed", "the child's own detail view must surface the parent's real (abandoned) status");
+        }
+
+        /// The MCP-facing path (the actual "AI agents can keep going"
+        /// motivation this backlog item names) gets the identical
+        /// derivation as the REST route.
+        #[tokio::test]
+        async fn stacking_through_the_open_merge_request_mcp_tool_uses_the_parents_source_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let agent_token = auth::pat::create_agent(&pool, "stack-agent", "test agent token", None).await.unwrap();
+            let bearer = format!("Bearer {}", agent_token.token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            let app = build_app(state);
+
+            let session_id = mcp_initialize(&app).await;
+            let opened_parent = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B", "is_draft": false }),
+            )
+            .await;
+            let parent_id =
+                opened_parent["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened_parent}")).to_string();
+
+            let opened_child = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "feature-c", "title": "C", "is_draft": false, "stacked_on_mr_id": parent_id }),
+            )
+            .await;
+            let child_id = opened_child["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened_child}")).to_string();
+
+            let alice = authenticated_as(&pool, "alice").await;
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{child_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched["target_branch"], "feature-b", "the MCP tool must also derive target_branch from the parent's own source_branch");
+        }
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
@@ -11128,7 +11534,7 @@ mod tests {
 
             let mr = state
                 .merge_requests
-                .create(Uuid::new_v4(), target_repo, "main", source_repo, "feature", "Add widget", "desc", "alice", false)
+                .create(Uuid::new_v4(), target_repo, "main", source_repo, "feature", "Add widget", "desc", "alice", false, None)
                 .await
                 .unwrap();
             let merge_sha = common::Oid::new("c".repeat(40)).unwrap();

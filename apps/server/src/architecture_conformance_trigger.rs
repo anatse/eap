@@ -265,7 +265,7 @@ mod tests {
         let (deps, merge_requests, repo_id, _repo_path, bare_path, work) = setup().await;
         // main must exist before a feature branch can meaningfully target it.
         commit_and_push(&work, &bare_path, "main", None, "initial").await;
-        merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "Title", "Desc", "alice", false).await.unwrap();
+        merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
 
         let sha = commit_and_push(&work, &bare_path, "feature", None, "work on feature").await;
         let event = RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: "refs/heads/feature".to_string(), old: "0".repeat(40), new: sha.clone() };

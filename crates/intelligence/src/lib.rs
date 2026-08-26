@@ -865,7 +865,7 @@ mod tests {
             let task_repo = PostgresTaskReferenceRepository::new(pool.clone());
             let g = graph(pool.clone());
 
-            let mr = mr_repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add widget", "desc", "alice", false).await.unwrap();
+            let mr = mr_repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add widget", "desc", "alice", false, None).await.unwrap();
             let merge_sha = Oid::new("f".repeat(40)).unwrap();
             mr_repo.merge_into(mr.id, merge_sha.clone()).await.unwrap();
             review_repo.submit_review(Uuid::new_v4(), mr.id, "bob", ReviewState::Approved, metadata::ReviewAuthorKind::Human).await.unwrap();

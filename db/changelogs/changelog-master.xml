@@ -69,4 +69,5 @@
     <include file="0055-deployment-reference-source-and-resolved.sql" relativeToChangelogFile="true"/>
     <include file="0056-architecture-conformance-setting-blocking-kinds.sql" relativeToChangelogFile="true"/>
     <include file="0057-arch-relation-metadata.sql" relativeToChangelogFile="true"/>
+    <include file="0058-merge-request-stacked-on.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -135,6 +135,27 @@ export interface MergeRequestInfo {
   updated_at: string;
   merged_at?: string;
   closed_at?: string;
+  stacked_on_mr_id?: string;
+}
+
+/// A lightweight nested MR summary -- `MergeRequestDetail.stacked_on`/
+/// `.children`, not the full `MergeRequestInfo` shape (avoids an N+1
+/// temptation on the server side -- see `apps/server::merge_requests`'s
+/// own `StackedMrSummaryResponse` doc).
+export interface StackedMrSummary {
+  id: string;
+  title: string;
+  status: string;
+  source_branch: string;
+  target_branch: string;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}`'s own real response shape --
+/// the flat `MergeRequestInfo` plus, when relevant, the parent this MR is
+/// stacked on and the MRs stacked on top of it.
+export interface MergeRequestDetail extends MergeRequestInfo {
+  stacked_on: StackedMrSummary | null;
+  children: StackedMrSummary[];
 }
 
 export interface MrReviewInfo {
@@ -826,17 +847,20 @@ export async function listMergeRequests(repoId: string, status?: "open" | "merge
 }
 
 /// `GET /repos/{id}/merge-requests/{mrId}`.
-export async function getMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+export async function getMergeRequest(repoId: string, mrId: string): Promise<MergeRequestDetail> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}`), "GET merge request");
-  return (await res.json()) as MergeRequestInfo;
+  return (await res.json()) as MergeRequestDetail;
 }
 
 /// `POST /repos/{id}/merge-requests` -- `sourceRepoId` defaults to
 /// `repoId` (the overwhelmingly common same-repo case); pass a different
-/// id for a cross-fork MR.
+/// id for a cross-fork MR. `stackedOnMrId`: stacked pull requests --
+/// when set, `targetBranch` is ignored server-side and computed instead
+/// from that (must be open, must live in this same repo) merge request's
+/// own source branch.
 export async function createMergeRequest(
   repoId: string,
-  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean },
+  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string },
 ): Promise<MergeRequestInfo> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests`, "POST", {
     source_repo_id: opts.sourceRepoId ?? repoId,
@@ -845,6 +869,7 @@ export async function createMergeRequest(
     title: opts.title,
     description: opts.description ?? "",
     draft: opts.draft ?? false,
+    stacked_on_mr_id: opts.stackedOnMrId,
   });
   await expectOk(res, "POST merge request");
   return (await res.json()) as MergeRequestInfo;

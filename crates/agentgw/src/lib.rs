@@ -1319,6 +1319,17 @@ pub struct OpenMergeRequestParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+    /// Stacked pull requests: when set, `target_branch` above is ignored
+    /// and computed instead from the referenced merge request's own
+    /// `source_branch` -- it must be `open` and, since this tool only
+    /// ever creates same-repo MRs, must itself be a same-repo MR (i.e.
+    /// its own `target_repo_id == repo_id`, checked via the same
+    /// `owned_mr` helper `get_merge_request` already uses) -- deliberately
+    /// stricter than the REST route's own `source_repo_id`-only check,
+    /// not a bug: a cross-fork parent can't be meaningfully stacked on
+    /// from a tool that only ever produces same-repo children.
+    #[serde(default)]
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 fn default_true() -> bool {
@@ -1350,6 +1361,10 @@ pub struct MergeRequestDetail {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
     pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Flat only -- an agent wanting the parent's own detail calls
+    /// `get_merge_request` again; REST's richer nested `stacked_on`/
+    /// `children` shape is the human-UI-facing one.
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 impl From<MergeRequest> for MergeRequestDetail {
@@ -1370,6 +1385,7 @@ impl From<MergeRequest> for MergeRequestDetail {
             updated_at: mr.updated_at,
             merged_at: mr.merged_at,
             closed_at: mr.closed_at,
+            stacked_on_mr_id: mr.stacked_on_mr_id,
         }
     }
 }
@@ -2354,7 +2370,13 @@ impl AgentGateway {
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
         }
-        let target_branch = if params.target_branch.is_empty() {
+        let target_branch = if let Some(parent_id) = params.stacked_on_mr_id {
+            let parent = self.owned_mr(repo_id, parent_id).await?;
+            if parent.status != MergeRequestStatus::Open {
+                return Err(McpError::invalid_request(format!("cannot stack on merge request {parent_id}: not open (status: {})", parent.status.as_str()), None));
+            }
+            parent.source_branch
+        } else if params.target_branch.is_empty() {
             match self.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) => branch,
                 Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
@@ -2389,6 +2411,7 @@ impl AgentGateway {
                 &params.description,
                 &claims.subject,
                 params.is_draft,
+                params.stacked_on_mr_id,
             )
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
