@@ -12,8 +12,8 @@ use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
     BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, RepoStarRepository, RoleBindingRepository,
-    TaskReferenceRepository, TaskTrackerConnector,
+    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository, RepoStarRepository,
+    RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -60,6 +60,11 @@ pub struct AppState {
     /// `mr_review` rows (P2-5) — read from and written through
     /// `merge_requests.rs`'s `submit_review`/`list_reviews` handlers.
     pub mr_reviews: Arc<dyn MrReviewRepository>,
+    /// `release`/`release_asset` rows (backlog item 8) — read from and
+    /// written through `releases.rs`'s REST handlers; asset bytes
+    /// themselves live in `blob_store`, this only ever holds their
+    /// metadata, the same split `lfs`/`blob_store` already have.
+    pub releases: Arc<dyn ReleaseRepository>,
     /// `commit_index`/`branch_metadata` rows (P2-6) — written by
     /// `indexer::spawn_consumer`'s `RepositoryUpdated` handler, no REST
     /// route reads them yet (this task's own DoD is the read-model

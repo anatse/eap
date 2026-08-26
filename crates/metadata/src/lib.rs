@@ -31,6 +31,7 @@ pub mod merge_request;
 pub mod mirror;
 pub mod mr_review;
 pub mod organization;
+pub mod release;
 pub mod repo_star;
 pub mod role_binding;
 pub mod task_reference;
@@ -57,6 +58,7 @@ pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
 pub use mr_review::{required_approvals_satisfied, required_human_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
 pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
+pub use release::{PostgresReleaseRepository, Release, ReleaseAsset, ReleaseRepository};
 pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,

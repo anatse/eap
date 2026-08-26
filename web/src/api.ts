@@ -662,6 +662,153 @@ export async function setDefaultBranch(repoId: string, branch: string): Promise<
   await expectOk(await apiMutate(`/repos/${repoId}`, "PATCH", { default_branch: branch }), "PATCH default_branch");
 }
 
+/// `POST /repos/{id}/tags` -- same `from` contract as `createBranch`,
+/// just against `refs/tags/*`.
+export interface TagInfo {
+  name: string;
+  target: string;
+}
+
+export async function createTag(repoId: string, name: string, from: string): Promise<TagInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tags`, "POST", { name, from });
+  await expectOk(res, "POST tag");
+  return (await res.json()) as TagInfo;
+}
+
+/// Backlog item 8: releases, tags, and artifact attachment.
+export interface ReleaseInfo {
+  id: string;
+  repo_id: string;
+  tag_name: string;
+  target_commit: string;
+  title: string;
+  body: string;
+  draft: boolean;
+  prerelease: boolean;
+  author_subject: string;
+  created_at: string;
+}
+
+export interface ReleaseAssetInfo {
+  id: string;
+  name: string;
+  content_type?: string;
+  size_bytes: number;
+  uploaded: boolean;
+  author_subject: string;
+  created_at: string;
+}
+
+/// `GET /repos/{id}/releases/{releaseId}`'s own real response shape --
+/// the flat `ReleaseInfo` plus its assets (never included in the list
+/// response, matching `apps/server::releases`'s own "no N+1 on the list
+/// endpoint" discipline).
+export interface ReleaseDetail extends ReleaseInfo {
+  assets: ReleaseAssetInfo[];
+}
+
+/// `GET /repos/{id}/releases` -- newest first, no nested assets.
+export async function listReleases(repoId: string): Promise<ReleaseInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/releases`), "GET releases");
+  return (await res.json()) as ReleaseInfo[];
+}
+
+export async function getRelease(repoId: string, releaseId: string): Promise<ReleaseDetail> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/releases/${releaseId}`), "GET release");
+  return (await res.json()) as ReleaseDetail;
+}
+
+/// `target` is a ref name or raw commit sha to cut the tag from; ignored
+/// if `tagName` already names a real tag (that tag's own current target
+/// is reused instead, mirroring GitHub's own real behavior).
+export async function createRelease(
+  repoId: string,
+  opts: { tagName: string; target?: string; title: string; body?: string; draft?: boolean; prerelease?: boolean },
+): Promise<ReleaseInfo> {
+  const res = await apiMutate(`/repos/${repoId}/releases`, "POST", {
+    tag_name: opts.tagName,
+    target: opts.target ?? "",
+    title: opts.title,
+    body: opts.body ?? "",
+    draft: opts.draft ?? false,
+    prerelease: opts.prerelease ?? false,
+  });
+  await expectOk(res, "POST release");
+  return (await res.json()) as ReleaseInfo;
+}
+
+export async function updateRelease(
+  repoId: string,
+  releaseId: string,
+  fields: { title?: string; body?: string; draft?: boolean; prerelease?: boolean },
+): Promise<ReleaseInfo> {
+  const res = await apiMutate(`/repos/${repoId}/releases/${releaseId}`, "PATCH", fields);
+  await expectOk(res, "PATCH release");
+  return (await res.json()) as ReleaseInfo;
+}
+
+export async function deleteRelease(repoId: string, releaseId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/releases/${releaseId}`, "DELETE"), "DELETE release");
+}
+
+/// `POST .../assets` hands back a presigned PUT URL alongside the new
+/// (`uploaded: false`) asset row -- the caller (this function's own
+/// caller) uploads the real bytes directly to it, then calls
+/// `verifyReleaseAsset`. Works identically for a CI/CD job's PAT as for
+/// a human session -- no separate mechanism for either.
+export interface CreateAssetResult extends ReleaseAssetInfo {
+  upload_url: string;
+  expires_in: number;
+}
+
+export async function createReleaseAsset(
+  repoId: string,
+  releaseId: string,
+  name: string,
+  sizeBytes: number,
+  contentType?: string,
+): Promise<CreateAssetResult> {
+  const res = await apiMutate(`/repos/${repoId}/releases/${releaseId}/assets`, "POST", { name, size_bytes: sizeBytes, content_type: contentType });
+  await expectOk(res, "POST release asset");
+  return (await res.json()) as CreateAssetResult;
+}
+
+/// Uploads real bytes directly to the object store via the presigned PUT
+/// URL `createReleaseAsset` returned -- a plain PUT with no
+/// platform-issued auth header, matching what a presigned URL's own
+/// query-string signature already grants.
+export async function uploadToPresignedUrl(url: string, file: File | Blob): Promise<void> {
+  const res = await fetch(url, { method: "PUT", body: file });
+  if (!res.ok) throw new Error(`upload to presigned URL -> HTTP ${res.status}`);
+}
+
+export type VerifyAssetResult =
+  | ({ status: "verified" } & ReleaseAssetInfo)
+  | { status: "size_mismatch"; expected: number; actual: number }
+  | { status: "not_found" };
+
+export async function verifyReleaseAsset(repoId: string, releaseId: string, assetId: string): Promise<VerifyAssetResult> {
+  const res = await apiMutate(`/repos/${repoId}/releases/${releaseId}/assets/${assetId}/verify`, "POST", {});
+  await expectOk(res, "POST verify release asset");
+  return (await res.json()) as VerifyAssetResult;
+}
+
+export async function deleteReleaseAsset(repoId: string, releaseId: string, assetId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/releases/${releaseId}/assets/${assetId}`, "DELETE"), "DELETE release asset");
+}
+
+/// `GET .../download` -- a real redirect to a presigned GET; `apiFetch`'s
+/// `fetch` follows it transparently, and (per the Fetch standard) drops
+/// the platform's own `Authorization` header once the redirect target is
+/// cross-origin, exactly what a presigned URL's own query-string
+/// signature needs. Mirrors `getBlobRaw`'s own "byte-exact raw content as
+/// a real Blob" shape.
+export async function getReleaseAssetRaw(repoId: string, releaseId: string, assetId: string): Promise<Blob> {
+  const res = await apiFetch(`/repos/${repoId}/releases/${releaseId}/assets/${assetId}/download`);
+  await expectOk(res, "GET release asset download");
+  return await res.blob();
+}
+
 /// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
 /// exists at `ref`. `null` on a 404, same "absence is a normal case"
 /// contract as `getTree`/`getBlob`.

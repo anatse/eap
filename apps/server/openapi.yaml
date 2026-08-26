@@ -967,6 +967,375 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/tags:
+    post:
+      operationId: createTag
+      summary: Create a tag (backlog item 8), reusing createBranch's own ref-update pattern against refs/tags/*.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTagRequest"
+      responses:
+        "201":
+          description: Tag created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TagResponse"
+        "400":
+          description: Empty name, or `from` is not a known ref or a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "409":
+          description: A tag with this name already exists.
+  /repos/{id}/releases:
+    get:
+      operationId: listReleases
+      summary: List this repository's releases, newest first (backlog item 8).
+      description: Flat — no nested assets. Fetch a single release's detail (getRelease) for its asset list.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The releases.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ReleaseResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+    post:
+      operationId: createRelease
+      summary: Create a release, cutting or reusing its tag (backlog item 8).
+      description: >
+        If tag_name already names a real ref, that ref's own current
+        target is used and target is ignored; otherwise the tag is
+        created from target (a ref name or raw commit sha, empty for the
+        repository's default branch). target_commit is frozen on the
+        release row at creation time and never moves afterward.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReleaseRequest"
+      responses:
+        "201":
+          description: Release created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseResponse"
+        "400":
+          description: Empty tag_name/title, or target is not a known ref or a valid oid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository, or the tag's ref pattern is protected.
+        "409":
+          description: A release for this tag already exists.
+  /repos/{id}/releases/{release_id}:
+    get:
+      operationId: getRelease
+      summary: A single release's detail, including its assets (backlog item 8).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The release, with its assets.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseDetailResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such release on this repository.
+    patch:
+      operationId: patchRelease
+      summary: Edit a release's title/body/draft/prerelease flags (backlog item 8).
+      description: tag_name/target_commit are fixed at creation and cannot be changed here — a release that should point elsewhere is a new release, not an edit.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchReleaseRequest"
+      responses:
+        "200":
+          description: The updated release.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such release on this repository.
+    delete:
+      operationId: deleteRelease
+      summary: Delete a release and its assets (backlog item 8).
+      description: Never touches the underlying refs/tags/* ref — deleting a release must never destroy real git history.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such release on this repository.
+  /repos/{id}/releases/{release_id}/assets:
+    post:
+      operationId: createReleaseAsset
+      summary: Attach an artifact to a release, over a presigned direct-to-object-store upload (backlog item 8).
+      description: >
+        Hands back a presigned PUT URL and creates an uploaded=false
+        asset row; the caller uploads the real bytes directly to the
+        object store, then calls verifyReleaseAsset. Works identically
+        for a human client or a CI/CD job's PAT-bearer token — no
+        separate mechanism for either.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAssetRequest"
+      responses:
+        "201":
+          description: Asset row created, with a presigned upload URL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAssetResponse"
+        "400":
+          description: Empty name, or negative size_bytes.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such release on this repository.
+        "409":
+          description: An asset with this name already exists on this release.
+  /repos/{id}/releases/{release_id}/assets/{asset_id}/verify:
+    post:
+      operationId: verifyReleaseAsset
+      summary: Confirm a presigned asset upload actually landed (backlog item 8).
+      description: >
+        The one point in this flow where the server independently
+        confirms the object exists, via BlobStore::stat — never the
+        client's own claim. Idempotent: verifying an already-verified
+        asset just re-confirms it.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Verification outcome — verified, a real size mismatch, or the object was never found at the presigned key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerifyAssetResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such release or asset on this repository.
+  /repos/{id}/releases/{release_id}/assets/{asset_id}/download:
+    get:
+      operationId: downloadReleaseAsset
+      summary: Redirect to a presigned direct-to-object-store download (backlog item 8).
+      description: A real HTTP redirect, so a plain curl -L (human or CI job) just works — bytes are never proxied through this platform's own pods.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "307":
+          description: Redirect to a presigned GET URL.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such release or asset on this repository, or the asset hasn't finished uploading.
+  /repos/{id}/releases/{release_id}/assets/{asset_id}:
+    delete:
+      operationId: deleteReleaseAsset
+      summary: Delete a release asset (backlog item 8).
+      description: Best-effort object deletion — a real object-store error is logged and swallowed rather than failing the request, since the metadata row is the source of truth for what a viewer sees.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such release or asset on this repository.
   /repos/{id}/mirrors:
     get:
       operationId: listMirrors
@@ -3900,6 +4269,171 @@ components:
         from:
           type: string
           description: A ref name or a raw commit sha to branch from.
+    CreateTagRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: The new tag's short name (no refs/tags/ prefix).
+        from:
+          type: string
+          description: A ref name or a raw commit sha to tag. Empty resolves to the repository's default branch.
+    TagResponse:
+      type: object
+      required: [name, target]
+      properties:
+        name:
+          type: string
+          description: The full ref name, e.g. refs/tags/v1.0.0.
+        target:
+          type: string
+          description: The commit sha this tag points to.
+    CreateReleaseRequest:
+      type: object
+      required: [tag_name, title]
+      properties:
+        tag_name:
+          type: string
+        target:
+          type: string
+          description: A ref name or raw commit sha to cut the tag from. Ignored if tag_name already names a real ref.
+        title:
+          type: string
+        body:
+          type: string
+        draft:
+          type: boolean
+        prerelease:
+          type: boolean
+    PatchReleaseRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        body:
+          type: string
+        draft:
+          type: boolean
+        prerelease:
+          type: boolean
+    ReleaseResponse:
+      type: object
+      required: [id, repo_id, tag_name, target_commit, title, body, draft, prerelease, author_subject, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        tag_name:
+          type: string
+        target_commit:
+          type: string
+          description: The commit sha this release was cut from, frozen at creation time.
+        title:
+          type: string
+        body:
+          type: string
+        draft:
+          type: boolean
+        prerelease:
+          type: boolean
+        author_subject:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    ReleaseAssetResponse:
+      type: object
+      required: [id, name, size_bytes, uploaded, author_subject, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        content_type:
+          type: string
+          nullable: true
+        size_bytes:
+          type: integer
+          format: int64
+          description: The caller's claimed size until uploaded is true, then the real BlobStore::stat-reported size.
+        uploaded:
+          type: boolean
+        author_subject:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    ReleaseDetailResponse:
+      allOf:
+        - $ref: "#/components/schemas/ReleaseResponse"
+        - type: object
+          required: [assets]
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: "#/components/schemas/ReleaseAssetResponse"
+    CreateAssetRequest:
+      type: object
+      required: [name, size_bytes]
+      properties:
+        name:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+          description: The caller's claimed size — independently re-checked by verifyReleaseAsset.
+    CreateAssetResponse:
+      allOf:
+        - $ref: "#/components/schemas/ReleaseAssetResponse"
+        - type: object
+          required: [upload_url, expires_in]
+          properties:
+            upload_url:
+              type: string
+              description: A presigned PUT URL, direct to the object store.
+            expires_in:
+              type: integer
+              description: Seconds until upload_url expires.
+    VerifyAssetResponse:
+      type: object
+      required: [status]
+      description: A tagged union on status — verified carries the updated asset fields, size_mismatch carries expected/actual, not_found carries neither.
+      properties:
+        status:
+          type: string
+          enum: [verified, size_mismatch, not_found]
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        content_type:
+          type: string
+          nullable: true
+        size_bytes:
+          type: integer
+          format: int64
+        uploaded:
+          type: boolean
+        author_subject:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expected:
+          type: integer
+          format: int64
+        actual:
+          type: integer
+          format: int64
     BlameLineResponse:
       type: object
       required: [oid, author, author_time, summary, line_number, content]
