@@ -1,0 +1,1 @@
+stack verify C
