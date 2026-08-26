@@ -1,0 +1,79 @@
+# The Enterprise Git Platform's own deployment, described through the
+# model `crates/architecture` reads (ARCHITECTURE.md §4.14, task 8e-9's
+# own real-target dogfooding). `server`/`web` are this repo's own
+# elements; everything else is `external_system` -- infrastructure this
+# repo depends on but doesn't itself contain, matching plan §8.2's own
+# reasoning for that kind.
+#
+# `dev` is the one real environment this repo's own `docker-compose.yml`
+# / `docker-compose.demo.yml` actually stand up locally -- its own
+# `sources:` point at real files already committed here, not fabricated
+# fixtures: `docker-compose.yml` itself (a plain `yaml`-dialect source,
+# and a real proof that a source's own `path` can name one file
+# directly, not only a directory -- `8e-9`'s own dogfooding found and
+# fixed this gap) and `web/.env.development` (a real `properties`-dialect
+# `.env` file, the same file `web/vite.config.ts` reads at dev-server
+# startup).
+elements:
+  - name: EnterpriseGitPlatform
+    kind: system
+    children:
+      - name: server
+        kind: container
+        bindings:
+          - repo: "enterprise-git-platform"
+            path_glob: "apps/server/**"
+      - name: web
+        kind: container
+        bindings:
+          - repo: "enterprise-git-platform"
+            path_glob: "web/**"
+
+  - name: Postgres
+    kind: external_system
+  - name: PgBouncer
+    kind: external_system
+  - name: Redpanda
+    kind: external_system
+  - name: Keycloak
+    kind: external_system
+  - name: MinIO
+    kind: external_system
+  - name: Vault
+    kind: external_system
+  - name: OpenObserve
+    kind: external_system
+
+relations:
+  - from: web
+    to: server
+    kind: calls
+  - from: server
+    to: PgBouncer
+    kind: connects_to
+  - from: PgBouncer
+    to: Postgres
+    kind: connects_to
+  - from: server
+    to: Redpanda
+    kind: produces_and_consumes
+  - from: server
+    to: Keycloak
+    kind: verifies_tokens_via
+  - from: server
+    to: MinIO
+    kind: stores_blobs_in
+  - from: server
+    to: Vault
+    kind: encrypts_secrets_via
+  - from: server
+    to: OpenObserve
+    kind: sends_logs_to
+
+environments:
+  - name: dev
+    sources:
+      - path: docker-compose.yml
+        dialect: yaml
+      - path: web/.env.development
+        dialect: properties

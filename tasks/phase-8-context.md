@@ -1877,3 +1877,68 @@ adapter to build or test it against yet.
 **Next:** either `8e-9` when a real adapter target exists, or the phase can be considered
 functionally complete for now — the configurable, layered, multi-dialect inventory model the
 user's original correction asked for is fully implemented, tested, and live on `dogfood`.
+
+## 2026-08-26 — user gave 8e-9 a real target: "architecture for our own project + a WASM adapter"
+
+Asked what to do next now that 8e/8f were functionally complete apart from `8e-9` (which its own
+row explicitly defers — "take last, and only against a real customer file," and no such file
+existed). The user's answer supplied exactly that missing precondition: build a real
+`architecture.yaml` for this project's own deployment, and a real WASM adapter for it. This
+closes the entire corrected `8e`/`8f` plan.
+
+**`architecture.yaml`** (new, repo root): `server`/`web` as this repo's own bound containers,
+seven `external_system` infrastructure dependencies (`Postgres`, `PgBouncer`, `Redpanda`,
+`Keycloak`, `MinIO`, `Vault`, `OpenObserve`) grounded in real facts — `docker-compose.yml`'s own
+service list and `apps/server/src/config.rs`'s own real env var names (`database_url`,
+`kafka_brokers`, `keycloak_*`, `vault_*`, `blob_store_s3_*`), not invented. One `dev` environment
+whose `sources[]` point at two real, already-committed files: `docker-compose.yml` (`yaml`
+dialect) and `web/.env.development` (`properties` dialect, the same file `web/vite.config.ts`
+itself reads at dev-server startup).
+
+**A real gap found and fixed while authoring it, not before**: `EnvironmentSource.path` could
+only ever be a directory — `list_files_recursive` was the only file-discovery path, and
+`GitBackend::list_tree` correctly reports "not a directory" for either of the two real files
+above, so the old code silently found *zero* files for both sources. New `list_source_files`
+tries `path` as a directory first (byte-identical behavior for every existing block/sector
+fixture already committed under `8e-8`), and falls back to reading `path` itself as one file
+when it isn't a directory — a real, ordinary shape (pointing a source at one specific file, not
+sweeping a whole repo/directory in) this design had simply never been asked to support before now.
+
+**`adapters/dialect-properties-wasm`** (new, genuinely outside this repo's own Cargo workspace —
+its own `[workspace]` table, its own `Cargo.lock`): a real Rust `cdylib` compiled for real to
+`wasm32-unknown-unknown` (`cargo build --release --target wasm32-unknown-unknown`, 30 KB output,
+committed as a fixture — matching this module's own stated framing, "a real adapter is bytes
+you're handed, not source you compile"), reproducing `crates/architecture::dialect`'s own
+`properties` decoder (dot-expansion) over the exact `alloc`/`transform` ABI
+`crates/plugin::WasmModule::call_bytes_to_bytes` already speaks (`apps/server/src/webhooks.rs`'s
+own transform plugins use the identical contract — no new host imports, confirmed by reading that
+crate's own doc and an existing passing test's own WAT fixture before writing a line of the new
+adapter). Only ever emits the decoded `structure` — never a `path`, `format`, or element name;
+`S-24`'s own "the adapter can't launder a secret into an element name" guarantee holds by
+construction here, not by a runtime check, because the Rust source has no field to put one in.
+
+**Host-side integration, real but not yet wired to a live production caller**: new
+`architecture::decode_wasm_adapter_output` (§10.12's bounded-shape check — depth, key count,
+string length — reusing `dialect.rs`'s own existing private resource-limit constants rather than
+a second set, exactly as the correction doc's own row asked) and
+`apps/server::architecture_dialect_adapter::decode_with_wasm_adapter` (loads the adapter fresh,
+calls it, validates the result). No org-admin install route, no audit event, no per-org dialect
+registry exists yet — genuinely separate, not-yet-built work, named explicitly in both the code's
+own doc comments and here rather than silently assumed to already exist or quietly left out.
+
+**Verification, all real:** the restated `4-P1` (§4.1) — the real compiled adapter and the
+built-in `properties` decoder produce the byte-identical `ConfigDocument` for the identical
+bytes — proven against `web/.env.development` itself, a real file, not a synthetic one. A
+hand-authored misbehaving WAT module (ignores its input, always returns an oversized JSON array)
+is proven rejected by the bounded-shape check, not trusted just because it loaded and ran.
+`cargo test -p architecture` — 165 passed (6 new `dialect.rs` tests for the shape-check axes).
+`cargo test -p server -- architecture` — 34 passed (3 new: both parity tests, the
+misbehaving-adapter rejection). The standalone adapter crate's own `cargo clippy --release
+--target wasm32-unknown-unknown -- -D warnings` — zero warnings. `cargo build --workspace`
+clean. `make lint` caught and fixed one real new warning (a collapsible `if` in
+`validate_bounded_shape`), back to the 16 pre-existing baseline.
+
+**This closes the entire corrected `8e`/`8f` staged plan.** Every row in
+`tasks/architecture-model-8e-correction.md` §6 is done. Real, separate future work, named but not
+attempted here: the per-org adapter install/registry/audit machinery that would let an installed
+adapter actually participate in a live import.

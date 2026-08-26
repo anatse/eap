@@ -102,6 +102,61 @@ pub fn decode(path: &str, dialect: &str, bytes: &[u8]) -> Result<ConfigDocument,
     }
 }
 
+/// Task 8e-9, §10.12: validates an untrusted WASM dialect adapter's own
+/// returned bytes before they are ever treated as a real
+/// [`ConfigDocument`] — a *shape* check (bounded depth, node count,
+/// string length, reusing this module's own resource-limit constants,
+/// the same ones every built-in decoder already enforces on its own
+/// input), never a semantic one. `path`/`format` are the caller's own
+/// facts (which file, which declared dialect it invoked the adapter
+/// for) — never something an adapter's own output can assert about
+/// itself, matching this module's own doc on why `ConfigDocument` has
+/// no `raw` field either. §4.1's own correction is what makes this
+/// check sufficient on its own: an adapter emits only a plain JSON
+/// tree, never an element name, so there is no *semantic* laundering
+/// path left to defend against here, only a resource-exhaustion one.
+pub fn decode_wasm_adapter_output(path: &str, format: DocumentFormat, raw_output: &[u8]) -> Result<ConfigDocument, DecodeNote> {
+    check_size(path, raw_output)?;
+    let value: serde_json::Value = serde_json::from_slice(raw_output).map_err(|e| DecodeNote::Syntax { path: path.to_string(), message: e.to_string() })?;
+    validate_bounded_shape(path, &value, 0)?;
+    if !value.is_object() {
+        return Err(DecodeNote::Syntax { path: path.to_string(), message: "a config document's top level must be a mapping".to_string() });
+    }
+    Ok(ConfigDocument { path: path.to_string(), format, structure: value })
+}
+
+fn validate_bounded_shape(path: &str, value: &serde_json::Value, depth: usize) -> Result<(), DecodeNote> {
+    if depth > MAX_DEPTH {
+        return Err(DecodeNote::ResourceLimit { path: path.to_string() });
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() > MAX_KEYS {
+                return Err(DecodeNote::TooManyKeys { path: path.to_string(), limit: MAX_KEYS, actual: map.len() });
+            }
+            for (key, v) in map {
+                if key.len() > MAX_KEY_LEN {
+                    return Err(DecodeNote::Syntax { path: path.to_string(), message: format!("an adapter output key is over the {MAX_KEY_LEN}-character limit") });
+                }
+                validate_bounded_shape(path, v, depth + 1)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            if items.len() > MAX_KEYS {
+                return Err(DecodeNote::TooManyKeys { path: path.to_string(), limit: MAX_KEYS, actual: items.len() });
+            }
+            for v in items {
+                validate_bounded_shape(path, v, depth + 1)?;
+            }
+        }
+        serde_json::Value::String(s) if s.len() > MAX_VALUE_LEN => {
+            return Err(DecodeNote::Syntax { path: path.to_string(), message: format!("an adapter output string value is over the {MAX_VALUE_LEN}-byte limit") });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn check_size(path: &str, bytes: &[u8]) -> Result<(), DecodeNote> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(DecodeNote::TooLarge { path: path.to_string(), limit_bytes: MAX_FILE_BYTES, actual_bytes: bytes.len() });
@@ -380,6 +435,63 @@ fn decode_ini_inventory(path: &str, bytes: &[u8]) -> Result<ConfigDocument, Deco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // 8e-9, §10.12: the bounded-shape check on a WASM adapter's own
+    // (untrusted) output. Real WASM-adapter parity lives in
+    // `apps/server` (needs a real `plugin::WasmHost`); this module only
+    // owns the shape check itself, hand-fed JSON bytes standing in for
+    // whatever an adapter actually returned.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_well_formed_adapter_output_decodes_into_a_real_config_document() {
+        let doc = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, br#"{"a":{"b":"c"}}"#).unwrap();
+        assert_eq!(doc.path, "app.conf");
+        assert_eq!(doc.format, DocumentFormat::Properties);
+        assert_eq!(doc.structure, serde_json::json!({"a": {"b": "c"}}));
+    }
+
+    #[test]
+    fn an_adapter_output_nested_deeper_than_the_limit_is_refused() {
+        let mut json = "1".to_string();
+        for _ in 0..(MAX_DEPTH + 5) {
+            json = format!("{{\"a\":{json}}}");
+        }
+        let err = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, json.as_bytes()).unwrap_err();
+        assert!(matches!(err, DecodeNote::ResourceLimit { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_adapter_output_with_too_many_keys_is_refused() {
+        let mut map = serde_json::Map::new();
+        for i in 0..(MAX_KEYS + 5) {
+            map.insert(format!("k{i}"), serde_json::Value::String("v".to_string()));
+        }
+        let json = serde_json::to_vec(&serde_json::Value::Object(map)).unwrap();
+        let err = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, &json).unwrap_err();
+        assert!(matches!(err, DecodeNote::TooManyKeys { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_adapter_output_with_an_oversized_string_value_is_refused() {
+        let value = "x".repeat(MAX_VALUE_LEN + 1);
+        let json = serde_json::to_vec(&serde_json::json!({"a": value})).unwrap();
+        let err = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, &json).unwrap_err();
+        assert!(matches!(err, DecodeNote::Syntax { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_non_object_adapter_output_is_refused() {
+        let err = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, br#"["a","b"]"#).unwrap_err();
+        assert!(matches!(err, DecodeNote::Syntax { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn malformed_json_from_an_adapter_is_refused_not_panicked_on() {
+        let err = decode_wasm_adapter_output("app.conf", DocumentFormat::Properties, b"{not json").unwrap_err();
+        assert!(matches!(err, DecodeNote::Syntax { .. }), "{err:?}");
+    }
 
     // ------------------------------------------------------------------
     // properties (.conf): dot-expansion

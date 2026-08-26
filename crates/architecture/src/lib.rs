@@ -42,7 +42,7 @@ mod yaml_errors;
 pub use address::normalize_address;
 pub use config_projection::{NewConfigKey, NewDeploymentEndpoint, NewEnvironmentSource, StoredDeploymentEndpoint, StoredEnvironmentSource};
 pub use deployment_store::{StoredDeploymentUnit, VersionSource};
-pub use dialect::{decode as decode_dialect, ConfigDocument, DecodeNote, DocumentFormat};
+pub use dialect::{decode as decode_dialect, decode_wasm_adapter_output, ConfigDocument, DecodeNote, DocumentFormat};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use identity::{compare_layers, IdentityFinding, IdentityFindingKind, LayerKeys};
 pub use layers::{overlay, EffectiveValue, ListStrategy, OverlayPolicy};

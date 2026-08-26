@@ -15,6 +15,7 @@ mod architecture_api;
 mod architecture_conformance;
 mod architecture_conformance_scheduler;
 mod architecture_conformance_trigger;
+mod architecture_dialect_adapter;
 mod architecture_edit;
 mod architecture_import;
 mod audit;
