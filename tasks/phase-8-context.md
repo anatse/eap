@@ -1646,3 +1646,47 @@ as a tested, composable pure function. **Next:** `8e-7` (schema: `environment_so
 → extract → resolve → normalize → store — which is what finally retires
 `single_builtin_source`'s guard from `8e-2`). Both need all four pure functions, which now
 exist.
+
+## 2026-08-26 — `8e-7` landed: schema for the layered model
+
+Four migrations (`0053`-`0056`): new `environment_source`, `deployment_endpoint`, `config_key`
+tables; `deployment_reference` gains `source_id`/`config_key`/`resolved`;
+`architecture_conformance_setting` gains `blocking_kinds` (unused until `8f-2`). New
+`crates/architecture/src/config_projection.rs` gives each new table real, tested store methods —
+`replace_environment_sources`, `record_environment_source_import_error`,
+`get_environment_sources`, `replace_deployment_endpoints`, `get_deployment_endpoints`,
+`insert_config_keys`, `get_config_keys`. Every method is dumb persistence, matching this crate's
+own established convention — resolving a source's `repo:` name to a real `RepoId`, deciding
+which `EffectiveValue`s become `config_key` rows, and attributing an `ExtractedEndpoint` to an
+element are all `8e-8`'s own job.
+
+**One real gap in the correction doc's own schema sketch, found while writing the migration, not
+before:** `environment_source`'s column list (§5.1) has no scoping column for "which repo's
+`architecture.yaml` declared this row." `deployment_unit`/`deployment_reference` scope their own
+replace idempotency through `element_id`'s FK to `arch_element.repo_id` — but a source isn't an
+element-owned fact, so it has no element to chain through. Without an explicit column, one repo
+re-importing its own sources for environment "prod" could silently delete a *different* repo's
+own independently-declared "prod" sources for the same org-scoped environment name. Added
+`declaring_repo_id` (distinct from `repo_id`, which is the source's own *target* repo — a
+different fact entirely) and proved the distinction matters with a real test
+(`a_different_repos_own_declared_sources_for_the_same_environment_are_untouched_by_this_repos_reimport`).
+
+**A second small design call:** `config_key` has no explicit delete/replace method at all —
+`source_id` is `ON DELETE CASCADE`, so `replace_environment_sources` already clears every
+`config_key` row for a superseded source before `insert_config_keys` ever runs; proven by a real
+test that inserts, then re-declares the same source, and checks the old keys are gone.
+
+**Verification, all real:** `cargo test -p architecture` — 147 passed (9 new `config_projection`
+tests against a real ephemeral, freshly-migrated Postgres — round-trip in layer order, the
+multi-repo scoping test above, per-source error isolation, multiple simultaneous endpoints per
+element, the unknown-element-is-skipped tolerance, and the cascade-cleanup test). `cargo test -p
+server -- architecture` — 24 passed, every existing consumer (import, conformance, read route,
+merge gate, visibility) untouched. `cargo build --workspace` clean. `make lint` unchanged — 16
+pre-existing baseline, zero new.
+
+**Next:** `8e-8` — rework `apps/server/src/architecture_import.rs` into the real multi-source
+pipeline (decode → overlay → extract → resolve → normalize → store), the piece that finally
+retires `single_builtin_source`'s guard from `8e-2` and starts writing real data into today's new
+tables. This is explicitly the highest-risk row left in the whole plan — it replaces a currently-
+working, live production import path, not a new pure function or an additive migration — flagged
+to the user before starting.
