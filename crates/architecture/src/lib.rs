@@ -37,7 +37,7 @@ pub use address::normalize_address;
 pub use deployment_store::{StoredDeploymentUnit, VersionSource};
 pub use diagram::{node_href, render as render_diagram, Diagram, DiagramNode};
 pub use inventory::{parse_inventory, InventoryEntry, InventoryError};
-pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, Target as L2Target};
+pub use l2::{evaluate as evaluate_l2, ConfigReference, L2Finding, L2FindingKind, L2Report, Target as L2Target};
 pub use l3::{evaluate as evaluate_l3, Finding, FindingKind, L3Report, SymbolOccurrence};
 pub use overlap::owning_element;
 pub use parser::{Binding, Element, ElementKind, Environment, Model, ParseError, Relation, parse};

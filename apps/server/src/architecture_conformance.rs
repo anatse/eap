@@ -137,6 +137,12 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
     let deployment_units = deps.architecture.get_deployment_units(repo_id).await?;
     let deployment_references = deps.architecture.get_deployment_references(repo_id).await?;
     let mut l2_findings = Vec::new();
+    // Task 8e-1: per-environment status, the `l3_status` sibling this was
+    // missing -- an environment with no deployment data imported at all
+    // reports `"sources_missing"` (never manufacturing a `DeadRelation`
+    // per declared relation), distinct from `"ok"` (data exists, these
+    // are its real findings, possibly none).
+    let mut l2_environment_status: std::collections::BTreeMap<String, &'static str> = std::collections::BTreeMap::new();
     for env in &model.environments {
         let targets: Vec<L2Target> = deployment_units
             .iter()
@@ -148,7 +154,15 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
             .filter(|(_, environment, _)| environment == &env.name)
             .map(|(from_element, _, address)| ConfigReference { from_element: from_element.clone(), address: address.clone() })
             .collect();
-        l2_findings.extend(architecture::evaluate_l2(&model, &env.name, &targets, &references));
+        match architecture::evaluate_l2(&model, &env.name, &targets, &references) {
+            architecture::L2Report::SourcesMissing => {
+                l2_environment_status.insert(env.name.clone(), "sources_missing");
+            }
+            architecture::L2Report::Findings(findings) => {
+                l2_environment_status.insert(env.name.clone(), "ok");
+                l2_findings.extend(findings);
+            }
+        }
     }
 
     let blocking = deps.architecture.is_blocking(repo_id).await?;
@@ -171,7 +185,7 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
         "org_id": repo.org_id,
         "element_repos": element_repos,
         "l3": { "status": l3_status, "findings": l3_findings },
-        "l2": { "findings": l2_findings },
+        "l2": { "environments": l2_environment_status, "findings": l2_findings },
     });
     publish(deps, repo_id, sha, conclusion, details).await
 }

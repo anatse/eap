@@ -73,11 +73,38 @@ pub struct L2Finding {
     pub kind: L2FindingKind,
 }
 
+/// Task 8e-1 (a real, live bug found while reviewing the phase-8
+/// inventory model, independent of that redesign): `L3Report`'s own
+/// `IndexMissing`/`Findings` split, mirrored here. `evaluate` used to
+/// return a bare `Vec<L2Finding>`, which could not distinguish "no
+/// deployment data was ever imported for this stand" from "data exists
+/// and every declared relation is genuinely dead" — so a repo that
+/// declared an environment but hadn't pushed its inventory file yet
+/// produced one false `DeadRelation` per declared relation, on every
+/// single check run. The same §8.20 "an unconfigured/not-yet-populated
+/// signal must never read as 'nonconformant'" reasoning `L3Report`
+/// already applies to a missing SCIP index applies here to a stand with
+/// no deployment data at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L2Report {
+    /// Neither inbound targets nor outbound references exist for this
+    /// environment — nothing was ever imported (`targets` and
+    /// `references` both empty). Distinguished from `Findings(vec![])`,
+    /// which means data *was* imported and every relation happens to be
+    /// backed by a real edge.
+    SourcesMissing,
+    Findings(Vec<L2Finding>),
+}
+
 /// Evaluates L2 conformance for one environment: `references` (every
 /// element's own outbound config addresses on this stand) against
 /// `targets` (every element's own inbound address on the *same* stand)
 /// and `model.relations`.
-pub fn evaluate(model: &Model, environment: &str, targets: &[Target], references: &[ConfigReference]) -> Vec<L2Finding> {
+pub fn evaluate(model: &Model, environment: &str, targets: &[Target], references: &[ConfigReference]) -> L2Report {
+    if targets.is_empty() && references.is_empty() {
+        return L2Report::SourcesMissing;
+    }
+
     let target_by_address: HashMap<&str, &str> = targets.iter().map(|t| (t.address.as_str(), t.element.as_str())).collect();
 
     let mut actual_edges: BTreeSet<(String, String)> = BTreeSet::new();
@@ -104,7 +131,7 @@ pub fn evaluate(model: &Model, environment: &str, targets: &[Target], references
             findings.push(L2Finding { kind: L2FindingKind::DeadRelation { from: relation.from.clone(), to: relation.to.clone(), environment: environment.to_string() } });
         }
     }
-    findings
+    L2Report::Findings(findings)
 }
 
 #[cfg(test)]
@@ -128,12 +155,23 @@ mod tests {
         ConfigReference { from_element: from.to_string(), address: address.to_string() }
     }
 
+    /// Same "unwrap and panic on the wrong variant" shape `l3.rs`'s own
+    /// `findings` test helper uses for `L3Report` — every existing test
+    /// below is about the `Findings` branch specifically; the
+    /// `SourcesMissing` branch gets its own dedicated tests further down.
+    fn findings(report: L2Report) -> Vec<L2Finding> {
+        match report {
+            L2Report::SourcesMissing => panic!("expected Findings, got SourcesMissing"),
+            L2Report::Findings(f) => f,
+        }
+    }
+
     #[test]
     fn a_config_url_matching_a_targets_address_on_the_same_environment_resolves_to_that_element() {
         let m = model(vec![element("Billing"), element("Ledger")], vec![]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
-        let findings = evaluate(&m, "prod", &targets, &refs);
+        let findings = findings(evaluate(&m, "prod", &targets, &refs));
         assert_eq!(findings, vec![L2Finding { kind: L2FindingKind::UndeclaredRelation { from: "Billing".to_string(), to: "Ledger".to_string(), environment: "prod".to_string() } }]);
     }
 
@@ -142,7 +180,7 @@ mod tests {
         let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
-        assert_eq!(evaluate(&m, "prod", &targets, &refs), vec![]);
+        assert_eq!(findings(evaluate(&m, "prod", &targets, &refs)), vec![]);
     }
 
     #[test]
@@ -150,7 +188,7 @@ mod tests {
         let m = model(vec![element("Billing"), element("Ledger")], vec![]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
-        let findings = evaluate(&m, "prod", &targets, &refs);
+        let findings = findings(evaluate(&m, "prod", &targets, &refs));
         assert!(matches!(&findings[..], [L2Finding { kind: L2FindingKind::UndeclaredRelation { .. } }]));
     }
 
@@ -161,7 +199,7 @@ mod tests {
         // Points at a real external system (a managed Postgres, a
         // third-party SaaS) -- nothing in `targets` matches it.
         let refs = vec![reference("Billing", "postgres://external-vendor.example:5432")];
-        assert_eq!(evaluate(&m, "prod", &targets, &refs), vec![], "an unmatched address must produce no finding, not a guessed-at one");
+        assert_eq!(findings(evaluate(&m, "prod", &targets, &refs)), vec![], "an unmatched address must produce no finding, not a guessed-at one");
     }
 
     #[test]
@@ -172,7 +210,7 @@ mod tests {
         // so a prod config that happens to reference it can't resolve.
         let targets = vec![target("Ledger", "postgres://ledger-db-prod:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db-stage:5432")];
-        assert_eq!(evaluate(&m, "prod", &targets, &refs), vec![], "a prod config referencing a stage-only address must not resolve to that element");
+        assert_eq!(findings(evaluate(&m, "prod", &targets, &refs)), vec![], "a prod config referencing a stage-only address must not resolve to that element");
     }
 
     #[test]
@@ -180,7 +218,7 @@ mod tests {
         let m = model(vec![element("Billing"), element("Ledger")], vec![]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
-        let findings = evaluate(&m, "stage", &targets, &refs);
+        let findings = findings(evaluate(&m, "stage", &targets, &refs));
         let L2FindingKind::UndeclaredRelation { environment, .. } = &findings[0].kind else { panic!("expected UndeclaredRelation, got {:?}", findings[0]) };
         assert_eq!(environment, "stage", "an L2 finding is only useful if it says which stand it was found on");
     }
@@ -193,14 +231,37 @@ mod tests {
         let m = model(vec![element("Billing"), element("Ledger")], vec![]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
         let refs = vec![reference("Billing", "postgres://ledger-db:5432")];
-        assert_eq!(evaluate(&m, "prod", &targets, &refs).len(), 1);
+        assert_eq!(findings(evaluate(&m, "prod", &targets, &refs)).len(), 1);
     }
 
+    /// Task 8e-1, the actual bug fix: a stand with *no* deployment data
+    /// imported at all (neither targets nor references) must report
+    /// `SourcesMissing`, not manufacture a `DeadRelation` for every
+    /// declared relation -- the exact false-positive `run_and_publish`
+    /// was producing on every check run for a declared-but-not-yet-
+    /// imported environment.
     #[test]
-    fn a_declared_relation_with_no_matching_config_reference_is_a_dead_relation_finding() {
+    fn a_stand_with_no_deployment_data_at_all_reports_sources_missing_not_dead_relations() {
+        let m = model(
+            vec![element("Billing"), element("Ledger")],
+            vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }],
+        );
+        assert_eq!(evaluate(&m, "prod", &[], &[]), L2Report::SourcesMissing);
+    }
+
+    /// The other half: *some* real data exists (a target was imported),
+    /// but nothing references it -- this is a genuine `DeadRelation`,
+    /// not a missing-sources case, and must still be reported. Proves
+    /// the `SourcesMissing` guard doesn't overreach into "any conclusion
+    /// with zero references."
+    #[test]
+    fn a_stand_with_targets_but_no_references_still_reports_a_real_dead_relation() {
         let m = model(vec![element("Billing"), element("Ledger")], vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: None }]);
         let targets = vec![target("Ledger", "postgres://ledger-db:5432")];
-        let findings = evaluate(&m, "prod", &targets, &[]);
-        assert_eq!(findings, vec![L2Finding { kind: L2FindingKind::DeadRelation { from: "Billing".to_string(), to: "Ledger".to_string(), environment: "prod".to_string() } }]);
+        assert_eq!(
+            findings(evaluate(&m, "prod", &targets, &[])),
+            vec![L2Finding { kind: L2FindingKind::DeadRelation { from: "Billing".to_string(), to: "Ledger".to_string(), environment: "prod".to_string() } }]
+        );
     }
+
 }

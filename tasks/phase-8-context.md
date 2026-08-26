@@ -1421,3 +1421,47 @@ should confirm the direction with the user before beginning `8e-1`.
 
 **Next:** discuss the corrected plan with the user; if confirmed, start with `8e-1` (the
 standalone `l2.rs` bug fix), independent of everything else in the redesign.
+
+## 2026-08-26 — User said "Начинай реализацию" (start implementation); `8e-1` landed
+
+The user gave the explicit go-ahead to start implementing the corrected staged plan above,
+with no further scoping discussion. Per the plan's own ordering, `8e-1` — the standalone
+`l2.rs` false-positive bug fix — went first.
+
+**Fix:** `crates/architecture/src/l2.rs::evaluate` now returns a new `L2Report` enum
+(`SourcesMissing` | `Findings(Vec<L2Finding>)`) instead of a bare `Vec<L2Finding>`, guarded by
+`if targets.is_empty() && references.is_empty() { return L2Report::SourcesMissing; }` before any
+of the existing dead-relation logic runs. This mirrors `l3.rs::L3Report::IndexMissing` exactly —
+same shape, same reasoning: "no data yet" and "data present but contradicts the model" are
+different facts and must not collapse into the same finding kind.
+`apps/server/src/architecture_conformance.rs::run_and_publish`'s L2 loop now matches on the
+report per environment and publishes `details.l2 = {"environments": {<env-name>:
+"sources_missing"|"ok", ...}, "findings": [...]}` — the `"findings"` array's own shape and
+meaning are untouched, so every existing consumer of `details.l2.findings` (merge gate,
+visibility redaction, the `3-C*`/`S-13` tests) needed zero changes.
+
+**8e-0's own decision-record points, now settled by this fix landing:**
+- (a) the shipped `8c-3` inventory shape (`inventory_path: X`, one file, `builtin` dialect) is
+  confirmed as the **default**, not the only supported shape going forward — `8e-2` is what
+  proves `inventory_path: X` desugars losslessly to a one-source list.
+- (b) the original `8e`'s own `4-P1` test name (plugin-trust test against the old
+  full-architecture-facts adapter contract) is superseded; it will be re-proven under the
+  corrected per-file `ConfigDocument` contract when `8e-9` lands, not before.
+- (c) `l2.rs` now has its `IndexMissing`-equivalent (`L2Report::SourcesMissing`) — this point is
+  closed by the fix described above.
+
+**Verification, all real:** `cargo test -p architecture` — 79 passed, 0 failed (includes two new
+tests: `a_stand_with_no_deployment_data_at_all_reports_sources_missing_not_dead_relations`,
+`a_stand_with_targets_but_no_references_still_reports_a_real_dead_relation`; one old test
+removed as a now-exact duplicate of the second). `cargo test -p server` scoped to
+`architecture_conformance`/`architecture_conformance_trigger`/`architecture_conformance_scheduler`
+plus the merge-gate and visibility HTTP tests — 17 passed, 0 failed, including the pre-existing
+`3-C2`/`3-C3`/`with_blocking_enabled_*`/`with_blocking_disabled_*`/
+`a_finding_on_an_element_the_caller_cannot_read_is_omitted_from_the_response` tests, unchanged
+and still green. `cargo build --workspace` clean. `make lint` — 16 diagnostics, all the
+pre-existing `result_large_err` baseline in unrelated `apps/server` files, zero new.
+
+**Next:** `8e-2` — extend the `architecture.yaml` parser with `environments[].sources[]`
+(`{repo?, ref?, path, overlay?, dialect}`) + a `rules` field, with `inventory_path: X` desugaring
+backward-compatibly to a one-source `builtin`-dialect list. Proceeding autonomously per the
+user's "start implementation" instruction, one commit per row, real tests throughout.

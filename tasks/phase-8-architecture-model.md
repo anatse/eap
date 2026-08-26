@@ -168,6 +168,28 @@ The row below is left as a historical record of the original, now-corrected plan
 |---|---|---|---|
 | 8e | WASM adapter contract for inventory dialects (ORIGINAL, superseded) | SUPERSEDED | Full slice deferred. Adapter output goes through the same normalization boundary 8c builds (plan §10.12) — no separate trust decision for plugin-sourced data. Tests `4-P1`..`4-P5`, `S-24`. See `tasks/architecture-model-8e-correction.md` for the real plan. |
 
+### 8e/8f — corrected plan (see `tasks/architecture-model-8e-correction.md` §6 for full detail)
+
+| ID | Task | Status | DoD (light) |
+|---|---|---|---|
+| 8e-0 | Entry check / decision record | DONE (folded into 8e-1's own log entry) | Correction doc read and accepted; the shipped `8c-3`/`8d-4a` "one file, one dialect" inventory shape is now the *default* (`inventory_path: X` desugars to it), not the *only* supported shape — `8e-2` proves the desugaring is lossless. `4-P1`'s own test name (`4-P1`..`4-P5`, `S-24`, the original 8e's plugin-trust tests) is superseded by §4's corrected per-file `ConfigDocument` adapter contract, to be re-proven when `8e-9` lands. |
+| 8e-1 | Fix `l2.rs`: no-inventory-yet stands report `SourcesMissing`, not `|relations| × |environments|` false `DeadRelation` findings | **DONE** | New `L2Report{SourcesMissing, Findings(Vec<L2Finding>)}` replacing the bare `Vec<L2Finding>` return of `evaluate` — mirrors `l3.rs`'s own `L3Report::IndexMissing` precedent exactly. `architecture_conformance.rs::run_and_publish` matches on it per environment, publishing `details.l2 = {"environments": {<env>: "sources_missing"\|"ok"}, "findings": [...]}` — the `findings` key's own shape is untouched, so no existing consumer (`3-C1`/`3-C2`/`3-C3`/`3-C5`..`3-C8`/`S-13`) needed a change. Two new tests in `l2.rs` (`a_stand_with_no_deployment_data_at_all_reports_sources_missing_not_dead_relations`, `a_stand_with_targets_but_no_references_still_reports_a_real_dead_relation`), one redundant old test removed. `cargo test -p architecture`: 79 passed. `cargo test -p server` (`architecture_conformance`/`architecture_conformance_trigger`/`architecture_conformance_scheduler`/merge-gate/visibility suites): 17 passed, including the pre-existing `3-C2`/`3-C3`/`with_blocking_*`/`a_finding_on_an_element_the_caller_cannot_read_is_omitted` tests unchanged. `cargo build --workspace`: clean. `make lint`: 16 diagnostics, all pre-existing `result_large_err` in unrelated `apps/server` files (`authn.rs`, `branch_protection.rs`, `branches.rs`, `browse.rs`, `commit_comments.rs`, `check_runs.rs`, `merge_requests.rs`, `mirrors.rs`, `orgs.rs`, `pats.rs`, `repo_role_bindings.rs`, `ssh_keys.rs`, `task_references.rs`, `webhooks.rs`) — zero new. |
+| 8e-2 | `architecture.yaml`: `environments[].sources[]` (`{repo?, ref?, path, overlay?, dialect}`) + `rules` field; `inventory_path: X` desugars to a one-source `builtin`-dialect list | TODO | |
+| 8e-3 | `crates/architecture/src/dialect.rs`: pure `(path, bytes) -> ConfigDocument{path, format, structure}`, dialects `properties`/`yaml`/`json`/`conf_yml`/`ini_inventory`, no `raw` field | TODO | |
+| 8e-4 | `crates/architecture/src/layers.rs`: pure `overlay(layers, policy) -> Vec<EffectiveValue>`, `OverlayPolicy` scalar/map/list strategies | TODO | |
+| 8e-5 | `crates/architecture/src/rules.rs`: declarative extraction rules, reuses `git::glob::glob_covers_path`, addresses through `crate::normalize_address` | TODO | |
+| 8e-6 | `crates/architecture/src/resolve.rs`: bounded reference substitution (`${a.b}`, `{{lookup(...)}}`, `{{a.b}}`), cycle detection, unresolved dropped+flagged | TODO | |
+| 8e-7 | Schema: `environment_source`/`deployment_endpoint`/`config_key` tables, `deployment_reference` gains `source_id`/`config_key`/`resolved`, `architecture_conformance_setting.blocking_kinds` | TODO | |
+| 8e-8 | Rework `apps/server/src/architecture_import.rs` into the full multi-source pipeline, per-source error isolation | TODO | |
+| 8e-9 | WASM dialect adapter: per-file `(path, bytes) -> ConfigDocument` contract, reuses existing `crates/plugin` ABI, bounded-shape trust check | TODO | |
+| 8f-1 | `crates/architecture/src/identity.rs`: key-set sverka, `IdentityFindingKind::{MissingKey, ExtraKey, DuplicateKeyAcrossFiles}`, keys/paths only, never values | TODO | |
+| 8f-2 | Per-kind blocking via `architecture_conformance_setting.blocking_kinds` | TODO | |
+| 8f-3 | Visibility/redaction for 8f findings, reusing `binding_is_visible` | TODO | |
+
+Ordering within the corrected plan: `8e-1` first, standalone (bug fix, no dependency on the
+rework). `8e-2` next. `8e-3`..`8e-6` are four independent pure functions — any order, or
+parallel. `8e-7`/`8e-8` need all four. `8f-1` only needs `8e-3`. `8e-9` last.
+
 ---
 
 **Ordering:** 8a first — the model and diagram are the only slice with standalone value and no
