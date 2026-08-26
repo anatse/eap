@@ -1348,3 +1348,76 @@ adapter contract) is now the only unstarted row left in the whole phase-8 epic.
 
 **Next:** `8e`, if the user wants it continued — otherwise phase 8 stands at "everything except
 diverse inventory dialects" complete.
+
+### 2026-08-26 — User correction: the inventory model was built without the real reference material
+
+User's own words: "Ты сделал архитектуру слишком примитивно, я просил сделать ее настраиваемой,
+пригодной для сопровождения разных типов inventory для разных стендов" — the shipped `8c-3`
+inventory format (`services: [{element, address, version, references}]`, one file per stand) is
+too primitive, and doesn't match what was actually asked for. They pointed at real product
+documentation, newly added at `tasks/pipeline_docs/pipe/documentation/` (a real CI/CD/deploy
+tool — "CDJE"/"Platform V DevOps Tools (DOT)"), and explicitly authorized spawning an Opus
+architect subagent to study it and correct the approach.
+
+**Root cause, stated plainly:** the original inventory design (`architecture-model-plan.md` §3,
+§8.11) was invented, not derived — the `8c` entry check (2026-08-25) says so itself: "resolved
+the same way §8.11 resolved the identical problem," i.e. by analogy, not by reference to a real
+product. This is the first time in this whole phase that a design decision was made *without*
+real material to ground it, and it's exactly the one that turned out wrong.
+
+**Spawned an Opus-model architect subagent** (`subagent_type: Plan`, `model: opus`, run in
+background — the corpus is genuinely large, ~300 markdown files) with a grounded brief: I had
+already read three of the most relevant docs myself first (`checkIdentityParamsFail.md`,
+`R1.4-separate-environment.md`, `R1.7-yaml-migration.md`) so the agent's mission was specific,
+not "go read everything blind." Full result saved to **`tasks/architecture-model-8e-correction.md`**
+— read that file for the actual design. Summary of what it found, for this log's own
+purposes:
+
+- Real per-stand config is a **layered stack across multiple git repos** (component distribution
+  defaults → per-subsystem stand repo → operator overrides → a `common` repo for globals →
+  runtime "sector" overlays), not one file. `Environment { name, inventory_path }` (`parser.rs`)
+  cannot express any of this.
+- **Multiple file dialects coexist** (`.conf` flat properties, `.yaml`/`.yml` nested, `.conf.yml`
+  — YAML syntax but flat, Ansible INI inventory files) with a real cross-dialect invariant: the
+  same key must never be declared in two dialects, or twice across YAML files. Our
+  `parse_inventory`'s `RawService { element, address, version, references }` hardcodes fact
+  extraction into the wire format — no real dialect has those field names.
+- **Values reference other values across files**, resolved lazily at the point of use
+  (`${a.b}`, `{{ lookup('custom_vars','a.b') }}` and others) — meaning `l2.rs`'s literal
+  address-string matching would resolve nothing on real data; `references: Vec<String>`
+  (`8d-4a`) assumed literal addresses, which real inventories essentially never contain.
+- **A key-set identity conformance check already exists in the real product**
+  (`checkIdentityParamsFail.md`) — comparing which parameter *keys* exist on each side, values
+  never compared — a third conformance family orthogonal to our address-based L2 and
+  symbol-based L3, and one plan §4's own finding-type table never named.
+- **A live bug, independent of all the above**: `run_and_publish` calls `evaluate_l2` for every
+  declared environment with no guard for "no inventory imported for this stand yet," so an
+  environment declared but not yet backed by real deployment data produces one false
+  `DeadRelation` per declared relation, every single check run. `l3.rs` already solved the
+  identical problem correctly (`L3Report::IndexMissing`); `l2.rs` never got the equivalent. Real,
+  present-tense, unrelated to the redesign — flagged as `8e-1`, first and standalone.
+- The `8e` plugin boundary's own original framing (adapter emits `services: [...]` — full
+  architecture facts) was wrong in a specific, fixable way: it should emit only a decoded
+  `ConfigDocument` (dialect parsing, nothing else) — element/address/relation extraction moves to
+  a new declarative, in-repo rules file, never to untrusted plugin code. This also makes `S-24`
+  (secret-laundering-through-plugin-output) structurally impossible rather than merely defended
+  against.
+- The review is explicit (§7 of the correction doc) about what real-product mechanisms to
+  **not** replicate — the whole write-back/merge-policy machinery (we never write config, only
+  read and compare), Jenkins/Ansible/WebSphere-specific plumbing, full Jinja2/Ansible template
+  evaluation, CUE, secrets decryption, network probing — each with a one-line reason, so a later
+  session doesn't "helpfully" add scope the review already considered and rejected.
+
+**Staged plan**, `8e` (9 rows: `8e-0` decision record, `8e-1` the live bug fix, `8e-2`
+`environments[].sources[]`+`rules` in `architecture.yaml`, `8e-3`..`8e-6` four new pure
+functions — dialect decode, layered overlay, extraction rules, bounded reference resolution —
+`8e-7`/`8e-8` schema+store+import rework, `8e-9` the WASM adapter with the corrected per-file
+contract) and a new `8f` (3 rows: the key-set-identity pure function, per-kind blocking, and
+visibility/redaction reusing the existing `binding_is_visible` precedent). Full DoDs in
+`tasks/architecture-model-8e-correction.md` §6.
+
+**Not yet started** — this is a design correction, not implementation. The next session
+should confirm the direction with the user before beginning `8e-1`.
+
+**Next:** discuss the corrected plan with the user; if confirmed, start with `8e-1` (the
+standalone `l2.rs` bug fix), independent of everything else in the redesign.

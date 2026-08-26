@@ -151,9 +151,22 @@ fires." Recorded here so it's said once, not discovered at a demo.
 
 ### 8e — Diverse inventories
 
+**SUPERSEDED 2026-08-26.** The single-row plan below was invented without the real product
+documentation the user later provided at `tasks/pipeline_docs/pipe/documentation/` — a real
+CI/CD/deploy tool's own docs, which describe a genuinely layered, multi-repo, multi-dialect
+per-stand config model this row's own "one file, one dialect" framing cannot express. An Opus
+architect review (spawned per the user's own explicit request, after they flagged the shipped
+`8c`/`8d` inventory model as "too primitive") read that corpus in depth and produced a corrected
+design: **`tasks/architecture-model-8e-correction.md`** — read that file for the real plan. It
+replaces this row with a `8e`/`8f` split (`8e` = configurable multi-source/multi-dialect
+inventory, `8f` = a new key-set-identity conformance kind, both broken into 9 + 3 real
+sub-tasks with DoDs), names a live bug in the already-shipped `l2.rs` (`8e-1`, independent, do
+first), and is explicit about what NOT to replicate from the real product (§7 of that document).
+The row below is left as a historical record of the original, now-corrected plan.
+
 | ID | Task | Status | DoD (light) |
 |---|---|---|---|
-| 8e | WASM adapter contract for inventory dialects | TODO | Full slice deferred. Adapter output goes through the same normalization boundary 8c builds (plan §10.12) — no separate trust decision for plugin-sourced data. Tests `4-P1`..`4-P5`, `S-24`. |
+| 8e | WASM adapter contract for inventory dialects (ORIGINAL, superseded) | SUPERSEDED | Full slice deferred. Adapter output goes through the same normalization boundary 8c builds (plan §10.12) — no separate trust decision for plugin-sourced data. Tests `4-P1`..`4-P5`, `S-24`. See `tasks/architecture-model-8e-correction.md` for the real plan. |
 
 ---
 
