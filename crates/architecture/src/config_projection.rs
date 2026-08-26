@@ -302,18 +302,21 @@ impl ArchitectureStore {
 
     /// Every `config_key` row for this repo's own declared environments,
     /// across every environment — `(environment name, the declaring
-    /// source's own path, layer_index, key)`. `8f-2`'s own read for
-    /// `identity::compare_layers`: one `environment_source` row's own
-    /// `path` stands in for "which layer," matching `l2.rs`'s own
-    /// established pattern of reading a *stored* deployment fact fresh
-    /// from Postgres at check time rather than re-deriving it from git
-    /// (identity findings are source-granularity, not the finer
-    /// per-file granularity `identity.rs`'s own `LayerKeys` can in
-    /// principle express — `config_key` has no per-file column by
-    /// design, see `0054`'s own migration comment).
-    pub async fn get_config_key_summary(&self, repo_id: RepoId) -> Result<Vec<(String, String, i32, String)>> {
+    /// source's own path, layer_index, key, the source's own resolved
+    /// target repo)`. `8f-2`'s own read for `identity::compare_layers`:
+    /// one `environment_source` row's own `path` stands in for "which
+    /// layer," matching `l2.rs`'s own established pattern of reading a
+    /// *stored* deployment fact fresh from Postgres at check time rather
+    /// than re-deriving it from git (identity findings are
+    /// source-granularity, not the finer per-file granularity
+    /// `identity.rs`'s own `LayerKeys` can in principle express —
+    /// `config_key` has no per-file column by design, see `0054`'s own
+    /// migration comment). The trailing `repo_id` is `8f-3`'s own read —
+    /// which real repo a source's own path lives in, for visibility
+    /// redaction against a finding that names it.
+    pub async fn get_config_key_summary(&self, repo_id: RepoId) -> Result<Vec<(String, String, i32, String, Option<Uuid>)>> {
         sqlx::query_as(
-            "SELECT env.name, es.path, ck.layer_index, ck.key \
+            "SELECT env.name, es.path, ck.layer_index, ck.key, es.repo_id \
              FROM config_key ck \
              JOIN environment_source es ON es.id = ck.source_id \
              JOIN environment env ON env.id = ck.environment_id \
@@ -513,10 +516,23 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("prod".to_string(), "deploy/defaults".to_string(), 0, "a".to_string()),
-                ("prod".to_string(), "deploy/prod".to_string(), 1, "a".to_string()),
-                ("prod".to_string(), "deploy/prod".to_string(), 1, "b".to_string()),
+                ("prod".to_string(), "deploy/defaults".to_string(), 0, "a".to_string(), None),
+                ("prod".to_string(), "deploy/prod".to_string(), 1, "a".to_string(), None),
+                ("prod".to_string(), "deploy/prod".to_string(), 1, "b".to_string(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn config_key_summary_names_the_sources_own_resolved_target_repo() {
+        let (store, repo_id, org_id) = store_with_one_element().await;
+        let env_id = store.ensure_environment(org_id, "prod").await.unwrap();
+        let mut with_repo = source("deploy/defaults", 0);
+        with_repo.repo_id = Some(repo_id);
+        let source_ids = store.replace_environment_sources(env_id, repo_id, &[with_repo]).await.unwrap();
+        store.insert_config_keys(repo_id, env_id, &[NewConfigKey { source_id: source_ids[0], element: None, key: "a".to_string(), value_digest: "d".to_string(), layer_index: 0 }]).await.unwrap();
+
+        let summary = store.get_config_key_summary(repo_id).await.unwrap();
+        assert_eq!(summary, vec![("prod".to_string(), "deploy/defaults".to_string(), 0, "a".to_string(), Some(repo_id.as_uuid()))]);
     }
 }

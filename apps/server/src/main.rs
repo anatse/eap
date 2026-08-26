@@ -1921,6 +1921,116 @@ mod tests {
         );
     }
 
+    /// `8f-3`'s own sibling to the L2 visibility test above, for an
+    /// identity finding instead: a two-layer `prod` stand where the
+    /// *lower* layer's own source lives in an unreadable repo -- alice
+    /// (denied that repo) must not see the finding at all, even though
+    /// it also names a *readable* repo's own source; bob (no deny
+    /// anywhere) must still see it, proving redaction isn't eating
+    /// everything indiscriminately.
+    #[tokio::test]
+    async fn an_identity_finding_naming_an_unreadable_source_repo_is_omitted_from_the_response() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let suffix = Uuid::new_v4().simple().to_string();
+
+        let (org_id, ..) = create_test_repo_in_new_org(&state).await;
+        let source_repo = create_repo_in_org(&state, org_id, &format!("source-{suffix}")).await;
+        let visible_repo = create_repo_in_org(&state, org_id, &format!("visible-{suffix}")).await;
+        let hidden_repo = create_repo_in_org(&state, org_id, &format!("hidden-{suffix}")).await;
+
+        let yaml = "environments:\n  - name: prod\n    inventory_path: deploy/prod.yaml\n";
+        let model = architecture::parse(yaml).unwrap();
+
+        let source_disk_path = state.storage.repo_dir(source_repo);
+        let work_dir = tempfile::tempdir().unwrap();
+        let work = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], work).await;
+        run_git(&["config", "user.email", "test@example.com"], work).await;
+        run_git(&["config", "user.name", "Test"], work).await;
+        std::fs::write(work_dir.path().join("architecture.yaml"), yaml).unwrap();
+        run_git(&["add", "architecture.yaml"], work).await;
+        run_git(&["commit", "-m", "declare prod"], work).await;
+        run_git(&["push", source_disk_path.to_str().unwrap(), "main"], work).await;
+        let output = tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(work).output().await.unwrap();
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        state.architecture.replace_model(source_repo, Some(org_id.as_uuid()), &sha, &model).await.unwrap();
+        let env_id = state.architecture.ensure_environment(org_id.as_uuid(), "prod").await.unwrap();
+        let new_source = |repo: common::RepoId, path: &str, layer_index: i32| architecture::NewEnvironmentSource {
+            repo_id: Some(repo),
+            git_ref: None,
+            path: path.to_string(),
+            overlay: None,
+            dialect: "properties".to_string(),
+            layer_index,
+            source_ref: format!("repo:sha:{path}"),
+            content_digest: "digest".to_string(),
+        };
+        let source_ids = state
+            .architecture
+            .replace_environment_sources(env_id, source_repo, &[new_source(hidden_repo, "deploy/defaults", 0), new_source(visible_repo, "deploy/prod", 1)])
+            .await
+            .unwrap();
+        state
+            .architecture
+            .insert_config_keys(
+                source_repo,
+                env_id,
+                &[
+                    architecture::NewConfigKey { source_id: source_ids[0], element: None, key: "a".to_string(), value_digest: "d1".to_string(), layer_index: 0 },
+                    architecture::NewConfigKey { source_id: source_ids[0], element: None, key: "b".to_string(), value_digest: "d2".to_string(), layer_index: 0 },
+                    architecture::NewConfigKey { source_id: source_ids[1], element: None, key: "b".to_string(), value_digest: "d2".to_string(), layer_index: 1 },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let deps = crate::architecture_conformance::ConformanceDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            architecture: state.architecture.clone(),
+            code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        };
+        let oid = common::Oid::new(sha.clone()).unwrap();
+        let check_run = crate::architecture_conformance::run_and_publish(&deps, source_repo, &oid).await.unwrap();
+        assert_eq!(
+            check_run.details["identity"]["findings"].as_array().unwrap().len(),
+            1,
+            "sanity: the fixture must produce exactly one real missing-key finding: {:?}",
+            check_run.details
+        );
+
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        bind_repo_and_invalidate(&state, org_id, hidden_repo, "alice", metadata::Role::Reader, metadata::Effect::Deny).await;
+
+        let bob = authenticated_as(&pool, "bob").await;
+        bind_and_invalidate(&state, org_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{source_repo}/commits/{sha}/check-runs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let alice_check = body.as_array().unwrap().iter().find(|c| c["context"] == "architecture/conformance").expect("the check run itself must still be listed");
+        assert_eq!(
+            alice_check["details_json"]["identity"]["findings"].as_array().unwrap().len(),
+            0,
+            "a finding naming a source in an unreadable repo must be omitted: {alice_check}"
+        );
+
+        let (status, body) = get_json_as(&app, Some(&bob), &format!("/repos/{source_repo}/commits/{sha}/check-runs")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bob_check = body.as_array().unwrap().iter().find(|c| c["context"] == "architecture/conformance").unwrap();
+        assert_eq!(
+            bob_check["details_json"]["identity"]["findings"].as_array().unwrap().len(),
+            1,
+            "a caller who can read every referenced source's own repo must still see the real finding: {bob_check}"
+        );
+    }
+
     /// `S-28`: "the rule is new, the mechanism is old" -- tier 3 (plan
     /// §2.2's deployment row) reuses the exact same per-repository
     /// `enforce` call tier 2 already does, just aggregated with "at least

@@ -172,13 +172,39 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
     // `deployment_references` above already take.
     let config_key_summary = deps.architecture.get_config_key_summary(repo_id).await?;
     let mut identity_findings = Vec::new();
+    // `8f-3`: which real repo each source path label lives in, resolved
+    // once per distinct `RepoId` -- the redaction-time counterpart to
+    // `element_repos` below, keyed by a source's own `path` (the same
+    // string an identity finding's own `declared_in`/`absent_from`/
+    // `present_in`/`no_longer_declared_in`/`files` fields carry) instead
+    // of an element name. A source whose own target repo never resolved
+    // (only possible on a recorded per-source import error, `8e-8`) is
+    // treated as living in *this* repo -- the safe, real fallback: no
+    // production row reaches this branch (a failed source contributes no
+    // `config_key` rows at all), and this repo's own visibility is what
+    // every other section here already assumes the caller has.
+    let mut repo_name_cache: std::collections::HashMap<RepoId, String> = std::collections::HashMap::new();
+    let mut source_repos: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for env in &model.environments {
         let mut by_layer: std::collections::BTreeMap<i32, (String, std::collections::BTreeSet<String>)> = std::collections::BTreeMap::new();
-        for (env_name, source_path, layer_index, key) in &config_key_summary {
+        for (env_name, source_path, layer_index, key, source_repo_id) in &config_key_summary {
             if env_name != &env.name {
                 continue;
             }
             by_layer.entry(*layer_index).or_insert_with(|| (source_path.clone(), std::collections::BTreeSet::new())).1.insert(key.clone());
+
+            if !source_repos.contains_key(source_path) {
+                let source_repo_id = source_repo_id.map(RepoId::new).unwrap_or(repo_id);
+                let name = match repo_name_cache.get(&source_repo_id) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let name = deps.metadata.get_repository(source_repo_id).await?.path.as_str().to_string();
+                        repo_name_cache.insert(source_repo_id, name.clone());
+                        name
+                    }
+                };
+                source_repos.insert(source_path.clone(), vec![name]);
+            }
         }
         // Every layer is compared against the same single placeholder
         // `path` -- source-granularity means there is exactly one
@@ -219,6 +245,11 @@ pub async fn run_and_publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid)
         "blocking": blocking,
         "org_id": repo.org_id,
         "element_repos": element_repos,
+        // `8f-3`'s own sibling to `element_repos` above -- a source
+        // path label (an identity finding's own `declared_in`/
+        // `absent_from`/`present_in`/`no_longer_declared_in`/`files`)
+        // mapped to the real repo it lives in, for `redact_details_for_caller`.
+        "source_repos": source_repos,
         "l3": { "status": l3_status, "findings": l3_findings },
         "l2": { "environments": l2_environment_status, "findings": l2_findings },
         // `8f-2` (§5.3's own honesty requirement): this compares
@@ -293,8 +324,17 @@ pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &
         return details.clone();
     };
 
+    // `8f-3`: `element_repos`'s own sibling for identity findings, keyed
+    // by a source path label instead of an element name. Missing
+    // entirely on a check run published before this field existed --
+    // defaults to empty, meaning `source_visible` below is vacuously
+    // true everywhere, the same "nothing to redact against" posture
+    // `element_visible`'s own `None` arm already takes.
+    let empty_map = serde_json::Map::new();
+    let source_repos = details.get("source_repos").and_then(|v| v.as_object()).unwrap_or(&empty_map);
+
     let mut visible: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    for repos in element_repos.values() {
+    for repos in element_repos.values().chain(source_repos.values()) {
         let Some(repos) = repos.as_array() else { continue };
         for repo in repos {
             let Some(repo_name) = repo.as_str() else { continue };
@@ -312,6 +352,13 @@ pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &
             Some(repos) => repos.iter().filter_map(|r| r.as_str()).any(|r| visible.get(r).copied().unwrap_or(false)),
         }
     };
+    let source_visible = |path: &str| -> bool {
+        match source_repos.get(path).and_then(|v| v.as_array()) {
+            None => true,
+            Some(repos) if repos.is_empty() => true,
+            Some(repos) => repos.iter().filter_map(|r| r.as_str()).any(|r| visible.get(r).copied().unwrap_or(false)),
+        }
+    };
     let finding_visible = |finding: &serde_json::Value| -> bool {
         for field in ["from", "to", "element"] {
             if let Some(name) = finding.get(field).and_then(|v| v.as_str()) {
@@ -320,11 +367,23 @@ pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &
                 }
             }
         }
+        for field in ["declared_in", "absent_from", "present_in", "no_longer_declared_in"] {
+            if let Some(path) = finding.get(field).and_then(|v| v.as_str()) {
+                if !source_visible(path) {
+                    return false;
+                }
+            }
+        }
+        if let Some(files) = finding.get("files").and_then(|v| v.as_array()) {
+            if files.iter().filter_map(|p| p.as_str()).any(|path| !source_visible(path)) {
+                return false;
+            }
+        }
         true
     };
 
     let mut redacted = details.clone();
-    for section in ["l3", "l2"] {
+    for section in ["l3", "l2", "identity"] {
         if let Some(findings) = redacted.get_mut(section).and_then(|s| s.get_mut("findings")).and_then(|f| f.as_array_mut()) {
             findings.retain(finding_visible);
         }

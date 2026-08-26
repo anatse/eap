@@ -1836,3 +1836,44 @@ currently carry no structured repo identity to redact against, only opaque `decl
 `absent_from`/etc strings — likely needs `LayerKeys`/`IdentityFindingKind` to carry a real
 `RepoId` or repo name alongside the path, not solved yet), then `8e-9` (WASM adapter, explicitly
 lowest priority).
+
+## 2026-08-26 — `8f-3` landed: visibility/redaction for identity findings. Phase 8f complete
+
+Resolved the exact design gap the previous entry flagged, without touching `identity.rs`'s own
+already-committed types: rather than making `LayerKeys`/`IdentityFindingKind` carry a structured
+`RepoId`, `run_and_publish` builds a `source_repos: BTreeMap<String, Vec<String>>` side-channel —
+`element_repos`'s own direct sibling, keyed by a source's own path label instead of an element
+name — resolved from `get_config_key_summary`'s own new trailing `repo_id` column (one extra
+column on an already-existing query, not a new one). `redact_details_for_caller` gained a
+`source_visible` check mirroring `element_visible`, and `"identity"` joined the redaction loop.
+
+**A real, deliberate fallback, not an oversight**: a source whose own target repo is `NULL` in
+the database (only possible on a recorded per-source import error, `8e-8`) is treated for
+visibility purposes as living in *this* (the checked) repo. This never actually happens in
+practice — a source that failed to resolve contributes zero `config_key` rows, so it can never
+appear in `get_config_key_summary`'s own results at all — but the column is nullable at the type
+level, so the fallback exists to make the match exhaustive and safe rather than to handle a real
+case.
+
+**Verification, all real:** `cargo test -p architecture` — 159 passed (2 new tests: one proving
+`get_config_key_summary` carries the source's own resolved repo id correctly). `cargo test -p
+server -- architecture` — 30 passed, including a new real HTTP-level test
+(`an_identity_finding_naming_an_unreadable_source_repo_is_omitted_from_the_response`) using the
+same three-repo-org fixture shape `1a-R1`/`1a-R2`/`8d-4f` already established — a two-layer
+`prod` stand whose lower layer lives in a repo `alice` is denied produces a finding she never
+sees and `bob` (no deny anywhere) still does, proving redaction isn't eating everything
+indiscriminately. One isolated run hit the same pre-existing test-parallelism flake already
+documented under `8e-1`/`8e-8` (a different, unrelated test in the same binary) — reproducibly
+green on every other run. `cargo build --workspace` clean. `make lint` — 16 pre-existing baseline,
+zero new.
+
+**This closes Phase 8f.** All three rows (`8f-1` key-set identity, `8f-2` per-kind blocking,
+`8f-3` visibility) are done. The corrected `8e`/`8f` plan
+(`tasks/architecture-model-8e-correction.md`) has exactly one row left: `8e-9` (WASM dialect
+adapter, per-file `(path, bytes) -> ConfigDocument` contract), which its own row explicitly
+defers — "take last, and only against a real customer file" — since there is no real customer
+adapter to build or test it against yet.
+
+**Next:** either `8e-9` when a real adapter target exists, or the phase can be considered
+functionally complete for now — the configurable, layered, multi-dialect inventory model the
+user's original correction asked for is fully implemented, tested, and live on `dogfood`.
