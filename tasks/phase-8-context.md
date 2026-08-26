@@ -1543,3 +1543,36 @@ zero new. New `serde_json` dependency added to `crates/architecture/Cargo.toml` 
 
 **Next:** `8e-4`/`8e-5`/`8e-6` (`layers.rs`, `rules.rs`, `resolve.rs` — the remaining three
 independent pure functions, any order), then `8e-7`/`8e-8`.
+
+## 2026-08-26 — `8e-4` landed: `layers.rs`, precedence with provenance
+
+New `crates/architecture/src/layers.rs`: `overlay(layers, policy) -> Vec<EffectiveValue>`. The
+key design realization, not spelled out as an implementation in the correction doc: since a
+config key is always the dotted leaf-path through a decoded document (the same convention
+`dialect.rs`'s `properties` dot-expansion already uses), flattening every layer to dotted keys
+first makes "map objects deep-merge" (`migration-fp-conf.md` §2.2.1 rule 1) fall out for free —
+it's just the union of two flat key sets, no separate map-merge algorithm needed anywhere.
+
+**A subtlety worth recording because it would otherwise look like a bug**: the module's own
+default policy (scalars: higher layer wins; lists: first layer wins) is *not* a literal replay
+of `migration-fp-conf.md`'s own worked examples, even though it reuses the identical
+`TAKE_OLD`/`TAKE_NEW`/`CONCATENATE` vocabulary. The real product's migration tool defaults to
+"old (the already-established repo file) wins" for *both* axes, because its entire purpose is
+protecting an operator's hand-edits across a routine re-migration — a concern that doesn't apply
+to us (§7: "we never produce a merged file back"). What we need instead is "which layer's
+declaration is actually in effect for this stand," which in an ordered `sources[]` list
+(distribution defaults → ... → sector overlay) naturally means the most specific, latest layer
+wins for an ordinary override — hence scalars default to `TAKE_NEW` here. Lists keep `TAKE_OLD`
+(first layer claims it) because nothing in this design needs list values to compose silently; a
+customer who wants otherwise asks for `Concatenate`. Documented at length in the module's own
+doc comment so a future reader doesn't "fix" this into matching the source docs literally.
+
+**Verification, all real:** `cargo test -p architecture` — 112 passed (10 new `layers` tests,
+including `migration-fp-conf.md` §2.2.1's own worked example transcribed as fixtures for the
+map/list axes, the scalar default + `keep`-by-glob escape hatch, provenance
+(`layer_index`/`source_ref`), multiple files contributing to one layer, and the `*`/`**` glob
+matcher's own segment semantics). `cargo build --workspace` clean. `make lint` caught one real
+new diagnostic on the first pass (`ListStrategy`'s manual `Default` impl — clippy wanted
+`#[derive(Default)]` + `#[default]`), fixed, back to the 16 pre-existing baseline, zero new.
+
+**Next:** `8e-5`/`8e-6` (`rules.rs`, `resolve.rs`), then `8e-7`/`8e-8`.
