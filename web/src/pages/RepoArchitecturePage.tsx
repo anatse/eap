@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowRight, Info, Lock, Network } from "lucide-react";
-import { Link, useLocation, useParams } from "react-router";
-import { type ArchitectureElementInfo, type ArchitectureInfo, getArchitecture, isNotFound } from "@/api";
+import { AlertCircle, AlertTriangle, ArrowRight, Info, Lock, Network, Pencil } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { type ArchitectureElementInfo, type ArchitectureInfo, getArchitecture, getBlob, isNotFound, proposeArchitectureEdit } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { ArchitectureDiagram } from "@/components/ArchitectureDiagram";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
 
-/// Task 8b: the read half of the architecture model (plan §2.2, tiers
-/// 1/2 already enforced server-side by `GET /repos/{id}/architecture`
-/// — this page never re-derives or second-guesses that decision, only
-/// renders exactly what the response contains). Editing (writing
-/// `architecture.yaml` back through a real MR) is real, separate,
-/// not-yet-built scope — see this repo's own phase-8 task tracker.
+/// Task 8a-8/8b: reads the architecture model (plan §2.2, tiers 1/2
+/// already enforced server-side by `GET /repos/{id}/architecture` — this
+/// page never re-derives or second-guesses that decision, only renders
+/// exactly what the response contains) and, since `8b`, proposes edits
+/// back through a real MR (`POST .../architecture/edits`) via
+/// [`EditArchitectureDialog`].
 export function RepoArchitecturePage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
@@ -22,6 +26,7 @@ export function RepoArchitecturePage() {
 
   const [arch, setArch] = useState<ArchitectureInfo | null | "not-found">(null);
   const [error, setError] = useState<string | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -43,27 +48,35 @@ export function RepoArchitecturePage() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
-      <Breadcrumb className="mb-4 min-w-0">
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to="/">Repositories</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
-                {repoName}
-              </Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbPage>Architecture</BreadcrumbPage>
-          </BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">Repositories</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>Architecture</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        {arch && arch !== "not-found" && !arch.parse_error && (
+          <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
+            <Pencil className="size-3.5" />
+            Edit
+          </Button>
+        )}
+      </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -91,7 +104,109 @@ export function RepoArchitecturePage() {
       )}
 
       {arch && arch !== "not-found" && <ArchitectureModel arch={arch} />}
+
+      {arch && arch !== "not-found" && (
+        <EditArchitectureDialog repoId={repoId} sourceSha={arch.source_sha} open={editOpen} onOpenChange={setEditOpen} />
+      )}
     </div>
+  );
+}
+
+/// Task 8b: proposes a new `architecture.yaml` through a real MR. Loads
+/// the *raw* file text lazily on open via the existing blob route
+/// (`getBlob` — no new read endpoint needed; `GET .../architecture`
+/// itself only ever returns the *parsed* shape). `sourceSha` is the CAS
+/// anchor this dialog was opened with — if the model changed underneath
+/// it, the backend's own `409` message (surfaced via `expectOk`) already
+/// says so in plain language; this dialog just displays it and lets the
+/// user retry after reloading the page.
+function EditArchitectureDialog({ repoId, sourceSha, open, onOpenChange }: { repoId: string; sourceSha: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const navigate = useNavigate();
+  const [content, setContent] = useState<string | null>(null);
+  const [branch, setBranch] = useState("");
+  const [title, setTitle] = useState("Update architecture.yaml");
+  const [description, setDescription] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setContent(null);
+    setBranch(`architecture-edit-${Date.now().toString(36)}`);
+    setTitle("Update architecture.yaml");
+    setDescription("");
+    void (async () => {
+      try {
+        const blob = await getBlob(repoId, "architecture.yaml");
+        if (isNotFound(blob)) {
+          setError(blob.reason);
+          return;
+        }
+        if (blob.is_binary || blob.content === undefined) {
+          setError("architecture.yaml is reported as binary or empty of readable content -- can't be edited here.");
+          return;
+        }
+        setContent(blob.content);
+      } catch (e) {
+        setError(String(e));
+      }
+    })();
+  }, [open, repoId]);
+
+  async function submit() {
+    if (content === null) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const result = await proposeArchitectureEdit(repoId, { sourceSha, content, branch, title, description });
+      onOpenChange(false);
+      navigate(`/repos/${repoId}/merge-requests/${result.mr_id}`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Edit architecture.yaml</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          {content === null && !error && <Skeleton className="h-64 w-full rounded-lg" />}
+          {content !== null && (
+            <Textarea value={content} onChange={(e) => setContent(e.target.value)} rows={16} className="font-mono text-xs" spellCheck={false} />
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-muted-foreground">Branch</span>
+              <Input value={branch} onChange={(e) => setBranch(e.target.value)} className="font-mono text-xs" />
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-muted-foreground">Title</span>
+              <Input value={title} onChange={(e) => setTitle(e.target.value)} />
+            </div>
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-muted-foreground">Description (optional)</span>
+            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} />
+          </div>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || content === null || !branch.trim() || !title.trim()}>
+            {submitting ? "Proposing…" : "Propose changes"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

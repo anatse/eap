@@ -1255,3 +1255,31 @@ export async function getArchitecture(repoId: string): Promise<ArchitectureInfo 
   await expectOk(res, "GET architecture");
   return (await res.json()) as ArchitectureInfo;
 }
+
+export interface ProposeArchitectureEditResult {
+  mr_id: string;
+  branch: string;
+  commit: string;
+}
+
+/// `POST /repos/{id}/architecture/edits` (task 8b). `sourceSha` is a CAS
+/// anchor — pass `ArchitectureInfo.source_sha` exactly as it was when
+/// the edit was loaded; the backend 409s (a real, readable message, not
+/// a generic one) if the default branch moved since. `expectOk` surfaces
+/// that message as-is through `Error`, so a caller only needs
+/// `catch (e) { setError(String(e)); }`, the same pattern every other
+/// mutating call in this file already uses.
+export async function proposeArchitectureEdit(
+  repoId: string,
+  args: { sourceSha: string; content: string; branch: string; title: string; description?: string },
+): Promise<ProposeArchitectureEditResult> {
+  const res = await apiMutate(`/repos/${repoId}/architecture/edits`, "POST", {
+    source_sha: args.sourceSha,
+    content: args.content,
+    branch: args.branch,
+    title: args.title,
+    description: args.description ?? "",
+  });
+  await expectOk(res, "POST architecture edit");
+  return (await res.json()) as ProposeArchitectureEditResult;
+}

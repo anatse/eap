@@ -1638,6 +1638,72 @@ paths:
           description: Authenticated, but lacks `read` on this model's project (or, for an org-less model, on the repository itself).
         "404":
           description: This repository has never declared an architecture.yaml.
+  /repos/{id}/architecture/edits:
+    post:
+      operationId: proposeArchitectureEdit
+      summary: Propose a new architecture.yaml through a real MR (Phase 8, 8b).
+      description: >
+        The web editor's own write path — reuses the exact git
+        primitives `propose_file_change`/`open_merge_request` (the MCP
+        gateway) already use for an agent, so a human's "Save" produces
+        the identical shape of MR an agent's own two-tool-call proposal
+        would (plan §8.6). Never commits directly to the default branch.
+
+
+        `source_sha` is a compare-and-swap anchor (plan §2.1): must equal
+        `GET .../architecture`'s own `source_sha` field as it stood when
+        this edit was loaded. A mismatch — the model changed underneath
+        the editor — is a `409`, not a silent overwrite of someone else's
+        change.
+
+
+        `branch` is validated (plan §10.11): control characters, `..`,
+        and the other real `git check-ref-format` violations are
+        rejected outright, never silently sanitized. Two saves proposing
+        the identical branch name concurrently resolve to exactly one
+        winner via git's own ref-creation compare-and-swap, not a lock
+        this route holds itself — the loser gets a `409`.
+
+
+        Subject to the target branch's own real branch protection at
+        merge time, exactly like any other MR (plan §8.6) — this route
+        only ever creates the branch and opens the MR; the merge itself
+        goes through the ordinary merge route and gate, unchanged.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProposeArchitectureEditRequest"
+      responses:
+        "201":
+          description: The proposed edit's own new commit, branch, and the real MR opened from it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposeArchitectureEditResponse"
+        "400":
+          description: Empty title, or `branch` fails validation (control characters, `..`, or another real git ref-name violation).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository, or the branch-creation step matches a protected pattern requiring `admin`.
+        "409":
+          description: >
+            Either `source_sha` no longer matches the default branch's
+            current tip (reload and retry), or `branch` already exists
+            (a concurrent save, or a genuine name collision) — retry
+            with a different branch name.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -3885,6 +3951,37 @@ components:
             $ref: "#/components/schemas/ArchitectureRelation"
         diagram:
           $ref: "#/components/schemas/ArchitectureDiagram"
+    ProposeArchitectureEditRequest:
+      type: object
+      required: [source_sha, content, branch, title]
+      properties:
+        source_sha:
+          type: string
+          description: CAS anchor — must equal the value `GET .../architecture` returned as `source_sha` when this edit was loaded.
+        content:
+          type: string
+          description: The full, replacement content of architecture.yaml.
+        branch:
+          type: string
+          description: The new branch's name. Validated (plan §10.11) — control characters, `..`, and other real git ref-name violations are refused, never sanitized.
+        title:
+          type: string
+          description: The proposed commit's message and the opened MR's title.
+        description:
+          type: string
+          default: ""
+          description: The opened MR's description.
+    ProposeArchitectureEditResponse:
+      type: object
+      required: [mr_id, branch, commit]
+      properties:
+        mr_id:
+          type: string
+          format: uuid
+        branch:
+          type: string
+        commit:
+          type: string
     CreateBranchProtectionRequest:
       type: object
       required: [pattern]

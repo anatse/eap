@@ -15,6 +15,7 @@ mod architecture_api;
 mod architecture_conformance;
 mod architecture_conformance_scheduler;
 mod architecture_conformance_trigger;
+mod architecture_edit;
 mod architecture_import;
 mod audit;
 mod authn;
@@ -987,6 +988,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/permissions", get(repo_role_bindings::list_permissions))
         // Phase 8, 8a-7: the stored architecture.yaml projection, three-tier read.
         .route("/repos/{id}/architecture", get(architecture_api::get_architecture))
+        // Phase 8, 8b: web-editor write path, proposing a new architecture.yaml through a real MR.
+        .route("/repos/{id}/architecture/edits", post(architecture_edit::propose_architecture_edit))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1434,6 +1437,11 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/repos/{id}/role-bindings/{binding_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/permissions", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/architecture", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/architecture/edits",
+            body: Some(r#"{"source_sha":"x","content":"x","branch":"x","title":"x"}"#),
+        },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -9515,6 +9523,217 @@ mod tests {
             let mr_id = open_mr(&app, &alice, repo_id).await;
             let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::OK, "the default (blocking off) must leave the merge allowed despite the real finding: {body}");
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 8, 8b -- the web editor's own write route, end to end over
+        // real HTTP. `1b-W1`..`1b-W6`, `S-22`, `S-23`.
+        // ------------------------------------------------------------------
+
+        const EDIT_ARCH_V1: &str = "elements:\n  - name: Billing\n    kind: component\n";
+        const EDIT_ARCH_V2: &str = "elements:\n  - name: Billing\n    kind: component\n  - name: Ledger\n    kind: component\n";
+
+        async fn propose_edit(app: &Router, auth: &str, repo_id: RepoId, source_sha: &str, content: &str, branch: &str, title: &str) -> (StatusCode, serde_json::Value) {
+            post_json_as(
+                app,
+                Some(auth),
+                &format!("/repos/{repo_id}/architecture/edits"),
+                serde_json::json!({ "source_sha": source_sha, "content": content, "branch": branch, "title": title }),
+            )
+            .await
+        }
+
+        /// A plain `test_state_real_db` fixture never runs
+        /// `architecture_import.rs`'s own real consumer (no Kafka wired,
+        /// and a raw filesystem `git push` against the bare repo doesn't
+        /// produce a `RepositoryUpdated` event either way -- the same
+        /// real finding `8a-8`'s own context-log entry already recorded).
+        /// This stands in for what that consumer would have done after a
+        /// real push: seeds `ArchitectureStore` directly with the exact
+        /// sha the git side just committed, so
+        /// `ArchitectureStore::current_source_sha` -- this route's own
+        /// CAS anchor -- reflects it, the same substitution this
+        /// session's other HTTP-level architecture tests already make.
+        async fn seed_arch_source(state: &AppState, repo_id: RepoId, sha: &str, content: &str) {
+            let model = architecture::parse(content).unwrap();
+            state.architecture.replace_model(repo_id, None, sha, &model).await.unwrap();
+        }
+
+        /// Pushes a second real commit onto an *existing* branch (no
+        /// `checkout -b`, unlike [`branch_off_with_commit`], which always
+        /// creates a new one) -- what `1b-W3`'s own fixture needs: the
+        /// default branch moving forward again after its first commit.
+        async fn push_second_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", branch, disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", &format!("second commit on {branch}")], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        /// Lists real branch ref names (`refs/heads/...`) over HTTP,
+        /// authenticated as `auth` -- reaching into `AppState` directly
+        /// isn't an option once it's already been moved into `app`.
+        async fn state_git_refs(app: &Router, auth: &str, repo_id: RepoId) -> Vec<String> {
+            let (_, body) = get_json_as(app, Some(auth), &format!("/repos/{repo_id}/branches")).await;
+            body.as_array().map(|a| a.iter().filter_map(|b| b["name"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+        }
+
+        /// `1b-W1`: a real MR against a real new branch, and the default
+        /// branch itself is never touched -- the whole point of routing
+        /// an edit through a proposal instead of a direct commit.
+        #[tokio::test]
+        async fn saving_from_the_ui_opens_a_real_mr_against_a_new_branch_never_committing_to_the_default_branch() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+            let app = build_app(state);
+
+            let (status, body) = propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-w1", "Add Ledger").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let mr_id = body["mr_id"].as_str().unwrap();
+
+            let tip = rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/main").await;
+            assert_eq!(tip, base_sha, "the default branch must never move as a side effect of proposing an edit");
+
+            let (status, mr) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{mr}");
+            assert_eq!(mr["source_branch"], "architecture-edit-w1");
+            assert_eq!(mr["target_branch"], "main");
+            assert_eq!(mr["status"], "open");
+        }
+
+        /// `1b-W2`: the opened MR is an ordinary MR in every way that
+        /// matters -- a real branch-protection rule on the target branch
+        /// still blocks its merge exactly like any other MR would be.
+        #[tokio::test]
+        async fn the_opened_mr_is_subject_to_the_repos_own_branch_protection_like_any_other() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[]).await.unwrap();
+            let app = build_app(state);
+
+            let (status, body) = propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-w2", "Add Ledger").await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let mr_id = body["mr_id"].as_str().unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a proposed edit's own MR must still need its target branch's real required approvals: {body}");
+        }
+
+        /// `1b-W3`/§2.1, the main CAS test: the default branch moved
+        /// since `source_sha` was loaded (a real second push, not a
+        /// contrived value) -- a real `409`, and no branch or MR created
+        /// as a side effect of the rejected attempt.
+        #[tokio::test]
+        async fn saving_against_a_stale_source_sha_is_a_conflict_not_a_silent_overwrite() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
+            let stale_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &stale_sha, EDIT_ARCH_V1).await;
+            // A real second push moves the default branch's own current
+            // tip forward, `current_source_sha`'s own tracked value along
+            // with it (`architecture_import.rs`'s own consumer reimports
+            // on *every* default-branch push, this file touched or not --
+            // stood in for here the same way the first push's own import
+            // already was).
+            let new_tip = push_second_commit(&disk_path, "main", "other.txt", b"unrelated\n").await;
+            seed_arch_source(&state, repo_id, &new_tip, EDIT_ARCH_V1).await;
+            let app = build_app(state);
+
+            let (status, body) = propose_edit(&app, &alice, repo_id, &stale_sha, EDIT_ARCH_V2, "architecture-edit-w3", "Add Ledger").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let refs = state_git_refs(&app, &alice, repo_id).await;
+            assert!(!refs.iter().any(|r| r.ends_with("architecture-edit-w3")), "a rejected CAS attempt must not create the branch anyway: {refs:?}");
+        }
+
+        /// `1b-W4`: two saves race the *identical* branch name from the
+        /// same, still-current `source_sha` (a realistic double-click or
+        /// two-tabs scenario) -- `GitBackend::update_ref`'s own
+        /// create-time CAS (`old = zero`) is what actually decides the
+        /// winner; this proves exactly one MR survives, not that both
+        /// silently coexist.
+        #[tokio::test]
+        async fn two_concurrent_ui_saves_from_the_same_source_sha_leave_exactly_one_mr() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+            let app = build_app(state.clone());
+
+            let (r1, r2) = tokio::join!(
+                propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-race", "Add Ledger"),
+                propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-race", "Add Ledger (again)"),
+            );
+            let statuses = [r1.0, r2.0];
+            assert_eq!(statuses.iter().filter(|s| **s == StatusCode::CREATED).count(), 1, "exactly one concurrent save on the identical branch name must win, got {statuses:?}: {r1:?} {r2:?}");
+
+            let open_count: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE target_repo_id = $1 AND source_branch = 'architecture-edit-race'")
+                .bind(repo_id.as_uuid())
+                .fetch_one(&state.db_pool)
+                .await
+                .unwrap();
+            assert_eq!(open_count, 1, "exactly one real MR row must exist for the raced branch name, not zero and not two");
+        }
+
+        /// `1b-W6`/`S-23`: `read` is not enough to save the model --
+        /// closing a real privilege-escalation path, the same reasoning
+        /// every other write route in this codebase already applies.
+        #[tokio::test]
+        async fn a_caller_with_read_but_not_write_cannot_save_the_model() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (org_id, _, _) = create_test_repo_in_new_org(&state).await;
+            let repo_id = create_repo_in_org(&state, org_id, &unique("edit-repo")).await;
+            let disk_path = state.storage.repo_dir(repo_id);
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+
+            let bob = authenticated_as(&state.db_pool, "bob-reader").await;
+            bind_and_invalidate(&state, org_id, "bob-reader", metadata::Role::Reader, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            let (status, body) = propose_edit(&app, &bob, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-w6", "Add Ledger").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "a reader must not be able to save the model: {body}");
+        }
+
+        /// `S-22`/§10.11/СРЕД-4: a handful of real, dangerous branch
+        /// names, each refused outright -- never silently sanitized into
+        /// something harmless, and never allowed to create a real ref.
+        #[tokio::test]
+        async fn a_branch_name_with_path_traversal_or_control_characters_is_refused() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
+            let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
+            seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
+            let app = build_app(state);
+
+            for bad_branch in ["../../etc/passwd", "foo\nbar", "-x", "a/../b", "a\0b", "trailing/", "/leading"] {
+                let (status, body) = propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, bad_branch, "Add Ledger").await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_branch:?}: {body}");
+            }
+
+            let refs = state_git_refs(&app, &alice, repo_id).await;
+            assert_eq!(refs, vec!["refs/heads/main".to_string()], "no rejected branch name may have created a real ref: {refs:?}");
         }
 
         // ------------------------------------------------------------------

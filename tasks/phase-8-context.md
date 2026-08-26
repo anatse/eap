@@ -1280,3 +1280,71 @@ org-prefixed string simply never matches and reads as invisible, not an error.
 
 **Next:** `8b` (editing) and `8e` (diverse inventories) remain the two unstarted rows in the
 whole phase-8 epic.
+
+### 2026-08-26 — `8b`: the web editor, and working out what "CAS" and "exactly one MR" actually mean mechanically
+
+User asked "продолжай" after `8a-8` shipped; picked `8b` (the other named-remaining row) to
+continue autonomously, matching the same decomposition-and-continue authorization already granted
+for `8d-4`.
+
+**The plan's own words ("UI получает тот же путь", "производится из пользовательского ввода")
+turned out to carry real, load-bearing design information, not just color.** Re-reading §2.1/§8.6
+and `architecture-model-security-review.md`'s own СРЕД-4 finding closely (rather than inventing a
+design from the test names alone) resolved three real open questions before writing any code:
+
+1. **CAS anchor = `ArchitectureStore::current_source_sha`, reused directly, not a new mechanism.**
+   `architecture_import.rs`'s own consumer already reimports (or records a parse failure) on
+   *every* default-branch push, `architecture.yaml` touched or not — so this value is always
+   exactly the default branch's current tip, never an approximation. It doubles as the git `base`
+   the edit is built against, so the CAS check and the actual git write share one number, not two
+   that could drift.
+
+2. **Branch name is real, caller-influenced input (`СРЕД-4`'s own words: "производится из
+   пользовательского ввода"), not a server-derived slug.** This resolved the apparent tension
+   between `S-22` (a branch name gets *rejected*, implying it's close to raw form) and "auto-MR"
+   (implying the system names the branch) — the system doesn't slugify or transform it, it
+   validates and refuses, the identical "reject, don't repair" posture `RepoPath::new` already
+   established for a different string.
+
+3. **"Two concurrent saves leave exactly one MR" (`1b-W4`) needed no new locking at all, once (1)
+   and (2) were settled.** `GitBackend::update_ref`'s own `old = zero` check for a brand-new ref
+   is already a real, atomic compare-and-swap at the git storage layer. Two saves racing the
+   *identical* branch name (a realistic double-click or two-open-tabs scenario, which is exactly
+   what the test constructs) simply have one `update_ref` call win and the other fail outright —
+   proven directly via a real `tokio::join!` race in the test, not asserted from reading
+   `update_ref`'s own doc comment.
+
+**A real test-infrastructure gap found and worked around, not a product bug**: a plain
+`test_state_real_db` fixture never runs `architecture_import.rs`'s own real consumer (no Kafka
+wired in these HTTP-level tests, and — the same finding `8a-8`'s own entry already recorded — a
+raw filesystem `git push` against a bare repo doesn't produce a `RepositoryUpdated` event either
+way). Every new test therefore calls a small `seed_arch_source` helper right after each real git
+push, directly seeding `ArchitectureStore::replace_model` with the exact sha just committed —
+standing in for what the real consumer would have done in production, the same substitution this
+session's other HTTP-level architecture tests already make. Missing this on the first draft
+surfaced immediately as a `409` on requests that should have succeeded — caught and fixed before
+ever claiming a green test.
+
+**Branch protection reused verbatim from `branches.rs::create_branch`, not re-derived** —
+`branch_protection::evaluate_ref_updates` is called with the exact same `RefUpdate`/`old=zero`
+shape, so a freshly-chosen edit-branch name that happens to match a protected pattern is refused
+the same way a manual branch creation already is, rather than trusting that collision can never
+happen.
+
+**Frontend needed no new read endpoint** — the existing blob route (`getBlob`, already used by
+`RepoBrowsePage`) loads the raw `architecture.yaml` text for editing; `GET .../architecture`
+itself only ever returns the *parsed* shape, by design, and stays that way.
+
+**Live-verified end to end via a real Playwright session against the running dev server** (left
+running for the user this time — the backend alone was rebuilt and restarted, a few seconds of
+downtime, not the frontend dev server): opened the real Edit dialog, confirmed it loaded the
+actual `architecture.yaml` content byte-for-byte, added an element, clicked "Propose changes,"
+and landed on a real MR detail page showing a real one-commit diff — `MergeRequestDetailPage`
+needed zero changes to render an architecture-edit MR correctly, confirming `1b-W1`'s own "an
+ordinary MR in every way that matters" claim visually, not just via the API-level test.
+
+**This closes the last named-remaining row besides `8e`.** `8e` (diverse inventories, the WASM
+adapter contract) is now the only unstarted row left in the whole phase-8 epic.
+
+**Next:** `8e`, if the user wants it continued — otherwise phase 8 stands at "everything except
+diverse inventory dialects" complete.
