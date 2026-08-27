@@ -214,5 +214,46 @@
       "creating": "Создание…",
       "create": "Создать"
     }
+  },
+  "mr_detail_page": {
+    "draft": "(черновик)",
+    "wants_to_merge": "хочет смёржить",
+    "into": "в",
+    "stacked_on": "Стек поверх",
+    "abandoned_notice": "— его базовая ветка была закрыта без мержа",
+    "stack": "Стек",
+    "mark_ready": "Пометить готовым",
+    "merge": "Смёржить",
+    "close": "Закрыть",
+    "tab_overview": "Обзор",
+    "tab_diff": "Дифф",
+    "tab_commits": "Коммиты",
+    "tab_builds": "Сборки",
+    "description": "Описание",
+    "no_description": "Без описания.",
+    "activity": "Активность",
+    "approve": "Одобрить",
+    "request_changes": "Запросить изменения",
+    "no_activity_yet": "Пока нет активности.",
+    "pushed": "запушил(а)",
+    "commented_on": "прокомментировал(а)",
+    "reported": "сообщил(а) о статусе",
+    "approved": "одобрил(а)",
+    "requested_changes": "запросил(а) изменения",
+    "no_commits_ahead": "Нет коммитов впереди целевой ветки.",
+    "committed": "закоммитил(а)",
+    "view_commit": "Просмотреть коммит {{sha}}"
+  },
+  "repo_access_page": {
+    "direct_on_this_repo": "Напрямую на этом репозитории",
+    "direct_on": "Напрямую на {{org}}",
+    "inherited_from": "Унаследовано от {{org}}",
+    "description": "Все реальные, действующие сейчас права на этот репозиторий, от самых точечных к общим.",
+    "no_standing": "Ни у кого нет прав на этот репозиторий.",
+    "role_owner": "владелец",
+    "role_developer": "разработчик",
+    "role_reader": "читатель",
+    "effect_allow": "разрешено",
+    "effect_deny": "запрещено"
   }
 }

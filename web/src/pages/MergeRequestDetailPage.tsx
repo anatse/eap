@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, CircleDot, GitCommitHorizontal, GitMerge, Layers, Loader2, MessageSquare, XCircle } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
   closeMergeRequest,
@@ -49,7 +50,21 @@ function firstLine(message: string): string {
   return message.split("\n")[0];
 }
 
+function statusLabel(t: (key: string) => string, status: string): string {
+  switch (status) {
+    case "open":
+      return t("mr_list_page.status_open");
+    case "merged":
+      return t("mr_list_page.status_merged");
+    case "closed":
+      return t("mr_list_page.status_closed");
+    default:
+      return status;
+  }
+}
+
 export function MergeRequestDetailPage() {
+  const { t } = useTranslation();
   const { repoId = "", mrId = "" } = useParams<{ repoId: string; mrId: string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -148,7 +163,7 @@ export function MergeRequestDetailPage() {
         <BreadcrumbList>
           <BreadcrumbItem>
             <BreadcrumbLink asChild>
-              <Link to="/">Repositories</Link>
+              <Link to="/">{t("common.repositories")}</Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
           <BreadcrumbSeparator />
@@ -163,7 +178,7 @@ export function MergeRequestDetailPage() {
           <BreadcrumbItem>
             <BreadcrumbLink asChild>
               <Link to={`/repos/${repoId}/merge-requests`} state={{ repoPath: repoName }}>
-                Merge requests
+                {t("repo_nav.merge_requests")}
               </Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
@@ -177,7 +192,7 @@ export function MergeRequestDetailPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -189,28 +204,28 @@ export function MergeRequestDetailPage() {
           <div className="mb-4 flex items-start justify-between gap-4">
             <div className="min-w-0">
               <h1 className="text-lg font-medium">
-                {mr.title} {mr.is_draft && <span className="text-sm font-normal text-muted-foreground">(draft)</span>}
+                {mr.title} {mr.is_draft && <span className="text-sm font-normal text-muted-foreground">{t("mr_detail_page.draft")}</span>}
               </h1>
               <p className="mt-1 font-mono text-xs text-muted-foreground">
-                {mr.author_subject} wants to merge <span className="font-medium">{mr.source_branch}</span> into{" "}
+                {mr.author_subject} {t("mr_detail_page.wants_to_merge")} <span className="font-medium">{mr.source_branch}</span> {t("mr_detail_page.into")}{" "}
                 <span className="font-medium">{mr.target_branch}</span>
               </p>
               {mr.stacked_on && (
                 <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                   <Layers className="size-3" />
-                  Stacked on{" "}
+                  {t("mr_detail_page.stacked_on")}{" "}
                   <Link to={`/repos/${repoId}/merge-requests/${mr.stacked_on.id}`} className="font-medium underline underline-offset-2">
                     {mr.stacked_on.title}
                   </Link>
                   <Badge variant={STATUS_VARIANT[mr.stacked_on.status] ?? "outline"} className="text-[10px]">
-                    {mr.stacked_on.status}
+                    {statusLabel(t, mr.stacked_on.status)}
                   </Badge>
-                  {mr.stacked_on.status === "closed" && <span>-- its base branch was abandoned without merging</span>}
+                  {mr.stacked_on.status === "closed" && <span>{t("mr_detail_page.abandoned_notice")}</span>}
                 </p>
               )}
             </div>
             <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"} className="shrink-0">
-              {mr.status}
+              {statusLabel(t, mr.status)}
             </Badge>
           </div>
 
@@ -218,7 +233,7 @@ export function MergeRequestDetailPage() {
             <Card className="mb-4 p-3">
               <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <Layers className="size-3" />
-                Stack
+                {t("mr_detail_page.stack")}
               </p>
               <ul className="flex flex-col gap-1.5">
                 {mr.children.map((child) => (
@@ -227,7 +242,7 @@ export function MergeRequestDetailPage() {
                       {child.title}
                     </Link>
                     <Badge variant={STATUS_VARIANT[child.status] ?? "outline"} className="text-[10px]">
-                      {child.status}
+                      {statusLabel(t, child.status)}
                     </Badge>
                     <span className="font-mono text-xs text-muted-foreground">{child.source_branch}</span>
                   </li>
@@ -246,25 +261,34 @@ export function MergeRequestDetailPage() {
             <div className="mb-4 flex gap-2">
               {mr.is_draft && (
                 <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => markMergeRequestReady(repoId, mrId))}>
-                  Mark ready
+                  {t("mr_detail_page.mark_ready")}
                 </Button>
               )}
               <Button size="sm" disabled={actionPending || mr.is_draft} onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}>
                 <GitMerge className="size-3.5" />
-                Merge
+                {t("mr_detail_page.merge")}
               </Button>
               <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => closeMergeRequest(repoId, mrId))}>
-                Close
+                {t("mr_detail_page.close")}
               </Button>
             </div>
           )}
 
           <Tabs value={activeTab} onValueChange={(v) => selectTab(v as Tab)}>
             <TabsList variant="line" className="mb-4 border-b">
-              <TabsTrigger value="overview">Overview</TabsTrigger>
-              <TabsTrigger value="diff">Diff{diff && diff.files.length > 0 ? ` (${diff.files.length})` : ""}</TabsTrigger>
-              <TabsTrigger value="commits">Commits{commits && commits.length > 0 ? ` (${commits.length})` : ""}</TabsTrigger>
-              <TabsTrigger value="builds">Builds{checkRuns && checkRuns.length > 0 ? ` (${checkRuns.length})` : ""}</TabsTrigger>
+              <TabsTrigger value="overview">{t("mr_detail_page.tab_overview")}</TabsTrigger>
+              <TabsTrigger value="diff">
+                {t("mr_detail_page.tab_diff")}
+                {diff && diff.files.length > 0 ? ` (${diff.files.length})` : ""}
+              </TabsTrigger>
+              <TabsTrigger value="commits">
+                {t("mr_detail_page.tab_commits")}
+                {commits && commits.length > 0 ? ` (${commits.length})` : ""}
+              </TabsTrigger>
+              <TabsTrigger value="builds">
+                {t("mr_detail_page.tab_builds")}
+                {checkRuns && checkRuns.length > 0 ? ` (${checkRuns.length})` : ""}
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="overview">
@@ -356,31 +380,32 @@ function OverviewTab({
   reviewPending: boolean;
   onReview: (state: "approved" | "changes_requested") => void;
 }) {
+  const { t } = useTranslation();
   const activity = buildActivity(commits, comments, checkRuns, reviews);
 
   return (
     <div className="flex flex-col gap-4">
       <Card className="p-4">
-        <h2 className="mb-2 text-sm font-medium">Description</h2>
-        {mr.description ? <p className="whitespace-pre-wrap text-sm">{mr.description}</p> : <p className="text-sm text-muted-foreground">No description.</p>}
+        <h2 className="mb-2 text-sm font-medium">{t("mr_detail_page.description")}</h2>
+        {mr.description ? <p className="whitespace-pre-wrap text-sm">{mr.description}</p> : <p className="text-sm text-muted-foreground">{t("mr_detail_page.no_description")}</p>}
       </Card>
 
       <Card className="p-4">
         <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-medium">Activity</h2>
+          <h2 className="text-sm font-medium">{t("mr_detail_page.activity")}</h2>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("approved")}>
               <CheckCircle2 className="size-3.5 text-green-600" />
-              Approve
+              {t("mr_detail_page.approve")}
             </Button>
             <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("changes_requested")}>
               <XCircle className="size-3.5 text-amber-600" />
-              Request changes
+              {t("mr_detail_page.request_changes")}
             </Button>
           </div>
         </div>
         {activity === null && <Skeleton className="h-6 w-full" />}
-        {activity && activity.length === 0 && <p className="text-sm text-muted-foreground">No activity yet.</p>}
+        {activity && activity.length === 0 && <p className="text-sm text-muted-foreground">{t("mr_detail_page.no_activity_yet")}</p>}
         {activity && activity.length > 0 && (
           <ul className="flex flex-col gap-3">
             {activity.map((event) => (
@@ -407,6 +432,7 @@ function activityKey(event: ActivityEvent): string {
 }
 
 function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }) {
+  const { t, i18n } = useTranslation();
   const at = new Date(event.at);
 
   if (event.kind === "commit") {
@@ -414,7 +440,7 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
       <li className="flex items-start gap-2 text-sm">
         <GitCommitHorizontal className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
-          <span>pushed </span>
+          <span>{t("mr_detail_page.pushed")} </span>
           <Link to={`/repos/${repoId}/commits/${event.commit.oid}`} className="font-mono text-xs text-muted-foreground hover:underline">
             {event.commit.oid.slice(0, 7)}
           </Link>
@@ -424,7 +450,7 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
           </span>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
-          {at.toLocaleString()}
+          {at.toLocaleString(i18n.language)}
         </span>
       </li>
     );
@@ -440,14 +466,14 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
             {event.comment.file_path && (
               <span className="text-xs text-muted-foreground">
                 {" "}
-                commented on <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>
+                {t("mr_detail_page.commented_on")} <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>
               </span>
             )}
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
-          {at.toLocaleString()}
+          {at.toLocaleString(i18n.language)}
         </span>
       </li>
     );
@@ -463,10 +489,10 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
         )}
         <div className="min-w-0 flex-1">
           <span className="font-mono text-xs">{event.check.context}</span>
-          <span className="text-muted-foreground"> reported {event.check.status === "completed" ? event.check.conclusion : event.check.status}</span>
+          <span className="text-muted-foreground"> {t("mr_detail_page.reported")} {event.check.status === "completed" ? event.check.conclusion : event.check.status}</span>
         </div>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
-          {at.toLocaleString()}
+          {at.toLocaleString(i18n.language)}
         </span>
       </li>
     );
@@ -481,16 +507,17 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
       )}
       <div className="min-w-0 flex-1">
         <span className="font-mono text-xs font-medium">{event.review.reviewer_subject}</span>
-        <span className="text-muted-foreground">{event.review.state === "approved" ? " approved" : " requested changes"}</span>
+        <span className="text-muted-foreground">{event.review.state === "approved" ? ` ${t("mr_detail_page.approved")}` : ` ${t("mr_detail_page.requested_changes")}`}</span>
       </div>
       <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
-        {at.toLocaleString()}
+        {at.toLocaleString(i18n.language)}
       </span>
     </li>
   );
 }
 
 function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[] | null }) {
+  const { t, i18n } = useTranslation();
   if (commits === null) {
     return (
       <div className="flex flex-col gap-2">
@@ -516,19 +543,19 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
                 <LinkedCommitMessage repoId={repoId} sha={commit.oid} text={firstLine(commit.message)} linkTo={`/repos/${repoId}/commits/${commit.oid}`} />
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
+                {commit.author.name} {t("mr_detail_page.committed")} {new Date(commit.author_time).toLocaleString(i18n.language)}
               </p>
             </div>
             <Link
               to={`/repos/${repoId}/commits/${commit.oid}`}
-              aria-label={`View commit ${commit.oid}`}
+              aria-label={t("mr_detail_page.view_commit", { sha: commit.oid })}
               className="shrink-0 font-mono text-xs text-muted-foreground hover:underline"
             >
               {commit.oid.slice(0, 7)}
             </Link>
           </li>
         ))}
-        {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No commits ahead of the target branch.</li>}
+        {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("mr_detail_page.no_commits_ahead")}</li>}
       </ul>
     </Card>
   );

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, ShieldCheck } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { listRepoPermissions, listUsers, type RepoPermissionInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -12,14 +13,38 @@ function userLabel(u: UserInfo): string {
   return u.display_name ?? u.username;
 }
 
-function scopeBadge(perm: RepoPermissionInfo) {
+function scopeBadge(t: (key: string, opts?: Record<string, unknown>) => string, perm: RepoPermissionInfo) {
   switch (perm.scope) {
     case "repo":
-      return <Badge variant="secondary">Direct on this repository</Badge>;
+      return <Badge variant="secondary">{t("repo_access_page.direct_on_this_repo")}</Badge>;
     case "org":
-      return <Badge variant="secondary">Direct on {perm.org_path}</Badge>;
+      return <Badge variant="secondary">{t("repo_access_page.direct_on", { org: perm.org_path })}</Badge>;
     case "inherited":
-      return <Badge variant="outline">Inherited from {perm.org_path}</Badge>;
+      return <Badge variant="outline">{t("repo_access_page.inherited_from", { org: perm.org_path })}</Badge>;
+  }
+}
+
+function roleLabel(t: (key: string) => string, role: string): string {
+  switch (role) {
+    case "owner":
+      return t("repo_access_page.role_owner");
+    case "developer":
+      return t("repo_access_page.role_developer");
+    case "reader":
+      return t("repo_access_page.role_reader");
+    default:
+      return role;
+  }
+}
+
+function effectLabel(t: (key: string) => string, effect: string): string {
+  switch (effect) {
+    case "allow":
+      return t("repo_access_page.effect_allow");
+    case "deny":
+      return t("repo_access_page.effect_deny");
+    default:
+      return effect;
   }
 }
 
@@ -40,6 +65,7 @@ function scopeBadge(perm: RepoPermissionInfo) {
 /// doesn't ask for; org-level grants are already manageable from each
 /// org's own page (`RoleBindingsPanel`, UI-17).
 export function RepoAccessPage() {
+  const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -70,7 +96,7 @@ export function RepoAccessPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -87,18 +113,18 @@ export function RepoAccessPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Access</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.access")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
       </div>
 
-      <p className="mb-4 text-sm text-muted-foreground">Every real, currently-applicable grant on this repository, most specific first.</p>
+      <p className="mb-4 text-sm text-muted-foreground">{t("repo_access_page.description")}</p>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -123,15 +149,13 @@ export function RepoAccessPage() {
                     <div className="truncate font-mono">{perm.subject}</div>
                     {resolved && <div className="truncate text-xs text-muted-foreground">{userLabel(resolved)}</div>}
                   </div>
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{perm.role}</span>
-                  <span className={`text-xs ${perm.effect === "deny" ? "text-destructive" : "text-muted-foreground"}`}>{perm.effect}</span>
-                  {scopeBadge(perm)}
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, perm.role)}</span>
+                  <span className={`text-xs ${perm.effect === "deny" ? "text-destructive" : "text-muted-foreground"}`}>{effectLabel(t, perm.effect)}</span>
+                  {scopeBadge(t, perm)}
                 </li>
               );
             })}
-            {permissions.length === 0 && (
-              <li className="px-4 py-6 text-center text-sm text-muted-foreground">No one has any standing on this repository.</li>
-            )}
+            {permissions.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_access_page.no_standing")}</li>}
           </ul>
         </Card>
       )}

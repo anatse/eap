@@ -214,5 +214,46 @@
       "creating": "Creating…",
       "create": "Create"
     }
+  },
+  "mr_detail_page": {
+    "draft": "(draft)",
+    "wants_to_merge": "wants to merge",
+    "into": "into",
+    "stacked_on": "Stacked on",
+    "abandoned_notice": "-- its base branch was abandoned without merging",
+    "stack": "Stack",
+    "mark_ready": "Mark ready",
+    "merge": "Merge",
+    "close": "Close",
+    "tab_overview": "Overview",
+    "tab_diff": "Diff",
+    "tab_commits": "Commits",
+    "tab_builds": "Builds",
+    "description": "Description",
+    "no_description": "No description.",
+    "activity": "Activity",
+    "approve": "Approve",
+    "request_changes": "Request changes",
+    "no_activity_yet": "No activity yet.",
+    "pushed": "pushed",
+    "commented_on": "commented on",
+    "reported": "reported",
+    "approved": "approved",
+    "requested_changes": "requested changes",
+    "no_commits_ahead": "No commits ahead of the target branch.",
+    "committed": "committed",
+    "view_commit": "View commit {{sha}}"
+  },
+  "repo_access_page": {
+    "direct_on_this_repo": "Direct on this repository",
+    "direct_on": "Direct on {{org}}",
+    "inherited_from": "Inherited from {{org}}",
+    "description": "Every real, currently-applicable grant on this repository, most specific first.",
+    "no_standing": "No one has any standing on this repository.",
+    "role_owner": "owner",
+    "role_developer": "developer",
+    "role_reader": "reader",
+    "effect_allow": "allow",
+    "effect_deny": "deny"
   }
 }
