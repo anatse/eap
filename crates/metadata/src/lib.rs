@@ -710,13 +710,25 @@ mod tests {
         repo.delete_repository(id).await.unwrap();
     }
 
+    /// The literal text of `0034-unclaimed-org-repo-backfill.sql`, brought
+    /// in at compile time so a moved/renamed migration file is a build
+    /// failure for this test, not a silent skip
+    /// (`IMPLEMENTATION_PRINCIPLES.md` §4b).
+    const MIGRATION_0034: &str = include_str!("../../../db/changelogs/0034-unclaimed-org-repo-backfill.sql");
+
     /// NF-11 (`tasks/new_features_plan.md` §3.1): the DoD's own test, "no
     /// repository row has a null org_id after the backfill," proven by
-    /// running the exact two statements
-    /// `db/changelogs/0034-unclaimed-org-repo-backfill.sql` runs against
-    /// a fresh ephemeral database (where the real migration itself is a
-    /// no-op, since no repository rows exist yet when it applies) — this
-    /// instead proves the *mechanism*: an org-less repo is assigned to
+    /// running `0034`'s own two changesets -- read from the file itself
+    /// (`MIGRATION_0034`, via `test_support::extract_changeset`), not a
+    /// hand-retyped copy (`IMPLEMENTATION_PRINCIPLES.md` §4b: a copy
+    /// verifies itself, not the migration, and stays green through an
+    /// edited/inverted/dropped statement in the real file) -- against the
+    /// real `organization`/`repository` tables in a fresh ephemeral
+    /// database (where the real migration itself is already a no-op,
+    /// since no repository rows exist yet when it applies during
+    /// `apply_changelogs`, and the id/parent_id/name/slug/org_id shape
+    /// these statements touch is unchanged by every later migration).
+    /// This proves the *mechanism*: an org-less repo is assigned to
     /// `unclaimed`, an already org-scoped repo is left alone, and no
     /// `org_id` is null afterward.
     #[tokio::test]
@@ -742,22 +754,14 @@ mod tests {
             .await
             .unwrap();
 
-        // The exact two statements 0034's changesets run.
-        sqlx::query(
-            "INSERT INTO organization (id, parent_id, name, slug) \
-             SELECT gen_random_uuid(), NULL, 'Unclaimed', 'unclaimed' \
-             WHERE NOT EXISTS (SELECT 1 FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE repository SET org_id = (SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL) \
-             WHERE org_id IS NULL",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        // The migration file's own two changesets -- read from disk (via
+        // `include_str!` above), not retyped -- run exactly as written.
+        let create_unclaimed_org =
+            test_support::extract_changeset(MIGRATION_0034, "ai-author:0034-unclaimed-org-repo-backfill-create-org");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(create_unclaimed_org)).execute(&pool).await.unwrap();
+        let assign_org_less_repos =
+            test_support::extract_changeset(MIGRATION_0034, "ai-author:0034-unclaimed-org-repo-backfill-assign-repos");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(assign_org_less_repos)).execute(&pool).await.unwrap();
 
         let (unclaimed_id,): (Uuid,) =
             sqlx::query_as("SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL")

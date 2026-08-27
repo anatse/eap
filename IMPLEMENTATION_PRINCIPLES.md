@@ -43,6 +43,16 @@ No SLOs, chaos tests, load tests, or per-phase regression-gate ceremony at this 
 - When the lint is firing on something that is a deliberate design choice (e.g. `too_many_arguments` on a composition-root function with dozens of call sites where a params-struct would just move the same field count into a second type), silence it with a narrowly scoped `#[allow(clippy::lint_name)]` **and a comment saying why**, not a blanket crate-level allow.
 - If new warnings creep in (a dependency bump, a new clippy version, drift), fix them before or alongside the change that surfaced them — never leave `master` non-clean "for later."
 
+## 4b. A test exercises the artifact, never a copy of it
+
+A test that re-states the thing it checks — retyping a migration's SQL, re-declaring a config's defaults, duplicating a regex — verifies *the copy*. It is structurally blind to any edit of the original, and stays green while the real artifact rots.
+
+**Earned 2026-08-27, task 9a-0.** The backfill test replayed migration `0063`'s `UPDATE` statement against a throwaway table. It was written honestly, it was broken deliberately and watched fail — and it still could not have noticed the migration file itself being edited. **Seeing a test go red proves it covers what it covers; it does not prove it covers the right thing.** That is precisely the blind spot this rule closes, because the red-test discipline (`self-ident.md`) looks like it should have caught this and doesn't.
+
+- Where the artifact is a file — a migration, a schema, a policy, a fixture — **the test reads that file and exercises it**.
+- Where running it in place is impractical, run it **verbatim in an isolated context** (a scratch Postgres schema, a temp directory), rather than transcribing its contents into the test.
+- Where neither is possible, **say so in the test's own doc comment**. An acknowledged gap is a known risk; an unacknowledged one is a false sense of coverage.
+
 ## 5. Task & context tracking — the AI author owns this, every session
 
 Because the AI author starts cold each session, durable, in-repo tracking is not optional — it is the memory.

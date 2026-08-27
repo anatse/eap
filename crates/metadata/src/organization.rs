@@ -550,68 +550,106 @@ mod tests {
         assert_eq!(cleared.kind, OrgKind::System, "clearing the doc must not silently flip kind back to Organization");
     }
 
-    /// Phase 9, task 9a-0 (`tasks/phase-9-context.md` decision D1) --
-    /// the DoD's own test, "an org that was `is_project` comes back as
-    /// `SYSTEM`." `organization.is_project` is gone from the real schema
-    /// by the time this test runs (dropped in the same migration,
-    /// `0063-organization-kind.sql`), so this proves the *mechanism* the
-    /// same way `the_nf11_backfill_query_...`
-    /// (`crate::lib::tests`) does: run the literal backfill statement
-    /// `0063` runs, against a throwaway table shaped like `organization`
-    /// was mid-migration (`is_project` and `kind` both present), and
-    /// assert only the `is_project = true` row ends up `SYSTEM` -- a row
-    /// that was never a project must default to `ORGANIZATION`, not be
-    /// swept along.
+    /// The literal text of `0063-organization-kind.sql`, brought in at
+    /// compile time so a moved/renamed migration file is a build failure
+    /// for this test, not a silent skip (`IMPLEMENTATION_PRINCIPLES.md`
+    /// §4b).
+    const MIGRATION_0063: &str = include_str!("../../../db/changelogs/0063-organization-kind.sql");
+
+    /// Phase 9, task 9a-0 (`tasks/phase-9-context.md` decision D1) -- the
+    /// DoD's own test, "an org that was `is_project` comes back as
+    /// `SYSTEM`."
+    ///
+    /// This runs `0063`'s **actual file contents** (`MIGRATION_0063`,
+    /// via `test_support::extract_changeset`), not a hand-retyped copy of
+    /// its `UPDATE` -- the defect §4b was written for: a retyped copy
+    /// verifies itself, not the migration, and stays green through an
+    /// edited/inverted/dropped statement in the real file. The extracted
+    /// statements run **verbatim** (all three: the `ADD COLUMN`, the
+    /// backfill `UPDATE`, and the `DROP COLUMN`) against an isolated
+    /// scratch schema, so an unqualified `ALTER TABLE organization`/
+    /// `UPDATE organization` in the file resolves to a throwaway table
+    /// via `search_path`, never the real one -- `organization.is_project`
+    /// is gone from the real schema by the time this test runs (dropped
+    /// in this same migration), so there is no real table left to run
+    /// the file against directly the way the `nf11` backfill test (kept
+    /// against the real tables, `crate::lib::tests`) still can.
+    ///
+    /// **Acknowledged gap (§4b's third bullet):** the scratch table's
+    /// pre-migration shape below is hand-written from reading
+    /// `0007-organization.sql` and `0044-organization-project-fields.sql`,
+    /// not itself derived from a file at test time -- it can drift from
+    /// the real pre-0063 shape without this test noticing. What *is*
+    /// covered end-to-end is the thing that actually broke before: the
+    /// migration's own statements, executed unedited.
     #[tokio::test]
     async fn the_9a0_backfill_turns_every_is_project_row_into_system_and_leaves_the_rest_alone() {
         let pool = test_support::ephemeral_db_pool().await;
-        // Uniquely named (not just `organization_kind_backfill_sim`) so
-        // two runs of this test's own binary -- or a concurrently
-        // running one -- never race a `CREATE`/`DROP TABLE` of the same
-        // name against each other; `ephemeral_db_pool` is one real
-        // database shared by every test in this binary (see its own
-        // doc), and tests run concurrently by default. sqlx 0.9's own
-        // SQL-injection guard rail requires `AssertSqlSafe` to opt a
-        // dynamic string back in -- fine here, `table` is built from a
-        // fresh UUID, never from any external input (same use this
-        // crate's own `test-support::ephemeral_db_pool` already makes).
-        let table = format!("organization_kind_backfill_sim_{}", uuid::Uuid::new_v4().simple());
+        // A single held connection: `search_path` is session-scoped, so
+        // every statement below -- schema creation, the scratch table,
+        // and the migration's own statements -- must run on the same
+        // connection or the `SET search_path` wouldn't apply to them.
+        let mut conn = pool.acquire().await.unwrap();
 
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE TABLE {table} (id uuid PRIMARY KEY, is_project boolean NOT NULL, \
-             kind TEXT NOT NULL DEFAULT 'ORGANIZATION' CHECK (kind IN ('ORGANIZATION', 'GROUP', 'SYSTEM')))"
-        )))
-        .execute(&pool)
+        // Uniquely named so two runs of this test's own binary -- or a
+        // concurrently running one -- never race a `CREATE`/`DROP SCHEMA`
+        // of the same name against each other; `ephemeral_db_pool` is one
+        // real database shared by every test in this binary (see its own
+        // doc), and tests run concurrently by default.
+        let schema = format!("mig_9a0_{}", uuid::Uuid::new_v4().simple());
+
+        // sqlx 0.9's SQL-injection guard rail requires `AssertSqlSafe` to
+        // opt a dynamic string back in -- fine here, `schema` is built
+        // from a fresh UUID, never from any external input (same use
+        // this crate's own `test-support::ephemeral_db_pool` already
+        // makes).
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}"))).execute(&mut *conn).await.unwrap();
+
+        // `organization`'s pre-0063 shape: what `0007-organization.sql`
+        // plus `0044-organization-project-fields.sql` produced -- `kind`
+        // does not exist yet, it's this migration's own `ADD COLUMN`.
+        sqlx::query(
+            "CREATE TABLE organization (\
+                 id UUID PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 slug TEXT NOT NULL, \
+                 path TEXT NOT NULL, \
+                 is_project BOOLEAN NOT NULL DEFAULT false, \
+                 architecture_doc TEXT\
+             )",
+        )
+        .execute(&mut *conn)
         .await
         .unwrap();
 
         let was_project = uuid::Uuid::new_v4();
         let was_not = uuid::Uuid::new_v4();
-        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {table} (id, is_project) VALUES ($1, true), ($2, false)")))
-            .bind(was_project)
-            .bind(was_not)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO organization (id, name, slug, path, is_project) VALUES \
+             ($1, 'Was Project', 'was-project', 'was-project', true), \
+             ($2, 'Was Not', 'was-not', 'was-not', false)",
+        )
+        .bind(was_project)
+        .bind(was_not)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
 
-        // The exact backfill statement 0063's changeset runs.
-        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET kind = 'SYSTEM' WHERE is_project"))).execute(&pool).await.unwrap();
+        // The migration file's own statements -- read from disk (via
+        // `include_str!` above), not retyped -- run exactly as written.
+        let backfill = test_support::extract_changeset(MIGRATION_0063, "ai-author:0063-organization-kind");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(backfill)).execute(&mut *conn).await.unwrap();
 
-        let (kind_project,): (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT kind FROM {table} WHERE id = $1")))
-            .bind(was_project)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let (kind_project,): (String,) =
+            sqlx::query_as("SELECT kind FROM organization WHERE id = $1").bind(was_project).fetch_one(&mut *conn).await.unwrap();
         assert_eq!(kind_project, "SYSTEM", "an org that was is_project = true must come back as SYSTEM");
 
-        let (kind_not,): (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT kind FROM {table} WHERE id = $1")))
-            .bind(was_not)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let (kind_not,): (String,) =
+            sqlx::query_as("SELECT kind FROM organization WHERE id = $1").bind(was_not).fetch_one(&mut *conn).await.unwrap();
         assert_eq!(kind_not, "ORGANIZATION", "an org that was never is_project must stay ORGANIZATION, not be swept into SYSTEM too");
 
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}"))).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&mut *conn).await.unwrap();
     }
 
     #[tokio::test]

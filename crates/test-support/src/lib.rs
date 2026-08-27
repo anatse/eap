@@ -224,6 +224,44 @@ async fn sweep_stale(admin_pool: &PgPool) {
     }
 }
 
+/// Pulls one Liquibase changeset's literal SQL body out of a migration
+/// file's full text (typically brought in via `include_str!` at the call
+/// site, so a renamed/moved file is a compile error, not a silently
+/// skipped test) — for a test that must run the artifact itself rather
+/// than a hand-copied restatement of it (`IMPLEMENTATION_PRINCIPLES.md`
+/// §4b: "a test exercises the artifact, never a copy of it").
+///
+/// `changeset_id` is the exact text following `--changeset ` on that
+/// changeset's marker line, e.g. `"ai-author:0063-organization-kind"` —
+/// matched by prefix, so a changeset with trailing Liquibase attributes
+/// (`splitStatements:false`) still matches on its id alone. Returns every
+/// line between that marker and the next `--changeset`/`--rollback` line,
+/// comment-only lines (`--...`) stripped out; everything else — including
+/// blank lines — comes back exactly as written in the file, so the caller
+/// executes the real statements verbatim rather than a transcription of
+/// them.
+///
+/// Panics if `changeset_id` isn't found — a missing changeset is a test
+/// bug (wrong id) or a real migration-file change the test must be told
+/// about, never something to silently skip.
+pub fn extract_changeset(migration_sql: &str, changeset_id: &str) -> String {
+    let marker = format!("--changeset {changeset_id}");
+    let mut lines = migration_sql.lines();
+    assert!(
+        lines.by_ref().any(|line| line.trim_start().starts_with(&marker)),
+        "test-support::extract_changeset: no changeset {changeset_id:?} found in the given migration text"
+    );
+
+    lines
+        .take_while(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("--changeset") && !trimmed.starts_with("--rollback")
+        })
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Applies every `db/changelogs/*.sql` file, in filename order, to `pool`
 /// — see the module doc for why running the raw files directly (instead of
 /// invoking Liquibase) reproduces the same schema.

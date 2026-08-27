@@ -220,3 +220,38 @@ Mechanical, as planned — no deviation from D1. Notes for a cold-start session:
   a fresh org through the UI, switched its kind via the new `Select` (checkbox → three-way
   ORGANIZATION/GROUP/SYSTEM), saved, reloaded, and confirmed both the Select's value and the
   "Project" badge survived the reload. Throwaway spec deleted afterward, not committed.
+
+## 2026-08-27 — 9a-0 review: `IMPLEMENTATION_PRINCIPLES.md` §4b earned, backfill tests fixed
+
+Review of 9a-0 found the `the_9a0_backfill_...` test's "same precedent as `the_nf11_backfill_
+query_...`" note above was itself the defect: both tests **retyped** their migration's SQL into
+the test body and ran the copy against a throwaway/real table. Honestly written, deliberately
+broken and watched fail (`WHERE is_project` → `WHERE NOT is_project`, same check this session
+repeated below) — and still structurally blind to an edit of the *migration file itself*, since
+the test never reads it. New rule, §4b: a test exercises the artifact, never a copy of it.
+
+- **`test_support::extract_changeset(sql, changeset_id)`** (new, `crates/test-support/src/
+  lib.rs`) pulls one Liquibase changeset's literal body out of a migration file's full text —
+  comment lines stripped, everything else verbatim. Shared by both fixed tests.
+- **`the_9a0_backfill_...`** (`crates/metadata/src/organization.rs`) now `include_str!`s
+  `0063-organization-kind.sql`, extracts its one changeset, and runs it **verbatim** — all three
+  statements (`ADD COLUMN kind`, the backfill `UPDATE`, `DROP COLUMN is_project`), not just the
+  `UPDATE` — against an isolated scratch Postgres **schema** (`CREATE SCHEMA mig_9a0_<uuid>` +
+  `SET search_path`), holding one connection for the duration since `search_path` is
+  session-scoped. The scratch `organization` table is built in its pre-migration shape
+  (`id`/`name`/`slug`/`path`/`is_project`/`architecture_doc`, from reading `0007-organization.sql`
+  + `0044-organization-project-fields.sql`) — that hand-written shape is the one gap left, and is
+  named in the test's own doc comment per §4b's third bullet, not hidden.
+- **`the_nf11_backfill_query_...`** (`crates/metadata/src/lib.rs`) got the same fix but simpler:
+  no scratch schema needed, since the real `organization`/`repository` tables' relevant columns
+  (`id`/`parent_id`/`name`/`slug`/`org_id`) are unchanged by every later migration — the extracted
+  statements (both of `0034`'s changesets) run straight against the ephemeral database's real
+  tables, exactly as the migration itself would.
+- **Re-proved the rule's whole point:** inverted `0063`'s `WHERE is_project` to `WHERE NOT
+  is_project` *in the migration file* (not the test) — the fixed test failed:
+  `` assertion `left == right` failed: an org that was is_project = true must come back as SYSTEM
+  left: "ORGANIZATION" right: "SYSTEM" `` — the exact case the old, retyped-copy test could not
+  have caught. Reverted the file (`git checkout -- db/changelogs/0063-organization-kind.sql`)
+  immediately after.
+- Clippy baseline unchanged at exactly 16 pre-existing `result_large_err` warnings — nothing in
+  `metadata` or the new `test-support::extract_changeset` added a 17th.
