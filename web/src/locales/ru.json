@@ -48,5 +48,171 @@
       "importing": "Импорт…",
       "import": "Импортировать"
     }
+  },
+  "common": {
+    "repositories": "Репозитории",
+    "something_went_wrong": "Что-то пошло не так",
+    "not_found": "Не найдено"
+  },
+  "repo_nav": {
+    "code": "Код",
+    "history": "История",
+    "branches": "Ветки",
+    "releases": "Релизы",
+    "tasks": "Задачи",
+    "merge_requests": "Merge request'ы",
+    "architecture": "Архитектура",
+    "mirrors": "Зеркала",
+    "webhooks": "Вебхуки",
+    "agent_activity": "Активность агентов",
+    "access": "Доступ",
+    "fork": "Форкнуть"
+  },
+  "repo_browse_page": {
+    "clone_title": "Клонировать {{repoName}}",
+    "loading_preview": "Загрузка предпросмотра…",
+    "lines": "{{count}} строк",
+    "preview": "Просмотр",
+    "source": "Исходник",
+    "blame": "Blame"
+  },
+  "repo_branches_page": {
+    "new_branch": "Новая ветка",
+    "default": "по умолчанию",
+    "ahead": "{{count}} коммит(ов) не в {{base}}",
+    "behind": "отстаёт от {{base}} на {{count}} коммит(ов)",
+    "the_default_branch": "ветки по умолчанию",
+    "set_as_default": "Сделать веткой по умолчанию",
+    "delete_branch": "Удалить ветку",
+    "no_branches": "Веток нет.",
+    "create_dialog": {
+      "title": "Новая ветка",
+      "name_placeholder": "Имя ветки",
+      "from_placeholder": "От (ветка, тег или sha коммита)",
+      "creating": "Создание…",
+      "create": "Создать"
+    }
+  },
+  "repo_releases_page": {
+    "new_release": "Новый релиз",
+    "draft": "черновик",
+    "prerelease": "предрелиз",
+    "collapse": "Свернуть",
+    "show_assets": "Показать артефакты",
+    "released_by": "{{author}} выпустил(а) {{date}}",
+    "edit_release": "Редактировать релиз",
+    "delete_release": "Удалить релиз",
+    "no_releases_yet": "Пока нет релизов.",
+    "uploading": "загрузка…",
+    "download": "Скачать",
+    "delete_asset": "Удалить артефакт",
+    "no_artifacts": "Артефакты не прикреплены.",
+    "add_artifact": "Добавить артефакт",
+    "upload_incomplete": "загрузка не завершена: ожидалось {{expected}} байт, получено {{actual}}",
+    "upload_did_not_land": "файл не сохранился в хранилище",
+    "create_dialog": {
+      "title": "Новый релиз",
+      "tag_placeholder": "Тег (например, v1.0.0)",
+      "target_placeholder": "Цель — ветка, тег или sha коммита (по умолчанию ветка по умолчанию; игнорируется, если тег уже существует)",
+      "title_placeholder": "Название релиза",
+      "notes_placeholder": "Описание релиза (необязательно)",
+      "draft": "Черновик",
+      "prerelease": "Предрелиз",
+      "creating": "Создание…",
+      "create": "Создать"
+    },
+    "edit_dialog": {
+      "title": "Редактировать релиз",
+      "fixed_notice_prefix": "Тег",
+      "fixed_notice_suffix": "и его коммит зафиксированы — чтобы указать на другой коммит, создайте новый релиз.",
+      "title_placeholder": "Название релиза",
+      "notes_placeholder": "Описание релиза",
+      "draft": "Черновик",
+      "prerelease": "Предрелиз",
+      "saving": "Сохранение…",
+      "save": "Сохранить"
+    }
+  },
+  "repo_tasks_page": {
+    "all_statuses": "Все статусы",
+    "status_open": "открыта",
+    "status_in_progress": "в работе",
+    "status_done": "готова",
+    "status_cancelled": "отменена",
+    "new_task": "Новая задача",
+    "claimed_by": "забрал(а)",
+    "claim": "Забрать",
+    "complete": "Завершить",
+    "release": "Вернуть в очередь",
+    "cancel": "Отменить",
+    "edit": "Редактировать",
+    "delete": "Удалить",
+    "no_tasks": "Задач нет.",
+    "priority_low": "низкий",
+    "priority_normal": "обычный",
+    "priority_high": "высокий",
+    "priority_urgent": "срочный",
+    "create_dialog": {
+      "title": "Новая задача",
+      "title_placeholder": "Название",
+      "description_placeholder": "Описание (необязательно)",
+      "creating": "Создание…",
+      "create": "Создать"
+    },
+    "edit_dialog": {
+      "title": "Редактировать задачу",
+      "title_placeholder": "Название",
+      "description_placeholder": "Описание",
+      "saving": "Сохранение…",
+      "save": "Сохранить"
+    }
+  },
+  "mr_list_page": {
+    "new_merge_request": "Новый merge request",
+    "tab_all": "Все",
+    "tab_open": "Открытые",
+    "tab_merged": "Смёржены",
+    "tab_closed": "Закрыты",
+    "status_open": "открыт",
+    "status_merged": "смёржен",
+    "status_closed": "закрыт",
+    "draft": "(черновик)",
+    "no_merge_requests_yet": "Пока нет merge request'ов.",
+    "create_dialog": {
+      "title": "Новый merge request",
+      "source_branch_placeholder": "Исходная ветка",
+      "target_branch_placeholder": "Целевая ветка",
+      "stack_on_top_of": "Стек поверх (необязательно)",
+      "no_stacking_placeholder": "Без стека — цель указанная выше ветка",
+      "no_stacking": "Без стека",
+      "title_placeholder": "Название",
+      "description_placeholder": "Описание (необязательно)",
+      "creating": "Создание…",
+      "create": "Создать"
+    }
+  },
+  "search_page": {
+    "title": "Поиск по коду",
+    "tab_commits": "Коммиты",
+    "tab_code": "Код",
+    "search_code_placeholder": "Поиск по содержимому файлов…",
+    "search_commits_placeholder": "Поиск по сообщениям коммитов…",
+    "no_matches": "Совпадений не найдено.",
+    "loading": "Загрузка…",
+    "load_more": "Показать ещё",
+    "hint_code": "Поиск по содержимому файлов во всех доступных вам репозиториях.",
+    "hint_commits": "Поиск по сообщениям коммитов во всех доступных вам репозиториях."
+  },
+  "orgs_page": {
+    "title": "Организации",
+    "new_organization": "Новая организация",
+    "no_organizations_yet": "Пока нет организаций.",
+    "create_dialog": {
+      "title": "Новая корневая организация",
+      "name_placeholder": "Название",
+      "slug_placeholder": "Слаг",
+      "creating": "Создание…",
+      "create": "Создать"
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertCircle, FolderGit2, Search as SearchIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { listRepos, searchCode, searchCommits, type CommitHit, type FileHit, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -62,6 +63,7 @@ function HighlightedSnippet({ snippet, ranges }: { snippet: string; ranges: [num
 const PAGE_SIZE = 20;
 
 export function SearchPage() {
+  const { t, i18n } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const q = searchParams.get("q") ?? "";
   const mode: Mode = searchParams.get("type") === "code" ? "code" : "commits";
@@ -139,13 +141,13 @@ export function SearchPage() {
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
-      <h1 className="mb-4 font-heading text-lg font-medium">Code search</h1>
+      <h1 className="mb-4 font-heading text-lg font-medium">{t("search_page.title")}</h1>
 
       <div className="mb-3">
         <Tabs value={mode} onValueChange={(value) => submit(value as Mode)}>
           <TabsList>
-            <TabsTrigger value="commits">Commits</TabsTrigger>
-            <TabsTrigger value="code">Code</TabsTrigger>
+            <TabsTrigger value="commits">{t("search_page.tab_commits")}</TabsTrigger>
+            <TabsTrigger value="code">{t("search_page.tab_code")}</TabsTrigger>
           </TabsList>
         </Tabs>
       </div>
@@ -157,7 +159,7 @@ export function SearchPage() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && submit()}
-            placeholder={mode === "code" ? "Search file content…" : "Search commit messages…"}
+            placeholder={mode === "code" ? t("search_page.search_code_placeholder") : t("search_page.search_commits_placeholder")}
             className="pl-8"
           />
         </div>
@@ -166,7 +168,7 @@ export function SearchPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -196,12 +198,12 @@ export function SearchPage() {
                   </Link>
                   <span className="font-mono">{hit.sha.slice(0, 7)}</span>
                   <span>
-                    {hit.author_name} · {new Date(hit.author_time).toLocaleString()}
+                    {hit.author_name} · {new Date(hit.author_time).toLocaleString(i18n.language)}
                   </span>
                 </div>
               </li>
             ))}
-            {commitHits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</li>}
+            {commitHits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("search_page.no_matches")}</li>}
           </ul>
         </Card>
       )}
@@ -228,7 +230,7 @@ export function SearchPage() {
           ))}
           {fileHits.length === 0 && (
             <Card className="p-0">
-              <p className="px-4 py-6 text-center text-sm text-muted-foreground">No matches.</p>
+              <p className="px-4 py-6 text-center text-sm text-muted-foreground">{t("search_page.no_matches")}</p>
             </Card>
           )}
         </div>
@@ -237,15 +239,13 @@ export function SearchPage() {
       {!loading && !error && hasMore && (
         <div className="mt-4 flex justify-center">
           <Button variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
-            {loadingMore ? "Loading…" : "Load more"}
+            {loadingMore ? t("search_page.loading") : t("search_page.load_more")}
           </Button>
         </div>
       )}
 
       {!q.trim() && (
-        <p className="text-center text-sm text-muted-foreground">
-          {mode === "code" ? "Search file content across every repository you can read." : "Search commit messages across every repository you can read."}
-        </p>
+        <p className="text-center text-sm text-muted-foreground">{mode === "code" ? t("search_page.hint_code") : t("search_page.hint_commits")}</p>
       )}
     </div>
   );

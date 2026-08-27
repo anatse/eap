@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, Download, Package, Pencil, Plus, Tag, Trash2, Upload } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
   createRelease,
@@ -42,6 +43,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// calls this page itself makes, just with a PAT bearer token instead of
 /// a browser session — nothing here is human-only.
 export function RepoReleasesPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -87,7 +89,7 @@ export function RepoReleasesPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -100,20 +102,20 @@ export function RepoReleasesPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Releases</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.releases")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New release
+          {t("repo_releases_page.new_release")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -135,7 +137,7 @@ export function RepoReleasesPage() {
                   type="button"
                   className="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
                   onClick={() => setExpanded(expanded === r.id ? null : r.id)}
-                  title={expanded === r.id ? "Collapse" : "Show assets"}
+                  title={expanded === r.id ? t("repo_releases_page.collapse") : t("repo_releases_page.show_assets")}
                 >
                   {expanded === r.id ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
                 </button>
@@ -146,19 +148,20 @@ export function RepoReleasesPage() {
                       <Tag className="size-3" />
                       {r.tag_name}
                     </Badge>
-                    {r.draft && <Badge variant="secondary">draft</Badge>}
-                    {r.prerelease && <Badge variant="secondary">prerelease</Badge>}
+                    {r.draft && <Badge variant="secondary">{t("repo_releases_page.draft")}</Badge>}
+                    {r.prerelease && <Badge variant="secondary">{t("repo_releases_page.prerelease")}</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {r.author_subject} released {new Date(r.created_at).toLocaleString()} · <span className="font-mono">{r.target_commit.slice(0, 12)}</span>
+                    {t("repo_releases_page.released_by", { author: r.author_subject, date: new Date(r.created_at).toLocaleString(i18n.language) })} ·{" "}
+                    <span className="font-mono">{r.target_commit.slice(0, 12)}</span>
                   </p>
                   {r.body && <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{r.body}</p>}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  <Button variant="ghost" size="sm" title="Edit release" onClick={() => setEditing(r)}>
+                  <Button variant="ghost" size="sm" title={t("repo_releases_page.edit_release")} onClick={() => setEditing(r)}>
                     <Pencil className="size-3.5" />
                   </Button>
-                  <Button variant="ghost" size="sm" title="Delete release" disabled={pendingDelete === r.id} onClick={() => void remove(r.id)}>
+                  <Button variant="ghost" size="sm" title={t("repo_releases_page.delete_release")} disabled={pendingDelete === r.id} onClick={() => void remove(r.id)}>
                     <Trash2 className="size-3.5" />
                   </Button>
                 </div>
@@ -172,7 +175,7 @@ export function RepoReleasesPage() {
           ))}
           {releases.length === 0 && (
             <Card className="p-0">
-              <p className="px-4 py-6 text-center text-sm text-muted-foreground">No releases yet.</p>
+              <p className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_releases_page.no_releases_yet")}</p>
             </Card>
           )}
         </div>
@@ -185,6 +188,7 @@ export function RepoReleasesPage() {
 }
 
 function AssetsSection({ repoId, releaseId }: { repoId: string; releaseId: string }) {
+  const { t } = useTranslation();
   const [detail, setDetail] = useState<ReleaseDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -213,7 +217,9 @@ function AssetsSection({ repoId, releaseId }: { repoId: string; releaseId: strin
       await uploadToPresignedUrl(created.upload_url, file);
       const verified = await verifyReleaseAsset(repoId, releaseId, created.id);
       if (verified.status !== "verified") {
-        throw new Error(verified.status === "size_mismatch" ? `upload incomplete: expected ${verified.expected} bytes, got ${verified.actual}` : "upload did not land in storage");
+        throw new Error(
+          verified.status === "size_mismatch" ? t("repo_releases_page.upload_incomplete", { expected: verified.expected, actual: verified.actual }) : t("repo_releases_page.upload_did_not_land"),
+        );
       }
       await load();
     } catch (e) {
@@ -271,19 +277,19 @@ function AssetsSection({ repoId, releaseId }: { repoId: string; releaseId: strin
               <span className="min-w-0 flex-1 truncate">{a.name}</span>
               {!a.uploaded && (
                 <Badge variant="secondary" className="text-xs">
-                  uploading…
+                  {t("repo_releases_page.uploading")}
                 </Badge>
               )}
               <span className="text-xs text-muted-foreground">{formatSize(a.size_bytes)}</span>
-              <Button variant="ghost" size="sm" title="Download" disabled={!a.uploaded || pendingDownload === a.id} onClick={() => void download(a)}>
+              <Button variant="ghost" size="sm" title={t("repo_releases_page.download")} disabled={!a.uploaded || pendingDownload === a.id} onClick={() => void download(a)}>
                 <Download className="size-3.5" />
               </Button>
-              <Button variant="ghost" size="sm" title="Delete asset" disabled={pendingDelete === a.id} onClick={() => void remove(a)}>
+              <Button variant="ghost" size="sm" title={t("repo_releases_page.delete_asset")} disabled={pendingDelete === a.id} onClick={() => void remove(a)}>
                 <Trash2 className="size-3.5" />
               </Button>
             </li>
           ))}
-          {detail.assets.length === 0 && <li className="px-3 py-4 text-center text-xs text-muted-foreground">No artifacts attached.</li>}
+          {detail.assets.length === 0 && <li className="px-3 py-4 text-center text-xs text-muted-foreground">{t("repo_releases_page.no_artifacts")}</li>}
         </ul>
       )}
       <input
@@ -298,13 +304,14 @@ function AssetsSection({ repoId, releaseId }: { repoId: string; releaseId: strin
       />
       <Button variant="outline" size="sm" className="self-start" disabled={uploading} onClick={() => fileInput.current?.click()}>
         <Upload className="size-3.5" />
-        {uploading ? "Uploading…" : "Add artifact"}
+        {uploading ? t("repo_releases_page.uploading") : t("repo_releases_page.add_artifact")}
       </Button>
     </div>
   );
 }
 
 function CreateReleaseDialog({ repoId, open, onOpenChange, onCreated }: { repoId: string; open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => Promise<void> }) {
+  const { t } = useTranslation();
   const [tagName, setTagName] = useState("");
   const [target, setTarget] = useState("");
   const [title, setTitle] = useState("");
@@ -344,20 +351,20 @@ function CreateReleaseDialog({ repoId, open, onOpenChange, onCreated }: { repoId
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New release</DialogTitle>
+          <DialogTitle>{t("repo_releases_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Tag (e.g. v1.0.0)" value={tagName} onChange={(e) => setTagName(e.target.value)} />
-          <Input placeholder="Target — branch, tag, or commit sha (default branch if empty; ignored if the tag already exists)" value={target} onChange={(e) => setTarget(e.target.value)} />
-          <Input placeholder="Release title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <Textarea placeholder="Release notes (optional)" value={body} onChange={(e) => setBody(e.target.value)} className="min-h-24" />
+          <Input placeholder={t("repo_releases_page.create_dialog.tag_placeholder")} value={tagName} onChange={(e) => setTagName(e.target.value)} />
+          <Input placeholder={t("repo_releases_page.create_dialog.target_placeholder")} value={target} onChange={(e) => setTarget(e.target.value)} />
+          <Input placeholder={t("repo_releases_page.create_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea placeholder={t("repo_releases_page.create_dialog.notes_placeholder")} value={body} onChange={(e) => setBody(e.target.value)} className="min-h-24" />
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={draft} onCheckedChange={(v) => setDraft(v === true)} />
-            Draft
+            {t("repo_releases_page.create_dialog.draft")}
           </label>
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={prerelease} onCheckedChange={(v) => setPrerelease(v === true)} />
-            Pre-release
+            {t("repo_releases_page.create_dialog.prerelease")}
           </label>
           {error && (
             <Alert variant="destructive">
@@ -367,7 +374,7 @@ function CreateReleaseDialog({ repoId, open, onOpenChange, onCreated }: { repoId
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !tagName.trim() || !title.trim()}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_releases_page.create_dialog.creating") : t("repo_releases_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -386,6 +393,7 @@ function EditReleaseDialog({
   onOpenChange: (open: boolean) => void;
   onUpdated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [title, setTitle] = useState(release.title);
   const [body, setBody] = useState(release.body);
   const [draft, setDraft] = useState(release.draft);
@@ -411,21 +419,22 @@ function EditReleaseDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Edit release</DialogTitle>
+          <DialogTitle>{t("repo_releases_page.edit_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <p className="text-xs text-muted-foreground">
-            Tag <span className="font-mono">{release.tag_name}</span> and its commit are fixed — cut a new release to point elsewhere.
+            {t("repo_releases_page.edit_dialog.fixed_notice_prefix")} <span className="font-mono">{release.tag_name}</span>{" "}
+            {t("repo_releases_page.edit_dialog.fixed_notice_suffix")}
           </p>
-          <Input placeholder="Release title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <Textarea placeholder="Release notes" value={body} onChange={(e) => setBody(e.target.value)} className="min-h-24" />
+          <Input placeholder={t("repo_releases_page.edit_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea placeholder={t("repo_releases_page.edit_dialog.notes_placeholder")} value={body} onChange={(e) => setBody(e.target.value)} className="min-h-24" />
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={draft} onCheckedChange={(v) => setDraft(v === true)} />
-            Draft
+            {t("repo_releases_page.edit_dialog.draft")}
           </label>
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={prerelease} onCheckedChange={(v) => setPrerelease(v === true)} />
-            Pre-release
+            {t("repo_releases_page.edit_dialog.prerelease")}
           </label>
           {error && (
             <Alert variant="destructive">
@@ -435,7 +444,7 @@ function EditReleaseDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !title.trim()}>
-            {submitting ? "Saving…" : "Save"}
+            {submitting ? t("repo_releases_page.edit_dialog.saving") : t("repo_releases_page.edit_dialog.save")}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Trash2, Undo2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
   type AgentTaskInfo,
@@ -42,6 +43,7 @@ const PRIORITY_VARIANT: Record<AgentTaskInfo["priority"], "outline" | "secondary
 /// header Plus button, Card p-0 + ul.divide-y, immediate action buttons,
 /// no confirm dialogs).
 export function RepoTasksPage() {
+  const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -52,6 +54,25 @@ export function RepoTasksPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<AgentTaskInfo | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+
+  function statusLabel(s: StatusFilter): string {
+    switch (s) {
+      case "all":
+        return t("repo_tasks_page.all_statuses");
+      case "open":
+        return t("repo_tasks_page.status_open");
+      case "in_progress":
+        return t("repo_tasks_page.status_in_progress");
+      case "done":
+        return t("repo_tasks_page.status_done");
+      case "cancelled":
+        return t("repo_tasks_page.status_cancelled");
+    }
+  }
+
+  function priorityLabel(p: AgentTaskInfo["priority"]): string {
+    return t(`repo_tasks_page.priority_${p}`);
+  }
 
   async function load() {
     try {
@@ -100,7 +121,7 @@ export function RepoTasksPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -113,7 +134,7 @@ export function RepoTasksPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Tasks</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.tasks")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
@@ -124,15 +145,15 @@ export function RepoTasksPage() {
             </SelectTrigger>
             <SelectContent>
               {STATUS_FILTERS.map((s) => (
-                <SelectItem key={s} value={s}>
-                  {s === "all" ? "All statuses" : s.replace("_", " ")}
+                <SelectItem key={s} value={s} className="capitalize">
+                  {statusLabel(s)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="size-3.5" />
-            New task
+            {t("repo_tasks_page.new_task")}
           </Button>
         </div>
       </div>
@@ -140,7 +161,7 @@ export function RepoTasksPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -156,52 +177,54 @@ export function RepoTasksPage() {
       {tasks && (
         <Card className="p-0">
           <ul className="divide-y">
-            {tasks.map((t) => (
-              <li key={t.id} className="flex items-start gap-3 px-4 py-3">
-                <StatusIcon status={t.status} />
+            {tasks.map((task) => (
+              <li key={task.id} className="flex items-start gap-3 px-4 py-3">
+                <StatusIcon status={task.status} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">{t.title}</span>
-                    <Badge variant={PRIORITY_VARIANT[t.priority]}>{t.priority}</Badge>
-                    {t.claimed_by && (
+                    <span className="font-medium">{task.title}</span>
+                    <Badge variant={PRIORITY_VARIANT[task.priority]} className="capitalize">
+                      {priorityLabel(task.priority)}
+                    </Badge>
+                    {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
-                        claimed by <span className="font-mono">{t.claimed_by}</span>
+                        {t("repo_tasks_page.claimed_by")} <span className="font-mono">{task.claimed_by}</span>
                       </span>
                     )}
                   </div>
-                  {t.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{t.description}</p>}
+                  {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  {t.status === "open" && (
-                    <Button variant="ghost" size="sm" title="Claim" disabled={pending === t.id} onClick={() => void run(t.id, claimTask)}>
+                  {task.status === "open" && (
+                    <Button variant="ghost" size="sm" title={t("repo_tasks_page.claim")} disabled={pending === task.id} onClick={() => void run(task.id, claimTask)}>
                       <Play className="size-3.5" />
                     </Button>
                   )}
-                  {t.status === "in_progress" && (
+                  {task.status === "in_progress" && (
                     <>
-                      <Button variant="ghost" size="sm" title="Complete" disabled={pending === t.id} onClick={() => void run(t.id, completeTask)}>
+                      <Button variant="ghost" size="sm" title={t("repo_tasks_page.complete")} disabled={pending === task.id} onClick={() => void run(task.id, completeTask)}>
                         <CircleCheck className="size-3.5" />
                       </Button>
-                      <Button variant="ghost" size="sm" title="Release back to the queue" disabled={pending === t.id} onClick={() => void run(t.id, releaseTask)}>
+                      <Button variant="ghost" size="sm" title={t("repo_tasks_page.release")} disabled={pending === task.id} onClick={() => void run(task.id, releaseTask)}>
                         <Undo2 className="size-3.5" />
                       </Button>
                     </>
                   )}
-                  {(t.status === "open" || t.status === "in_progress") && (
-                    <Button variant="ghost" size="sm" title="Cancel" disabled={pending === t.id} onClick={() => void run(t.id, cancelTask)}>
+                  {(task.status === "open" || task.status === "in_progress") && (
+                    <Button variant="ghost" size="sm" title={t("repo_tasks_page.cancel")} disabled={pending === task.id} onClick={() => void run(task.id, cancelTask)}>
                       <CircleX className="size-3.5" />
                     </Button>
                   )}
-                  <Button variant="ghost" size="sm" title="Edit" onClick={() => setEditing(t)}>
+                  <Button variant="ghost" size="sm" title={t("repo_tasks_page.edit")} onClick={() => setEditing(task)}>
                     <Pencil className="size-3.5" />
                   </Button>
-                  <Button variant="ghost" size="sm" title="Delete" disabled={pending === t.id} onClick={() => void remove(t.id)}>
+                  <Button variant="ghost" size="sm" title={t("repo_tasks_page.delete")} disabled={pending === task.id} onClick={() => void remove(task.id)}>
                     <Trash2 className="size-3.5" />
                   </Button>
                 </div>
               </li>
             ))}
-            {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No tasks.</li>}
+            {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_tasks")}</li>}
           </ul>
         </Card>
       )}
@@ -225,7 +248,28 @@ function StatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
   }
 }
 
+function PriorityOptions() {
+  const { t } = useTranslation();
+  return (
+    <>
+      <SelectItem value="low" className="capitalize">
+        {t("repo_tasks_page.priority_low")}
+      </SelectItem>
+      <SelectItem value="normal" className="capitalize">
+        {t("repo_tasks_page.priority_normal")}
+      </SelectItem>
+      <SelectItem value="high" className="capitalize">
+        {t("repo_tasks_page.priority_high")}
+      </SelectItem>
+      <SelectItem value="urgent" className="capitalize">
+        {t("repo_tasks_page.priority_urgent")}
+      </SelectItem>
+    </>
+  );
+}
+
 function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: string; open: boolean; onOpenChange: (open: boolean) => void; onCreated: () => Promise<void> }) {
+  const { t } = useTranslation();
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<AgentTaskInfo["priority"]>("normal");
@@ -259,20 +303,17 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New task</DialogTitle>
+          <DialogTitle>{t("repo_tasks_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <Textarea placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} className="min-h-20" />
+          <Input placeholder={t("repo_tasks_page.create_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea placeholder={t("repo_tasks_page.create_dialog.description_placeholder")} value={description} onChange={(e) => setDescription(e.target.value)} className="min-h-20" />
           <Select value={priority} onValueChange={(v) => setPriority(v as AgentTaskInfo["priority"])}>
             <SelectTrigger>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="low">Low</SelectItem>
-              <SelectItem value="normal">Normal</SelectItem>
-              <SelectItem value="high">High</SelectItem>
-              <SelectItem value="urgent">Urgent</SelectItem>
+              <PriorityOptions />
             </SelectContent>
           </Select>
           {error && (
@@ -283,7 +324,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !title.trim()}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_tasks_page.create_dialog.creating") : t("repo_tasks_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -292,6 +333,7 @@ function CreateTaskDialog({ repoId, open, onOpenChange, onCreated }: { repoId: s
 }
 
 function EditTaskDialog({ repoId, task, onOpenChange, onUpdated }: { repoId: string; task: AgentTaskInfo; onOpenChange: (open: boolean) => void; onUpdated: () => Promise<void> }) {
+  const { t } = useTranslation();
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description);
   const [priority, setPriority] = useState<AgentTaskInfo["priority"]>(task.priority);
@@ -316,20 +358,17 @@ function EditTaskDialog({ repoId, task, onOpenChange, onUpdated }: { repoId: str
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Edit task</DialogTitle>
+          <DialogTitle>{t("repo_tasks_page.edit_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <Textarea placeholder="Description" value={description} onChange={(e) => setDescription(e.target.value)} className="min-h-20" />
+          <Input placeholder={t("repo_tasks_page.edit_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea placeholder={t("repo_tasks_page.edit_dialog.description_placeholder")} value={description} onChange={(e) => setDescription(e.target.value)} className="min-h-20" />
           <Select value={priority} onValueChange={(v) => setPriority(v as AgentTaskInfo["priority"])}>
             <SelectTrigger>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="low">Low</SelectItem>
-              <SelectItem value="normal">Normal</SelectItem>
-              <SelectItem value="high">High</SelectItem>
-              <SelectItem value="urgent">Urgent</SelectItem>
+              <PriorityOptions />
             </SelectContent>
           </Select>
           {error && (
@@ -340,7 +379,7 @@ function EditTaskDialog({ repoId, task, onOpenChange, onUpdated }: { repoId: str
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !title.trim()}>
-            {submitting ? "Saving…" : "Save"}
+            {submitting ? t("repo_tasks_page.edit_dialog.saving") : t("repo_tasks_page.edit_dialog.save")}
           </Button>
         </DialogFooter>
       </DialogContent>

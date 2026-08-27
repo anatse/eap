@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, GitBranch, Plus, Star, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { type BranchInfo, createBranch, deleteBranch, listBranches, setDefaultBranch } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -32,6 +33,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// not a state this UI should invite a click into) — pick a new default
 /// first.
 export function RepoBranchesPage() {
+  const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -97,7 +99,7 @@ export function RepoBranchesPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -110,20 +112,20 @@ export function RepoBranchesPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Branches</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.branches")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New branch
+          {t("repo_branches_page.new_branch")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -149,19 +151,23 @@ export function RepoBranchesPage() {
                 {b.is_default ? (
                   <Badge variant="outline" className="gap-1 text-amber-700">
                     <Star className="size-3.5" />
-                    default
+                    {t("repo_branches_page.default")}
                   </Badge>
                 ) : (
                   <span className="text-xs text-muted-foreground">
-                    <span title={`${b.ahead} commit(s) not on ${defaultBranchName ? shortName(defaultBranchName) : "the default branch"}`}>↑{b.ahead}</span>{" "}
-                    <span title={`${b.behind} commit(s) behind ${defaultBranchName ? shortName(defaultBranchName) : "the default branch"}`}>↓{b.behind}</span>
+                    <span title={t("repo_branches_page.ahead", { count: b.ahead, base: defaultBranchName ? shortName(defaultBranchName) : t("repo_branches_page.the_default_branch") })}>
+                      ↑{b.ahead}
+                    </span>{" "}
+                    <span title={t("repo_branches_page.behind", { count: b.behind, base: defaultBranchName ? shortName(defaultBranchName) : t("repo_branches_page.the_default_branch") })}>
+                      ↓{b.behind}
+                    </span>
                   </span>
                 )}
                 {!b.is_default && (
                   <Button
                     variant="ghost"
                     size="sm"
-                    title="Set as default"
+                    title={t("repo_branches_page.set_as_default")}
                     disabled={pendingDefault === b.name}
                     onClick={() => void makeDefault(b.name)}
                   >
@@ -169,13 +175,13 @@ export function RepoBranchesPage() {
                   </Button>
                 )}
                 {!b.is_default && (
-                  <Button variant="ghost" size="sm" title="Delete branch" disabled={pendingDelete === b.name} onClick={() => void remove(b.name)}>
+                  <Button variant="ghost" size="sm" title={t("repo_branches_page.delete_branch")} disabled={pendingDelete === b.name} onClick={() => void remove(b.name)}>
                     <Trash2 className="size-3.5" />
                   </Button>
                 )}
               </li>
             ))}
-            {branches.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No branches.</li>}
+            {branches.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_branches_page.no_branches")}</li>}
           </ul>
         </Card>
       )}
@@ -202,6 +208,7 @@ function CreateBranchDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [name, setName] = useState("");
   const [from, setFrom] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -230,11 +237,11 @@ function CreateBranchDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New branch</DialogTitle>
+          <DialogTitle>{t("repo_branches_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Branch name" value={name} onChange={(e) => setName(e.target.value)} />
-          <Input placeholder="From (branch, tag, or commit sha)" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <Input placeholder={t("repo_branches_page.create_dialog.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder={t("repo_branches_page.create_dialog.from_placeholder")} value={from} onChange={(e) => setFrom(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -243,7 +250,7 @@ function CreateBranchDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !name.trim() || !from.trim()}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_branches_page.create_dialog.creating") : t("repo_branches_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>

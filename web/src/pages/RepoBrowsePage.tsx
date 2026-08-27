@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Network, RefreshCw, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
@@ -43,6 +44,7 @@ function crumbHref(repoId: string, segments: string[], uptoIndex: number, refQue
 }
 
 export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
+  const { t } = useTranslation();
   const { repoId = "", "*": splatPath } = useParams<{ repoId: string; "*": string }>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -147,7 +149,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -198,7 +200,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           />
           <Button variant="outline" size="sm" className="h-8" onClick={() => setCloneOpen(true)}>
             <Code className="size-3.5 text-muted-foreground" />
-            Code
+            {t("repo_nav.code")}
           </Button>
           <Link
             to={`/repos/${repoId}/commits${refQuery}`}
@@ -206,7 +208,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <History className="size-3.5 text-muted-foreground" />
-            History
+            {t("repo_nav.history")}
           </Link>
           <Link
             to={`/repos/${repoId}/branches`}
@@ -214,7 +216,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <GitBranch className="size-3.5 text-muted-foreground" />
-            Branches
+            {t("repo_nav.branches")}
           </Link>
           <Link
             to={`/repos/${repoId}/releases`}
@@ -222,7 +224,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <Tag className="size-3.5 text-muted-foreground" />
-            Releases
+            {t("repo_nav.releases")}
           </Link>
           <Link
             to={`/repos/${repoId}/tasks`}
@@ -230,7 +232,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <ListTodo className="size-3.5 text-muted-foreground" />
-            Tasks
+            {t("repo_nav.tasks")}
           </Link>
           <Link
             to={`/repos/${repoId}/merge-requests`}
@@ -238,7 +240,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <GitPullRequest className="size-3.5 text-muted-foreground" />
-            Merge requests
+            {t("repo_nav.merge_requests")}
           </Link>
           <Link
             to={`/repos/${repoId}/architecture`}
@@ -246,7 +248,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <Network className="size-3.5 text-muted-foreground" />
-            Architecture
+            {t("repo_nav.architecture")}
           </Link>
           <Link
             to={`/repos/${repoId}/mirrors`}
@@ -254,7 +256,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <RefreshCw className="size-3.5 text-muted-foreground" />
-            Mirrors
+            {t("repo_nav.mirrors")}
           </Link>
           <Link
             to={`/repos/${repoId}/webhooks`}
@@ -262,7 +264,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <Webhook className="size-3.5 text-muted-foreground" />
-            Webhooks
+            {t("repo_nav.webhooks")}
           </Link>
           <Link
             to={`/repos/${repoId}/agent-activity`}
@@ -270,7 +272,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <Bot className="size-3.5 text-muted-foreground" />
-            Agent activity
+            {t("repo_nav.agent_activity")}
           </Link>
           <Link
             to={`/repos/${repoId}/access`}
@@ -278,11 +280,11 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
           >
             <ShieldCheck className="size-3.5 text-muted-foreground" />
-            Access
+            {t("repo_nav.access")}
           </Link>
           <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
             <GitFork className="size-3.5 text-muted-foreground" />
-            Fork
+            {t("repo_nav.fork")}
           </Button>
         </div>
       </div>
@@ -298,7 +300,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -357,17 +359,17 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                       <TabsList>
                         <TabsTrigger value="code">
                           <Code className="size-3.5 text-muted-foreground" />
-                          Code
+                          {t("repo_nav.code")}
                         </TabsTrigger>
                         <TabsTrigger value="blame">
                           <UserRound className="size-3.5 text-muted-foreground" />
-                          Blame
+                          {t("repo_browse_page.blame")}
                         </TabsTrigger>
                       </TabsList>
                       {isMarkdown && !showBlame && (
                         <Button variant="outline" size="sm" onClick={() => setShowSource((v) => !v)}>
                           {showSource ? <Eye className="size-3.5 text-muted-foreground" /> : <Code className="size-3.5 text-muted-foreground" />}
-                          {showSource ? "Preview" : "Source"}
+                          {showSource ? t("repo_browse_page.preview") : t("repo_browse_page.source")}
                         </Button>
                       )}
                     </div>
@@ -380,7 +382,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                       <div className="mb-2 flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
                         <span className="truncate font-mono">{path || blob.path}</span>
                         <div className="flex shrink-0 items-center gap-2">
-                          <span>{(blob.content ?? "").split("\n").length} lines</span>
+                          <span>{t("repo_browse_page.lines", { count: (blob.content ?? "").split("\n").length })}</span>
                           <span>·</span>
                           <span>{formatSize(blob.size)}</span>
                           <CopyButton text={blob.content ?? ""} />
@@ -390,7 +392,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                         {isMarkdown && !showSource ? (
                           <Markdown className="p-4">{blob.content ?? ""}</Markdown>
                         ) : highlighted === null ? (
-                          <div className="px-4 py-6 text-center text-sm text-muted-foreground">Loading preview…</div>
+                          <div className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_browse_page.loading_preview")}</div>
                         ) : (
                           // shiki's own `codeToHtml` output -- real, sanitized-by-construction
                           // syntax-highlighted markup (it only ever emits styled spans
@@ -434,7 +436,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             {!loading && notFoundReason && !isEmptyRepoAtRoot && (
               <Alert className="mb-4">
                 <AlertCircle />
-                <AlertTitle>Not found</AlertTitle>
+                <AlertTitle>{t("common.not_found")}</AlertTitle>
                 <AlertDescription>{notFoundReason}</AlertDescription>
               </Alert>
             )}
@@ -455,7 +457,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Clone {repoName}</DialogTitle>
+            <DialogTitle>{t("repo_browse_page.clone_title", { repoName })}</DialogTitle>
           </DialogHeader>
           <CloneUrls repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
         </DialogContent>

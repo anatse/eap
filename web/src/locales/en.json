@@ -48,5 +48,171 @@
       "importing": "Importing…",
       "import": "Import"
     }
+  },
+  "common": {
+    "repositories": "Repositories",
+    "something_went_wrong": "Something went wrong",
+    "not_found": "Not found"
+  },
+  "repo_nav": {
+    "code": "Code",
+    "history": "History",
+    "branches": "Branches",
+    "releases": "Releases",
+    "tasks": "Tasks",
+    "merge_requests": "Merge requests",
+    "architecture": "Architecture",
+    "mirrors": "Mirrors",
+    "webhooks": "Webhooks",
+    "agent_activity": "Agent activity",
+    "access": "Access",
+    "fork": "Fork"
+  },
+  "repo_browse_page": {
+    "clone_title": "Clone {{repoName}}",
+    "loading_preview": "Loading preview…",
+    "lines": "{{count}} lines",
+    "preview": "Preview",
+    "source": "Source",
+    "blame": "Blame"
+  },
+  "repo_branches_page": {
+    "new_branch": "New branch",
+    "default": "default",
+    "ahead": "{{count}} commit(s) not on {{base}}",
+    "behind": "{{count}} commit(s) behind {{base}}",
+    "the_default_branch": "the default branch",
+    "set_as_default": "Set as default",
+    "delete_branch": "Delete branch",
+    "no_branches": "No branches.",
+    "create_dialog": {
+      "title": "New branch",
+      "name_placeholder": "Branch name",
+      "from_placeholder": "From (branch, tag, or commit sha)",
+      "creating": "Creating…",
+      "create": "Create"
+    }
+  },
+  "repo_releases_page": {
+    "new_release": "New release",
+    "draft": "draft",
+    "prerelease": "prerelease",
+    "collapse": "Collapse",
+    "show_assets": "Show assets",
+    "released_by": "{{author}} released {{date}}",
+    "edit_release": "Edit release",
+    "delete_release": "Delete release",
+    "no_releases_yet": "No releases yet.",
+    "uploading": "uploading…",
+    "download": "Download",
+    "delete_asset": "Delete asset",
+    "no_artifacts": "No artifacts attached.",
+    "add_artifact": "Add artifact",
+    "upload_incomplete": "upload incomplete: expected {{expected}} bytes, got {{actual}}",
+    "upload_did_not_land": "upload did not land in storage",
+    "create_dialog": {
+      "title": "New release",
+      "tag_placeholder": "Tag (e.g. v1.0.0)",
+      "target_placeholder": "Target — branch, tag, or commit sha (default branch if empty; ignored if the tag already exists)",
+      "title_placeholder": "Release title",
+      "notes_placeholder": "Release notes (optional)",
+      "draft": "Draft",
+      "prerelease": "Pre-release",
+      "creating": "Creating…",
+      "create": "Create"
+    },
+    "edit_dialog": {
+      "title": "Edit release",
+      "fixed_notice_prefix": "Tag",
+      "fixed_notice_suffix": "and its commit are fixed — cut a new release to point elsewhere.",
+      "title_placeholder": "Release title",
+      "notes_placeholder": "Release notes",
+      "draft": "Draft",
+      "prerelease": "Pre-release",
+      "saving": "Saving…",
+      "save": "Save"
+    }
+  },
+  "repo_tasks_page": {
+    "all_statuses": "All statuses",
+    "status_open": "open",
+    "status_in_progress": "in progress",
+    "status_done": "done",
+    "status_cancelled": "cancelled",
+    "new_task": "New task",
+    "claimed_by": "claimed by",
+    "claim": "Claim",
+    "complete": "Complete",
+    "release": "Release back to the queue",
+    "cancel": "Cancel",
+    "edit": "Edit",
+    "delete": "Delete",
+    "no_tasks": "No tasks.",
+    "priority_low": "low",
+    "priority_normal": "normal",
+    "priority_high": "high",
+    "priority_urgent": "urgent",
+    "create_dialog": {
+      "title": "New task",
+      "title_placeholder": "Title",
+      "description_placeholder": "Description (optional)",
+      "creating": "Creating…",
+      "create": "Create"
+    },
+    "edit_dialog": {
+      "title": "Edit task",
+      "title_placeholder": "Title",
+      "description_placeholder": "Description",
+      "saving": "Saving…",
+      "save": "Save"
+    }
+  },
+  "mr_list_page": {
+    "new_merge_request": "New merge request",
+    "tab_all": "All",
+    "tab_open": "Open",
+    "tab_merged": "Merged",
+    "tab_closed": "Closed",
+    "status_open": "open",
+    "status_merged": "merged",
+    "status_closed": "closed",
+    "draft": "(draft)",
+    "no_merge_requests_yet": "No merge requests yet.",
+    "create_dialog": {
+      "title": "New merge request",
+      "source_branch_placeholder": "Source branch",
+      "target_branch_placeholder": "Target branch",
+      "stack_on_top_of": "Stack on top of (optional)",
+      "no_stacking_placeholder": "No stacking -- target the branch above directly",
+      "no_stacking": "No stacking",
+      "title_placeholder": "Title",
+      "description_placeholder": "Description (optional)",
+      "creating": "Creating…",
+      "create": "Create"
+    }
+  },
+  "search_page": {
+    "title": "Code search",
+    "tab_commits": "Commits",
+    "tab_code": "Code",
+    "search_code_placeholder": "Search file content…",
+    "search_commits_placeholder": "Search commit messages…",
+    "no_matches": "No matches.",
+    "loading": "Loading…",
+    "load_more": "Load more",
+    "hint_code": "Search file content across every repository you can read.",
+    "hint_commits": "Search commit messages across every repository you can read."
+  },
+  "orgs_page": {
+    "title": "Organizations",
+    "new_organization": "New organization",
+    "no_organizations_yet": "No organizations yet.",
+    "create_dialog": {
+      "title": "New root organization",
+      "name_placeholder": "Name",
+      "slug_placeholder": "Slug",
+      "creating": "Creating…",
+      "create": "Create"
+    }
   }
 }

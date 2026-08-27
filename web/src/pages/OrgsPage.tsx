@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Plus } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { createOrg, listOrgs, type OrgSummary } from "@/api";
 import { OrgTree } from "@/components/OrgTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -10,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function OrgsPage() {
+  const { t } = useTranslation();
   const [roots, setRoots] = useState<OrgSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -44,17 +46,17 @@ export function OrgsPage() {
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between">
-        <h1 className="font-heading text-lg font-medium">Organizations</h1>
+        <h1 className="font-heading text-lg font-medium">{t("orgs_page.title")}</h1>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New organization
+          {t("orgs_page.new_organization")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -73,7 +75,7 @@ export function OrgsPage() {
             {roots.map((root) => (
               <OrgTree key={root.id} root={root} version={version} onRootsChanged={reloadEverything} />
             ))}
-            {roots.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No organizations yet.</li>}
+            {roots.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("orgs_page.no_organizations_yet")}</li>}
           </ul>
         </Card>
       )}
@@ -92,6 +94,7 @@ function CreateRootOrgDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -117,11 +120,11 @@ function CreateRootOrgDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New root organization</DialogTitle>
+          <DialogTitle>{t("orgs_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <Input placeholder="Slug" value={slug} onChange={(e) => setSlug(e.target.value)} />
+          <Input placeholder={t("orgs_page.create_dialog.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder={t("orgs_page.create_dialog.slug_placeholder")} value={slug} onChange={(e) => setSlug(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -130,7 +133,7 @@ function CreateRootOrgDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !name || !slug}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("orgs_page.create_dialog.creating") : t("orgs_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
