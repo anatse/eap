@@ -70,6 +70,8 @@ mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
+mod spec_api;
+mod spec_import;
 mod ssh_server;
 mod state;
 mod system_repositories;
@@ -390,6 +392,7 @@ async fn build_state(
     let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder);
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
+    let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -447,6 +450,7 @@ async fn build_state(
         embedder,
         vector_index,
         architecture,
+        spec,
         // Real defaults, matching `config::AppConfig::default()` -- see
         // this function's own doc for why it's these two, not threaded
         // through as parameters.
@@ -709,6 +713,17 @@ async fn main() {
             git_backend: state.git_backend.clone(),
             metadata: state.metadata.clone(),
             store: (*state.architecture).clone(),
+        },
+    );
+    // Phase 9, 9a-5: OpenSpec reimport on push -- its own consumer (own
+    // `group.id`, own DLQ topic), reusing `architecture_import`'s own
+    // trigger shape; see `spec_import`'s own module doc.
+    spec_import::spawn_consumer(
+        &cfg.kafka_brokers,
+        spec_import::SpecImportDeps {
+            git_backend: state.git_backend.clone(),
+            system_repositories: state.system_repositories.clone(),
+            store: (*state.spec).clone(),
         },
     );
     // Phase 8, 8d-4d: `architecture/conformance`'s own push trigger, own
@@ -1066,6 +1081,12 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/architecture/edits", post(architecture_edit::propose_architecture_edit))
         // Real user feedback: environments[].sources[] editable from within the architecture page too.
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
+        // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
+        .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // One capability, with its requirements and their scenarios in position order.
+        .route("/repos/{id}/spec/capabilities/{key}", get(spec_api::get_spec_capability))
+        // One requirement by its stable or provisional id, with its owning capability.
+        .route("/repos/{id}/spec/requirements/{requirement_key}", get(spec_api::get_spec_requirement))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1531,6 +1552,9 @@ mod tests {
             path: "/repos/{id}/architecture/sources/edit",
             body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
         },
+        RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -9225,6 +9249,172 @@ mod tests {
         let rows = body.as_array().unwrap();
         assert_eq!(rows.len(), 1, "second page should have exactly the one remaining (oldest) row: {body}");
         assert_eq!(rows[0]["payload"]["seq"], 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 9, 9a-5 — OpenSpec reimport on push + REST read, end to end.
+    //
+    // `spec_import::import` is called directly, the same "plain function
+    // call, not through Kafka" shape `architecture_conformance`'s own
+    // `run_and_publish` HTTP-level tests already use (8d-4d/8d-4e's own
+    // trigger mechanisms are proven elsewhere, by `spec_import.rs`'s own
+    // unit tests) -- but the push itself is a real `git push` against the
+    // bare repo's real disk path, `import` does a real `list_tree`/
+    // `read_blob_at_path` read of the real pushed tip, a real
+    // `spec::parse`, and a real `SpecStore::replace_specs`/
+    // `record_import_error` write. Nothing here calls the store directly
+    // to fake a projection.
+    // ------------------------------------------------------------------
+    mod spec_lifecycle {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        async fn rev_parse_local(dir: &str, rev: &str) -> String {
+            let output = tokio::process::Command::new("git").args(["rev-parse", rev]).current_dir(dir).output().await.unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        async fn init_branch_with_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", &format!("--initial-branch={branch}")], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            let file_path = work_dir.path().join(file_name);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&file_path, content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", "init"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        /// Pushes a second real commit onto an *existing* branch --
+        /// `push_second_commit`'s own shape (`merge_request_lifecycle`'s
+        /// sibling under `architecture_edit`'s own tests), reused here so
+        /// the negative DoD test can add a second, colliding capability
+        /// on top of a first real, already-imported one.
+        async fn push_second_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", branch, disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            let file_path = work_dir.path().join(file_name);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&file_path, content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", &format!("second commit on {branch}")], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        fn spec_import_deps(state: &AppState) -> crate::spec_import::SpecImportDeps {
+            crate::spec_import::SpecImportDeps { git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), store: (*state.spec).clone() }
+        }
+
+        async fn push_event(repo_id: RepoId, r#ref: &str, old: &str, new: &str) -> Vec<u8> {
+            serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: r#ref.to_string(), old: old.to_string(), new: new.to_string() }).unwrap()
+        }
+
+        const RELEASE_SPEC: &str = "# Release Management\n\n## Purpose\nGovern how changes reach production.\n\n## Requirements\n\n### Requirement: Releases are tagged\n<!-- id: REQ-REL-001 -->\nEvery release MUST carry an immutable tag.\n\n#### Scenario: A release is cut\n- **WHEN** a release is cut\n- **THEN** a tag is created\n";
+        /// Claims the *same* requirement id as [`RELEASE_SPEC`] -- the
+        /// real D5 ambiguity `spec::check_unique_ids` exists to reject.
+        const BILLING_SPEC_DUPLICATE_ID: &str = "# Billing\n\n## Requirements\n\n### Requirement: Charges are idempotent\n<!-- id: REQ-REL-001 -->\nA retried charge MUST NOT double-bill.\n";
+
+        /// The DoD this task exists for: a real push to a real
+        /// repository produces a real projection, read back over real
+        /// HTTP -- all three REST routes, not just the health one.
+        #[tokio::test]
+        async fn a_real_push_produces_a_real_projection_read_back_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo")).await;
+            let sha = init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            let app = build_app(state);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["source_sha"], sha);
+            assert_eq!(body["last_good_sha"], sha);
+            assert!(body["parse_error"].is_null(), "{body}");
+            assert_eq!(body["scope"], "REPOSITORY");
+            assert!(body["system_id"].is_null());
+            let capabilities = body["capabilities"].as_array().unwrap();
+            assert_eq!(capabilities.len(), 1, "{body}");
+            assert_eq!(capabilities[0]["key"], "release");
+            assert_eq!(capabilities[0]["requirement_count"], 1);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/capabilities/release")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["key"], "release");
+            let requirements = body["requirements"].as_array().unwrap();
+            assert_eq!(requirements.len(), 1, "{body}");
+            assert_eq!(requirements[0]["id"], "REQ-REL-001");
+            assert!(requirements[0]["is_stable"].as_bool().unwrap());
+            let scenarios = requirements[0]["scenarios"].as_array().unwrap();
+            assert_eq!(scenarios.len(), 1, "{body}");
+            assert_eq!(scenarios[0]["name"], "A release is cut");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/requirements/REQ-REL-001")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["capability_key"], "release");
+            assert_eq!(body["name"], "Releases are tagged");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/requirements/REQ-NO-SUCH-001")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
+
+        /// The negative DoD: a push whose two capabilities claim the
+        /// same requirement id records `parse_error` over real HTTP,
+        /// while the previously imported capability is still readable --
+        /// pinning 9a-4's own DoD from the trigger side, not just the
+        /// store's own unit test.
+        #[tokio::test]
+        async fn a_push_with_a_duplicate_requirement_id_sets_parse_error_but_keeps_the_last_good_projection_readable() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-broken")).await;
+            let good_sha = init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &good_sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            let broken_sha = push_second_commit(&disk_path, "main", "openspec/specs/billing/spec.md", BILLING_SPEC_DUPLICATE_ID.as_bytes()).await;
+            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &good_sha, &broken_sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "a broken push must not be rejected, got {outcome:?}");
+
+            let app = build_app(state);
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["source_sha"], broken_sha, "the attempted sha is always recorded, good or bad");
+            assert_eq!(body["last_good_sha"], good_sha, "the last *good* sha must not move");
+            let parse_error = body["parse_error"].as_str().expect("parse_error must be set and visible over HTTP");
+            assert!(parse_error.contains("REQ-REL-001"), "{parse_error}");
+
+            let capabilities = body["capabilities"].as_array().unwrap();
+            assert_eq!(capabilities.len(), 1, "the previously imported capability must still be listed: {body}");
+            assert_eq!(capabilities[0]["key"], "release");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/requirements/REQ-REL-001")).await;
+            assert_eq!(status, StatusCode::OK, "the last good requirement must still be readable by id: {body}");
+            assert_eq!(body["capability_key"], "release");
+        }
     }
 
     // ------------------------------------------------------------------

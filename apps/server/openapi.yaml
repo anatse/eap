@@ -2723,6 +2723,125 @@ paths:
           description: >
             Either `source_sha` no longer matches the default branch's
             current tip (reload and retry), or `branch` already exists.
+  /repos/{id}/spec:
+    get:
+      operationId: getSpec
+      summary: The stored OpenSpec projection for this repository (Phase 9, 9a-5).
+      description: >
+        Reads the projection built on push (9a-5's own reimport trigger,
+        reusing `architecture_import`'s trigger shape), never a fresh git
+        parse. Single-tier visibility, unlike `GET .../architecture`'s
+        two tiers: a spec projection has no equivalent of a binding
+        naming a second, possibly-invisible repository. `read` is
+        checked against the System's own org node when `scope` is
+        `SYSTEM`, or against this repository itself when `scope` is
+        `REPOSITORY` (D14) — the whole request 403s otherwise.
+
+
+        `parse_error` is always present here when the most recent import
+        attempt failed to parse — "degrade but stay visible" (9a-3) is
+        only real if a broken spec is diagnosable over HTTP; `capabilities`/
+        `findings` then still reflect the last *successful* import, if
+        any.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projection's own health plus its capability and finding lists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree.
+  /repos/{id}/spec/capabilities/{key}:
+    get:
+      operationId: getSpecCapability
+      summary: One capability, with its requirements and their scenarios, in position order (Phase 9, 9a-5).
+      description: >
+        Same projection, same authorization as `GET .../spec` — this
+        route only narrows the response to one capability's own
+        requirements/scenarios, each in the order they appear in the
+        source `spec.md`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: key
+          in: path
+          required: true
+          description: The capability's directory name under openspec/specs/ — its stable identity.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The capability, with its requirements in position order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecCapabilityResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree, or no capability with this key exists in the current projection.
+  /repos/{id}/spec/requirements/{requirement_key}:
+    get:
+      operationId: getSpecRequirement
+      summary: One requirement by its stable or provisional id, with its owning capability (Phase 9, 9a-5).
+      description: >
+        Same projection, same authorization as `GET .../spec` — looks up
+        one requirement across every capability in this repository's
+        projection by its `requirement_key` (a stable `REQ-...` id, or a
+        deterministic `PROV-...` provisional key for a requirement that
+        has none yet — 9a-3's own D4/D5).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: requirement_key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The requirement, its scenarios, and the key of the capability it belongs to.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecRequirementWithCapabilityResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
+        "404":
+          description: This repository has never declared an openspec/specs/ tree, or no requirement with this key exists in the current projection.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -5340,6 +5459,133 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ArchitectureEnvironment"
+    SpecFindingKind:
+      type: string
+      enum: [missing_id, misplaced_id, malformed_id]
+      description: >
+        A non-fatal authoring slip found while parsing a spec.md
+        (9a-3): a missing `<!-- id: -->` comment, one the real OpenSpec
+        tool would associate with the wrong element (a scenario, or
+        nothing at all), or one present but not a well-formed
+        `REQ-...` id. The affected requirement is still projected,
+        under a deterministic provisional key.
+    SpecFinding:
+      type: object
+      required: [kind, detail]
+      properties:
+        kind:
+          $ref: "#/components/schemas/SpecFindingKind"
+        requirement:
+          type: string
+          nullable: true
+          description: The requirement this concerns, by heading name, when one is identifiable.
+        detail:
+          type: string
+    SpecCapabilitySummary:
+      type: object
+      required: [key, requirement_count]
+      properties:
+        key:
+          type: string
+          description: The capability's directory name under openspec/specs/ — its stable identity.
+        title:
+          type: string
+          nullable: true
+        purpose:
+          type: string
+          nullable: true
+        requirement_count:
+          type: integer
+    SpecResponse:
+      type: object
+      required: [source_sha, scope, capabilities, findings]
+      properties:
+        source_sha:
+          type: string
+          description: The sha of the most recent import attempt, good or bad.
+        last_good_sha:
+          type: string
+          nullable: true
+          description: The most recent sha that parsed cleanly — null if this repo has never had a successful import.
+        parse_error:
+          type: string
+          nullable: true
+          description: Set when the most recent import attempt failed to parse (9a-3/9a-4) — capabilities/findings then still reflect the last *successful* import, if any.
+        scope:
+          type: string
+          enum: [SYSTEM, REPOSITORY]
+          description: D14 — SYSTEM when this repository is the role=SPEC member of a System (system_repository, 9a-1); REPOSITORY otherwise.
+        system_id:
+          type: string
+          format: uuid
+          nullable: true
+        capabilities:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecCapabilitySummary"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecFinding"
+    SpecScenario:
+      type: object
+      required: [name, text]
+      properties:
+        name:
+          type: string
+        text:
+          type: string
+    SpecRequirement:
+      type: object
+      required: [id, is_stable, name, text, scenarios]
+      properties:
+        id:
+          type: string
+          description: A stable REQ-... id (D4), or a deterministic PROV-... provisional key for a requirement with none yet.
+        is_stable:
+          type: boolean
+        name:
+          type: string
+        text:
+          type: string
+        scenarios:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecScenario"
+    SpecCapabilityResponse:
+      type: object
+      required: [key, requirements]
+      properties:
+        key:
+          type: string
+        title:
+          type: string
+          nullable: true
+        purpose:
+          type: string
+          nullable: true
+        requirements:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecRequirement"
+    SpecRequirementWithCapabilityResponse:
+      type: object
+      required: [id, is_stable, name, text, scenarios, capability_key]
+      properties:
+        id:
+          type: string
+        is_stable:
+          type: boolean
+        name:
+          type: string
+        text:
+          type: string
+        scenarios:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecScenario"
+        capability_key:
+          type: string
     ProposeSourceEditRequest:
       type: object
       required: [source_sha, path, content, branch, title]

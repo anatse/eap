@@ -259,6 +259,12 @@ pub struct AppState {
     /// `RepositoryUpdated` consumer; read by `architecture_api`'s REST
     /// route.
     pub architecture: Arc<architecture::ArchitectureStore>,
+    /// Phase 9, 9a-4/9a-5: the OpenSpec projection
+    /// (`spec_source`/`spec_capability`/`spec_requirement`/
+    /// `spec_scenario`/`spec_finding`). Same `PgPool`-handle reasoning as
+    /// `architecture` above. Written by `spec_import`'s own
+    /// `RepositoryUpdated` consumer; read by `spec_api`'s REST routes.
+    pub spec: Arc<spec::SpecStore>,
     /// Phase 7, 7F: see `config::AppConfig::git_clone_base_url`'s own
     /// doc. `build_state` sets the same default `AppConfig` does; only
     /// `main()`'s real production boot path overrides it from the real

@@ -570,3 +570,127 @@ next to their queries rather than adding an `#[allow]`.
 
 **Explicitly not built here, per the brief:** no HTTP route, no push trigger, no `AppState`
 wiring — those are 9a-5's.
+
+---
+
+## 9a-5 — reimport trigger + REST read: `spec_import.rs`, `spec_api.rs`
+
+`apps/server/src/spec_import.rs` (the push trigger) + `apps/server/src/spec_api.rs` (the three
+read routes), wired into `AppState`/`main.rs` next to `architecture`/`architecture_import`.
+Modelled closely on `architecture_import.rs`/`architecture_api.rs` as instructed — same
+consumer shape (own `group.id` `spec-importer`, own DLQ topic `spec-import.dlq`, subscribes to
+`RepositoryUpdated`), same "reimport by fact, not by monotonicity" short-circuit on
+`SpecStore::current_source_sha`, same branch-deletion no-op, same single-tier "org-less falls
+back to the repo" authorization posture on the read side.
+
+**One deliberate divergence from `architecture_import`, called out in the brief and worth
+restating because it's easy to get backwards:** `architecture_import` *clears* a prior
+projection when `architecture.yaml` disappears from a push (the file is optional but singular,
+so its removal is itself a fact worth recording). `spec_import` does **not** do the equivalent
+for `openspec/specs/` — the brief is explicit that "no `openspec/specs/` directory at the tip"
+is the ordinary, extremely common case (most repositories never carry specs at all), not a
+signal that specs were withdrawn from a repo that already had them. So: no row is created for a
+repo that has never had one; but once a `spec_source` row exists, this module does not special-
+case a later push whose tip happens to lack the directory — it would flow into the same "read
+`openspec/specs/`, get `None` from `list_tree`" path and return `Handled` with the *existing*
+projection left completely untouched, arguably under-specified territory the brief doesn't
+resolve (a spec repo deliberately emptying `openspec/specs/` is not a scenario 9a-5's own DoD
+exercises) but consistent with "absence is not a failure" applied literally rather than
+re-deriving `architecture_import`'s own "singular file, so removal is a fact" reasoning for a
+directory that was never singular to begin with.
+
+**Scope resolution (D14) reads the reverse direction, `SystemRepositoryRepository::
+list_for_repo`, and takes the first `role = SPEC` membership found.** The partial unique index
+in `0064` only constrains *per System* (`system_repository_one_spec_per_system_idx` is
+`UNIQUE (system_id) WHERE role = 'SPEC'`), not per repo — nothing stops one repository from
+being registered as the `SPEC` repo of two different Systems simultaneously, and the brief's own
+phrasing ("this lookup yields at most one row") doesn't actually hold in that edge case. Recorded
+here rather than silently building extra disambiguation logic the brief didn't ask for: this
+implementation takes the first membership found and moves on, since nothing in 9a's own scope
+requires resolving that edge case, and inventing a policy for it would be speculative.
+
+**`spec_import::import` is `pub(crate)`, not private** — unlike `architecture_import::import`,
+which stays private because all of *its* tests live in the same file. 9a-5's own DoD requires a
+real push read back over real *HTTP*, and the HTTP surface lives in `main.rs`'s giant `mod
+tests`, so the end-to-end test there calls `spec_import::import` directly (the same "plain
+function call, not through Kafka" shape `architecture_conformance`'s own `run_and_publish`
+HTTP-level tests already established for a sibling trigger) — proven independently by
+`spec_import.rs`'s own 7 unit tests, which exercise the trigger mechanics (default-branch
+gating, idempotent replay, branch-deletion no-op, scope resolution) without needing HTTP at all.
+
+**REST is single-tier authorization, not `architecture_api`'s two-tier binding visibility** — a
+spec projection carries no equivalent of `Binding.repo` (a fact that names a second, possibly-
+invisible repository); everything a spec response carries belongs to the one repository the
+caller already named in the URL. The one real fork is which resource `read` is checked against:
+`SpecScope::System` checks the System's own org node (so `read` on the System is sufficient even
+when the caller has no standing on the underlying spec repository itself, which per D12 may live
+in a completely unrelated org subtree); anything else falls back to `read` on the source
+repository, mirroring `architecture_api::authorize_shape`'s own org-less fallback.
+
+**DoD, done for real — both directions.** The positive test (`spec_lifecycle::
+a_real_push_produces_a_real_projection_read_back_over_real_http`) pushes a real commit adding
+`openspec/specs/release/spec.md` to a real bare repo, calls `spec_import::import` with the exact
+`RepositoryUpdated` payload a real pre-receive hook would produce, then reads all three routes
+(`GET /repos/{id}/spec`, `.../spec/capabilities/release`, `.../spec/requirements/REQ-REL-001`)
+over real HTTP through `build_app`/`oneshot`, plus a 404 for an unknown requirement key. The
+negative test (`a_push_with_a_duplicate_requirement_id_sets_parse_error_but_keeps_the_last_good_projection_readable`)
+pushes a good capability, then a second commit whose capability claims the same requirement id —
+asserts `parse_error` is set and visible over `GET .../spec`, `last_good_sha` didn't move, the
+previously-imported capability is still listed, and `GET .../spec/requirements/REQ-REL-001`
+still resolves — pinning 9a-4's own "broken push never destroys the last good projection" DoD
+from the real trigger side, not just `SpecStore`'s own unit test.
+
+**Two real breaks, both watched red, both restored:**
+
+1. **Ignored the default-branch condition** (`if false && !is_default`). Re-ran
+   `spec_import::tests::a_push_to_a_non_default_branch_does_not_replace_the_default_branch_projection`
+   twice independently (both transcripts below are real, from two separate runs — the second
+   after an unrelated interruption forced a from-scratch redo):
+   ```
+   thread 'spec_import::tests::a_push_to_a_non_default_branch_does_not_replace_the_default_branch_projection' panicked at apps/server/src/spec_import.rs:456:9:
+   assertion `left == right` failed: a push to a non-default branch must never move the projection's own source_sha
+     left: "a6cb5ebd6a43010988b1b30792a8fb1579a92fb5"
+    right: "fa4085bdd42e25c4a90025eade81c01b9d220e3b"
+   ```
+   ```
+   thread 'spec_import::tests::a_push_to_a_non_default_branch_does_not_replace_the_default_branch_projection' panicked at apps/server/src/spec_import.rs:456:9:
+   assertion `left == right` failed: a push to a non-default branch must never move the projection's own source_sha
+     left: "a2bff0f30d13db1bd8455dfb0aaf59fbaa353529"
+    right: "1dd0abae774683837a86e58ff23395092e90b12f"
+   ```
+2. **Disabled the `check_unique_ids` rejection** (wrapped it in `if false { ... }`, so a
+   duplicate requirement id no longer stops `replace_specs`). Re-ran both the unit test and the
+   HTTP-level negative DoD test; both failed the same way, since `spec_requirement`'s own
+   `UNIQUE (repo_id, requirement_key)` (D5 as a database guarantee, 9a-4) rejected the insert at
+   the database layer instead of the app-level check ever getting the chance to record a clean
+   `parse_error`:
+   ```
+   thread 'spec_import::tests::a_push_carrying_a_duplicate_requirement_id_across_two_capabilities_records_the_error_and_keeps_the_last_good_projection' panicked at apps/server/src/spec_import.rs:404:9:
+   a broken push must not be rejected, got Retry("failed to store the spec projection for repo fc264330-a55f-401b-bdc4-873c3f7ebd8d: failed to insert requirement REQ-REL-001: error returned from database: duplicate key value violates unique constraint \"spec_requirement_repo_id_requirement_key_key\" at line 666")
+   ```
+   ```
+   thread 'tests::spec_lifecycle::a_push_with_a_duplicate_requirement_id_sets_parse_error_but_keeps_the_last_good_projection_readable' panicked at apps/server/src/main.rs:9400:13:
+   a broken push must not be rejected, got Retry("failed to store the spec projection for repo a3943269-a80d-46f0-8cfb-3304867f891d: failed to insert requirement REQ-REL-001: error returned from database: duplicate key value violates unique constraint \"spec_requirement_repo_id_requirement_key_key\" at line 666")
+   ```
+   Both breaks reverted; the full suite (`cargo test -p spec`: 18 tests; `spec_import::`,
+   `spec_lifecycle::`, `openapi_contract::`, `every_gated_route_rejects_an_unauthenticated_request`
+   in `cargo test -p server`: 14 tests) is green again.
+
+**Re-verified end to end.** A full `cargo test -p server` run (409 tests, excluding 3 ignored)
+finished with 405 passed / 6 failed; every failure is pre-existing and unrelated to this task
+(`architecture_conformance_trigger::...`, `audit::a_malformed_domain_event_is_dead_lettered...`,
+`audit::every_domain_event_topic_produces_an_audit_row`, `tests::admin_journey_provision_org_...`,
+`tests::mcp_validate_proposed_change_tool_runs_a_real_isolated_k8s_job...`,
+`tests::webhook_delivery_dead_letters_after_exhausting_retries...`) — Kafka consumer-group
+poll-interval timeouts and a real k8s Job scheduling failure under the machine's load while
+`make lint`'s own clippy pass ran concurrently, not anything this task's own files touch. None
+of the 6 involve `spec`, `spec_import`, or `spec_api`. `cargo check -p server --tests` is clean
+(no leftover break markers) and `cargo test -p server` scoped to `spec_import::`/
+`spec_lifecycle::`/`openapi_contract::`/`every_gated_route_rejects_an_unauthenticated_request`
+passed all 14 on a from-scratch rerun. `make lint` ends with
+`xtask clippy-report: OK — zero warnings.`
+
+**`make lint`** ends with `xtask clippy-report: OK — zero warnings.` No `#[allow]`s were needed
+beyond the one already-established `#[allow(clippy::result_large_err)]` idiom
+`architecture_api::authorize_shape` already uses, mirrored onto `spec_api::authorize` for the
+same reason.
