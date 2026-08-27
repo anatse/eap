@@ -384,5 +384,35 @@
       "creating": "Создание…",
       "create_grant": "Создать доступ"
     }
+  },
+  "repo_architecture_page": {
+    "edit": "Изменить",
+    "no_model_title": "Модель архитектуры не объявлена",
+    "no_model_desc_prefix": "В этом репозитории пока нет файла",
+    "no_model_desc_suffix": "в ветке по умолчанию.",
+    "parse_error_title": "Не удалось разобрать текущий architecture.yaml",
+    "parse_error_desc": "Показана последняя успешно разобранная модель. Ошибка последнего пуша:",
+    "no_model_ever_parsed": "Ни одна модель для этого репозитория ещё не была успешно разобрана.",
+    "no_elements_declared": "architecture.yaml не объявляет элементов.",
+    "in": "в",
+    "unreadable_repo": "репозиторий, который вам недоступен",
+    "no_bindings_or_relations": "Привязки и связи не объявлены.",
+    "environments": "Стенды",
+    "sources_one": "{{count}} источник",
+    "sources_few": "{{count}} источника",
+    "sources_many": "{{count}} источников",
+    "sources_other": "{{count}} источника",
+    "no_sources_declared": "Для этого стенда источники не объявлены.",
+    "not_editable_here": "здесь не редактируется",
+    "edit_dialog": {
+      "title": "Изменить {{path}}",
+      "branch": "Ветка",
+      "title_label": "Название",
+      "description_optional": "Описание (необязательно)",
+      "proposing": "Отправка…",
+      "propose_changes": "Предложить изменения",
+      "not_editable_here": "{{path}} помечен как бинарный или без читаемого содержимого — здесь его нельзя редактировать.",
+      "default_title": "Обновление {{path}}"
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import {
   type ArchitectureElementInfo,
@@ -31,6 +32,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// back through a real MR (`POST .../architecture/edits`) via
 /// [`EditArchitectureDialog`].
 export function RepoArchitecturePage() {
+  const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -68,7 +70,7 @@ export function RepoArchitecturePage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -81,14 +83,14 @@ export function RepoArchitecturePage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Architecture</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.architecture")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
         {arch && arch !== "not-found" && !arch.parse_error && (
           <Button variant="outline" size="sm" onClick={() => setEditingPath("architecture.yaml")}>
             <Pencil className="size-3.5" />
-            Edit
+            {t("repo_architecture_page.edit")}
           </Button>
         )}
       </div>
@@ -96,7 +98,7 @@ export function RepoArchitecturePage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -111,9 +113,9 @@ export function RepoArchitecturePage() {
       {arch === "not-found" && (
         <Card className="flex flex-col items-center gap-2 px-4 py-12 text-center">
           <Network className="size-8 text-muted-foreground" />
-          <p className="text-sm font-medium">No architecture model declared</p>
+          <p className="text-sm font-medium">{t("repo_architecture_page.no_model_title")}</p>
           <p className="max-w-sm text-sm text-muted-foreground">
-            This repository has no <code className="font-mono">architecture.yaml</code> on its default branch yet.
+            {t("repo_architecture_page.no_model_desc_prefix")} <code className="font-mono">architecture.yaml</code> {t("repo_architecture_page.no_model_desc_suffix")}
           </p>
         </Card>
       )}
@@ -151,6 +153,7 @@ export function RepoArchitecturePage() {
 /// sources; `architecture.yaml` keeps using the original route (it isn't
 /// itself a declared `environment_source`).
 function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }: { repoId: string; sourceSha: string; path: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const [content, setContent] = useState<string | null>(null);
   const [branch, setBranch] = useState("");
@@ -164,7 +167,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
     setError(null);
     setContent(null);
     setBranch(`edit-${path.replace(/[^a-zA-Z0-9]+/g, "-")}-${Date.now().toString(36)}`);
-    setTitle(`Update ${path}`);
+    setTitle(t("repo_architecture_page.edit_dialog.default_title", { path }));
     setDescription("");
     void (async () => {
       try {
@@ -174,7 +177,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
           return;
         }
         if (blob.is_binary || blob.content === undefined) {
-          setError(`${path} is reported as binary or empty of readable content -- can't be edited here.`);
+          setError(t("repo_architecture_page.edit_dialog.not_editable_here", { path }));
           return;
         }
         setContent(blob.content);
@@ -182,7 +185,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
         setError(String(e));
       }
     })();
-  }, [open, repoId, path]);
+  }, [open, repoId, path, t]);
 
   async function submit() {
     if (content === null) return;
@@ -206,7 +209,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Edit {path}</DialogTitle>
+          <DialogTitle>{t("repo_architecture_page.edit_dialog.title", { path })}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           {content === null && !error && <Skeleton className="h-64 w-full rounded-lg" />}
@@ -215,16 +218,16 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
           )}
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1">
-              <span className="text-xs text-muted-foreground">Branch</span>
+              <span className="text-xs text-muted-foreground">{t("repo_architecture_page.edit_dialog.branch")}</span>
               <Input value={branch} onChange={(e) => setBranch(e.target.value)} className="font-mono text-xs" />
             </div>
             <div className="flex flex-col gap-1">
-              <span className="text-xs text-muted-foreground">Title</span>
+              <span className="text-xs text-muted-foreground">{t("repo_architecture_page.edit_dialog.title_label")}</span>
               <Input value={title} onChange={(e) => setTitle(e.target.value)} />
             </div>
           </div>
           <div className="flex flex-col gap-1">
-            <span className="text-xs text-muted-foreground">Description (optional)</span>
+            <span className="text-xs text-muted-foreground">{t("repo_architecture_page.edit_dialog.description_optional")}</span>
             <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} />
           </div>
           {error && (
@@ -235,7 +238,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || content === null || !branch.trim() || !title.trim()}>
-            {submitting ? "Proposing…" : "Propose changes"}
+            {submitting ? t("repo_architecture_page.edit_dialog.proposing") : t("repo_architecture_page.edit_dialog.propose_changes")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -244,6 +247,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
 }
 
 function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onEditSource: (path: string) => void }) {
+  const { t } = useTranslation();
   const nodeByElement = new Map(arch.diagram.nodes.map((n) => [n.element_name, n]));
   const relationsByElement = new Map<string, ArchitectureRelationInfo[]>();
   for (const relation of arch.relations) {
@@ -259,9 +263,9 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
       {arch.parse_error && (
         <Alert variant="destructive">
           <AlertTriangle />
-          <AlertTitle>The current architecture.yaml failed to parse</AlertTitle>
+          <AlertTitle>{t("repo_architecture_page.parse_error_title")}</AlertTitle>
           <AlertDescription>
-            <p>Showing the last successfully parsed model instead. The latest push's own error:</p>
+            <p>{t("repo_architecture_page.parse_error_desc")}</p>
             <pre className="mt-1 overflow-x-auto rounded bg-destructive/10 p-2 text-xs">{arch.parse_error}</pre>
           </AlertDescription>
         </Alert>
@@ -269,7 +273,7 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
 
       {arch.elements.length === 0 ? (
         <Card className="px-4 py-12 text-center text-sm text-muted-foreground">
-          {arch.parse_error ? "No model has ever parsed successfully for this repository." : "architecture.yaml declares no elements."}
+          {arch.parse_error ? t("repo_architecture_page.no_model_ever_parsed") : t("repo_architecture_page.no_elements_declared")}
         </Card>
       ) : (
         <Card className="overflow-x-auto p-4">
@@ -294,6 +298,7 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
 }
 
 function ElementCard({ element, anchorId, relations }: { element: ArchitectureElementInfo; anchorId?: string; relations: ArchitectureRelationInfo[] }) {
+  const { t } = useTranslation();
   return (
     <Card id={anchorId} className="scroll-mt-4 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -301,7 +306,11 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
         <Badge variant="outline" className="text-xs capitalize">
           {element.kind.replace("_", " ")}
         </Badge>
-        {element.parent && <span className="text-xs text-muted-foreground">in {element.parent}</span>}
+        {element.parent && (
+          <span className="text-xs text-muted-foreground">
+            {t("repo_architecture_page.in")} {element.parent}
+          </span>
+        )}
       </div>
 
       {element.bindings.length > 0 && (
@@ -316,7 +325,7 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
               ) : (
                 <>
                   <Lock className="size-3" />
-                  <span>a repository you can't read</span>
+                  <span>{t("repo_architecture_page.unreadable_repo")}</span>
                 </>
               )}
             </li>
@@ -355,7 +364,7 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
       {element.bindings.length === 0 && relations.length === 0 && (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
           <Info className="size-3" />
-          No bindings or relations declared.
+          {t("repo_architecture_page.no_bindings_or_relations")}
         </p>
       )}
     </Card>
@@ -368,24 +377,25 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
 /// visible content ("стенды даже не ссылки на инвентори") and that
 /// inventory couldn't be edited from within the architecture page.
 function EnvironmentsSection({ environments, onEdit }: { environments: ArchitectureEnvironmentInfo[]; onEdit: (path: string) => void }) {
+  const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-1.5 text-sm font-medium">
         <Layers className="size-4 text-muted-foreground" />
-        Environments
+        {t("repo_architecture_page.environments")}
       </div>
       {environments.map((env) => (
         <Card key={env.name} className="p-4">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{env.name}</span>
             <Badge variant="outline" className="text-xs">
-              {env.sources.length} source{env.sources.length === 1 ? "" : "s"}
+              {t("repo_architecture_page.sources", { count: env.sources.length })}
             </Badge>
           </div>
           {env.sources.length === 0 ? (
             <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
               <Info className="size-3" />
-              No sources declared for this environment.
+              {t("repo_architecture_page.no_sources_declared")}
             </p>
           ) : (
             <ul className="mt-2 flex flex-col gap-2 border-t pt-2">
@@ -401,11 +411,12 @@ function EnvironmentsSection({ environments, onEdit }: { environments: Architect
 }
 
 function SourceRow({ source, onEdit }: { source: ArchitectureSourceInfo; onEdit: (path: string) => void }) {
+  const { t } = useTranslation();
   if (!source.visible) {
     return (
       <li className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <Lock className="size-3" />
-        <span>a repository you can't read</span>
+        <span>{t("repo_architecture_page.unreadable_repo")}</span>
       </li>
     );
   }
@@ -415,7 +426,11 @@ function SourceRow({ source, onEdit }: { source: ArchitectureSourceInfo; onEdit:
       <Badge variant="outline" className="text-[10px]">
         {source.dialect}
       </Badge>
-      {source.repo && <span className="text-muted-foreground">in {source.repo}</span>}
+      {source.repo && (
+        <span className="text-muted-foreground">
+          {t("repo_architecture_page.in")} {source.repo}
+        </span>
+      )}
       {source.git_ref && <span className="text-muted-foreground">@{source.git_ref}</span>}
       {source.last_import_error && (
         <span className="flex items-center gap-1 text-destructive">
@@ -426,10 +441,10 @@ function SourceRow({ source, onEdit }: { source: ArchitectureSourceInfo; onEdit:
       {source.editable ? (
         <Button variant="ghost" size="sm" className="h-6 px-2 text-[10px]" onClick={() => onEdit(source.path)}>
           <Pencil className="size-3" />
-          Edit
+          {t("repo_architecture_page.edit")}
         </Button>
       ) : (
-        <span className="text-muted-foreground">not editable here</span>
+        <span className="text-muted-foreground">{t("repo_architecture_page.not_editable_here")}</span>
       )}
     </li>
   );

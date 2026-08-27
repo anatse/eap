@@ -378,5 +378,33 @@
       "creating": "Creating…",
       "create_grant": "Create grant"
     }
+  },
+  "repo_architecture_page": {
+    "edit": "Edit",
+    "no_model_title": "No architecture model declared",
+    "no_model_desc_prefix": "This repository has no",
+    "no_model_desc_suffix": "on its default branch yet.",
+    "parse_error_title": "The current architecture.yaml failed to parse",
+    "parse_error_desc": "Showing the last successfully parsed model instead. The latest push's own error:",
+    "no_model_ever_parsed": "No model has ever parsed successfully for this repository.",
+    "no_elements_declared": "architecture.yaml declares no elements.",
+    "in": "in",
+    "unreadable_repo": "a repository you can't read",
+    "no_bindings_or_relations": "No bindings or relations declared.",
+    "environments": "Environments",
+    "sources_one": "{{count}} source",
+    "sources_other": "{{count}} sources",
+    "no_sources_declared": "No sources declared for this environment.",
+    "not_editable_here": "not editable here",
+    "edit_dialog": {
+      "title": "Edit {{path}}",
+      "branch": "Branch",
+      "title_label": "Title",
+      "description_optional": "Description (optional)",
+      "proposing": "Proposing…",
+      "propose_changes": "Propose changes",
+      "not_editable_here": "{{path}} is reported as binary or empty of readable content -- can't be edited here.",
+      "default_title": "Update {{path}}"
+    }
   }
 }
