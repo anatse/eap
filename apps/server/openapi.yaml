@@ -2316,6 +2316,118 @@ paths:
           description: Authenticated, but lacks `grant` on this org.
         "404":
           description: No such binding in this org.
+  /orgs/{id}/system-repositories:
+    get:
+      operationId: listSystemRepositories
+      summary: >
+        List a System's engineering composition (Phase 9, 9a-1) — which
+        repositories implement it, and in what role.
+      description: >
+        Deliberately not `GET /repos?org_id=` — this is *composition*
+        (`system_repository`), not *ownership* (`repository.org_id`); a
+        listed repository may be owned anywhere else in the org tree.
+        Each row is independently ACL-filtered by `read` on that specific
+        repository (D18) — a member repository the caller cannot read is
+        silently absent from the response, not a 403 for the whole call.
+        400s if `{id}` does not name a `kind = SYSTEM` org node.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The System's visible composition.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SystemRepositoryResponse"
+        "400":
+          description: "`{id}` is not a SYSTEM org node."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this System.
+    post:
+      operationId: addSystemRepository
+      summary: Add a repository to a System's composition (Phase 9, 9a-1).
+      description: >
+        Requires `admin` on the System **and** `admin` on the repository
+        being added (D18) — otherwise a System becomes a way to pull
+        someone else's private repository into view. Both checks, not
+        either. At most one `SPEC`-role repository per System; a second
+        one is rejected.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddSystemRepositoryRequest"
+      responses:
+        "201":
+          description: Repository added to the System's composition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemRepositoryResponse"
+        "400":
+          description: Invalid role, `{id}` is not a SYSTEM org node, or a second SPEC repository was attempted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on the System, on the repository, or both.
+  /orgs/{id}/system-repositories/{repo_id}:
+    delete:
+      operationId: removeSystemRepository
+      summary: Remove a repository from a System's composition (Phase 9, 9a-1).
+      description: >
+        Requires `admin` on the System only — removing a repository from
+        a System's composition takes nothing away from whoever actually
+        owns/administers that repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "400":
+          description: "`{id}` is not a SYSTEM org node."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this System.
+        "404":
+          description: No such membership row.
   /repos/{id}/role-bindings:
     get:
       operationId: listRepoRoleBindings
@@ -5068,6 +5180,32 @@ components:
           type: string
           enum: [repo, org, inherited]
           description: Where this binding is attached, relative to the repo being queried.
+    AddSystemRepositoryRequest:
+      type: object
+      required: [repo_id, role]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [SPEC, IMPLEMENTATION, INFRASTRUCTURE, DOCUMENTATION, TEST, SDK, OTHER]
+    SystemRepositoryResponse:
+      type: object
+      required: [system_id, repo_id, role, created_at]
+      properties:
+        system_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [SPEC, IMPLEMENTATION, INFRASTRUCTURE, DOCUMENTATION, TEST, SDK, OTHER]
+        created_at:
+          type: string
+          format: date-time
     ArchitectureBinding:
       type: object
       required: [visible]

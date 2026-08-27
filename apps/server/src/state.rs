@@ -13,7 +13,7 @@ use git::GitBackend;
 use metadata::{
     AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
     MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository, RepoStarRepository,
-    RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
+    RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -35,6 +35,13 @@ pub struct AppState {
     /// this same trait; handlers use this one only to create, list and
     /// delete bindings.
     pub role_bindings: Arc<dyn RoleBindingRepository>,
+    /// `system_repository` rows (Phase 9, task 9a-1) — a System's
+    /// explicit engineering *composition*, deliberately a different trait
+    /// (and a different `AppState` field) from `role_bindings`/
+    /// `organizations`: this table answers "what does this System
+    /// consist of," never "who may administer this repository" — see
+    /// `metadata::system_repository`'s own module doc.
+    pub system_repositories: Arc<dyn SystemRepositoryRepository>,
     /// `branch_protection` rows (P1-7) — which branch-name patterns on
     /// which repos block direct/force pushes. Read from
     /// `hooks::branch_protection_check` (the actual enforcement, called

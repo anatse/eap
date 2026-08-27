@@ -255,3 +255,57 @@ the test never reads it. New rule, §4b: a test exercises the artifact, never a 
   immediately after.
 - Clippy baseline unchanged at exactly 16 pre-existing `result_large_err` warnings — nothing in
   `metadata` or the new `test-support::extract_changeset` added a 17th.
+
+## 2026-08-27 — 9a-1 done: `system_repository` (D12/D13/D18)
+
+`db/changelogs/0064-system-repository.sql` (`system_repository(system_id, repo_id, role, created_at)`,
+PK `(system_id, repo_id)`, `role` TEXT+CHECK per D13, partial unique index on `(system_id) WHERE
+role = 'SPEC'` per D14); `crates/metadata/src/system_repository.rs` (trait +
+`PostgresSystemRepositoryRepository` + `SystemRepositoryRole`, following `repo_star.rs`/`release.rs`'s
+shape); `apps/server/src/system_repositories.rs` (REST, wired into `AppState`/`main.rs`); `openapi.yaml`
+schemas + paths. Applied cleanly to the real dev Postgres via `./scripts/migrate.sh`.
+
+- **D12 proven, not assumed:** a repository owned by a completely unrelated org subtree joins a
+  System's `system_repository` composition and is listed (`a_repository_owned_by_a_different_org_subtree_joins_the_system_and_is_listed`),
+  and one repository belongs to two Systems at once (`one_repository_belongs_to_two_systems_at_once`).
+  Nothing in `system_repository` ever reads `repository.org_id`.
+- **D18's two halves, each broken deliberately and watched fail before trusting green, per
+  `self-ident.md`:**
+  - Removing the repo-side `authorizer.enforce(..., Action::Admin)` check in
+    `add_system_repository` turned a request that should 403 (admin on the System, nothing at all
+    on the target repo) into a real `201`. Restored, re-verified green.
+  - Removing the per-item `enforce(..., Action::Read)` filter loop in `list_system_repositories`
+    made a repository the caller cannot read appear in the listing (a real member row, size 1,
+    where the correct answer is an empty list). Restored, re-verified green.
+- **D14's uniqueness, broken too:** removing the handler's own pre-check (the `existing.iter().any(...)`
+  guard) for a second `SPEC` repository doesn't let the second row land — the migration's own
+  partial unique index still blocks it — but degrades the response from a clean `409` to a raw
+  `500`, still failing the test either way. This confirms the constraint lives in the schema, not
+  just application code, while the pre-check exists purely for a clean error shape (same
+  `releases::create_release`/`get_by_tag` idiom this codebase already established).
+- **Every route 400s on a non-`SYSTEM` org node**, enforced in `system_repositories::authorize_system`
+  (a real `organization.kind` read + comparison), not a database trigger, per the task's own explicit
+  instruction — `a_non_system_org_node_in_the_path_is_rejected_with_400` covers all three routes.
+- **A genuine, not suppressed, clippy fix.** The new `authorize_system` helper is exactly the same
+  shape as the 16 pre-existing, *accepted* `result_large_err` warnings elsewhere in `apps/server`
+  (an `async fn -> Result<Claims, Response>` gate, `axum::response::Response` being the oversized
+  `Err`), but per this task's explicit instruction a 17th was mine to fix, not add `#[allow]` to.
+  Fixed for real: `Result<Claims, Box<Response>>` — `Box<T>`'s blanket `From<T>` impl means every
+  `?`/`map_err` call site is unchanged, only the three `match` arms that used to `return response`
+  now `return *response`. Clippy baseline confirmed unchanged at exactly 16 both with `cargo clippy
+  -p server --all-targets` and the real `make lint`/`xtask clippy-report` path.
+- **sqlx gotcha, same shape as 9a-0's `AssertSqlSafe` one but different:** binding a plain `String`
+  into an `ltree` column (`organization.path`) via `sqlx::query(...).bind(...)` fails at runtime with
+  `column "path" is of type ltree but expression is of type text` — sqlx infers `text` for a bound
+  `String` and Postgres won't implicitly cast `text -> ltree` on assignment. Fixed with an explicit
+  `$3::ltree` cast in the fixture SQL (`crates/metadata/src/system_repository.rs`'s own test
+  `make_org` helper) — not a `metadata`-crate-wide issue, since `PostgresOrganizationRepository`'s
+  own real INSERT already does this correctly; only found because this task's tests build an
+  `organization` fixture row directly rather than through that repository.
+- **Deferred, and named so it is not silently forgotten:** the org-detail UI panel for viewing/editing
+  a System's `system_repository` composition (add/remove a member repo, see its role, see the SPEC
+  slot) has **no task row yet** anywhere in `tasks/phase-9-*.md`. 9a-1's own scope was explicitly
+  REST + data model only ("No frontend work in this task"). A UI task needs to be added before Phase
+  9's frontend work starts, most naturally alongside whatever task first needs the composition to be
+  human-visible (candidate: whichever of 9a's later rows, or 9b, first has something worth showing on
+  the System's own org-detail page).

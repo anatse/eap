@@ -35,6 +35,7 @@ pub mod organization;
 pub mod release;
 pub mod repo_star;
 pub mod role_binding;
+pub mod system_repository;
 pub mod task_reference;
 pub mod task_tracker;
 
@@ -65,6 +66,7 @@ pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
+pub use system_repository::{PostgresSystemRepositoryRepository, SystemRepository, SystemRepositoryRepository, SystemRepositoryRole};
 pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
 pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
 

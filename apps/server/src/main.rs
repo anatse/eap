@@ -72,6 +72,7 @@ mod server_tls;
 mod ssh_keys;
 mod ssh_server;
 mod state;
+mod system_repositories;
 mod task_references;
 mod users;
 mod webhooks;
@@ -90,8 +91,8 @@ use metadata::{
     PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
     PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoStarRepository,
-    PostgresRoleBindingRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository, RoleBindingRepository,
-    TaskReferenceRepository, TaskTrackerConnector,
+    PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository,
+    RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use state::AppState;
 use std::path::{Path, PathBuf};
@@ -223,6 +224,8 @@ async fn build_state(
         Arc::new(PostgresOrganizationRepository::new(db_pool.clone()));
     let role_bindings: Arc<dyn RoleBindingRepository> =
         Arc::new(PostgresRoleBindingRepository::new(db_pool.clone()));
+    let system_repositories: Arc<dyn SystemRepositoryRepository> =
+        Arc::new(PostgresSystemRepositoryRepository::new(db_pool.clone()));
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
@@ -400,6 +403,7 @@ async fn build_state(
         metadata,
         organizations,
         role_bindings,
+        system_repositories,
         branch_protection,
         repo_stars,
         mirrors,
@@ -1039,6 +1043,15 @@ fn build_app(state: AppState) -> Router {
             get(role_bindings::list_bindings).post(role_bindings::create_binding),
         )
         .route("/orgs/{id}/role-bindings/{binding_id}", axum::routing::delete(role_bindings::delete_binding))
+        // Phase 9, 9a-1: a System's explicit engineering composition
+        // (`system_repositories.rs`) -- deliberately its own route, not
+        // `/repos?org_id=` (see that module's own doc for why the two
+        // must never be confused).
+        .route(
+            "/orgs/{id}/system-repositories",
+            get(system_repositories::list_system_repositories).post(system_repositories::add_system_repository),
+        )
+        .route("/orgs/{id}/system-repositories/{repo_id}", axum::routing::delete(system_repositories::remove_system_repository))
         // NF-25: the repo-scoped sibling (`repo_role_bindings.rs`).
         .route(
             "/repos/{id}/role-bindings",
@@ -1492,6 +1505,13 @@ mod tests {
             body: Some(r#"{"subject":"x","role":"reader"}"#),
         },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/role-bindings/{binding_id}", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/system-repositories", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/orgs/{id}/system-repositories",
+            body: Some(r#"{"repo_id":"00000000-0000-0000-0000-000000000000","role":"IMPLEMENTATION"}"#),
+        },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}/system-repositories/{repo_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/role-bindings", body: None },
         RouteSpec {
             method: "POST",
@@ -1622,6 +1642,7 @@ mod tests {
             .replace("{pattern_id}", &id.to_string())
             .replace("{delivery_id}", &id.to_string())
             .replace("{mirror_id}", &id.to_string())
+            .replace("{repo_id}", &id.to_string())
             .replace("{release_id}", &id.to_string())
             .replace("{asset_id}", &id.to_string())
             .replace("{task_id}", &id.to_string())
@@ -18074,6 +18095,293 @@ mod tests {
 
             let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks/{task_id}")).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// Phase 9, task 9a-1 (`tasks/phase-9-context.md` D12/D13/D18):
+    /// `system_repository`'s REST surface. `metadata::system_repository`'s
+    /// own test suite covers the trait/Postgres layer directly (the
+    /// D12/D14 constraints, the SPEC uniqueness index); what this module
+    /// adds is that the *route* wires D18's authorization split correctly
+    /// end to end — real HTTP, real casbin, real Postgres.
+    mod system_repositories_tests {
+        use super::*;
+
+        // `_`, not `-`: this fixture's own `unique` is used for both repo
+        // paths (`[A-Za-z0-9_-]`) and org slugs (`[A-Za-z0-9_]`, no `-`
+        // allowed) -- see `common::OrgSlug`'s own doc.
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}_{}", Uuid::new_v4().simple())
+        }
+
+        /// A root org plus a **`kind = SYSTEM`** org node, `owner` bound as
+        /// `Owner` directly (bypassing the HTTP auto-grant, which only
+        /// fires for `POST /orgs` with no parent -- same reasoning
+        /// `create_test_repo_in_new_org`'s own fixtures already accept).
+        async fn create_system_org(state: &AppState, owner: &str) -> common::OrgId {
+            let suffix = unique("system");
+            let id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(id, None, "System", common::OrgSlug::new(suffix).unwrap())
+                .await
+                .expect("failed to create system org fixture");
+            state
+                .organizations
+                .update_project_fields(id, metadata::OrgKind::System, None)
+                .await
+                .expect("failed to set kind = SYSTEM on the fixture org");
+            bind_and_invalidate(state, id, owner, metadata::Role::Owner, metadata::Effect::Allow).await;
+            id
+        }
+
+        /// A plain (non-SYSTEM) root org, `owner` bound as `Owner` --
+        /// `create_system_org`'s sibling for the "repo owned elsewhere in
+        /// the tree" half of every D12 test.
+        async fn create_plain_org(state: &AppState, owner: &str) -> common::OrgId {
+            let suffix = unique("org");
+            let id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(id, None, "Org", common::OrgSlug::new(suffix).unwrap())
+                .await
+                .expect("failed to create org fixture");
+            bind_and_invalidate(state, id, owner, metadata::Role::Owner, metadata::Effect::Allow).await;
+            id
+        }
+
+        /// D12's whole point, proven over real HTTP: a repository owned by
+        /// a completely different org subtree still joins a System's
+        /// composition and is listed there. `alice` is `Owner` of both
+        /// trees here only so the `POST` itself (which separately needs
+        /// `admin` on the repo, D18) can succeed -- the repository's
+        /// *ownership* (`other_org`) is never a descendant of the
+        /// System's own node.
+        #[tokio::test]
+        async fn a_repository_owned_by_a_different_org_subtree_joins_the_system_and_is_listed() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            let system_id = create_system_org(&state, "alice").await;
+            let other_org = create_plain_org(&state, "alice").await;
+            let repo_id = create_repo_in_org(&state, other_org, &unique("far-repo")).await;
+            let app = build_app(state);
+
+            let (status, added) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_id}/system-repositories"),
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "role": "IMPLEMENTATION" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "body: {added}");
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/orgs/{system_id}/system-repositories")).await;
+            assert_eq!(status, StatusCode::OK, "body: {listed}");
+            let listed = listed.as_array().unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0]["repo_id"], repo_id.as_uuid().to_string(), "a repo owned in an unrelated subtree must still be listed");
+            assert_eq!(listed[0]["role"], "IMPLEMENTATION");
+        }
+
+        /// D12's other half: one repository, two Systems at once --
+        /// something membership derived from the org `ltree` could never
+        /// express (a tree node has exactly one parent).
+        #[tokio::test]
+        async fn one_repository_belongs_to_two_systems_at_once() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            let system_a = create_system_org(&state, "alice").await;
+            let system_b = create_system_org(&state, "alice").await;
+            let owning_org = create_plain_org(&state, "alice").await;
+            let repo_id = create_repo_in_org(&state, owning_org, &unique("shared-lib")).await;
+            let app = build_app(state);
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_a}/system-repositories"),
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "role": "SDK" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_b}/system-repositories"),
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "role": "SDK" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let (_, listed_a) = get_json_as(&app, Some(&alice), &format!("/orgs/{system_a}/system-repositories")).await;
+            let (_, listed_b) = get_json_as(&app, Some(&alice), &format!("/orgs/{system_b}/system-repositories")).await;
+            assert_eq!(listed_a.as_array().unwrap().len(), 1, "{listed_a}");
+            assert_eq!(listed_b.as_array().unwrap().len(), 1, "{listed_b}");
+            assert_eq!(listed_a[0]["repo_id"], repo_id.as_uuid().to_string());
+            assert_eq!(listed_b[0]["repo_id"], repo_id.as_uuid().to_string(), "the same repository must be listed in both systems it belongs to");
+        }
+
+        /// D18's decisive test: `admin` on the System is not enough on its
+        /// own. Without the repository's own `admin` check, a System
+        /// becomes a way to pull someone else's private repository into
+        /// view -- **broken deliberately and watched fail** per
+        /// `self-ident.md`: commenting out the repo-admin `enforce` call in
+        /// `system_repositories::add_system_repository` turned this 403
+        /// into a 201. Restored before committing.
+        #[tokio::test]
+        async fn adding_a_repository_without_admin_on_it_is_forbidden_even_with_admin_on_the_system() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            // alice: Owner (admin+) on the System, nothing at all on
+            // mallory's own repository or org.
+            let system_id = create_system_org(&state, "alice").await;
+            let mallorys_org = create_plain_org(&state, "mallory").await;
+            let mallorys_repo = create_repo_in_org(&state, mallorys_org, &unique("mallorys-secret")).await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_id}/system-repositories"),
+                serde_json::json!({ "repo_id": mallorys_repo.as_uuid(), "role": "IMPLEMENTATION" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "admin on the System alone must not be enough to claim someone else's repository: {body}");
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/orgs/{system_id}/system-repositories")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed.as_array().unwrap().len(), 0, "the forbidden add must not have landed a row");
+        }
+
+        /// D18's other half: membership conveys no authority. A caller who
+        /// can `Read` the System itself but not one particular member
+        /// repository never sees that repository in the listing; a caller
+        /// who *can* read it, does. Same System, two callers, two
+        /// different results -- **broken deliberately**: removing the
+        /// per-item `enforce` loop in `list_system_repositories` (returning
+        /// every member unconditionally) turns bob's empty list into a
+        /// full one, restored before committing.
+        #[tokio::test]
+        async fn a_caller_who_cannot_read_a_member_repository_never_sees_it_while_one_who_can_does() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let bob = authenticated_as(&pool, "bob").await;
+            let carol = authenticated_as(&pool, "carol").await;
+
+            let system_id = create_system_org(&state, "alice").await;
+            let owning_org = create_plain_org(&state, "alice").await;
+            let repo_id = create_repo_in_org(&state, owning_org, &unique("member-repo")).await;
+
+            // bob: `Read` on the System node itself, nothing at all on the
+            // repository or its owning org.
+            bind_and_invalidate(&state, system_id, "bob", metadata::Role::Reader, metadata::Effect::Allow).await;
+            // carol: the same `Read` on the System, **plus** `Read` on the
+            // member repository's own owning org.
+            bind_and_invalidate(&state, system_id, "carol", metadata::Role::Reader, metadata::Effect::Allow).await;
+            bind_and_invalidate(&state, owning_org, "carol", metadata::Role::Reader, metadata::Effect::Allow).await;
+
+            let app = build_app(state);
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_id}/system-repositories"),
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "role": "IMPLEMENTATION" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let (status, bobs_view) = get_json_as(&app, Some(&bob), &format!("/orgs/{system_id}/system-repositories")).await;
+            assert_eq!(status, StatusCode::OK, "bob can read the System node itself: {bobs_view}");
+            assert_eq!(bobs_view.as_array().unwrap().len(), 0, "bob cannot read the member repository, so it must be absent, not merely redacted: {bobs_view}");
+
+            let (status, carols_view) = get_json_as(&app, Some(&carol), &format!("/orgs/{system_id}/system-repositories")).await;
+            assert_eq!(status, StatusCode::OK);
+            let carols_view = carols_view.as_array().unwrap();
+            assert_eq!(carols_view.len(), 1, "carol can read the member repository too, so it must appear: {carols_view:?}");
+            assert_eq!(carols_view[0]["repo_id"], repo_id.as_uuid().to_string());
+        }
+
+        /// D14: at most one `SPEC` repository per System -- **broken
+        /// deliberately**: temporarily removing the handler's pre-check
+        /// (falling through to the bare `add` call) still 500s on the
+        /// underlying partial-unique-index violation rather than landing a
+        /// second row, but loses the clean 409 this test actually pins;
+        /// restored before committing.
+        #[tokio::test]
+        async fn a_second_spec_repository_in_one_system_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            let system_id = create_system_org(&state, "alice").await;
+            let org = create_plain_org(&state, "alice").await;
+            let spec_repo_1 = create_repo_in_org(&state, org, &unique("spec-1")).await;
+            let spec_repo_2 = create_repo_in_org(&state, org, &unique("spec-2")).await;
+            let app = build_app(state);
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_id}/system-repositories"),
+                serde_json::json!({ "repo_id": spec_repo_1.as_uuid(), "role": "SPEC" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{system_id}/system-repositories"),
+                serde_json::json!({ "repo_id": spec_repo_2.as_uuid(), "role": "SPEC" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "a second SPEC repository on the same system must be rejected: {body}");
+
+            let (_, listed) = get_json_as(&app, Some(&alice), &format!("/orgs/{system_id}/system-repositories")).await;
+            assert_eq!(listed.as_array().unwrap().len(), 1, "the rejected second SPEC add must not have landed a row");
+        }
+
+        /// Every route 400s if `{id}` doesn't name a `kind = SYSTEM` org
+        /// node -- enforced in the handler (`system_repositories::
+        /// authorize_system`), not a database trigger, per this task's own
+        /// explicit instruction.
+        #[tokio::test]
+        async fn a_non_system_org_node_in_the_path_is_rejected_with_400() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            let plain_org = create_plain_org(&state, "alice").await;
+            let repo_id = create_repo_in_org(&state, plain_org, &unique("some-repo")).await;
+            let app = build_app(state);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/orgs/{plain_org}/system-repositories")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/orgs/{plain_org}/system-repositories"),
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "role": "IMPLEMENTATION" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) = delete_as(&app, Some(&alice), &format!("/orgs/{plain_org}/system-repositories/{repo_id}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
     }
 }
