@@ -335,3 +335,111 @@ schemas + paths. Applied cleanly to the real dev Postgres via `./scripts/migrate
   is a real refactor of the idiom across every one of those ~29 handlers and ~100 call sites, out of
   scope for this lint-debt cleanup, but it is the eventual right answer and should be picked up as
   its own task rather than re-litigated piecemeal at individual sites.
+
+## 9a-2 — OpenSpec spike: all three unknowns answered by running the real tool
+
+Everything below was obtained by installing `@fission-ai/openspec@1.11.0` and running it, and by
+running a throwaway `cargo test` against the real `GitBinaryBackend` — not by reading docs. The
+prototype (`openspec/` scratch tree and the appended `spike_gitmodules_and_gitlink_shape` test) is
+deleted; `crates/git/src/git_binary.rs` is byte-identical to its pre-spike state.
+
+### First, a correction: `npm view openspec` is not the tool
+
+The bare `openspec` npm name is an **abandoned 2019 placeholder** (version `0.0.0`, 4 files, 1275
+bytes, published by an unrelated author). The real project is
+[Fission-AI/OpenSpec](https://github.com/Fission-AI/OpenSpec) ([openspec.dev](https://openspec.dev/)),
+published as **`@fission-ai/openspec`**. Building 9a-3 on the wrong package would have been a
+serious, silent error. **Always install by the scoped name.**
+
+### (a) The real generated shape — and the proposal document is out of date
+
+`openspec init . --tools none` creates **only `openspec/config.yaml`** (`schema: spec-driven`);
+`specs/` and `changes/` are created on demand, not scaffolded. Two corrections follow:
+
+- **`tasks/ai_native_git_multirepo_sdd_architecture.md` sketched a `config.yaml`, and the project's
+  own README currently documents `project.md` + `AGENTS.md`. As of 1.11.0 the tool really does use
+  `openspec/config.yaml`** — the proposal happened to be right and the README stale. Trust the
+  running tool over both.
+- The real tree is `openspec/specs/<capability>/spec.md`, `openspec/changes/<name>/{proposal.md,
+  tasks.md,specs/<capability>/spec.md}`, and archived changes land at
+  `openspec/changes/archive/<YYYY-MM-DD>-<name>/`. **The archive directory name is date-prefixed**,
+  which matters for 9a-4's projection: a change's identity is its name, not its directory basename.
+
+Spec markdown, exactly as the tool validates and emits it:
+
+```markdown
+# <Capability title>
+
+## Purpose
+<one paragraph>
+
+## Requirements
+
+### Requirement: <name>
+The system SHALL ...
+
+#### Scenario: <name>
+- **WHEN** ...
+- **THEN** ...
+```
+
+Change deltas carry the operation as a heading — `## ADDED Requirements`, `## MODIFIED
+Requirements`, `## REMOVED Requirements` — over the same `### Requirement:` / `#### Scenario:`
+body shape.
+
+The CLI surface is much larger than the README suggests, and several commands are directly
+relevant later: `validate --specs --strict --json`, `show --json`, `list --specs`, `doctor`
+(relationship health), `context` (working context for an OpenSpec root), and **`store`** —
+"standalone OpenSpec repos you register on this machine", which is the tool's own answer to
+**D14**'s dedicated spec repository and worth revisiting before 9d.
+
+### (b) D4 confirmed — with a hard positional constraint the docs never mention
+
+`<!-- id: REQ-REL-001 -->` **survives vanilla OpenSpec untouched**, and this was proven twice over:
+
+1. `openspec validate --specs --strict` passes on a spec carrying ID comments, exit `0`,
+   byte-identical result to the same spec without them.
+2. **The stronger test — a full round-trip.** A change proposal was authored, validated, and
+   `openspec archive`d, which **rewrites the whole main spec file**. Every ID comment survived that
+   rewrite verbatim, including `REQ-REL-003` carried in from the change delta. The tool treats the
+   comment as opaque requirement body text and never strips, reorders, or reformats it.
+
+**But position is load-bearing, and getting it wrong fails silently.** `show --json` reveals the
+parser's real associations:
+
+- ID on the line **immediately after** `### Requirement: <name>` → lands in *that* requirement's
+  `text`. Correct.
+- ID on the line **before** the heading → lands in the **previous requirement's last scenario
+  `rawText`**. It still validates `--strict` and still survives archive — but it is attached to the
+  wrong requirement, and `archive`'s rewrite made this visible by inserting a blank line that
+  permanently orphaned it from the heading it was meant for.
+
+**Therefore D4 gains a rule for 9a-3's parser and 9a-6's allocator: the ID comment is emitted, and
+only ever recognised, on the line immediately following its `### Requirement:` heading.** An ID
+found anywhere else is a projection error, not a requirement identity — exactly the `parse_error`
+path the git-as-source-of-truth pattern already has a home for.
+
+### (c) D20 confirmed on `.gitmodules`, plus a better fact and a real latent bug
+
+Run against a real bare repo with a genuine `git submodule add`:
+
+- **`.gitmodules` reads cleanly through the existing `read_blob_at_path`.** Plain root blob, exact
+  content, no special handling. **D20's core claim holds and needs no new git API.**
+- **Better than expected: the pinned revision is already available too.** `list_tree` on the parent
+  directory returns the gitlink entry with `oid` equal to *the submodule's pinned commit sha*
+  (asserted equal to the library repo's own `rev-parse` output). So the dependency graph is not just
+  declarative — **which commit of the shared library each microservice actually pins is a fact we can
+  already read**, with nothing new built. That is the difference between a dependency list and a
+  dependency *fact*, and it lands for free.
+- **Caveat for 9d: a submodule is indistinguishable from a file through `TreeEntry`.** `list_tree`
+  reports the gitlink as `is_dir: false`, and `TreeEntry` carries `{name, oid, is_dir}` with **no
+  mode**, so mode `160000` is not recoverable. Identifying which tree paths are gitlinks requires
+  cross-referencing the paths declared in `.gitmodules`. Workable, and enough for 9d — but it means
+  `.gitmodules` is not merely convenient, it is *required* to interpret the tree.
+- **Latent bug found (new debt, tracked as 9a-2d):** `read_blob_at_path` on a gitlink path returns a
+  hard `Err`, not `None` — `"An object with id <sha> could not be found"`, because the object lives
+  in another repository. `apps/server/src/browse.rs:185` maps that to a logged failure and a 500. So
+  **clicking a submodule in the file browser is a server error today**, and it will be hit
+  immediately by the very 16-repo submodule-based system Phase 9 is meant to onboard. The fix is
+  small and belongs with 9d, not here: treat a gitlink as its own entry kind rather than a missing
+  blob.
