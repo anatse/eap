@@ -1,0 +1,192 @@
+# Phase 9 — Context & Decisions (append-only)
+
+Companion to `tasks/phase-9-specification-traceability.md`. This file is the durable
+reasoning: what was decided and *why*, what was rejected, and what a cold-start session must
+not re-derive. The task table stays scannable; the argument lives here.
+
+---
+
+## 2026-08-27 — Phase 9 scoped from `tasks/ai_native_git_multirepo_sdd_architecture.md`
+
+### Where the idea came from
+
+The user brought a 38-section product-vision document proposing that the platform model a
+**System** (multi-repository engineering boundary) rather than only repositories, with
+OpenSpec-style SDD as a first-class subsystem. Phase 9 is the implementable subset of that
+document, cut across four rounds of architect/user review on 2026-08-27.
+
+### The honest audit that shaped the cut
+
+Roughly 40% of the proposal is already built or half-built, and the document did not know it:
+
+| Proposal section | Real state before Phase 9 |
+|---|---|
+| §22 Agent as identity | **Built** — `pat.kind = agent`, scopes, `tool_allowlist`, `path_globs` |
+| §23 Artifact provenance | **Built** — `agent_provenance` (model_id/prompt_hash/session_id) |
+| §24 Agent permission separation | **Built** — allowlist + `repo_ids` + path globs on the token |
+| §26 Hierarchical policies | **Half** — org `ltree` + branch-protection default inheritance |
+| §25 Approval policies | **Half** — Merge Gate + `required_approvals`, no risk/capability scoring |
+| §27 Knowledge graph | **Half** — `arch_element`/`arch_relation` + rationale graph, but per-repo |
+| §8 Dependency graph | **Half** — `arch_relation` with kind/protocol, declared, per-repo |
+| §15 Traceability | **Half** — `explain_commit` already walks commit → MR → reviews → task refs → decision records |
+| §14 Requirement IDs | **Nothing** |
+| §6 Initiative / Change | **Nothing** |
+| §10 Context snapshot | **Nothing** |
+| §4 Specs above the repository | **Nothing** |
+
+The structural finding behind all of it: **`arch_source` is `PRIMARY KEY (repo_id)`;
+`decision_record`, `agent_task`, `task_reference` are all `repo_id NOT NULL`.** Before Phase 9
+the platform had no engineering entity above the repository except the organization.
+
+**The framing that made the epic tractable:** `explain_commit` already answers "why does this
+code exist" through commit → MR → reviews → tasks → decisions. Phase 9 is not a new
+traceability system — it adds the **missing top node of that existing chain: the requirement.**
+
+### Deliberately excluded from Phase 9 (and why)
+
+| Proposal section | Verdict |
+|---|---|
+| §16 Level 3 semantic AI drift detection | Deferred. Expensive, unreliable; the proposal itself calls it advisory. Level 1 (structural) gives most of the value for a fraction of the work |
+| §11 Context Pack | Deferred. `semantic_search_commits` / `find_code_references` / `explain_commit` already exist — a context pack is their bundle. Hard to evaluate, easy to get wrong |
+| §17 Contract registry | Deferred until the real multi-repo system is onboarded and has a consumer |
+| §19 Rollout, §20 Cross-repo CI, §21 System Revision | Deferred. System Revision has no consumer until cross-repo CI exists |
+| §28 Natural-language query | Deferred. Typed MCP is more useful and more verifiable than NL→query |
+
+### The product criterion (standing rule, applies beyond Phase 9)
+
+A feature belongs inside the Git server only if it strengthens at least one of:
+
+1. **Platform facts** — commits, MRs, reviews, check runs, releases the platform already owns;
+2. **Cross-repository coordination**;
+3. **Agent-native MCP access**.
+
+Anything that strengthens none of the three is a second OpenSpec CLI and should not be built
+here. OpenSpec's own CLI already handles files-in-a-directory; our value is exclusively in
+those three axes.
+
+---
+
+## 2026-08-27 — What changed when the real multi-repo system appeared
+
+The first cut deferred all cross-repository work ("9f, someday") on one argument: *this project
+is a monorepo, so we cannot dogfood multi-repo, and building it blind is the classic way to
+build the wrong thing.*
+
+**That premise turned out to be false.** The user has a separate real system — **16
+repositories, microservices plus shared libraries wired in as git submodules** — which they
+plan to onboard as the validation target. Cross-repo therefore moved from speculative to a
+first-priority requirement, and the sequencing was rebuilt around it.
+
+**What survived the change unharmed:** D6 (`spec_change` ⟂ `repository_change`) and D8
+(requirement not owned by a repository) were already multi-repo-correct. The model did not
+need rework — only the ordering did, plus three cheap shape fixes folded into 9a/9b.
+
+**Honest cost of the re-prioritisation:** the bounded slice grew from 11 tasks to 14, because
+the multi-repo data model moved *into* 9a/9b instead of waiting. Recorded so it is not a
+surprise later.
+
+**Splitting this project into several repositories to exercise multi-repo was explicitly
+rejected by the user** — and correctly: it would be contorting the codebase to fit a test.
+
+---
+
+## Decision register
+
+Decisions are numbered and permanent. A superseded decision is struck through in place, never
+deleted, so a cold-start session can see what was tried.
+
+| # | Decision | Reasoning |
+|---|---|---|
+| **D1** | **System is an organization node.** `organization.kind ∈ {ORGANIZATION, GROUP, SYSTEM}`; `is_project` is removed with a backfill | A second parallel hierarchy would mean a second membership model, a second authorization story, a second source of truth. The org `ltree` + casbin resolution already exist. But a boolean is already an implicit discriminator — `architecture_doc` only makes sense on a System node, and Phase 9 would add more such fields. Typed node, not a new hierarchy |
+| **D2** | **Git is the source of truth; Postgres is a projection.** Same `source_sha` / `last_good_sha` / `parse_error` shape as `arch_source` | We are a Git platform. Putting the one artifact type that most needs review, history, blame, branching and MR-based approval into a table instead of git would be absurd. This also makes OpenSpec compatibility native (the files *are* the OpenSpec files) and lets a spec change be reviewed in the same MR as the code implementing it — the whole point of SDD. A broken push records the error and never destroys the last good projection |
+| ~~**D3**~~ | ~~`organization.spec_repo_id` names the spec repository~~ | **Superseded by D12/D13** — the spec repo is a membership row with `role = SPEC`, not a column. One concept instead of two |
+| **D4** | **Requirement IDs are mandatory and immutable**, carried in markdown as `<!-- id: REQ-REL-001 -->` next to the heading | First proposed as "derived key + optional alias"; the user rejected it and was right. A key derived from path+heading breaks exactly when it is most needed — on rename — and the entire value of traceability rests on surviving refactors. An HTML comment is invisible when rendered, ignored by any markdown parser, per-requirement, and survives the heading being renamed, so vanilla OpenSpec still reads the file unchanged |
+| **D5** | **The platform allocates IDs** (`POST .../requirement-ids?prefix=REL`); a duplicate within one System is a projection error | The author must not have to invent IDs by hand, but once assigned an ID never changes. Uniqueness is enforced where the facts are — at projection time |
+| **D6** | **`spec_change` ⟂ `repository_change`** are separate entities. MVP is 1:1, the model is 1:N | Costs one table today; costs a rewrite of the conceptual model in six months. With 16 repositories this stopped being insurance and became load-bearing |
+| ~~**D7**~~ | ~~`spec_change` carries `spec_revision` / `architecture_revision` / `created_from_sha`~~ | **Superseded by D16** — once the spec repo is just a member with `role = SPEC`, its sha is an ordinary snapshot row. Baseline belongs in one place, not two. Only `created_from_sha` (provenance of the change itself, not a baseline) stays on `spec_change` |
+| **D8** | **A requirement is not owned by a repository.** `repo_id` appears only on implementation links | `REQ-REL-042` exists independently of how many repositories turn out to be needed to implement it. Ownership by repository is precisely the defect this phase exists to fix |
+| **D9** | **Links are by stable ID, never by name.** Phase 8 is corrected separately as **8h** | Investigating this surfaced a real latent defect: Phase 8's model is *already* name-based throughout — `arch_element` is `UNIQUE (repo_id, name)` with a per-import UUID, and `arch_relation` stores `from_name`/`to_name` as plain strings, not FKs. Renaming an element in `architecture.yaml` today silently orphans its relations. Everything Phase 9 creates uses stable IDs from day one; fixing Phase 8 is real work with a wider blast radius and is **not on the dogfood critical path** |
+| **D10** | **`§4.15 Specification & Traceability`** is the concrete subsystem; **Engineering Intelligence Layer** is the umbrella term covering `architecture` + `spec` + `intelligence` + agent context. Crate is `spec` | Keeps the section name honest about what it contains while giving the layer above it a name for design conversations |
+| ~~**D11**~~ | ~~`spec_change` *is* the Initiative; two levels, never three~~ | **Revised by D17.** The two-level shape stands for MVP, but equating the concepts permanently was overreach |
+| **D12** | **System membership is explicit** via `system_repository (system_id, repo_id, role)`, never derived from the org `ltree` | The decisive argument is the user's real topology: shared libraries wired in as submodules **must** participate in several Systems at once, which ltree-derived membership physically cannot express. Deriving membership from the tree also forces the administrative hierarchy to mirror the system architecture — an unnecessary constraint. Org-tree owns *ownership / permissions / administrative hierarchy*; `system_repository` owns *engineering composition*. Different relations |
+| **D13** | **Membership carries a role** — `SPEC`, `IMPLEMENTATION`, `INFRASTRUCTURE`, `DOCUMENTATION`, `TEST`, `SDK`, `OTHER` — stored as `TEXT` + `CHECK`, not a closed enum type | An agent then knows immediately which repo defines behaviour, which implement it, which verify it — useful for impact analysis, workspace routing and (later) context packs. Role is membership-scoped rather than repo-scoped because the same repo can play different parts in different Systems. `TEXT` + `CHECK` matches this codebase's own precedent (`arch_element.kind`, `agent_task.status`) and makes extending the vocabulary an additive migration |
+| **D14** | **A multi-repo System keeps its specs in a dedicated spec repository** | Neutral system-level source of truth. Putting specs inside one of the implementation repos would give that repo unearned special status. Specs describe the System; repositories implement it |
+| **D15** | **`repository_change` is created at planning/scope time**, not at agent adoption. Lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` | Originally adoption created it, which was backwards: scope must be visible *before* agents start, or "this change affects 7 repositories" cannot be shown at all. Scope is declared in git (`openspec/changes/<slug>/scope.yaml` — an ordinary extra file that vanilla OpenSpec ignores); status is execution state |
+| **D16** | **Baseline is an immutable snapshot**: `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)`, covering the spec repo and implementation repos uniformly | A snapshot is taken once and never updated; `repository_change.status` mutates constantly. Mixing immutable and mutable facts in one row invites accidental overwrite. Keeping it a separate table also leaves room for contract/dependency/policy versions later. If re-baselining a long-running change is ever needed, adding `snapshot_seq` to the PK is additive, not a restructure |
+| **D17** | **`spec_change` is the top executable change unit, but is not permanently identified with "Initiative."** No grouping layer is built now, and **no `parent_change_id` is added** | The user's counter-example is real: "Move to OIDC" may legitimately contain three independent OpenSpec changes each with its own lifecycle. But a self-referencing `parent_change_id` makes `spec_change` polymorphic — a row becomes either container or leaf and every query must know which, the classic adjacency-list-for-two-things smell. Adding a nullable FK to a future `initiative` table later is a trivial additive migration; unwinding a self-reference is not. So: add nothing, just stop calling it Initiative |
+| **D18** | **Membership is a claim, not a grant.** Reading a System's repositories ACL-filters per repository; **adding** a repository to a System requires `admin` **on that repository** | Direct security consequence of D12: once a System can claim a repo from another branch of the org tree, membership must convey no authority, or it becomes a privilege-escalation path — pull someone's private repo into your System and see it listed. The per-item filtering pattern already exists (`list_repositories` in MCP) |
+| **D19** | **`repository_change` is reconciled on reimport, never wholesale-replaced.** Match on `(spec_change_id, repo_id)`; status survives | `spec_requirement` is a pure projection and is safe to rebuild wholesale. `repository_change` is a hybrid — scope declared in git, status mutated by execution. Wholesale replacement would mean any push to the spec repo silently resets progress across every repository. Same hazard already avoided by keeping `spec_change_task` and `agent_task` as separate tables |
+| **D20** | **The submodule dependency graph comes from `.gitmodules`** — factual, not inferred, and needs no git-backend change | `.gitmodules` is an ordinary root file readable through the existing `read_blob_at_path`. Change a shared library → every repo whose `.gitmodules` points at it is affected, computed from a fact rather than a heuristic. This makes 9g (impact analysis) far cheaper than first estimated and turns proposal §8 from "build a system" into "parse an ini file". **Caveat for 9d:** gitlink tree entries are deliberately unrepresented in the tree model (`crates/git/src/lib.rs:131`), so resolving *which commit* a submodule is pinned at needs a small git-layer addition — not required for the dependency graph, required for workspace checkout |
+
+---
+
+## The seam between `architecture.yaml` and OpenSpec
+
+Two declarative models will live in the spec repository. They are complementary, not
+duplicated, and the boundary is:
+
+- **`architecture.yaml` — structure.** Elements, relations, bindings to repositories/paths, stands.
+- **`openspec/specs/` — behaviour.** Requirements and scenarios.
+
+The join is `spec_requirement.capability_id` ↔ the architecture element's stable ID:
+
+```
+Requirement  ──belongs_to──▶  Capability  ──implemented_by──▶  Architecture elements
+                                                                      │
+                                                               bound_to (arch_binding)
+                                                                      ▼
+                                                          Repositories / source paths
+```
+
+This turns proposal §9 (impact analysis) from "build an impact-analysis system" into "do a
+join over data that already exists" — which is why 9g is cheap **once 8h gives architecture
+elements stable IDs** (D9). Until then `spec_requirement.capability_id` holds a `CAP-*` string
+as a **spec-side declaration**, not an FK. Whether a matching architecture element exists is a
+later question and deliberately not a 9a–9c concern.
+
+---
+
+## Onboarding the 16-repository system — recommended on-ramp
+
+Making a young platform the primary git host for someone's live 16-repository system on day
+one would be reckless, and saying so is part of the job. The safe on-ramp already exists:
+
+1. Import all 16 as **pull mirrors** (NF-33) — upstream stays authoritative, zero risk to
+   their real development.
+2. The platform provides only the **Engineering Intelligence layer** at first: specs, changes,
+   requirements, agent tasks, architecture projection, impact analysis.
+3. When trust is earned, `detach` (already built) turns a mirror into an ordinary repository.
+
+This is also better for us: 16 real repositories with real history are a genuine scale test of
+import and projection that a monorepo cannot provide.
+
+---
+
+## Sequencing rationale
+
+```
+9a  System + specs foundation      kind, system_repository, stable IDs, spec projection
+9b  System-level changes           spec_change ⟂ N × repository_change, scope, snapshot
+9c  Agent-native SDD               MCP, adopt tasks → agent_task
+       ← DOGFOOD ON THIS MONOREPO (N=1) →
+9d  Multi-repo agent workspace     coordinated branches, workspace status/diff, task routing
+       ← DOGFOOD ON THE 16-REPO SYSTEM →
+9e  Traceability                   requirement → repository_change → agent_task → commit/MR
+9f  Coverage + structural drift    check run through the existing Merge Gate
+9g  Impact analysis                arch_binding join + .gitmodules graph (needs 8h)
+```
+
+**Why the multi-repo *data model* is in 9a/9b but multi-repo *operations* are in 9d:** no early
+table may accidentally assume `N = 1`, but coordinated branch creation and workspace diff are
+operations over a model, not model shape. Building the model right costs three cheap columns;
+building the operations costs a slice.
+
+**Why 9a–9c are still dogfooded on this monorepo first:** iteration is far faster here, and
+`N = 1` is a special case of the model, not a different shape. To keep that from being an act
+of faith, **9b-5 imports 2–3 of the real 16 repositories and drives a change spanning them** —
+three are enough to falsify any accidental single-repo assumption; sixteen are not needed for
+that.
+
+**Why 9c is the payoff point, not the end of the phase:** after 9a+9b+9c an OpenSpec change
+becomes real agent tasks through MCP, and the platform starts dogfooding its own SDD. Old
+backlog tails are explicitly *not* scheduled ahead of it.

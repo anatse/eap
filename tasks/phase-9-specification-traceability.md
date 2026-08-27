@@ -1,0 +1,93 @@
+# Phase 9 — Specification & Traceability (SDD)
+
+**Goal (`ARCHITECTURE.md` §4.15):** give the platform an engineering entity **above the
+repository** — a System with specifications, requirements that carry stable identity, and
+changes that span many repositories — so that AI agents work from the system's engineering
+model instead of rebuilding system understanding from source code on every task.
+
+**Scoped 2026-08-27** from `tasks/ai_native_git_multirepo_sdd_architecture.md` across four
+rounds of architect/user review. **Read `tasks/phase-9-context.md` before touching any row
+here** — it holds decisions **D1–D20**, the audit of what the proposal already had built, and
+the reasoning for every shape below. Nothing in this table should be re-derived.
+
+**Entry criteria met:** Phase 1 (org `ltree` hierarchy, casbin authorization), Phase 2 (Merge
+Gate, check-run API), Phase 7 (MCP gateway, agent PATs, rationale graph), Phase 8a–8e
+(architecture projection, the `source_sha`/`last_good_sha`/`parse_error` pattern this phase
+copies), backlog item 9 (`agent_task` queue, the adoption target) — all `DONE`.
+
+**The product criterion, applied to every row below** (`phase-9-context.md`): a feature belongs
+here only if it strengthens **platform facts**, **cross-repo coordination**, or **agent-native
+MCP**. Anything else is a second OpenSpec CLI.
+
+---
+
+## Slice map
+
+| Slice | Scope | State |
+|---|---|---|
+| **9a** | System + specs foundation — `organization.kind`, `system_repository`, stable `REQ`/`CAP` identity, spec projection | `TODO` |
+| **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `TODO` |
+| **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `TODO` |
+| — | **← payoff point: dogfood on this monorepo (N=1) →** | |
+| **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `TODO` (decompose when started) |
+| — | **← dogfood on the real 16-repository system →** | |
+| **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TODO` (decompose when started) |
+| **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `TODO` (decompose when started) |
+| **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (**requires 8h**) | `TODO` (decompose when started) |
+
+9d–9g stay undecomposed until work begins — the same "decompose an XL only when it starts"
+convention Phases 7 and 8 already use, and here it is load-bearing: **9d/9e are deliberately
+designed only after the real 16-repository system has been driven through 9a–9c**, so their
+shape comes from experience rather than speculation.
+
+**Known debt this phase depends on but does not fix — 8h:** Phase 8's model is name-based
+(`arch_element` is `UNIQUE (repo_id, name)` with a per-import UUID; `arch_relation` stores
+`from_name`/`to_name` as strings, not FKs), so renaming an element silently orphans its
+relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
+`tasks/phase-8-architecture-model.md`.
+
+---
+
+## 9a — System + specs foundation
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9a-0** | `organization.kind ∈ {ORGANIZATION, GROUP, SYSTEM}`; backfill `is_project = true → SYSTEM`; drop `is_project`. Thread through metadata/REST/OpenAPI and the web panel (`ProjectPanel.tsx` → kind selector). **Same commit updates `ARCHITECTURE.md` §4.15 and `DELIVERY_PLAN.md` Phase 9** so the compass never drifts (principle §6) | Existing project-marked orgs come back as `SYSTEM`; switching kind works in a real browser; OpenAPI contract test green | Sonnet | `TODO` |
+| **9a-1** | `system_repository (system_id, repo_id, role)` with `role` as `TEXT` + `CHECK` (**D13**); REST create/list/delete. **Enforce D18:** listing ACL-filters per repository; adding a repo requires `admin` **on that repository**, not on the System | A repo in a *different* org subtree joins a System and is listed; a caller without `admin` on it is refused with 403; a caller who cannot read it never sees it in the listing (negative test, not just the happy path) | Sonnet | `TODO` |
+| **9a-2** | **SPIKE (throwaway, principle §3).** Three unknowns: (a) the exact OpenSpec markdown shape as the real tool emits it; (b) that `<!-- id: REQ-... -->` survives vanilla OpenSpec tooling untouched (**D4**); (c) that `.gitmodules` reads cleanly through the existing `read_blob_at_path` (**D20**) | All three answered in writing in `phase-9-context.md`, each proven by running something, not by reading docs. Prototype code is deleted | **Opus** | `TODO` |
+| **9a-3** | New crate `crates/spec` + parser for `openspec/specs/<capability>/spec.md` → Capability / Requirement / Scenario with stable IDs. Missing ID → a **finding** (requirement still projected under a provisional key, so it is visible); duplicate ID within a System → **error** (**D5**) | Unit tests over real fixture files, round-trip; both error paths pinned by a test that fails if the check is removed | **Opus** | `TODO` |
+| **9a-4** | Schema + store: `spec_source` (PK `repo_id`, plus `system_id`, `scope ∈ {SYSTEM, REPOSITORY}`, `source_sha`, `last_good_sha`, `parse_error`), `spec_capability`, `spec_requirement`, `spec_scenario`. Pure projection — safe to rebuild wholesale (**contrast D19**) | Real Postgres; **a push of a broken spec file records the error and leaves the last good projection intact** — verified by breaking it, not assumed | Sonnet | `TODO` |
+| **9a-5** | Reimport trigger on push to the System's `role = SPEC` repository's default branch (reuse the architecture-import trigger shape) + REST read: capabilities, requirements, one requirement by ID | A real push to a real repository produces a real projection, read back over real HTTP | Sonnet | `TODO` |
+| **9a-6** | ID allocation: `POST /systems/{id}/spec/requirement-ids?prefix=REL` → next free `REQ-REL-00N` (**D5**) | Two concurrent allocations do not collide (real concurrent test, real Postgres) | Sonnet | `TODO` |
+
+## 9b — System-level changes
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9b-1** | Schema + parser for `openspec/changes/<slug>/`: `spec_change` (system-scoped, `created_from_sha`), `spec_change_delta` (`requirement_id`, `ADDED`/`MODIFIED`/`REMOVED`), `spec_change_task`. **No `parent_change_id` (D17)** | A real change directory projects; a delta referencing a not-yet-existing requirement (`ADDED`) is valid, not an error | Sonnet | `TODO` |
+| **9b-2** | `repository_change`: scope declared in `openspec/changes/<slug>/scope.yaml`, lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` (**D15**). **Reconciling upsert on `(spec_change_id, repo_id)` — never wholesale replace (D19)** | A change declaring 3 repositories shows 3 `PLANNED` rows before any agent starts. **Then: advance one to `IN_PROGRESS`, push an unrelated edit to the spec repo, and prove the status survived** — this is the test that fails if D19 is violated | Sonnet | `TODO` |
+| **9b-3** | `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)` — immutable baseline covering the `SPEC` repo and implementation repos uniformly (**D16**) | Taking a snapshot pins every scoped repository's real current sha; a later push to any of them does not alter the recorded snapshot | Sonnet | `TODO` |
+| **9b-4** | REST read: changes, one change with its deltas, tasks, scope and snapshot | Real HTTP against a real projected change | Sonnet | `TODO` |
+| **9b-5** | **Falsification of `N = 1`.** Import 2–3 repositories from the real 16-repository system as pull mirrors; declare a `spec_change` spanning them; drive it through scope + snapshot | A change genuinely spanning three real repositories with real history projects correctly. **Any place that silently assumed a single repository is found here, not in 9d** | Sonnet | `TODO` |
+
+## 9c — Agent-native SDD
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `TODO` |
+| **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `TODO` |
+| **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `TODO` |
+
+---
+
+## Exit criteria for the bounded slice (9a–9c)
+
+1. A real `openspec/` tree, pushed to a real repository, produces a real projection — with a
+   broken push proven not to destroy it.
+2. A `spec_change` spanning three real repositories from the 16-repository system shows its
+   scope **before** any agent starts, and its baseline snapshot is immutable.
+3. An agent, over the real `/mcp` route, reads a change, adopts its tasks, claims one and
+   completes it — with the requirement still reachable from the task.
+4. **The next platform feature is built through this loop.**
+5. Deleting `crates/spec` and its routes leaves the rest of the platform fully functional — the
+   same zero-coupling invariant every other read-model layer in this plan already proves.
