@@ -465,7 +465,10 @@
   "project_panel": {
     "title": "Project",
     "badge": "Project",
-    "mark_as_project": "Mark this node as a project",
+    "kind_label": "Node kind",
+    "kind_ORGANIZATION": "Organization",
+    "kind_GROUP": "Group",
+    "kind_SYSTEM": "System",
     "doc_placeholder": "Describe this project and how its repositories/services relate to each other — for both AI agents and humans.",
     "saving": "Saving…",
     "save": "Save"

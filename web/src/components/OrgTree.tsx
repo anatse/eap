@@ -139,7 +139,7 @@ export function OrgTree({
               <ChevronRight className="size-3.5" />
             )}
           </button>
-          {org.is_project ? (
+          {org.kind === "SYSTEM" ? (
             <FolderKanban className="size-4 shrink-0 text-primary" aria-label="Project" />
           ) : (
             <Building2 className="size-4 shrink-0 text-muted-foreground" />

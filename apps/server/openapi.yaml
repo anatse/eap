@@ -2083,12 +2083,13 @@ paths:
       operationId: patchOrg
       summary: Rename an org node and/or set its "Project" fields (all fields optional, applied independently).
       description: >
-        slug renames the node (and so its path). is_project marks this
-        node as a real project, a pure UI/navigation marker never
-        consulted by authorization. architecture_doc sets the project
-        architecture doc; an empty string clears it back to null;
-        omitting it entirely leaves whatever is already stored
-        untouched. Any subset of the three may be sent in one request.
+        slug renames the node (and so its path). kind marks this node's
+        type (ORGANIZATION, GROUP, or SYSTEM), a pure UI/navigation
+        marker never consulted by authorization; an unknown kind is a
+        400. architecture_doc sets the project architecture doc; an
+        empty string clears it back to null; omitting it entirely leaves
+        whatever is already stored untouched. Any subset of the three
+        may be sent in one request.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -4976,8 +4977,10 @@ components:
       properties:
         slug:
           type: string
-        is_project:
-          type: boolean
+        kind:
+          type: string
+          enum: [ORGANIZATION, GROUP, SYSTEM]
+          description: An unknown kind is rejected with 400.
         architecture_doc:
           type: string
           description: An empty string clears it back to null; omit the field entirely to leave it untouched.
@@ -4993,7 +4996,7 @@ components:
             operation's description (Finding 8).
     OrgResponse:
       type: object
-      required: [id, parent_id, name, slug, path, is_project]
+      required: [id, parent_id, name, slug, path, kind]
       properties:
         id:
           type: string
@@ -5009,9 +5012,10 @@ components:
         path:
           type: string
           description: The ltree-style dotted path from the root (§4.4a).
-        is_project:
-          type: boolean
-          description: 'A pure UI/navigation marker ("Наброски" idea #1) — never consulted by authorization.'
+        kind:
+          type: string
+          enum: [ORGANIZATION, GROUP, SYSTEM]
+          description: 'A pure UI/navigation marker ("Наброски" idea #1, typed per Phase 9 D1) — never consulted by authorization. SYSTEM is the node kind that owns specs and cross-repo composition (§4.15).'
         architecture_doc:
           type: string
           nullable: true

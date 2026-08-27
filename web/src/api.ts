@@ -68,13 +68,15 @@ export interface BlameLine {
   content: string;
 }
 
+export type OrgKind = "ORGANIZATION" | "GROUP" | "SYSTEM";
+
 export interface OrgSummary {
   id: string;
   parent_id?: string;
   name: string;
   slug: string;
   path: string;
-  is_project: boolean;
+  kind: OrgKind;
   architecture_doc?: string | null;
 }
 
@@ -914,12 +916,13 @@ export async function renameOrg(orgId: string, slug: string): Promise<OrgSummary
   return (await res.json()) as OrgSummary;
 }
 
-/// `PATCH /orgs/{id}` -- the "Project" fields half ("Наброски" idea #1),
-/// same route `renameOrg` above uses for its own field, applied
-/// independently server-side. `architectureDoc: ""` clears it back to
-/// null; `undefined` leaves whatever is already stored untouched.
-export async function updateOrgProjectFields(orgId: string, isProject: boolean, architectureDoc?: string): Promise<OrgSummary> {
-  const body: Record<string, unknown> = { is_project: isProject };
+/// `PATCH /orgs/{id}` -- the "Project" fields half ("Наброски" idea #1,
+/// typed per Phase 9 D1), same route `renameOrg` above uses for its own
+/// field, applied independently server-side. `architectureDoc: ""`
+/// clears it back to null; `undefined` leaves whatever is already
+/// stored untouched.
+export async function updateOrgProjectFields(orgId: string, kind: OrgKind, architectureDoc?: string): Promise<OrgSummary> {
+  const body: Record<string, unknown> = { kind };
   if (architectureDoc !== undefined) body.architecture_doc = architectureDoc;
   const res = await apiMutate(`/orgs/${orgId}`, "PATCH", body);
   await expectOk(res, "PATCH org");

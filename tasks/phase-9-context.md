@@ -190,3 +190,33 @@ that.
 **Why 9c is the payoff point, not the end of the phase:** after 9a+9b+9c an OpenSpec change
 becomes real agent tasks through MCP, and the platform starts dogfooding its own SDD. Old
 backlog tails are explicitly *not* scheduled ahead of it.
+
+---
+
+## 2026-08-27 — 9a-0 done: `organization.kind` replaces `is_project`
+
+Mechanical, as planned — no deviation from D1. Notes for a cold-start session:
+
+- **Real backfill proof, not simulated.** The live dogfood Postgres had exactly two orgs with
+  `is_project = true` (`Project Verify …`) before this ran. `./scripts/migrate.sh` reported
+  `Rows affected: 2` for `0063-organization-kind.sql`'s backfill `UPDATE`, and both now read
+  `kind = 'SYSTEM'` — checked directly over `psql`, not inferred from the migration text.
+- **The Rust-level pinning test can't reuse `organization`'s own real schema**, because
+  `is_project` is dropped in the *same* migration that adds `kind` — by the time any test runs,
+  there is no live row shaped like the pre-migration table. Followed `metadata::lib::tests::
+  the_nf11_backfill_query_...`'s own precedent instead: replay the literal backfill statement
+  against a throwaway table shaped like `organization` was mid-migration. Broken deliberately
+  (`WHERE is_project` → `WHERE NOT is_project`) and watched it fail before trusting it green.
+- **sqlx 0.9 gotcha:** a dynamically-built table name (needed so concurrent test runs sharing
+  one ephemeral DB can't collide on `CREATE TABLE`) trips sqlx 0.9's "dynamic SQL strings should
+  be audited" guard rail on `query`/`query_as`. Fixed with `sqlx::AssertSqlSafe(format!(...))` —
+  same escape hatch `test-support::ephemeral_db_pool` already uses for its own per-test database
+  name, not a new pattern.
+- **Clippy baseline unchanged at exactly 16** (`result_large_err`, all pre-existing) — the new
+  `orgs::parse_kind` helper got the same `#[allow(clippy::result_large_err)]` its precedent
+  (`agent_tasks::parse_priority`) already carries, so it never became a 17th.
+- **Live check:** a real Playwright run against the dogfood server (rebuilt release binary,
+  restarted with the captured `APP_TLS_ENABLED`/`APP_REPO_ROOT`/`APP_GIT_CLONE_BASE_URL`) created
+  a fresh org through the UI, switched its kind via the new `Select` (checkbox → three-way
+  ORGANIZATION/GROUP/SYSTEM), saved, reloaded, and confirmed both the Select's value and the
+  "Project" badge survived the reload. Throwaway spec deleted afterward, not committed.

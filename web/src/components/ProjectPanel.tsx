@@ -1,17 +1,20 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, FolderKanban } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { updateOrgProjectFields, type OrgSummary } from "@/api";
+import { updateOrgProjectFields, type OrgKind, type OrgSummary } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 
-/// "Наброски" idea #1 (`tasks/impr_and_errors.md`): marks this org node
-/// as a real project (a pure UI marker — `Organization::is_project`'s
-/// own doc says it's never consulted by authorization) and lets an admin
-/// write the project's own architecture doc, for AI and human readers.
+const ORG_KINDS: OrgKind[] = ["ORGANIZATION", "GROUP", "SYSTEM"];
+
+/// "Наброски" idea #1 (`tasks/impr_and_errors.md`), typed per Phase 9
+/// decision D1: `kind` marks this org node's type (a pure UI marker —
+/// `Organization::kind`'s own doc says it's never consulted by
+/// authorization) and, when it's `SYSTEM`, lets an admin write the
+/// project's own architecture doc, for AI and human readers.
 /// Deliberately not a separate page — a "Project" is an ordinary org
 /// node with two extra fields, so this lives right in `OrgDetailPage`
 /// alongside its existing repos/role-bindings/task-reference panels,
@@ -19,7 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// asked for (multiple repos, a "team" via role bindings) for free.
 export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (org: OrgSummary) => void }) {
   const { t } = useTranslation();
-  const [isProject, setIsProject] = useState(org.is_project);
+  const [kind, setKind] = useState<OrgKind>(org.kind);
   const [doc, setDoc] = useState(org.architecture_doc ?? "");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -27,17 +30,17 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
   // Reset local edit state when a different org loads in (this panel is
   // reused across navigations, not remounted).
   useEffect(() => {
-    setIsProject(org.is_project);
+    setKind(org.kind);
     setDoc(org.architecture_doc ?? "");
-  }, [org.id, org.is_project, org.architecture_doc]);
+  }, [org.id, org.kind, org.architecture_doc]);
 
-  const dirty = isProject !== org.is_project || doc !== (org.architecture_doc ?? "");
+  const dirty = kind !== org.kind || doc !== (org.architecture_doc ?? "");
 
   async function save() {
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateOrgProjectFields(org.id, isProject, doc);
+      const updated = await updateOrgProjectFields(org.id, kind, doc);
       onUpdated(updated);
     } catch (e) {
       setError(String(e));
@@ -50,7 +53,7 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
     <div>
       <div className="mb-2 flex items-center gap-2">
         <h2 className="font-heading text-sm font-medium">{t("project_panel.title")}</h2>
-        {org.is_project && (
+        {org.kind === "SYSTEM" && (
           <Badge variant="secondary" className="gap-1">
             <FolderKanban className="size-3" />
             {t("project_panel.badge")}
@@ -65,10 +68,19 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
         </Alert>
       )}
 
-      <label className="mb-3 flex items-center gap-2 text-sm">
-        <Checkbox checked={isProject} onCheckedChange={(checked) => setIsProject(checked === true)} />
-        {t("project_panel.mark_as_project")}
-      </label>
+      <label className="mb-1 block text-sm text-muted-foreground">{t("project_panel.kind_label")}</label>
+      <Select value={kind} onValueChange={(v) => setKind(v as OrgKind)}>
+        <SelectTrigger className="mb-3 w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {ORG_KINDS.map((k) => (
+            <SelectItem key={k} value={k}>
+              {t(`project_panel.kind_${k}`)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
 
       <Textarea
         value={doc}

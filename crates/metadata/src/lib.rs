@@ -59,7 +59,7 @@ pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
 pub use mr_review::{required_approvals_satisfied, required_human_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
-pub use organization::{Organization, OrganizationRepository, PostgresOrganizationRepository};
+pub use organization::{Organization, OrganizationRepository, OrgKind, PostgresOrganizationRepository};
 pub use release::{PostgresReleaseRepository, Release, ReleaseAsset, ReleaseRepository};
 pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{

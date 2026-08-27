@@ -9052,13 +9052,13 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`, "Project"):
-    /// `PATCH /orgs/{id}` real end to end -- `is_project`/
-    /// `architecture_doc` apply independently of `slug` and of each
-    /// other, a real rename still works exactly as before this task
-    /// generalized the route, and an empty `architecture_doc` really
-    /// clears it back to `null` without silently flipping `is_project`
-    /// back off.
+    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`, "Project"),
+    /// updated for Phase 9 decision D1: `PATCH /orgs/{id}` real end to
+    /// end -- `kind`/`architecture_doc` apply independently of `slug`
+    /// and of each other, a real rename still works exactly as before
+    /// this task generalized the route, and an empty `architecture_doc`
+    /// really clears it back to `null` without silently flipping `kind`
+    /// back to `ORGANIZATION`.
     #[tokio::test]
     async fn patch_org_applies_project_fields_and_rename_independently() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -9068,38 +9068,55 @@ mod tests {
 
         let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Platform", "slug": format!("proj{}", Uuid::new_v4().simple()) })).await;
         let org_id = org["id"].as_str().unwrap();
-        assert_eq!(org["is_project"], false, "a fresh org must not default to being a project: {org}");
+        assert_eq!(org["kind"], "ORGANIZATION", "a fresh org must not default to being a System: {org}");
         assert!(org.get("architecture_doc").is_none() || org["architecture_doc"].is_null(), "{org}");
 
-        // is_project alone -- slug/architecture_doc untouched.
-        let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "is_project": true })).await;
+        // kind alone -- slug/architecture_doc untouched.
+        let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "kind": "SYSTEM" })).await;
         assert_eq!(status, StatusCode::OK, "{patched}");
-        assert_eq!(patched["is_project"], true, "{patched}");
+        assert_eq!(patched["kind"], "SYSTEM", "{patched}");
         assert_eq!(patched["slug"], org["slug"], "a PATCH that doesn't mention slug must not touch it");
 
-        // architecture_doc alone -- is_project (already true) untouched.
+        // architecture_doc alone -- kind (already SYSTEM) untouched.
         let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "architecture_doc": "# Real architecture doc" })).await;
         assert_eq!(status, StatusCode::OK, "{patched}");
         assert_eq!(patched["architecture_doc"], "# Real architecture doc", "{patched}");
-        assert_eq!(patched["is_project"], true, "must still be true, unrelated to this PATCH's own field");
+        assert_eq!(patched["kind"], "SYSTEM", "must still be SYSTEM, unrelated to this PATCH's own field");
 
         // Both fields plus a real rename in the same request.
         let new_slug = format!("renamed{}", Uuid::new_v4().simple());
         let (status, patched) =
-            patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "slug": new_slug, "is_project": false, "architecture_doc": "updated doc" })).await;
+            patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "slug": new_slug, "kind": "GROUP", "architecture_doc": "updated doc" })).await;
         assert_eq!(status, StatusCode::OK, "{patched}");
         assert_eq!(patched["slug"], new_slug);
-        assert_eq!(patched["is_project"], false);
+        assert_eq!(patched["kind"], "GROUP");
         assert_eq!(patched["architecture_doc"], "updated doc");
 
-        // An empty string really clears the doc, without touching is_project.
-        let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "is_project": true, "architecture_doc": "" })).await;
+        // An empty string really clears the doc, without touching kind.
+        let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "kind": "SYSTEM", "architecture_doc": "" })).await;
         assert_eq!(status, StatusCode::OK, "{patched}");
         assert!(patched.get("architecture_doc").is_none() || patched["architecture_doc"].is_null(), "an empty string must clear the doc back to null: {patched}");
-        assert_eq!(patched["is_project"], true);
+        assert_eq!(patched["kind"], "SYSTEM");
 
         let (_, fetched) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
         assert_eq!(fetched, patched, "GET must reflect exactly what the last PATCH left behind");
+    }
+
+    /// Phase 9, task 9a-0's own DoD wording, "an unknown kind is a 400,
+    /// not a 500" -- proven by actually sending one, not just reading
+    /// `parse_kind`'s source.
+    #[tokio::test]
+    async fn patch_org_rejects_an_unknown_kind_with_bad_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Platform", "slug": format!("badkind{}", Uuid::new_v4().simple()) })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, _) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "kind": "NOT_A_REAL_KIND" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown kind must be the caller's mistake, not ours");
     }
 
     #[tokio::test]
@@ -9113,7 +9130,7 @@ mod tests {
         let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Guarded", "slug": format!("guarded{}", Uuid::new_v4().simple()) })).await;
         let org_id = org["id"].as_str().unwrap();
 
-        let (status, _) = patch_json_as(&app, Some(&mallory), &format!("/orgs/{org_id}"), serde_json::json!({ "is_project": true })).await;
+        let (status, _) = patch_json_as(&app, Some(&mallory), &format!("/orgs/{org_id}"), serde_json::json!({ "kind": "SYSTEM" })).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no standing on alice's own org at all");
     }
 

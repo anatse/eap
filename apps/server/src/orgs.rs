@@ -11,7 +11,7 @@
 //! | `POST /orgs` with a `parent_id` | `admin` on the parent |
 //! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
 //! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent; `parent_id` must not be null (see Finding 8 below) |
-//! | `PATCH /orgs/{id}` (rename, and/or the "Project" fields `is_project`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
+//! | `PATCH /orgs/{id}` (rename, and/or the "Project" fields `kind`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
 //!
 //! **Cross-architecture review Finding 8 (2026-07-28), resolved 2026-07-29
 //! — moving a node to the root is forbidden outright.** The original
@@ -57,9 +57,19 @@ use axum::{
     Json,
 };
 use common::{Error, OrgId, OrgSlug};
-use metadata::{Effect, Organization, Role};
+use metadata::{Effect, OrgKind, Organization, Role};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Parses the `kind` string of a `PATCH /orgs/{id}` request -- an unknown
+/// kind is the caller's mistake, not ours, so it must surface as `400`,
+/// not fall through to `update_project_fields`' own `Error::Other` path
+/// (which `error_response` maps to `500`). Same shape as
+/// `agent_tasks::parse_priority`.
+#[allow(clippy::result_large_err)]
+fn parse_kind(s: &str) -> Result<OrgKind, axum::response::Response> {
+    OrgKind::parse(s).map_err(|_| (StatusCode::BAD_REQUEST, format!("kind must be one of ORGANIZATION/GROUP/SYSTEM, got {s:?}")).into_response())
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateOrgRequest {
@@ -83,11 +93,14 @@ pub struct MoveOrgRequest {
 pub struct PatchOrgRequest {
     #[serde(default)]
     pub slug: Option<String>,
-    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`): marks this node
-    /// as a real project, not just a department/grouping level — a pure
-    /// UI marker (`Organization::is_project`'s own doc).
+    /// "Наброски" idea #1 (`tasks/impr_and_errors.md`), typed per Phase 9
+    /// decision D1: `ORGANIZATION` (plain), `GROUP` (a department/grouping
+    /// level), or `SYSTEM` (a node that owns specs — `Organization::kind`'s
+    /// own doc). A pure UI/navigation marker, never consulted by
+    /// authorization. An unknown string is a `400`, not a `500` — see
+    /// `parse_kind`.
     #[serde(default)]
-    pub is_project: Option<bool>,
+    pub kind: Option<String>,
     /// The project architecture doc. Present-and-non-empty sets it;
     /// present-and-**empty** (`""`) clears it back to `None`; absent
     /// leaves whatever is already stored untouched — the same
@@ -106,7 +119,7 @@ pub struct OrgResponse {
     pub name: String,
     pub slug: String,
     pub path: String,
-    pub is_project: bool,
+    pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub architecture_doc: Option<String>,
 }
@@ -119,7 +132,7 @@ impl From<Organization> for OrgResponse {
             name: org.name,
             slug: org.slug.to_string(),
             path: org.path,
-            is_project: org.is_project,
+            kind: org.kind.as_str(),
             architecture_doc: org.architecture_doc,
         }
     }
@@ -367,8 +380,8 @@ pub async fn move_org(
 }
 
 /// Handles both the pre-existing rename (via `slug`) and the "Project"
-/// fields (`is_project`/`architecture_doc`) in one PATCH, each applied
-/// only if the caller actually sent it — see `PatchOrgRequest`'s own doc.
+/// fields (`kind`/`architecture_doc`) in one PATCH, each applied only if
+/// the caller actually sent it — see `PatchOrgRequest`'s own doc.
 pub async fn patch_org(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -403,14 +416,20 @@ pub async fn patch_org(
             .await;
     }
 
-    if req.is_project.is_some() || req.architecture_doc.is_some() {
-        let is_project = req.is_project.unwrap_or(current.is_project);
+    if req.kind.is_some() || req.architecture_doc.is_some() {
+        let kind = match req.kind {
+            Some(raw) => match parse_kind(&raw) {
+                Ok(kind) => kind,
+                Err(response) => return response,
+            },
+            None => current.kind,
+        };
         let architecture_doc = match req.architecture_doc {
             Some(doc) if doc.is_empty() => None,
             Some(doc) => Some(doc),
             None => current.architecture_doc.clone(),
         };
-        current = match state.organizations.update_project_fields(id, is_project, architecture_doc.as_deref()).await {
+        current = match state.organizations.update_project_fields(id, kind, architecture_doc.as_deref()).await {
             Ok(org) => org,
             Err(e) => return error_response(e),
         };

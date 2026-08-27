@@ -1217,6 +1217,24 @@ flowchart LR
 
 ---
 
+### 4.15 Specification & Traceability
+
+Phase 8 gives the platform a model of what a *repository* looks like. Phase 9 gives it an engineering entity **above the repository**: a **System** — a multi-repository engineering boundary with its own specifications, requirements, and changes — so an AI agent can work from the system's engineering model instead of rebuilding it from source on every task. `explain_commit` (§4.13) already answers "why does this code exist" through commit → MR → reviews → tasks → decisions; this section adds the chain's missing top node, the requirement.
+
+**System is a typed organization node, not a second hierarchy.** `organization.kind ∈ {ORGANIZATION, GROUP, SYSTEM}` — a `SYSTEM` node reuses the existing org `ltree` + casbin authorization rather than standing up a second membership model. A System's actual composition — which repositories implement it — is a separate, explicit relation, `system_repository (system_id, repo_id, role)`, deliberately *not* derived from the org tree: a shared library wired in as a submodule must be able to participate in several Systems at once, which a tree-derived membership cannot express. Membership is a claim, not a grant — listing ACL-filters per repository, and adding one requires `admin` on that repository, not on the System, so a System can never be used to pull a repository's contents into view without independently holding standing on it.
+
+**Git is the source of truth; Postgres is a projection.** Specs live in the System's own spec repository (`system_repository.role = SPEC`) as OpenSpec-shaped markdown under `openspec/specs/` and `openspec/changes/`, imported into Postgres on push using the same `source_sha`/`last_good_sha`/`parse_error` shape §4.14's architecture projection already established — a broken push records the error and never destroys the last good projection. This makes a spec change reviewable in the same MR as the code implementing it, the whole point of spec-driven development, and gives OpenSpec compatibility for free: the projected files are the real OpenSpec files.
+
+**Requirements carry stable, platform-allocated identity.** An ID (`REQ-REL-001`) is carried in markdown as an HTML comment next to the heading — invisible when rendered, ignored by any markdown parser, and (unlike a path+heading derived key) it survives the heading being renamed. IDs are allocated by the platform and never reused; a requirement is not owned by any one repository, since `REQ-REL-042` exists independently of how many repositories end up implementing it.
+
+**`spec_change` and `repository_change` are separate entities, not one.** A `spec_change` is the system-level unit of change (deltas against requirements); each repository it touches gets its own `repository_change` row with its own lifecycle (`PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED`), reconciled on reimport rather than replaced wholesale so execution progress survives an unrelated spec edit. This is 1:1 for a single-repository System today, but the model is 1:N from the start — collapsing them would cost a rewrite the day a change spans more than one repository, which for this platform's own primary validation target (a real 16-repository system) is the common case, not the exception.
+
+**"Engineering Intelligence Layer" is the umbrella term**, not a new component: it names the layer formed by `architecture` (§4.14), `spec` (this section), `intelligence` (§4.13's code intelligence), and the agent-facing context they jointly expose over MCP — the thing an AI agent actually queries, of which this section's subsystem is one part.
+
+**Full decision register and the audit that scoped this phase:** `tasks/phase-9-context.md` (decisions D1–D20). Task tracking in `tasks/phase-9-specification-traceability.md`.
+
+---
+
 ## 5. Technology Stack Matrix
 
 | Domain | Crate / Tool | Why |
