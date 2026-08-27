@@ -809,6 +809,57 @@ export async function getReleaseAssetRaw(repoId: string, releaseId: string, asse
   return await res.blob();
 }
 
+/// Backlog item 9: a flat, repo-scoped agent task queue. The human/UI-facing
+/// mirror of crates/agentgw's own list_open_tasks/claim_task/release_task/
+/// complete_task/create_task MCP tools -- same backing store either way.
+export interface AgentTaskInfo {
+  id: string;
+  repo_id: string;
+  title: string;
+  description: string;
+  status: "open" | "in_progress" | "done" | "cancelled";
+  priority: "low" | "normal" | "high" | "urgent";
+  claimed_by?: string;
+  claimed_at?: string;
+  completed_at?: string;
+  author_subject: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listTasks(repoId: string, status?: AgentTaskInfo["status"]): Promise<AgentTaskInfo[]> {
+  const qs = status ? `?status=${status}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks${qs}`), "GET tasks");
+  return (await res.json()) as AgentTaskInfo[];
+}
+
+export async function createTask(repoId: string, title: string, description: string, priority: AgentTaskInfo["priority"]): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority });
+  await expectOk(res, "POST task");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+export async function updateTask(repoId: string, taskId: string, fields: { title?: string; description?: string; priority?: AgentTaskInfo["priority"] }): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "PATCH", fields);
+  await expectOk(res, "PATCH task");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+export async function deleteTask(repoId: string, taskId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "DELETE"), "DELETE task");
+}
+
+async function taskAction(repoId: string, taskId: string, action: "claim" | "release" | "complete" | "cancel"): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/${action}`, "POST", {});
+  await expectOk(res, `POST task ${action}`);
+  return (await res.json()) as AgentTaskInfo;
+}
+
+export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "claim");
+export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
+export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
+export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
+
 /// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
 /// exists at `ref`. `null` on a 404, same "absence is a normal case"
 /// contract as `getTree`/`getBlob`.

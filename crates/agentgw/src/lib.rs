@@ -175,8 +175,9 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus,
-    MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState, TaskReferenceRepository, TaskTrackerConnector,
+    AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
+    McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
+    TaskReferenceRepository, TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -313,6 +314,11 @@ pub struct AgentGateway {
     /// (`apps/server::merge_gate`, a pure function over whatever rows
     /// exist) see it automatically, with zero changes to either.
     check_runs: Arc<dyn CheckRunRepository>,
+    /// Backlog item 9: `list_open_tasks`/`claim_task`/`release_task`/
+    /// `complete_task`/`create_task`'s own backing store -- a flat,
+    /// repo-scoped task queue so multiple agents can pull work without
+    /// colliding (`claim` is an atomic CAS at the `metadata` layer).
+    agent_tasks: Arc<dyn AgentTaskRepository>,
     /// NF-19: publishes a real domain event (landing in `audit_event` the
     /// same way `NF-18`'s events do) once per real tool call
     /// `record_provenance` already records — see that trait's own doc
@@ -361,6 +367,7 @@ impl AgentGateway {
         task_tracker: Arc<dyn TaskTrackerConnector>,
         image_allowlist: Vec<String>,
         check_runs: Arc<dyn CheckRunRepository>,
+        agent_tasks: Arc<dyn AgentTaskRepository>,
         mcp_audit: Arc<dyn McpAuditPublisher>,
         mcp_gateway_enabled: Arc<AtomicBool>,
     ) -> Self {
@@ -384,6 +391,7 @@ impl AgentGateway {
             task_tracker,
             image_allowlist,
             check_runs,
+            agent_tasks,
             mcp_audit,
             mcp_gateway_enabled,
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -505,6 +513,29 @@ impl AgentGateway {
             return Err(McpError::invalid_request(format!("merge request {mr_id} on repo {repo_id}"), None));
         }
         Ok(mr)
+    }
+
+    /// Backlog item 9's own `owned_mr` counterpart -- same reasoning:
+    /// scope every task lookup to the `repo_id` the caller was actually
+    /// authorized against, so a caller with standing on any repo can't
+    /// reach another repo's task just by guessing its id.
+    async fn owned_task(&self, repo_id: RepoId, task_id: Uuid) -> Result<AgentTask, McpError> {
+        let task = self.agent_tasks.get(task_id).await.map_err(Self::map_task_error)?;
+        if task.repo_id != repo_id {
+            return Err(McpError::invalid_request(format!("task {task_id} on repo {repo_id}"), None));
+        }
+        Ok(task)
+    }
+
+    /// `common::Error` has no dedicated `NotFound`/`Conflict`-shaped MCP
+    /// variant (see this crate's own existing tools, e.g. `owned_mr`
+    /// above) -- both map to `invalid_request`, the convention every
+    /// other tool in this file already follows.
+    fn map_task_error(e: common::Error) -> McpError {
+        match e {
+            common::Error::NotFound(msg) | common::Error::Conflict(msg) => McpError::invalid_request(msg, None),
+            e => McpError::internal_error(format!("agent task operation failed: {e}"), None),
+        }
     }
 
     /// A branch's real current tip, by exact `refs/heads/{branch}` name
@@ -1913,6 +1944,82 @@ pub struct RecordDecisionOutput {
     pub id: Uuid,
 }
 
+/// Backlog item 9: a flat, repo-scoped task queue -- see
+/// `metadata::agent_task`'s own module doc for the full state-machine
+/// contract (`open -> in_progress -> {done, cancelled}`, plus
+/// `in_progress -> open`). Shared by every tool below that returns or
+/// accepts a task; `priority`/`status` are plain strings (not a
+/// schemars-mapped Rust enum) so the JSON schema a client sees spells
+/// out the allowed values in its own doc text rather than an opaque
+/// `$ref`, matching how [`RecordDecisionParams::confidence`] validates
+/// its own range at the call site instead of leaning on the type system.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentTaskOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    pub description: String,
+    /// One of `open`, `in_progress`, `done`, `cancelled`.
+    pub status: String,
+    /// One of `low`, `normal`, `high`, `urgent`.
+    pub priority: String,
+    /// The subject that currently holds this task's claim, if any.
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub author_subject: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<AgentTask> for AgentTaskOutput {
+    fn from(t: AgentTask) -> Self {
+        AgentTaskOutput {
+            id: t.id,
+            repo_id: t.repo_id.as_uuid(),
+            title: t.title,
+            description: t.description,
+            status: t.status.as_str().to_string(),
+            priority: t.priority.as_str().to_string(),
+            claimed_by: t.claimed_by,
+            claimed_at: t.claimed_at,
+            completed_at: t.completed_at,
+            author_subject: t.author_subject,
+            created_at: t.created_at,
+        }
+    }
+}
+
+fn default_task_priority() -> String {
+    AgentTaskPriority::Normal.as_str().to_string()
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateTaskParams {
+    pub repo_id: Uuid,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// One of `low`, `normal`, `high`, `urgent`. Defaults to `normal`.
+    #[serde(default = "default_task_priority")]
+    pub priority: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ListOpenTasksParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListTasksOutput {
+    pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TaskIdParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+}
+
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
 // block per type (it generates the merged `ServerHandler` impl from it),
 // so every tool method lives in this one block, not one per tool.
@@ -2888,6 +2995,90 @@ impl AgentGateway {
         self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))
+    }
+
+    /// Adds a task to a repository's queue -- `Action::Read` is enough,
+    /// the same standing `open_merge_request`/`record_decision` need to
+    /// propose *their* own new rows: nothing about creating a queue
+    /// entry touches git state.
+    #[tool(name = "create_task", description = "Add a task to a repository's agent task queue")]
+    async fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "create_task", None).await?;
+
+        if params.title.is_empty() {
+            return Err(McpError::invalid_request("title must not be empty", None));
+        }
+        let priority = AgentTaskPriority::parse(&params.priority).map_err(|_| {
+            McpError::invalid_request(format!("priority must be one of low/normal/high/urgent, got {:?}", params.priority), None)
+        })?;
+
+        let task = self
+            .agent_tasks
+            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject)
+            .await
+            .map_err(Self::map_task_error)?;
+        Ok(Json(task.into()))
+    }
+
+    /// The queue's own primary read: every `open` task on a repository,
+    /// newest first -- what an idle agent polls before picking up work.
+    #[tool(name = "list_open_tasks", description = "List a repository's open (unclaimed) agent tasks, newest first")]
+    async fn list_open_tasks(&self, Parameters(params): Parameters<ListOpenTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_open_tasks", None).await?;
+
+        let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
+        Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
+    }
+
+    /// Atomically moves a task `open -> in_progress`, recording the
+    /// calling identity as `claimed_by` -- the entire point of this
+    /// queue: two agents racing to call this on the same task never both
+    /// succeed (`AgentTaskRepository::claim`'s own atomic `UPDATE ...
+    /// WHERE status = 'open'`), so a losing caller gets a clear
+    /// "already claimed" error instead of silently duplicating work.
+    #[tool(name = "claim_task", description = "Atomically claim an open task -- fails if it's already claimed or no longer open")]
+    async fn claim_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "claim_task", None).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+
+        let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        Ok(Json(task.into()))
+    }
+
+    /// `in_progress -> open`, for an agent that claimed a task and can't
+    /// finish it -- only the caller who currently holds the claim may
+    /// release it (`AgentTaskRepository::release`'s own doc).
+    #[tool(name = "release_task", description = "Give up a claimed task, returning it to the open queue for another agent")]
+    async fn release_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "release_task", None).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+
+        let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        Ok(Json(task.into()))
+    }
+
+    /// `in_progress -> done`. Same claimant restriction as
+    /// [`Self::release_task`]. This marks the *queue entry* finished --
+    /// it has no direct effect on git state; the actual code change (if
+    /// any) still goes through the normal `open_merge_request`/human
+    /// review path exactly as it would without a task queue at all.
+    #[tool(name = "complete_task", description = "Mark a claimed task done")]
+    async fn complete_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "complete_task", None).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+
+        let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        Ok(Json(task.into()))
     }
 }
 

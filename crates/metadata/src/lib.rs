@@ -20,6 +20,7 @@
 //! is a write boundary; git's own on-disk refs are the CAS boundary
 //! (ratified 2026-07-28, see the method's own doc).
 
+pub mod agent_task;
 pub mod branch_protection;
 pub mod check_run;
 pub mod commit_comment;
@@ -44,6 +45,7 @@ use sqlx::PgPool;
 use std::fmt;
 use uuid::Uuid;
 
+pub use agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
     OrgBranchProtectionDefault, PostgresBranchProtectionRepository,

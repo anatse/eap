@@ -1336,6 +1336,320 @@ paths:
           description: Authenticated, but lacks write on this repository.
         "404":
           description: No such release or asset on this repository.
+  /repos/{id}/tasks:
+    get:
+      operationId: listTasks
+      summary: List a repository's agent tasks (backlog item 9), newest first.
+      description: The human/UI-facing mirror of crates/agentgw's own list_open_tasks MCP tool. ?status= narrows to one state; omitted lists every task.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, in_progress, done, cancelled]
+      responses:
+        "200":
+          description: The tasks.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AgentTaskResponse"
+        "400":
+          description: An unrecognized status value.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+    post:
+      operationId: createTask
+      summary: Add a task to a repository's agent task queue (backlog item 9).
+      description: Requires only read — the same standing createMergeRequest needs to open a draft; nothing about adding a queue entry touches git state.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskRequest"
+      responses:
+        "201":
+          description: Task created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "400":
+          description: Empty title, or an unrecognized priority value.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+  /repos/{id}/tasks/{task_id}:
+    get:
+      operationId: getTask
+      summary: A single task's detail (backlog item 9).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such task on this repository.
+    patch:
+      operationId: patchTask
+      summary: Edit a task's title/description/priority (backlog item 9).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchTaskRequest"
+      responses:
+        "200":
+          description: The updated task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "400":
+          description: An unrecognized priority value.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+    delete:
+      operationId: deleteTask
+      summary: Delete a task (backlog item 9).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+  /repos/{id}/tasks/{task_id}/claim:
+    post:
+      operationId: claimTask
+      summary: Atomically claim an open task (backlog item 9).
+      description: Fails with 409 if the task is already claimed or no longer open — an atomic compare-and-swap, so two racing callers never both succeed.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The claimed task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+        "409":
+          description: The task is not open (already claimed, done, or cancelled).
+  /repos/{id}/tasks/{task_id}/release:
+    post:
+      operationId: releaseTask
+      summary: Give up a claimed task, returning it to the open queue (backlog item 9).
+      description: Only the current claimant may release their own claim.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The released task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+        "409":
+          description: Not in progress, or claimed by someone else.
+  /repos/{id}/tasks/{task_id}/complete:
+    post:
+      operationId: completeTask
+      summary: Mark a claimed task done (backlog item 9).
+      description: Only the current claimant may complete their own claim.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The completed task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+        "409":
+          description: Not in progress, or claimed by someone else.
+  /repos/{id}/tasks/{task_id}/cancel:
+    post:
+      operationId: cancelTask
+      summary: Cancel a task (backlog item 9).
+      description: Works from open or in_progress, regardless of who claimed it — a human/admin action, deliberately not exposed as an MCP tool.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The cancelled task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task on this repository.
+        "409":
+          description: Already done or cancelled.
   /repos/{id}/mirrors:
     get:
       operationId: listMirrors
@@ -4434,6 +4748,68 @@ components:
         actual:
           type: integer
           format: int64
+    CreateTaskRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        priority:
+          type: string
+          enum: [low, normal, high, urgent]
+          description: Defaults to normal.
+    PatchTaskRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+        priority:
+          type: string
+          enum: [low, normal, high, urgent]
+    AgentTaskResponse:
+      type: object
+      required: [id, repo_id, title, description, status, priority, author_subject, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum: [open, in_progress, done, cancelled]
+        priority:
+          type: string
+          enum: [low, normal, high, urgent]
+        claimed_by:
+          type: string
+          nullable: true
+          description: The subject that currently holds this task's claim, if any.
+        claimed_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        author_subject:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     BlameLineResponse:
       type: object
       required: [oid, author, author_time, summary, line_number, content]

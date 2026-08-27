@@ -11,7 +11,7 @@ use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
-    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
+    AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
     MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository, RepoStarRepository,
     RoleBindingRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
@@ -65,6 +65,13 @@ pub struct AppState {
     /// themselves live in `blob_store`, this only ever holds their
     /// metadata, the same split `lfs`/`blob_store` already have.
     pub releases: Arc<dyn ReleaseRepository>,
+    /// `agent_task` rows (backlog item 9) — a flat, repo-scoped task
+    /// queue so multiple AI agents can pull work without colliding
+    /// (`claim` is an atomic CAS at the `metadata` layer). Read from and
+    /// written through both `agent_tasks.rs`'s REST handlers and
+    /// `crates/agentgw`'s own `list_open_tasks`/`claim_task`/
+    /// `release_task`/`complete_task`/`create_task` MCP tools.
+    pub agent_tasks: Arc<dyn AgentTaskRepository>,
     /// `commit_index`/`branch_metadata` rows (P2-6) — written by
     /// `indexer::spawn_consumer`'s `RepositoryUpdated` handler, no REST
     /// route reads them yet (this task's own DoD is the read-model

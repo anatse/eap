@@ -1,0 +1,293 @@
+//! A flat, repo-scoped agent task queue (backlog item 9,
+//! `tasks/impr_and_errors.md`'s own "Наброски" list): "Планирование
+//! задач для агентов" -- scoped down (explicit decision, this session)
+//! to a real queue multiple AI agents can pull work from without
+//! colliding, not a dependency graph or automatic decomposition.
+//!
+//! **`Action` mirrors `merge_requests.rs`'s own established split**:
+//! creating a new row needs only `Read` (the same standing
+//! `create_merge_request` needs to open a draft -- nothing about adding
+//! a queue entry touches git state), while every state-changing call on
+//! an *existing* task (`update_fields`/claim/release/complete/cancel/
+//! delete) needs `Write`, mirroring `update_merge_request`/
+//! `close_merge_request`/`mark_ready`/`merge_merge_request`'s own
+//! requirement.
+//!
+//! **`crates/agentgw`'s own `list_open_tasks`/`claim_task`/
+//! `release_task`/`complete_task`/`create_task` MCP tools are the real
+//! reason this queue exists** -- these REST routes are the human/UI-facing
+//! mirror of the exact same `state.agent_tasks` trait object, useful for
+//! a dashboard view or a CI script, but the queue's own core value (two
+//! agents racing to claim the same task never both succeed) lives in
+//! `AgentTaskRepository::claim`'s own atomic CAS, shared by both surfaces.
+
+use crate::authn;
+use crate::state::AppState;
+use auth::authz::{Action, Resource};
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use common::{Error, RepoId};
+use metadata::{AgentTask, AgentTaskPriority, AgentTaskStatus};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[allow(clippy::result_large_err)]
+async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    state.authorizer.enforce(&claims, Resource::Repository(id), action).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+fn error_response(e: Error) -> Response {
+    match e {
+        Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Error::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        Error::Forbidden(_) => authn::forbidden(e),
+        other => {
+            tracing::error!(error = %other, "agent task API request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+async fn get_owned(state: &AppState, repo_id: RepoId, task_id: Uuid) -> Result<AgentTask, Error> {
+    let task = state.agent_tasks.get(task_id).await?;
+    if task.repo_id != repo_id {
+        return Err(Error::NotFound(format!("task {task_id} on repo {repo_id}")));
+    }
+    Ok(task)
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentTaskResponse {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    pub description: String,
+    pub status: &'static str,
+    pub priority: &'static str,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub author_subject: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<AgentTask> for AgentTaskResponse {
+    fn from(t: AgentTask) -> Self {
+        AgentTaskResponse {
+            id: t.id,
+            repo_id: t.repo_id.as_uuid(),
+            title: t.title,
+            description: t.description,
+            status: t.status.as_str(),
+            priority: t.priority.as_str(),
+            claimed_by: t.claimed_by,
+            claimed_at: t.claimed_at,
+            completed_at: t.completed_at,
+            author_subject: t.author_subject,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_priority(s: &str) -> Result<AgentTaskPriority, Response> {
+    AgentTaskPriority::parse(s).map_err(|_| (StatusCode::BAD_REQUEST, format!("priority must be one of low/normal/high/urgent, got {s:?}")).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTaskRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_priority")]
+    pub priority: String,
+}
+
+fn default_priority() -> String {
+    "normal".to_string()
+}
+
+/// `POST /repos/{id}/tasks` -- `read`, mirroring
+/// `create_merge_request`'s own "proposing something new needs only
+/// read" standing (see this module's own doc).
+pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Json(req): Json<CreateTaskRequest>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if req.title.is_empty() {
+        return (StatusCode::BAD_REQUEST, "title must not be empty").into_response();
+    }
+    let priority = match parse_priority(&req.priority) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+
+    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject).await {
+        Ok(task) => (StatusCode::CREATED, Json(AgentTaskResponse::from(task))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListTasksQuery {
+    pub status: Option<String>,
+}
+
+/// `GET /repos/{id}/tasks` -- `read`. `?status=open` (or
+/// `in_progress`/`done`/`cancelled`) narrows to one state; omitted lists
+/// every task regardless of state.
+pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<ListTasksQuery>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let status = match query.status.as_deref().map(AgentTaskStatus::parse) {
+        Some(Ok(s)) => Some(s),
+        Some(Err(_)) => return (StatusCode::BAD_REQUEST, "status must be one of open/in_progress/done/cancelled").into_response(),
+        None => None,
+    };
+    match state.agent_tasks.list_for_repo(repo_id, status).await {
+        Ok(tasks) => Json(tasks.into_iter().map(AgentTaskResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PatchTaskRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+}
+
+/// `PATCH /repos/{id}/tasks/{task_id}` -- `write`, mirroring
+/// `update_merge_request`'s own requirement (see this module's own doc).
+pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>, Json(req): Json<PatchTaskRequest>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    let priority = match req.priority.as_deref().map(parse_priority) {
+        Some(Ok(p)) => Some(p),
+        Some(Err(response)) => return response,
+        None => None,
+    };
+    match state.agent_tasks.update_fields(task_id, req.title.as_deref(), req.description.as_deref(), priority).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/claim` -- `write`. Atomic CAS
+/// (`AgentTaskRepository::claim`'s own doc); a losing racer gets a clean
+/// 409, not a corrupted double-claim.
+pub async fn claim_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.claim(task_id, &claims.subject).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/release` -- `write`. Only the
+/// current claimant may release their own claim.
+pub async fn release_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.release(task_id, &claims.subject).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/complete` -- `write`. Same
+/// claimant restriction as [`release_task`].
+pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.complete(task_id, &claims.subject).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/cancel` -- `write`. No claimant
+/// restriction -- an admin/human should be able to cancel any
+/// non-terminal task regardless of who claimed it (`AgentTaskRepository::
+/// cancel`'s own doc). Deliberately not exposed as an MCP tool: an
+/// agent may claim/release/complete its own work, but abandoning someone
+/// else's task is left a human/REST-only action.
+pub async fn cancel_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.cancel(task_id).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn delete_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.delete(task_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}

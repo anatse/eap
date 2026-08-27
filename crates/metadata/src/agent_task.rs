@@ -165,8 +165,6 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
     })
 }
 
-const COLUMNS: &str = "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-
 /// Disambiguates a failed state-changing CAS: does the row not exist at
 /// all, is it in the wrong state, or (for `release`/`complete`) is it
 /// claimed by someone other than `actor`? Mirrors
@@ -284,10 +282,13 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
-            None => {
-                let subject_placeholder = "";
-                Err(claim_conflict_reason(&self.pool, id, subject_placeholder, "be cancelled").await)
-            }
+            // A missing actor is safe here: the CAS above already
+            // accepts every state `claim_conflict_reason`'s own
+            // claimant-mismatch branch could otherwise fire for
+            // (`open`, `in_progress`), so reaching this arm means the
+            // real row is `done`/`cancelled` -- always the plain
+            // state-conflict message, actor unused.
+            None => Err(claim_conflict_reason(&self.pool, id, "", "be cancelled").await),
         }
     }
 

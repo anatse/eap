@@ -16,6 +16,7 @@ import { ClusterPage } from "@/pages/ClusterPage";
 import { RepoArchitecturePage } from "@/pages/RepoArchitecturePage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoReleasesPage } from "@/pages/RepoReleasesPage";
+import { RepoTasksPage } from "@/pages/RepoTasksPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
 import { RepoAccessPage } from "@/pages/RepoAccessPage";
@@ -118,6 +119,7 @@ function App() {
         <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
         <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
         <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
+        <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
         <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
         <Route path="/orgs" element={<OrgsPage />} />
         <Route path="/orgs/:orgId" element={<OrgDetailPage />} />

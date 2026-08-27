@@ -10,6 +10,7 @@
 //! handler depends on the trait objects in [`state::AppState`], never a
 //! concrete type directly.
 
+mod agent_tasks;
 mod agent_tools;
 mod architecture_api;
 mod architecture_conformance;
@@ -84,9 +85,9 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, HttpTaskTrackerConnector,
+    AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, HttpTaskTrackerConnector,
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
-    PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
+    PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
     PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoStarRepository,
     PostgresRoleBindingRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository, RoleBindingRepository,
@@ -229,6 +230,7 @@ async fn build_state(
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     let releases: Arc<dyn ReleaseRepository> = Arc::new(PostgresReleaseRepository::new(db_pool.clone()));
+    let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
     let commit_comments: Arc<dyn CommitCommentRepository> = Arc::new(PostgresCommitCommentRepository::new(db_pool.clone()));
@@ -404,6 +406,7 @@ async fn build_state(
         merge_requests,
         mr_reviews,
         releases,
+        agent_tasks,
         commit_index,
         check_runs,
         commit_comments,
@@ -858,6 +861,7 @@ async fn main() {
             state.task_tracker.clone(),
             state.validation_image_allowlist.clone(),
             state.check_runs.clone(),
+            state.agent_tasks.clone(),
             Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             state.mcp_gateway_enabled.clone(),
         ),
@@ -988,6 +992,19 @@ fn build_app(state: AppState) -> Router {
             "/repos/{id}/releases/{release_id}/assets/{asset_id}",
             axum::routing::delete(releases::delete_asset),
         )
+        // Backlog item 9: the agent task queue (`agent_tasks.rs`) -- the
+        // human/UI-facing mirror of `crates/agentgw`'s own
+        // list_open_tasks/claim_task/release_task/complete_task/create_task
+        // MCP tools, same `state.agent_tasks` trait object either way.
+        .route("/repos/{id}/tasks", get(agent_tasks::list_tasks).post(agent_tasks::create_task))
+        .route(
+            "/repos/{id}/tasks/{task_id}",
+            get(agent_tasks::get_task).patch(agent_tasks::patch_task).delete(agent_tasks::delete_task),
+        )
+        .route("/repos/{id}/tasks/{task_id}/claim", post(agent_tasks::claim_task))
+        .route("/repos/{id}/tasks/{task_id}/release", post(agent_tasks::release_task))
+        .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
+        .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.
         .route("/repos/{id}/stats", get(repo_stats::get_repo_stats))
@@ -1147,6 +1164,7 @@ fn build_app(state: AppState) -> Router {
                 state.task_tracker.clone(),
                 state.validation_image_allowlist.clone(),
                 state.check_runs.clone(),
+                state.agent_tasks.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             )),
@@ -1519,6 +1537,15 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/releases/{release_id}/assets/{asset_id}/verify", body: Some("{}") },
         RouteSpec { method: "GET", path: "/repos/{id}/releases/{release_id}/assets/{asset_id}/download", body: None },
         RouteSpec { method: "DELETE", path: "/repos/{id}/releases/{release_id}/assets/{asset_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks", body: Some(r#"{"title":"x"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}", body: None },
+        RouteSpec { method: "PATCH", path: "/repos/{id}/tasks/{task_id}", body: Some(r#"{"title":"x"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/tasks/{task_id}", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/claim", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/release", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/complete", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/cancel", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
@@ -1597,6 +1624,7 @@ mod tests {
             .replace("{mirror_id}", &id.to_string())
             .replace("{release_id}", &id.to_string())
             .replace("{asset_id}", &id.to_string())
+            .replace("{task_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -15267,6 +15295,119 @@ mod tests {
         assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
     }
 
+    /// Backlog item 9: the full agent-facing loop over real MCP --
+    /// create_task, list_open_tasks, claim_task, complete_task -- proving
+    /// the queue is genuinely usable from the MCP surface the user
+    /// actually asked for, not just from REST.
+    #[tokio::test]
+    async fn mcp_task_queue_tools_create_list_claim_and_complete_a_task() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Task Org", common::OrgSlug::new(format!("mcp_task_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-task-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-task-agent", "task agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "Add a health check", "priority": "high" }),
+        )
+        .await;
+        let structured = &created["result"]["structuredContent"];
+        assert_eq!(structured["status"], serde_json::json!("open"), "got {created}");
+        assert_eq!(structured["priority"], serde_json::json!("high"));
+        let task_id = structured["id"].as_str().unwrap_or_else(|| panic!("expected a task id, got {created}")).to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_open_tasks", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let tasks = listed["result"]["structuredContent"]["tasks"].as_array().unwrap_or_else(|| panic!("expected a tasks array, got {listed}"));
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], serde_json::json!(task_id));
+
+        let session_id = mcp_initialize(&app).await;
+        let claimed = mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": task_id })).await;
+        let claimed_structured = &claimed["result"]["structuredContent"];
+        assert_eq!(claimed_structured["status"], serde_json::json!("in_progress"), "got {claimed}");
+        assert_eq!(claimed_structured["claimed_by"], serde_json::json!("mcp-task-agent"));
+
+        // Now claimed -- must have dropped out of the open list.
+        let session_id = mcp_initialize(&app).await;
+        let listed_after_claim = mcp_call_tool(&app, &session_id, Some(&bearer), "list_open_tasks", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        assert_eq!(listed_after_claim["result"]["structuredContent"]["tasks"].as_array().unwrap().len(), 0);
+
+        let session_id = mcp_initialize(&app).await;
+        let completed = mcp_call_tool(&app, &session_id, Some(&bearer), "complete_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": task_id })).await;
+        let completed_structured = &completed["result"]["structuredContent"];
+        assert_eq!(completed_structured["status"], serde_json::json!("done"), "got {completed}");
+        assert!(!completed_structured["completed_at"].is_null());
+    }
+
+    /// The queue's own core guarantee, proven over real MCP with two
+    /// distinct agent identities: two callers racing to `claim_task` the
+    /// same task never both succeed.
+    #[tokio::test]
+    async fn mcp_claim_task_tool_is_atomic_a_losing_racer_gets_a_clear_error() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Task Race Org", common::OrgSlug::new(format!("mcp_task_race_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "agent-a", metadata::Role::Reader, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "agent-b", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-race-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice").await.unwrap();
+
+        let bearer_a = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-a", "a", None).await.unwrap().token);
+        let bearer_b = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-b", "b", None).await.unwrap().token);
+        let app = build_app(state);
+
+        let session_a = mcp_initialize(&app).await;
+        let claimed_a = mcp_call_tool(&app, &session_a, Some(&bearer_a), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": task.id })).await;
+        assert_eq!(claimed_a["result"]["structuredContent"]["claimed_by"], serde_json::json!("agent-a"), "got {claimed_a}");
+
+        let session_b = mcp_initialize(&app).await;
+        let claimed_b = mcp_call_tool(&app, &session_b, Some(&bearer_b), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": task.id })).await;
+        let claimed_b_is_error = claimed_b["error"].is_object() || claimed_b["result"]["isError"] == serde_json::json!(true);
+        assert!(claimed_b_is_error, "agent-b's claim should have failed, got {claimed_b}");
+        let message = claimed_b["error"]["message"].as_str().or_else(|| claimed_b["result"]["content"][0]["text"].as_str()).unwrap_or("");
+        assert!(message.contains("claimed by someone else"), "expected a clear conflict message, got {message:?} (full response: {claimed_b})");
+    }
+
     /// NF-19: a real MCP tool call (`open_merge_request`, over the real
     /// `/mcp` route, real PAT auth, real casbin) lands a real `outbox`
     /// row on `mcp-tool-call` -- not just the generic per-topic
@@ -15981,6 +16122,7 @@ mod tests {
                 state.task_tracker.clone(),
                 state.validation_image_allowlist.clone(),
                 check_runs.clone(),
+                state.agent_tasks.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             ),
@@ -16102,6 +16244,7 @@ mod tests {
                 state.task_tracker.clone(),
                 state.validation_image_allowlist.clone(),
                 check_runs.clone(),
+                state.agent_tasks.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             ),
@@ -17698,6 +17841,221 @@ mod tests {
             let release_id = created["id"].as_str().unwrap();
 
             let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/releases/{release_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// Backlog item 9: the agent task queue (`agent_tasks.rs`). Real
+    /// Postgres, real HTTP -- the REST half of the same `state.agent_tasks`
+    /// trait object `crates/agentgw`'s own MCP tools use (see the MCP
+    /// tests near `mcp_open_merge_request_tool_...` for that other half).
+    mod agent_task_lifecycle {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        #[tokio::test]
+        async fn create_then_get_then_list_round_trip_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Fix the flaky test", "description": "Fails on retry #3", "priority": "high" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["status"], "open");
+            assert_eq!(created["priority"], "high");
+            assert!(created["claimed_by"].is_null());
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{fetched}");
+            assert_eq!(fetched, created);
+
+            let (status, list) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn create_rejects_an_empty_title_and_an_unknown_priority() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "x", "priority": "urgent!!" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn claim_is_atomic_a_second_claim_gets_a_clean_409() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, claimed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{claimed}");
+            assert_eq!(claimed["status"], "in_progress");
+
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+
+        #[tokio::test]
+        async fn release_and_complete_are_restricted_to_the_current_claimant() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/complete"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let (status, completed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/complete"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{completed}");
+            assert_eq!(completed["status"], "done");
+            assert!(completed["completed_at"].is_string());
+        }
+
+        #[tokio::test]
+        async fn a_released_task_can_be_claimed_by_someone_else() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, released) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{released}");
+            assert_eq!(released["status"], "open");
+
+            let (status, claimed) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{claimed}");
+        }
+
+        #[tokio::test]
+        async fn cancel_has_no_claimant_restriction() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, cancelled) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/cancel"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{cancelled}");
+            assert_eq!(cancelled["status"], "cancelled");
+        }
+
+        #[tokio::test]
+        async fn list_filters_by_status_query_param() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, t1) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Open one" })).await;
+            let (_, t2) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Claimed one" })).await;
+            let t2_id = t2["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{t2_id}/claim"), serde_json::json!({})).await;
+
+            let (status, open_only) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?status=open")).await;
+            assert_eq!(status, StatusCode::OK);
+            let open_ids: Vec<&str> = open_only.as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+            assert_eq!(open_ids, vec![t1["id"].as_str().unwrap()]);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?status=bogus")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn patch_only_touches_the_field_given() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Title", "description": "Desc" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, updated) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}"), serde_json::json!({ "priority": "urgent" })).await;
+            assert_eq!(status, StatusCode::OK, "{updated}");
+            assert_eq!(updated["priority"], "urgent");
+            assert_eq!(updated["title"], "Title", "title should be unchanged when not given");
+            assert_eq!(updated["description"], "Desc");
+        }
+
+        #[tokio::test]
+        async fn delete_removes_the_task() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+            let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn a_task_is_not_reachable_through_a_different_repos_url() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, _) = create_test_repo(&state, &unique("task-repo-a")).await;
+            let (repo_b, _) = create_test_repo(&state, &unique("task-repo-b")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks/{task_id}")).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
