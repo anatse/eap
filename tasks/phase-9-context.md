@@ -505,3 +505,68 @@ Prose before the first recognised section is not modeled and does not survive a 
 comment there is still reported on first parse (which is what makes it fixable), but a
 `parse → render → parse` cycle drops it. Documented in `render`'s own doc comment rather than papered
 over; if a real spec ever needs a preamble, the model gains a field then.
+
+---
+
+## 9a-4 — `spec_source`/`spec_capability`/`spec_requirement`/`spec_scenario`/`spec_finding`: schema + store
+
+`db/changelogs/0065-spec-projection.sql` + `crates/spec/src/store.rs` (`SpecStore`), mirroring
+`crates/architecture`'s `arch_source`/`ArchitectureStore` pattern exactly, as instructed: same
+`source_sha`/`last_good_sha`/`parse_error` triple, same delete-then-insert-in-one-transaction
+rebuild, `repo_id` alone as the key (reimport by fact, not by monotonicity).
+
+**Schema decisions, beyond what was already specified:**
+
+- `spec_finding` is **repo-scoped, not capability-scoped** — no `capability_id` column, matching
+  the brief literally. This means `StoredSpecs::get_specs` reconstructs every `Capability` with
+  an empty `findings` field of its own; the real findings for the whole import live on
+  `StoredSpecs::findings` (flat). `replace_specs` still takes `capability.findings` as its input
+  (the parser produces per-capability findings) and flattens them into `spec_finding` rows
+  tagged with `repo_id` on the way in — the flattening is a store-side choice, not a parser
+  change.
+- `spec_requirement.repo_id` is denormalised from `spec_capability.repo_id` on purpose: it is
+  what lets `UNIQUE (repo_id, requirement_key)` exist at all (Postgres `UNIQUE` cannot reach
+  through a `capability_id` FK to get at the grandparent's `repo_id`). This is the concrete
+  mechanism behind "D5 as a database guarantee, not only an import-time check" — proven directly
+  by `replace_specs_rejects_a_duplicate_requirement_key_across_two_capabilities`, which inserts
+  two capabilities both claiming `REQ-DUP-001` in one `replace_specs` call (bypassing
+  `crate::check_unique_ids` entirely) and asserts the `INSERT` itself fails.
+- `spec_scenario`/`spec_finding` got small supporting indexes (`(requirement_id, position)` and
+  `(repo_id)` respectively) that weren't explicitly specified but are the obvious read path for
+  `get_specs` and cost nothing on a projection this size.
+
+**§4b — real file, not a retyped copy.** `crates/test-support::ephemeral_db_pool` builds every
+test database by executing `db/changelogs/*.sql` directly off disk (`apply_changelogs`), so every
+`SpecStore` test in `store.rs` already runs against a schema created by the *real* `0065` file —
+no SQL was retyped anywhere in the test code, the same way `crates/architecture::store`'s own
+tests satisfy §4b without ever calling `test_support::extract_changeset`. `extract_changeset`
+earns its keep specifically when a migration alters or drops something no longer present in the
+live schema (`0063`'s dropped `is_project` column is the one case that needed it so far); `0065`
+only adds new tables, so there's nothing for an isolated-schema replay to buy here that the
+ordinary full-changelog path doesn't already give for free. Recorded so a future session doesn't
+wonder why this task's tests don't call it.
+
+**Red-test, done for real (`self-ident.md`).** Temporarily made `record_import_error` also
+`DELETE FROM spec_capability WHERE repo_id = $1` after recording the error, then re-ran
+`a_broken_reimport_records_the_error_and_leaves_the_last_good_projection_intact`. It failed
+exactly as expected:
+
+```
+thread 'store::tests::a_broken_reimport_records_the_error_and_leaves_the_last_good_projection_intact' panicked at crates/spec/src/store.rs:527:9:
+assertion `left == right` failed: every capability/requirement/scenario row from the last good import must survive untouched
+  left: []
+ right: [Capability { id: "release", ... }, Capability { id: "billing", ... }]
+```
+
+`left` is what `get_specs` read back after the deliberately-broken `record_import_error`
+(everything wiped); `right` is the last good import's own capabilities, preserved from before
+the break for comparison. Reverted the breakage; the full `cargo test -p spec` suite (18 tests:
+6 store + 12 parser) is green again.
+
+**`make lint`** ends with `xtask clippy-report: OK — zero warnings.` One real fix needed along
+the way, not suppressed: `get_specs`'s three `sqlx::query_as` row tuples (up to 7 elements)
+tripped clippy's `type_complexity`; named them `CapabilityRow`/`RequirementRow`/`ScenarioRow`
+next to their queries rather than adding an `#[allow]`.
+
+**Explicitly not built here, per the brief:** no HTTP route, no push trigger, no `AppState`
+wiring — those are 9a-5's.

@@ -5,13 +5,18 @@
 //! of the traceability chain `explain_commit` already walks (requirement
 //! → change → task → commit → review → decision).
 //!
-//! Git is the source of truth; this crate is I/O-free and knows nothing
-//! about Postgres — the projection tables and the import trigger are
-//! 9a-4/9a-5's business, following the same "domain-specific tables, not
-//! routed through `metadata`" convention `crates/architecture` and
-//! `crates/secrets` established. The parser's job is to hand those
-//! slices either a [`Capability`] or a [`ParseError`] worth recording in
-//! `spec_source.parse_error`.
+//! Git is the source of truth. The `parser`/`render` modules are I/O-free
+//! and know nothing about Postgres — their job is to hand [`store`] either
+//! a [`Capability`] or a [`ParseError`] worth recording in
+//! `spec_source.parse_error`. [`store`] (task 9a-4,
+//! `db/changelogs/0065-spec-projection.sql`) owns the Postgres projection
+//! itself — `spec_source`/`spec_capability`/`spec_requirement`/
+//! `spec_scenario`/`spec_finding` — following the same "domain-specific
+//! tables, not routed through `metadata`" convention `crates/architecture`
+//! and `crates/secrets` established. The reimport trigger (deciding *when*
+//! to call [`SpecStore::replace_specs`]/[`SpecStore::record_import_error`]
+//! on a push, plus the read-side REST route) is 9a-5's business, not this
+//! crate's.
 //!
 //! # Compatibility with the real OpenSpec tool
 //!
@@ -34,9 +39,11 @@
 
 mod parser;
 mod render;
+mod store;
 
 pub use parser::{
     check_unique_ids, parse, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario, MAX_FILE_BYTES, MAX_REQUIREMENTS,
     MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use render::render;
+pub use store::{SpecScope, SpecStore, StoredSpecs};

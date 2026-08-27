@@ -76,4 +76,5 @@
     <include file="0062-agent-task.sql" relativeToChangelogFile="true"/>
     <include file="0063-organization-kind.sql" relativeToChangelogFile="true"/>
     <include file="0064-system-repository.sql" relativeToChangelogFile="true"/>
+    <include file="0065-spec-projection.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

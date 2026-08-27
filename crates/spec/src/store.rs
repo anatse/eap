@@ -1,0 +1,580 @@
+//! The Postgres projection of a System's parsed OpenSpec tree (task 9a-4,
+//! `db/changelogs/0065-spec-projection.sql`). Owns `spec_source`/
+//! `spec_capability`/`spec_requirement`/`spec_scenario`/`spec_finding`
+//! directly — the same "domain-specific tables, not routed through
+//! `metadata`" convention `crates/architecture` and `crates/secrets`
+//! already established. See `0065`'s own migration comment for why the
+//! schema is shaped the way it is, in particular why `requirement_key`
+//! carries a *second* uniqueness constraint keyed on `repo_id` alone —
+//! that is decision **D5** (a requirement id is claimed once across a
+//! whole System's spec repository) enforced as a database guarantee, not
+//! only by `crate::check_unique_ids` at parse time.
+//!
+//! **Git is the source of truth; this is a pure projection.** Every row
+//! here is fully determined by the current spec tree, so
+//! [`SpecStore::replace_specs`] deletes and reinserts wholesale in one
+//! transaction — the same discipline [`crate::store`]'s sibling
+//! `crates/architecture::ArchitectureStore::replace_model` already uses,
+//! and deliberately *unlike* the planned `repository_change` (task 9b-2,
+//! decision **D19**), which mixes git-declared scope with
+//! agent-mutated execution state and must be reconciled instead of
+//! replaced. `spec_requirement` has no such mutable half (yet), so it
+//! doesn't need that machinery.
+//!
+//! [`SpecStore::record_import_error`] and [`SpecStore::replace_specs`]
+//! both key off `repo_id` alone (`spec_source`'s own primary key) —
+//! §9's "reimport by fact, not by monotonicity," matching
+//! `ArchitectureStore`'s own module doc: a caller compares the pushed
+//! commit sha against [`SpecStore::current_source_sha`] and acts on any
+//! divergence; this module does not try to reconstruct history itself.
+
+use crate::{Capability, Finding, FindingKind, Requirement, RequirementId, Scenario};
+use common::{Error, RepoId, Result};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// Distinguishes the two ways a repository ends up carrying a
+/// `spec_source` row (**D14**), matching `spec_source.scope`'s own `CHECK`
+/// constraint: a System's dedicated `role = 'SPEC'` repository
+/// (`system_repository`, `0064`) versus a single ordinary repository
+/// carrying its own `openspec/` directory for its own use. Application
+/// logic decides which case a given push is — this store only records
+/// the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecScope {
+    System,
+    Repository,
+}
+
+impl SpecScope {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            SpecScope::System => "SYSTEM",
+            SpecScope::Repository => "REPOSITORY",
+        }
+    }
+
+    /// The inverse of [`SpecScope::as_db_str`] — every value this ever
+    /// needs to parse back was written by `as_db_str` itself in the same
+    /// migration's own column, so an unrecognized string here means the
+    /// schema and this match fell out of sync, not a real runtime input
+    /// to validate defensively against.
+    fn from_db_str(raw: &str) -> SpecScope {
+        match raw {
+            "SYSTEM" => SpecScope::System,
+            "REPOSITORY" => SpecScope::Repository,
+            other => unreachable!("spec_source.scope {other:?} was never written by SpecScope::as_db_str"),
+        }
+    }
+}
+
+impl FindingKind {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            FindingKind::MissingId => "MISSING_ID",
+            FindingKind::MisplacedId => "MISPLACED_ID",
+            FindingKind::MalformedId => "MALFORMED_ID",
+        }
+    }
+
+    /// The inverse of [`FindingKind::as_db_str`] — same "never written by
+    /// anything but our own match arm" guarantee as [`SpecScope::from_db_str`].
+    fn from_db_str(raw: &str) -> FindingKind {
+        match raw {
+            "MISSING_ID" => FindingKind::MissingId,
+            "MISPLACED_ID" => FindingKind::MisplacedId,
+            "MALFORMED_ID" => FindingKind::MalformedId,
+            other => unreachable!("spec_finding.kind {other:?} was never written by FindingKind::as_db_str"),
+        }
+    }
+}
+
+/// The full stored projection for one repo's spec tree, as
+/// [`SpecStore::get_specs`] read it back — `spec_source`'s own metadata
+/// plus the reconstructed capabilities and findings. A caller (9a-5's own
+/// REST route) reads `parse_error`/`last_good_sha` to tell "healthy" from
+/// "declared but currently broken" apart, the same distinction
+/// `crates/architecture::StoredModel` already makes for `arch_source`.
+///
+/// `findings` is flat, not nested under each [`Capability`] — matching
+/// `spec_finding`'s own schema (`repo_id`-scoped, no `capability_id`
+/// column; see `0065`'s migration comment for why). Every [`Capability`]
+/// returned here therefore comes back with an empty `findings` vec of its
+/// own; the real findings for the whole import are this field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSpecs {
+    pub system_id: Option<Uuid>,
+    pub scope: SpecScope,
+    pub source_sha: String,
+    pub last_good_sha: Option<String>,
+    pub parse_error: Option<String>,
+    pub capabilities: Vec<Capability>,
+    pub findings: Vec<Finding>,
+}
+
+// Row shapes for `get_specs`'s three `sqlx::query_as` reads — named
+// instead of inlined, purely to keep clippy's `type_complexity` lint
+// (correctly) quiet; each is used exactly once, right next to its query.
+type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
+type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
+type ScenarioRow = (Uuid, String, String, i32);
+
+#[derive(Clone)]
+pub struct SpecStore {
+    db_pool: PgPool,
+}
+
+impl SpecStore {
+    pub fn new(db_pool: PgPool) -> Self {
+        Self { db_pool }
+    }
+
+    /// The `source_sha` a `spec_source` row currently reflects (whether
+    /// its last import attempt succeeded or not), or `None` if this repo
+    /// has never had one. Lets a caller skip re-reading and re-parsing a
+    /// tree it already knows is unchanged, without this module having to
+    /// know anything about git itself.
+    pub async fn current_source_sha(&self, repo_id: RepoId) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT source_sha FROM spec_source WHERE repo_id = $1")
+            .bind(repo_id.as_uuid())
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the current spec source_sha: {e}")))
+    }
+
+    /// Records that importing `source_sha` for `repo_id` failed to parse,
+    /// leaving whatever the previous good projection was (if any)
+    /// completely untouched — the DoD this task exists for: a broken spec
+    /// push on a real System is recorded, never a blocked push, never a
+    /// wiped projection. Upserts `spec_source` even on a repo's
+    /// first-ever import: the row's mere existence with `parse_error` set
+    /// is what distinguishes "declared, currently broken" from "never
+    /// declared anything" (no row at all).
+    ///
+    /// Deliberately touches only `spec_source`. `last_good_sha` is never
+    /// in the `SET` clause below, so `ON CONFLICT` leaves it exactly as
+    /// it was; `spec_capability`/`spec_requirement`/`spec_scenario`/
+    /// `spec_finding` are not referenced at all, so the last good
+    /// projection's rows survive byte-for-byte.
+    pub async fn record_import_error(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, error: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO spec_source (repo_id, system_id, scope, source_sha, parse_error, imported_at) \
+             VALUES ($1, $2, $3, $4, $5, now()) \
+             ON CONFLICT (repo_id) DO UPDATE SET \
+                 system_id = EXCLUDED.system_id, scope = EXCLUDED.scope, \
+                 source_sha = EXCLUDED.source_sha, parse_error = EXCLUDED.parse_error, imported_at = now()",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(system_id)
+        .bind(scope.as_db_str())
+        .bind(source_sha)
+        .bind(error)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record a spec import error: {e}")))?;
+        Ok(())
+    }
+
+    /// Replaces the entire projection for `repo_id` with `capabilities`,
+    /// parsed from `source_sha` — delete-then-insert in one transaction,
+    /// `ArchitectureStore::replace_model`'s own discipline, keyed by
+    /// `repo_id` alone: there is exactly one current projection per repo,
+    /// not one row per historical commit. Source order is preserved via
+    /// the `position` columns on all three levels — Postgres gives no
+    /// ordering guarantee across a delete+insert cycle, and the order
+    /// requirements/scenarios appear in the file is meaningful to a human
+    /// or agent reading them back.
+    pub async fn replace_specs(&self, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, capabilities: &[Capability]) -> Result<()> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO spec_source (repo_id, system_id, scope, source_sha, last_good_sha, parse_error, imported_at) \
+             VALUES ($1, $2, $3, $4, $4, NULL, now()) \
+             ON CONFLICT (repo_id) DO UPDATE SET \
+                 system_id = EXCLUDED.system_id, scope = EXCLUDED.scope, source_sha = EXCLUDED.source_sha, \
+                 last_good_sha = EXCLUDED.last_good_sha, parse_error = NULL, imported_at = now()",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(system_id)
+        .bind(scope.as_db_str())
+        .bind(source_sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to upsert spec_source: {e}")))?;
+
+        // Pure projection: wholesale delete-then-insert, no reconciliation
+        // needed (contrast the planned `repository_change`, D19).
+        // `spec_capability`'s `ON DELETE CASCADE` chain takes
+        // `spec_requirement`/`spec_scenario` with it.
+        sqlx::query("DELETE FROM spec_capability WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
+            Error::Other(format!("failed to clear the previous capabilities: {e}"))
+        })?;
+        sqlx::query("DELETE FROM spec_finding WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
+            Error::Other(format!("failed to clear the previous findings: {e}"))
+        })?;
+
+        for (cap_position, capability) in capabilities.iter().enumerate() {
+            let capability_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, title, purpose, position) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(&capability.id)
+                .bind(&capability.title)
+                .bind(&capability.purpose)
+                .bind(cap_position as i32)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to insert capability {}: {e}", capability.id)))?;
+
+            for (req_position, requirement) in capability.requirements.iter().enumerate() {
+                let requirement_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO spec_requirement (id, capability_id, repo_id, requirement_key, is_stable, name, text, position) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(requirement_id)
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(requirement.id.as_str())
+                .bind(requirement.id.is_stable())
+                .bind(&requirement.name)
+                .bind(&requirement.text)
+                .bind(req_position as i32)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to insert requirement {}: {e}", requirement.id.as_str())))?;
+
+                for (scenario_position, scenario) in requirement.scenarios.iter().enumerate() {
+                    sqlx::query("INSERT INTO spec_scenario (id, requirement_id, name, text, position) VALUES ($1, $2, $3, $4, $5)")
+                        .bind(Uuid::new_v4())
+                        .bind(requirement_id)
+                        .bind(&scenario.name)
+                        .bind(&scenario.text)
+                        .bind(scenario_position as i32)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Error::Other(format!("failed to insert scenario {}: {e}", scenario.name)))?;
+                }
+            }
+
+            for finding in &capability.findings {
+                sqlx::query("INSERT INTO spec_finding (id, repo_id, kind, requirement_name, detail) VALUES ($1, $2, $3, $4, $5)")
+                    .bind(Uuid::new_v4())
+                    .bind(repo_id.as_uuid())
+                    .bind(finding.kind.as_db_str())
+                    .bind(&finding.requirement)
+                    .bind(&finding.detail)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to insert a finding for {}: {e}", capability.id)))?;
+            }
+        }
+
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the spec import: {e}")))?;
+        Ok(())
+    }
+
+    /// Reads back the stored projection for `repo_id`, or `None` if this
+    /// repo has never declared a spec tree at all. Returns `Some` even
+    /// when `parse_error` is set: a first-ever import that failed to
+    /// parse still has a real row, `capabilities`/`findings` just come
+    /// back empty in that case, reflecting the schema honestly rather
+    /// than hiding the distinction one layer down (`ArchitectureStore::
+    /// get_model`'s own precedent).
+    pub async fn get_specs(&self, repo_id: RepoId) -> Result<Option<StoredSpecs>> {
+        let Some((system_id, scope, source_sha, last_good_sha, parse_error)) = sqlx::query_as::<_, (Option<Uuid>, String, String, Option<String>, Option<String>)>(
+            "SELECT system_id, scope, source_sha, last_good_sha, parse_error FROM spec_source WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_source: {e}")))?
+        else {
+            return Ok(None);
+        };
+
+        let capability_rows: Vec<CapabilityRow> = sqlx::query_as(
+            "SELECT id, capability_key, title, purpose, position FROM spec_capability WHERE repo_id = $1 ORDER BY position",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_capability: {e}")))?;
+
+        let requirement_rows: Vec<RequirementRow> = sqlx::query_as(
+            "SELECT r.id, r.capability_id, r.requirement_key, r.is_stable, r.name, r.text, r.position \
+             FROM spec_requirement r JOIN spec_capability c ON c.id = r.capability_id \
+             WHERE c.repo_id = $1 ORDER BY r.capability_id, r.position",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_requirement: {e}")))?;
+
+        let scenario_rows: Vec<ScenarioRow> = sqlx::query_as(
+            "SELECT s.requirement_id, s.name, s.text, s.position \
+             FROM spec_scenario s JOIN spec_requirement r ON r.id = s.requirement_id \
+             JOIN spec_capability c ON c.id = r.capability_id \
+             WHERE c.repo_id = $1 ORDER BY s.requirement_id, s.position",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_scenario: {e}")))?;
+
+        let mut scenarios_by_requirement: HashMap<Uuid, Vec<Scenario>> = HashMap::new();
+        for (requirement_id, name, text, _position) in scenario_rows {
+            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text });
+        }
+
+        let mut requirements_by_capability: HashMap<Uuid, Vec<Requirement>> = HashMap::new();
+        for (id, capability_id, requirement_key, is_stable, name, text, _position) in requirement_rows {
+            let req_id = if is_stable { RequirementId::Stable(requirement_key) } else { RequirementId::Provisional(requirement_key) };
+            requirements_by_capability.entry(capability_id).or_default().push(Requirement {
+                id: req_id,
+                name,
+                text,
+                scenarios: scenarios_by_requirement.remove(&id).unwrap_or_default(),
+            });
+        }
+
+        let capabilities = capability_rows
+            .into_iter()
+            .map(|(id, capability_key, title, purpose, _position)| Capability {
+                id: capability_key,
+                title,
+                purpose,
+                requirements: requirements_by_capability.remove(&id).unwrap_or_default(),
+                findings: Vec::new(),
+            })
+            .collect();
+
+        let findings = sqlx::query_as::<_, (String, Option<String>, String)>(
+            "SELECT kind, requirement_name, detail FROM spec_finding WHERE repo_id = $1 ORDER BY kind, requirement_name, detail",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_finding: {e}")))?
+        .into_iter()
+        .map(|(kind, requirement, detail)| Finding { kind: FindingKind::from_db_str(&kind), requirement, detail })
+        .collect();
+
+        Ok(Some(StoredSpecs {
+            system_id,
+            scope: SpecScope::from_db_str(&scope),
+            source_sha,
+            last_good_sha,
+            parse_error,
+            capabilities,
+            findings,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store_with_repo() -> (SpecStore, RepoId) {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        (SpecStore::new(pool), repo_id)
+    }
+
+    /// `spec_source.system_id` is a real FK into `organization`, so any
+    /// test exercising a non-`None` `system_id` needs a real row there
+    /// first — same helper shape `metadata::system_repository`'s own
+    /// tests already use.
+    async fn make_system(pool: &sqlx::PgPool) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(id)
+            .bind(format!("system-{id}"))
+            .bind(id.simple().to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    fn stable(id: &str) -> RequirementId {
+        RequirementId::Stable(id.to_string())
+    }
+
+    fn sample_capabilities() -> Vec<Capability> {
+        vec![
+            Capability {
+                id: "release".to_string(),
+                title: Some("Release Management".to_string()),
+                purpose: Some("Govern how changes reach production.".to_string()),
+                requirements: vec![Requirement {
+                    id: stable("REQ-REL-001"),
+                    name: "Releases are tagged".to_string(),
+                    text: "Every release MUST carry an immutable tag.".to_string(),
+                    scenarios: vec![
+                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string() },
+                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string() },
+                    ],
+                }],
+                findings: vec![],
+            },
+            Capability {
+                id: "billing".to_string(),
+                title: Some("Billing".to_string()),
+                purpose: None,
+                requirements: vec![Requirement {
+                    id: stable("REQ-BIL-001"),
+                    name: "Charges are idempotent".to_string(),
+                    text: "A retried charge MUST NOT double-bill.".to_string(),
+                    scenarios: vec![],
+                }],
+                findings: vec![Finding {
+                    kind: FindingKind::MissingId,
+                    requirement: Some("Refunds settle within 24h".to_string()),
+                    detail: "no `<!-- id: -->` comment; projected under the provisional key PROV-BILLING-REFUNDS-SETTLE-WITHIN-24H".to_string(),
+                }],
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn current_source_sha_on_a_repo_that_never_imported_is_none() {
+        let (store, repo_id) = store_with_repo().await;
+        assert!(store.current_source_sha(repo_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn get_specs_on_a_repo_that_never_declared_one_is_none() {
+        let (store, repo_id) = store_with_repo().await;
+        assert!(store.get_specs(repo_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn get_specs_round_trips_a_replaced_projection_exactly() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capabilities = sample_capabilities();
+
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &capabilities).await.unwrap();
+
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a row must exist after replace_specs");
+        assert_eq!(stored.system_id, Some(system_id));
+        assert_eq!(stored.scope, SpecScope::System);
+        assert_eq!(stored.source_sha, "sha1");
+        assert_eq!(stored.last_good_sha, Some("sha1".to_string()));
+        assert!(stored.parse_error.is_none());
+
+        // Capabilities/requirements/scenarios round-trip exactly, except
+        // each capability's own `findings` — the schema tracks findings
+        // per repo, not per capability (see `StoredSpecs`'s own doc).
+        let expected_capabilities: Vec<Capability> =
+            capabilities.into_iter().map(|c| Capability { findings: vec![], ..c }).collect();
+        assert_eq!(stored.capabilities, expected_capabilities, "a round trip through Postgres must reproduce the exact capabilities that were stored");
+        assert_eq!(
+            stored.findings,
+            vec![Finding {
+                kind: FindingKind::MissingId,
+                requirement: Some("Refunds settle within 24h".to_string()),
+                detail: "no `<!-- id: -->` comment; projected under the provisional key PROV-BILLING-REFUNDS-SETTLE-WITHIN-24H".to_string(),
+            }],
+            "findings are flattened onto the repo-level projection"
+        );
+    }
+
+    /// The DoD this task exists for, verified by breaking it rather than
+    /// assumed (`IMPLEMENTATION_PRINCIPLES.md` DoD #2): a push of a good
+    /// spec, followed by a push of a *broken* one (in real usage: a
+    /// duplicate requirement id across two capabilities, which
+    /// `crate::check_unique_ids` rejects before this store is ever
+    /// called), must leave the previous good projection completely
+    /// intact — the error is recorded, nothing is wiped.
+    #[tokio::test]
+    async fn a_broken_reimport_records_the_error_and_leaves_the_last_good_projection_intact() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let good_capabilities = sample_capabilities();
+
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha-good", &good_capabilities).await.unwrap();
+        let after_good = store.get_specs(repo_id).await.unwrap().expect("row exists after a good import");
+
+        // The next push carries a spec tree `check_unique_ids` rejected
+        // (REQ-REL-001 claimed by two capabilities) — the caller (9a-5)
+        // never calls `replace_specs` for it, only `record_import_error`.
+        store
+            .record_import_error(
+                repo_id,
+                Some(system_id),
+                SpecScope::System,
+                "sha-broken",
+                "requirement id REQ-REL-001 is claimed by both \"release\" and \"other\"",
+            )
+            .await
+            .unwrap();
+
+        let after_broken = store.get_specs(repo_id).await.unwrap().expect("row still exists after a failed import");
+        assert_eq!(after_broken.source_sha, "sha-broken", "source_sha advances even on a failed import");
+        assert_eq!(after_broken.last_good_sha, Some("sha-good".to_string()), "last_good_sha must not move");
+        assert_eq!(
+            after_broken.parse_error,
+            Some("requirement id REQ-REL-001 is claimed by both \"release\" and \"other\"".to_string())
+        );
+        assert_eq!(after_broken.capabilities, after_good.capabilities, "every capability/requirement/scenario row from the last good import must survive untouched");
+        assert_eq!(after_broken.findings, after_good.findings, "findings from the last good import must survive untouched too");
+
+        // current_source_sha reflects the latest attempt, good or not --
+        // this is what lets a caller skip a byte-identical reimport.
+        assert_eq!(store.current_source_sha(repo_id).await.unwrap(), Some("sha-broken".to_string()));
+    }
+
+    #[tokio::test]
+    async fn record_import_error_on_a_first_ever_failed_import_leaves_last_good_sha_none() {
+        let (store, repo_id) = store_with_repo().await;
+        store.record_import_error(repo_id, None, SpecScope::Repository, "bad-sha", "capability directory is not a usable id").await.unwrap();
+
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a first-ever failed import still leaves a row");
+        assert_eq!(stored.source_sha, "bad-sha");
+        assert!(stored.last_good_sha.is_none());
+        assert_eq!(stored.parse_error, Some("capability directory is not a usable id".to_string()));
+        assert!(stored.capabilities.is_empty());
+        assert!(stored.findings.is_empty());
+    }
+
+    /// D5 as a database guarantee (this migration's own header comment):
+    /// two capabilities of the same repo cannot claim the same
+    /// `requirement_key`, even bypassing `crate::check_unique_ids`
+    /// entirely by inserting both capabilities in the same
+    /// `replace_specs` call.
+    #[tokio::test]
+    async fn replace_specs_rejects_a_duplicate_requirement_key_across_two_capabilities() {
+        let (store, repo_id) = store_with_repo().await;
+        let duplicating = vec![
+            Capability {
+                id: "one".to_string(),
+                title: None,
+                purpose: None,
+                requirements: vec![Requirement { id: stable("REQ-DUP-001"), name: "First".to_string(), text: "text".to_string(), scenarios: vec![] }],
+                findings: vec![],
+            },
+            Capability {
+                id: "two".to_string(),
+                title: None,
+                purpose: None,
+                requirements: vec![Requirement { id: stable("REQ-DUP-001"), name: "Second".to_string(), text: "text".to_string(), scenarios: vec![] }],
+                findings: vec![],
+            },
+        ];
+
+        let err = store.replace_specs(repo_id, None, SpecScope::Repository, "sha1", &duplicating).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("REQ-DUP-001") || message.to_lowercase().contains("duplicate") || message.to_lowercase().contains("unique"), "unexpected error: {message}");
+    }
+}

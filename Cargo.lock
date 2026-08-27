@@ -7772,9 +7772,14 @@ dependencies = [
 name = "spec"
 version = "0.0.0"
 dependencies = [
+ "common",
  "regex",
  "serde",
+ "sqlx",
+ "test-support",
  "thiserror 2.0.20",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

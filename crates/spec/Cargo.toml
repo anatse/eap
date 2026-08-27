@@ -6,6 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+common = { workspace = true }
 regex = "1.11.3"
 serde = { version = "1.0.229", features = ["derive"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono"] }
 thiserror = "2.0"
+uuid = { version = "1.24.0", features = ["serde", "v4"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1.53.1", features = ["rt", "macros"] }
