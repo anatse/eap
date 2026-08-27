@@ -443,3 +443,65 @@ Run against a real bare repo with a genuine `git submodule add`:
   immediately by the very 16-repo submodule-based system Phase 9 is meant to onboard. The fix is
   small and belongs with 9d, not here: treat a gitlink as its own entry kind rather than a missing
   blob.
+
+## 9a-3 — `crates/spec`: the parser, and the identity rules it enforces
+
+I/O-free crate, no Postgres, no git — it hands 9a-4/9a-5 either a `Capability` or a `ParseError`
+worth recording in `spec_source.parse_error`. Same "domain-specific crate, not routed through
+`metadata`" convention `crates/architecture` and `crates/secrets` established.
+
+**The ID association rule is the tool's, not one I invented.** 9a-2 showed OpenSpec associates
+`<!-- id: -->` positionally: in requirement-body position it belongs to that requirement; after a
+`#### Scenario:` heading it is part of *that scenario's* text. The parser adopts an ID only from
+body position. A comment anywhere else is a `MisplacedId` **finding**, and the requirement it was
+probably meant for stays provisional. Quietly re-associating it would be the worst option
+available — it would hand the same identity to two different requirements across two imports.
+
+**Degrade, don't refuse.** Authoring slips are findings and the requirement is still projected:
+
+| Situation | Result |
+|---|---|
+| No `<!-- id: -->` at all | `MissingId` finding; projected under `PROV-<CAP>-<NAME>` |
+| ID after a scenario heading, or before any requirement | `MisplacedId` finding; provisional key |
+| ID present but malformed | `MalformedId` finding; provisional key; the text is kept verbatim |
+| Same ID twice in one file | **`ParseError`** — identity is ambiguous |
+| Two IDs on one requirement | **`ParseError`** — identity is ambiguous |
+| Same ID in two capabilities of one System | **`Err` from `check_unique_ids`** (**D5**) |
+
+Only genuine ambiguity of identity is fatal, because there is no honest projection of it. Everything
+else stays visible, which is what makes it fixable.
+
+**Provisional keys are deterministic** (`PROV-` + slugged capability id + slugged requirement name)
+so an un-ID'd requirement keeps the same key across imports. A random or ordinal key would churn the
+projection on every push and break every link into it. They are also never written back to the file
+by `render` — a provisional key is ours, not the file's, and emitting one would disguise a "nobody
+has allocated an id yet" finding as a permanent identity.
+
+**`render` exists now, not in 9a-6, because it is what makes the round-trip testable.** 9a-6 (ID
+allocation) is the write path that needs it. Canonical position is the line immediately after the
+heading — the one position 9a-2 proved OpenSpec associates correctly — so rendering *normalises*
+whatever position an ID was read from.
+
+### Verification (all three broken deliberately and watched fail)
+
+The fixtures `openspec-emitted.md` and `no-ids.md` are **verbatim output of
+`@fission-ai/openspec@1.11.0`**, the former rewritten by the tool's own `archive` command. So the
+compatibility claim is checked against what the tool actually produced, not against my transcription
+(§4b). That one fixture happens to contain all three states at once: a correctly-placed ID, an ID the
+tool relocated into the previous scenario, and an ID that arrived through a change delta.
+
+- Removing the D5 duplicate check → `a_duplicate_id_across_capabilities_is_an_error` FAILED.
+- Removing the missing-ID finding → 2 tests FAILED.
+- Accepting scenario-position IDs as identity → 3 tests FAILED, including the round-trip.
+
+**Closed the loop with the real tool in the other direction too:** `render`'s output was written into
+a real OpenSpec root and `openspec validate --strict` accepted it, with `show --json` confirming all
+three requirements parsed and every emitted ID landing in the correct requirement's `text`. So the
+compatibility is bidirectional and demonstrated, not assumed.
+
+### Known limit, stated rather than hidden
+
+Prose before the first recognised section is not modeled and does not survive a re-render. A stray ID
+comment there is still reported on first parse (which is what makes it fixable), but a
+`parse → render → parse` cycle drops it. Documented in `render`'s own doc comment rather than papered
+over; if a real spec ever needs a preamble, the model gains a field then.

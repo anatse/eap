@@ -12,6 +12,7 @@ members = [
     "crates/metadata",
     "crates/plugin",
     "crates/search",
+    "crates/spec",
     "crates/secrets",
     "crates/storage",
     "crates/test-support",
@@ -37,6 +38,7 @@ intelligence = { path = "crates/intelligence" }
 metadata = { path = "crates/metadata" }
 plugin = { path = "crates/plugin" }
 search = { path = "crates/search" }
+spec = { path = "crates/spec" }
 secrets = { path = "crates/secrets" }
 storage = { path = "crates/storage" }
 test-support = { path = "crates/test-support" }

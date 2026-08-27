@@ -7769,6 +7769,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spec"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "spin"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
