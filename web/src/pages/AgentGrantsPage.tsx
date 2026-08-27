@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, Check, Copy, Plus, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { createPat, listAgentTools, listPats, listRepos, revokePat, type AgentToolInfo, type PatInfo, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -31,6 +32,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// response reaches for first, and the only one with a real backend
 /// route to call.
 export function AgentGrantsPage() {
+  const { t, i18n } = useTranslation();
   const [grants, setGrants] = useState<PatInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -68,20 +70,18 @@ export function AgentGrantsPage() {
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
       <div className="mb-1 flex items-center justify-between">
-        <h1 className="font-heading text-lg font-medium">Agent grants</h1>
+        <h1 className="font-heading text-lg font-medium">{t("agent_grants_page.title")}</h1>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New agent grant
+          {t("agent_grants_page.new_agent_grant")}
         </Button>
       </div>
-      <p className="mb-4 text-sm text-muted-foreground">
-        Capability-scoped credentials for MCP tool calls -- a grant only ever attenuates your own real access, never widens it.
-      </p>
+      <p className="mb-4 text-sm text-muted-foreground">{t("agent_grants_page.description")}</p>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -104,10 +104,12 @@ export function AgentGrantsPage() {
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium">{grant.name}</p>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <ScopeBadge label={grant.repo_ids ? `${grant.repo_ids.length} repo${grant.repo_ids.length === 1 ? "" : "s"}` : "all repos"} />
-                      <ScopeBadge label={grant.tool_allowlist ? `${grant.tool_allowlist.length} tool${grant.tool_allowlist.length === 1 ? "" : "s"}` : "all tools"} />
-                      <ScopeBadge label={grant.path_globs ? `${grant.path_globs.length} path glob${grant.path_globs.length === 1 ? "" : "s"}` : "all paths"} />
-                      <span className="text-xs text-muted-foreground">{grant.expires_at ? `expires ${new Date(grant.expires_at).toLocaleString()}` : "no expiry"}</span>
+                      <ScopeBadge label={grant.repo_ids ? t("agent_grants_page.repos_scoped", { count: grant.repo_ids.length }) : t("agent_grants_page.all_repos")} />
+                      <ScopeBadge label={grant.tool_allowlist ? t("agent_grants_page.tools_scoped", { count: grant.tool_allowlist.length }) : t("agent_grants_page.all_tools")} />
+                      <ScopeBadge label={grant.path_globs ? t("agent_grants_page.path_globs_scoped", { count: grant.path_globs.length }) : t("agent_grants_page.all_paths")} />
+                      <span className="text-xs text-muted-foreground">
+                        {grant.expires_at ? t("agent_grants_page.expires", { date: new Date(grant.expires_at).toLocaleString(i18n.language) }) : t("agent_grants_page.no_expiry")}
+                      </span>
                     </div>
                   </div>
                   <Button
@@ -121,13 +123,13 @@ export function AgentGrantsPage() {
                   </Button>
                 </li>
               ))}
-              {active.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No agent grants minted yet.</li>}
+              {active.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("agent_grants_page.no_grants_yet")}</li>}
             </ul>
           </Card>
 
           {revoked.length > 0 && (
             <div className="mt-6">
-              <h2 className="mb-2 text-sm font-medium text-muted-foreground">Revoked</h2>
+              <h2 className="mb-2 text-sm font-medium text-muted-foreground">{t("agent_grants_page.revoked")}</h2>
               <Card className="p-0">
                 <ul className="divide-y">
                   {revoked.map((grant) => (
@@ -136,7 +138,7 @@ export function AgentGrantsPage() {
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium line-through">{grant.name}</p>
                       </div>
-                      <span className="shrink-0 text-xs text-muted-foreground">revoked {new Date(grant.revoked_at!).toLocaleDateString()}</span>
+                      <span className="shrink-0 text-xs text-muted-foreground">{t("agent_grants_page.revoked_on", { date: new Date(grant.revoked_at!).toLocaleDateString(i18n.language) })}</span>
                     </li>
                   ))}
                 </ul>
@@ -159,13 +161,15 @@ function ScopeBadge({ label }: { label: string }) {
   );
 }
 
-const TTL_OPTIONS: { value: string; label: string; ms: number | null }[] = [
-  { value: "1h", label: "1 hour", ms: 60 * 60 * 1000 },
-  { value: "1d", label: "1 day", ms: 24 * 60 * 60 * 1000 },
-  { value: "7d", label: "7 days", ms: 7 * 24 * 60 * 60 * 1000 },
-  { value: "30d", label: "30 days", ms: 30 * 24 * 60 * 60 * 1000 },
-  { value: "none", label: "No expiry", ms: null },
-];
+function ttlOptions(t: (key: string) => string): { value: string; label: string; ms: number | null }[] {
+  return [
+    { value: "1h", label: t("agent_grants_page.create_dialog.ttl_1h"), ms: 60 * 60 * 1000 },
+    { value: "1d", label: t("agent_grants_page.create_dialog.ttl_1d"), ms: 24 * 60 * 60 * 1000 },
+    { value: "7d", label: t("agent_grants_page.create_dialog.ttl_7d"), ms: 7 * 24 * 60 * 60 * 1000 },
+    { value: "30d", label: t("agent_grants_page.create_dialog.ttl_30d"), ms: 30 * 24 * 60 * 60 * 1000 },
+    { value: "none", label: t("agent_grants_page.create_dialog.ttl_none"), ms: null },
+  ];
+}
 
 function CreateAgentGrantDialog({
   open,
@@ -176,6 +180,8 @@ function CreateAgentGrantDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
+  const TTL_OPTIONS = useMemo(() => ttlOptions(t), [t]);
   const [name, setName] = useState("");
   const [ttl, setTtl] = useState("7d");
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
@@ -275,12 +281,12 @@ function CreateAgentGrantDialog({
         {issuedToken ? (
           <>
             <DialogHeader>
-              <DialogTitle>Agent grant created</DialogTitle>
+              <DialogTitle>{t("agent_grants_page.create_dialog.created_title")}</DialogTitle>
             </DialogHeader>
             <div className="flex flex-col gap-3">
               <Alert>
-                <AlertTitle>Copy this token now</AlertTitle>
-                <AlertDescription>It won&apos;t be shown again -- if you lose it, revoke this grant and mint a new one.</AlertDescription>
+                <AlertTitle>{t("agent_grants_page.create_dialog.copy_now_title")}</AlertTitle>
+                <AlertDescription>{t("agent_grants_page.create_dialog.copy_now_desc")}</AlertDescription>
               </Alert>
               <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2">
                 <code className="min-w-0 flex-1 truncate font-mono text-xs">{issuedToken}</code>
@@ -290,19 +296,19 @@ function CreateAgentGrantDialog({
               </div>
             </div>
             <DialogFooter>
-              <Button onClick={close}>Done</Button>
+              <Button onClick={close}>{t("agent_grants_page.create_dialog.done")}</Button>
             </DialogFooter>
           </>
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>New agent grant</DialogTitle>
+              <DialogTitle>{t("agent_grants_page.create_dialog.title")}</DialogTitle>
             </DialogHeader>
             <div className="flex flex-col gap-4">
-              <Input placeholder="Name (e.g. ci-review-bot)" value={name} onChange={(e) => setName(e.target.value)} />
+              <Input placeholder={t("agent_grants_page.create_dialog.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
 
               <div>
-                <p className="mb-1.5 text-sm font-medium">Expires</p>
+                <p className="mb-1.5 text-sm font-medium">{t("agent_grants_page.create_dialog.expires_label")}</p>
                 <Select value={ttl} onValueChange={setTtl}>
                   <SelectTrigger className="w-full">
                     <SelectValue />
@@ -318,11 +324,14 @@ function CreateAgentGrantDialog({
               </div>
 
               <div>
-                <p className="mb-1.5 text-sm font-medium">Repositories {selectedRepoIds.size === 0 && <span className="font-normal text-muted-foreground">(none selected = unrestricted)</span>}</p>
-                <Input placeholder="Filter repositories…" value={repoFilter} onChange={(e) => setRepoFilter(e.target.value)} className="mb-2" />
+                <p className="mb-1.5 text-sm font-medium">
+                  {t("agent_grants_page.create_dialog.repositories_label")}{" "}
+                  {selectedRepoIds.size === 0 && <span className="font-normal text-muted-foreground">{t("agent_grants_page.create_dialog.none_selected_unrestricted")}</span>}
+                </p>
+                <Input placeholder={t("agent_grants_page.create_dialog.filter_repos_placeholder")} value={repoFilter} onChange={(e) => setRepoFilter(e.target.value)} className="mb-2" />
                 <div className="max-h-40 overflow-y-auto rounded-md border">
-                  {repos === null && <p className="px-3 py-2 text-sm text-muted-foreground">Loading…</p>}
-                  {repos && filteredRepos.length === 0 && <p className="px-3 py-2 text-sm text-muted-foreground">No matching repositories.</p>}
+                  {repos === null && <p className="px-3 py-2 text-sm text-muted-foreground">{t("agent_grants_page.create_dialog.loading")}</p>}
+                  {repos && filteredRepos.length === 0 && <p className="px-3 py-2 text-sm text-muted-foreground">{t("agent_grants_page.create_dialog.no_matching_repos")}</p>}
                   {filteredRepos.map((repo) => (
                     <label key={repo.id} className="flex items-center gap-2 border-b px-3 py-1.5 text-sm last:border-b-0 hover:bg-muted/40">
                       <Checkbox checked={selectedRepoIds.has(repo.id)} onCheckedChange={() => toggleRepo(repo.id)} />
@@ -333,9 +342,12 @@ function CreateAgentGrantDialog({
               </div>
 
               <div>
-                <p className="mb-1.5 text-sm font-medium">Tool allowlist {selectedTools.size === 0 && <span className="font-normal text-muted-foreground">(none selected = unrestricted)</span>}</p>
+                <p className="mb-1.5 text-sm font-medium">
+                  {t("agent_grants_page.create_dialog.tool_allowlist_label")}{" "}
+                  {selectedTools.size === 0 && <span className="font-normal text-muted-foreground">{t("agent_grants_page.create_dialog.none_selected_unrestricted")}</span>}
+                </p>
                 <div className="max-h-40 overflow-y-auto rounded-md border">
-                  {tools === null && <p className="px-3 py-2 text-sm text-muted-foreground">Loading…</p>}
+                  {tools === null && <p className="px-3 py-2 text-sm text-muted-foreground">{t("agent_grants_page.create_dialog.loading")}</p>}
                   {tools?.map((tool) => (
                     <label key={tool.name} className="flex items-center gap-2 border-b px-3 py-1.5 text-sm last:border-b-0 hover:bg-muted/40">
                       <Checkbox checked={selectedTools.has(tool.name)} onCheckedChange={() => toggleTool(tool.name)} />
@@ -346,7 +358,9 @@ function CreateAgentGrantDialog({
               </div>
 
               <div>
-                <p className="mb-1.5 text-sm font-medium">Path globs <span className="font-normal text-muted-foreground">(one per line, empty = unrestricted)</span></p>
+                <p className="mb-1.5 text-sm font-medium">
+                  {t("agent_grants_page.create_dialog.path_globs_label")} <span className="font-normal text-muted-foreground">{t("agent_grants_page.create_dialog.path_globs_hint")}</span>
+                </p>
                 <Textarea placeholder={"src/*\ndocs/README.md"} value={pathGlobsText} onChange={(e) => setPathGlobsText(e.target.value)} className="min-h-20 font-mono text-xs" />
               </div>
 
@@ -358,7 +372,7 @@ function CreateAgentGrantDialog({
             </div>
             <DialogFooter>
               <Button onClick={() => void submit()} disabled={submitting || !name.trim()}>
-                {submitting ? "Creating…" : "Create grant"}
+                {submitting ? t("agent_grants_page.create_dialog.creating") : t("agent_grants_page.create_dialog.create_grant")}
               </Button>
             </DialogFooter>
           </>

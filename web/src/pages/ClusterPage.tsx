@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Server } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { listClusterNodes, type ClusterNode } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 const POLL_INTERVAL_MS = 5000;
 
 export function ClusterPage() {
+  const { t, i18n } = useTranslation();
   const [nodes, setNodes] = useState<ClusterNode[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,12 +43,12 @@ export function ClusterPage() {
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
-      <h1 className="mb-4 font-heading text-lg font-medium">Cluster nodes</h1>
+      <h1 className="mb-4 font-heading text-lg font-medium">{t("cluster_page.title")}</h1>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -67,15 +69,15 @@ export function ClusterPage() {
                 <Server className="size-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-mono text-sm">{node.node_id}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">joined {new Date(node.joined_at).toLocaleString()}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">{t("cluster_page.joined", { date: new Date(node.joined_at).toLocaleString(i18n.language) })}</p>
                 </div>
                 <Badge variant="outline" className="shrink-0 gap-1.5 text-green-700">
                   <span className="size-1.5 rounded-full bg-green-600" />
-                  live · heartbeat {new Date(node.last_heartbeat_at).toLocaleTimeString()}
+                  {t("cluster_page.live_heartbeat", { time: new Date(node.last_heartbeat_at).toLocaleTimeString(i18n.language) })}
                 </Badge>
               </li>
             ))}
-            {nodes.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No live nodes.</li>}
+            {nodes.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("cluster_page.no_live_nodes")}</li>}
           </ul>
         </Card>
       )}

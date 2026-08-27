@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { listAgentActivity, type AgentActivityEntry } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -16,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// change, open an MR, record why) was only ever visible through a raw
 /// MCP client. This page is that missing visibility, for a human.
 export function AgentActivityPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -36,7 +38,7 @@ export function AgentActivityPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -49,17 +51,17 @@ export function AgentActivityPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Agent activity</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.agent_activity")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <p className="mt-1 text-sm text-muted-foreground">Real actions AI agents have taken against this repository through the Agent Gateway (MCP), newest first.</p>
+        <p className="mt-1 text-sm text-muted-foreground">{t("agent_activity_page.description")}</p>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -88,12 +90,12 @@ export function AgentActivityPage() {
                     {entry.resource_ref}
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {entry.subject} · {new Date(entry.created_at).toLocaleString()}
+                    {entry.subject} · {new Date(entry.created_at).toLocaleString(i18n.language)}
                   </p>
                 </div>
               </li>
             ))}
-            {entries.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No agent activity recorded yet.</li>}
+            {entries.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.no_activity_yet")}</li>}
           </ul>
         </Card>
       )}

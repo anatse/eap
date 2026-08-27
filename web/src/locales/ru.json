@@ -264,5 +264,125 @@
     "view_commit": "Просмотреть коммит {{sha}}",
     "loading": "Загрузка…",
     "load_more": "Показать ещё"
+  },
+  "repo_mirrors_page": {
+    "new_mirror": "Новое зеркало",
+    "last_synced": "синхронизировано {{date}}",
+    "never_synced": "ещё не синхронизировалось",
+    "detach_title": "Прекратить синхронизацию с удалённым репозиторием и сделать этот репозиторий обычным, независимым",
+    "detaching": "Отключение…",
+    "detach": "Отключить",
+    "no_mirrors": "Зеркала не настроены.",
+    "pending": "ожидание",
+    "create_dialog": {
+      "title": "Новое зеркало",
+      "remote_url_placeholder": "https://example.com/upstream.git",
+      "creating": "Создание…",
+      "create": "Создать"
+    }
+  },
+  "repo_webhooks_page": {
+    "new_webhook": "Новый вебхук",
+    "registered": "зарегистрирован {{date}}",
+    "transform": "трансформация",
+    "edit_webhook_url": "Изменить URL вебхука",
+    "rotate_signing_secret": "Сменить подписывающий секрет",
+    "delete_webhook": "Удалить вебхук",
+    "no_webhooks": "Вебхуки не настроены.",
+    "create_dialog": {
+      "title": "Новый вебхук",
+      "url_placeholder": "https://example.com/hooks/git",
+      "secret_placeholder": "Подписывающий секрет",
+      "secret_notice_prefix": "Секрет подписывает каждую доставку (",
+      "secret_notice_suffix": ") и показывается только один раз — он не хранится в открытом виде и не может быть показан повторно.",
+      "creating": "Создание…",
+      "create": "Создать"
+    },
+    "edit_dialog": {
+      "title": "Изменить URL вебхука",
+      "url_placeholder": "https://example.com/hooks/git",
+      "saving": "Сохранение…",
+      "save": "Сохранить"
+    },
+    "rotate_dialog": {
+      "title": "Сменить подписывающий секрет",
+      "secret_placeholder": "Новый подписывающий секрет",
+      "notice": "Заменяет подписывающий ключ на месте — журнал доставок не затрагивается, а каждая доставка с этого момента подписывается новым секретом.",
+      "rotating": "Смена…",
+      "rotate": "Сменить"
+    }
+  },
+  "ssh_keys_page": {
+    "title": "SSH-ключи",
+    "new_ssh_key": "Новый SSH-ключ",
+    "no_keys_yet": "SSH-ключи ещё не зарегистрированы.",
+    "revoked": "Отозванные",
+    "revoked_on": "отозван {{date}}",
+    "create_dialog": {
+      "title": "Новый SSH-ключ",
+      "name_placeholder": "Название (например, рабочий ноутбук)",
+      "key_placeholder": "ssh-ed25519 AAAA... you@example.com",
+      "adding": "Добавление…",
+      "add": "Добавить SSH-ключ"
+    }
+  },
+  "cluster_page": {
+    "title": "Узлы кластера",
+    "joined": "присоединился {{date}}",
+    "live_heartbeat": "активен · heartbeat {{time}}",
+    "no_live_nodes": "Нет активных узлов."
+  },
+  "agent_activity_page": {
+    "description": "Реальные действия, которые ИИ-агенты совершили над этим репозиторием через Agent Gateway (MCP), новые сверху.",
+    "no_activity_yet": "Активность агентов ещё не зафиксирована."
+  },
+  "agent_grants_page": {
+    "title": "Доступы агентов",
+    "new_agent_grant": "Новый доступ агента",
+    "description": "Учётные данные с ограниченными правами для вызовов MCP-инструментов — доступ может только сужать ваши реальные права, никогда не расширяет их.",
+    "repos_scoped_one": "{{count}} репозиторий",
+    "repos_scoped_few": "{{count}} репозитория",
+    "repos_scoped_many": "{{count}} репозиториев",
+    "repos_scoped_other": "{{count}} репозитория",
+    "all_repos": "все репозитории",
+    "tools_scoped_one": "{{count}} инструмент",
+    "tools_scoped_few": "{{count}} инструмента",
+    "tools_scoped_many": "{{count}} инструментов",
+    "tools_scoped_other": "{{count}} инструмента",
+    "all_tools": "все инструменты",
+    "path_globs_scoped_one": "{{count}} путь",
+    "path_globs_scoped_few": "{{count}} пути",
+    "path_globs_scoped_many": "{{count}} путей",
+    "path_globs_scoped_other": "{{count}} пути",
+    "all_paths": "все пути",
+    "expires": "истекает {{date}}",
+    "no_expiry": "бессрочно",
+    "no_grants_yet": "Доступы агентов ещё не выпущены.",
+    "revoked": "Отозванные",
+    "revoked_on": "отозван {{date}}",
+    "create_dialog": {
+      "created_title": "Доступ агента создан",
+      "copy_now_title": "Скопируйте токен сейчас",
+      "copy_now_desc": "Он больше не будет показан — если вы его потеряете, отзовите этот доступ и выпустите новый.",
+      "done": "Готово",
+      "title": "Новый доступ агента",
+      "name_placeholder": "Название (например, ci-review-bot)",
+      "expires_label": "Истекает",
+      "ttl_1h": "1 час",
+      "ttl_1d": "1 день",
+      "ttl_7d": "7 дней",
+      "ttl_30d": "30 дней",
+      "ttl_none": "Бессрочно",
+      "repositories_label": "Репозитории",
+      "none_selected_unrestricted": "(ничего не выбрано = без ограничений)",
+      "filter_repos_placeholder": "Фильтр репозиториев…",
+      "loading": "Загрузка…",
+      "no_matching_repos": "Совпадающих репозиториев нет.",
+      "tool_allowlist_label": "Разрешённые инструменты",
+      "path_globs_label": "Пути (glob)",
+      "path_globs_hint": "(по одному на строку, пусто = без ограничений)",
+      "creating": "Создание…",
+      "create_grant": "Создать доступ"
+    }
   }
 }

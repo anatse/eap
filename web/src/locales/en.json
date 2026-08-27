@@ -264,5 +264,119 @@
     "view_commit": "View commit {{sha}}",
     "loading": "Loading…",
     "load_more": "Load more"
+  },
+  "repo_mirrors_page": {
+    "new_mirror": "New mirror",
+    "last_synced": "last synced {{date}}",
+    "never_synced": "never synced yet",
+    "detach_title": "Stop syncing from the remote and make this an ordinary, independently-owned repository",
+    "detaching": "Detaching…",
+    "detach": "Detach",
+    "no_mirrors": "No mirrors configured.",
+    "pending": "pending",
+    "create_dialog": {
+      "title": "New pull mirror",
+      "remote_url_placeholder": "https://example.com/upstream.git",
+      "creating": "Creating…",
+      "create": "Create"
+    }
+  },
+  "repo_webhooks_page": {
+    "new_webhook": "New webhook",
+    "registered": "registered {{date}}",
+    "transform": "transform",
+    "edit_webhook_url": "Edit webhook URL",
+    "rotate_signing_secret": "Rotate signing secret",
+    "delete_webhook": "Delete webhook",
+    "no_webhooks": "No webhooks configured.",
+    "create_dialog": {
+      "title": "New webhook",
+      "url_placeholder": "https://example.com/hooks/git",
+      "secret_placeholder": "Signing secret",
+      "secret_notice_prefix": "The secret signs every delivery (",
+      "secret_notice_suffix": ") and is shown only once -- it isn't stored in plaintext and can't be read back afterward.",
+      "creating": "Creating…",
+      "create": "Create"
+    },
+    "edit_dialog": {
+      "title": "Edit webhook URL",
+      "url_placeholder": "https://example.com/hooks/git",
+      "saving": "Saving…",
+      "save": "Save"
+    },
+    "rotate_dialog": {
+      "title": "Rotate signing secret",
+      "secret_placeholder": "New signing secret",
+      "notice": "Replaces the signing key in place -- the delivery log is untouched, and every delivery from this point on is signed with the new secret.",
+      "rotating": "Rotating…",
+      "rotate": "Rotate"
+    }
+  },
+  "ssh_keys_page": {
+    "title": "SSH keys",
+    "new_ssh_key": "New SSH key",
+    "no_keys_yet": "No SSH keys registered yet.",
+    "revoked": "Revoked",
+    "revoked_on": "revoked {{date}}",
+    "create_dialog": {
+      "title": "New SSH key",
+      "name_placeholder": "Title (e.g. work laptop)",
+      "key_placeholder": "ssh-ed25519 AAAA... you@example.com",
+      "adding": "Adding…",
+      "add": "Add SSH key"
+    }
+  },
+  "cluster_page": {
+    "title": "Cluster nodes",
+    "joined": "joined {{date}}",
+    "live_heartbeat": "live · heartbeat {{time}}",
+    "no_live_nodes": "No live nodes."
+  },
+  "agent_activity_page": {
+    "description": "Real actions AI agents have taken against this repository through the Agent Gateway (MCP), newest first.",
+    "no_activity_yet": "No agent activity recorded yet."
+  },
+  "agent_grants_page": {
+    "title": "Agent grants",
+    "new_agent_grant": "New agent grant",
+    "description": "Capability-scoped credentials for MCP tool calls -- a grant only ever attenuates your own real access, never widens it.",
+    "repos_scoped_one": "{{count}} repo",
+    "repos_scoped_other": "{{count}} repos",
+    "all_repos": "all repos",
+    "tools_scoped_one": "{{count}} tool",
+    "tools_scoped_other": "{{count}} tools",
+    "all_tools": "all tools",
+    "path_globs_scoped_one": "{{count}} path glob",
+    "path_globs_scoped_other": "{{count}} path globs",
+    "all_paths": "all paths",
+    "expires": "expires {{date}}",
+    "no_expiry": "no expiry",
+    "no_grants_yet": "No agent grants minted yet.",
+    "revoked": "Revoked",
+    "revoked_on": "revoked {{date}}",
+    "create_dialog": {
+      "created_title": "Agent grant created",
+      "copy_now_title": "Copy this token now",
+      "copy_now_desc": "It won't be shown again -- if you lose it, revoke this grant and mint a new one.",
+      "done": "Done",
+      "title": "New agent grant",
+      "name_placeholder": "Name (e.g. ci-review-bot)",
+      "expires_label": "Expires",
+      "ttl_1h": "1 hour",
+      "ttl_1d": "1 day",
+      "ttl_7d": "7 days",
+      "ttl_30d": "30 days",
+      "ttl_none": "No expiry",
+      "repositories_label": "Repositories",
+      "none_selected_unrestricted": "(none selected = unrestricted)",
+      "filter_repos_placeholder": "Filter repositories…",
+      "loading": "Loading…",
+      "no_matching_repos": "No matching repositories.",
+      "tool_allowlist_label": "Tool allowlist",
+      "path_globs_label": "Path globs",
+      "path_globs_hint": "(one per line, empty = unrestricted)",
+      "creating": "Creating…",
+      "create_grant": "Create grant"
+    }
   }
 }

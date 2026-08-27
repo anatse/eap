@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, KeyRound, Plus, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { listSshKeys, registerSshKey, revokeSshKey, type SshKeyInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// (the SSH form `CloneUrls` now shows) authenticate as this same user,
 /// the same real `russh` server `ssh_server.rs` runs.
 export function SshKeysPage() {
+  const { t, i18n } = useTranslation();
   const [keys, setKeys] = useState<SshKeyInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -47,17 +49,17 @@ export function SshKeysPage() {
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between">
-        <h1 className="font-heading text-lg font-medium">SSH keys</h1>
+        <h1 className="font-heading text-lg font-medium">{t("ssh_keys_page.title")}</h1>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New SSH key
+          {t("ssh_keys_page.new_ssh_key")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -97,14 +99,14 @@ export function SshKeysPage() {
                   </li>
                 ))}
               {keys.filter((key) => !key.revoked_at).length === 0 && (
-                <li className="px-4 py-6 text-center text-sm text-muted-foreground">No SSH keys registered yet.</li>
+                <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("ssh_keys_page.no_keys_yet")}</li>
               )}
             </ul>
           </Card>
 
           {keys.some((key) => key.revoked_at) && (
             <div className="mt-6">
-              <h2 className="mb-2 text-sm font-medium text-muted-foreground">Revoked</h2>
+              <h2 className="mb-2 text-sm font-medium text-muted-foreground">{t("ssh_keys_page.revoked")}</h2>
               <Card className="p-0">
                 <ul className="divide-y">
                   {keys
@@ -118,7 +120,7 @@ export function SshKeysPage() {
                             {key.key_type} · {key.fingerprint}
                           </p>
                         </div>
-                        <span className="shrink-0 text-xs text-muted-foreground">revoked {new Date(key.revoked_at!).toLocaleDateString()}</span>
+                        <span className="shrink-0 text-xs text-muted-foreground">{t("ssh_keys_page.revoked_on", { date: new Date(key.revoked_at!).toLocaleDateString(i18n.language) })}</span>
                       </li>
                     ))}
                 </ul>
@@ -142,6 +144,7 @@ function CreateSshKeyDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [name, setName] = useState("");
   const [publicKey, setPublicKey] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -167,12 +170,12 @@ function CreateSshKeyDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New SSH key</DialogTitle>
+          <DialogTitle>{t("ssh_keys_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Title (e.g. work laptop)" value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder={t("ssh_keys_page.create_dialog.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
           <textarea
-            placeholder="ssh-ed25519 AAAA... you@example.com"
+            placeholder={t("ssh_keys_page.create_dialog.key_placeholder")}
             value={publicKey}
             onChange={(e) => setPublicKey(e.target.value)}
             className="min-h-24 rounded-md border bg-transparent px-3 py-2 font-mono text-xs outline-none"
@@ -185,7 +188,7 @@ function CreateSshKeyDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !name.trim() || !publicKey.trim()}>
-            {submitting ? "Adding…" : "Add SSH key"}
+            {submitting ? t("ssh_keys_page.create_dialog.adding") : t("ssh_keys_page.create_dialog.add")}
           </Button>
         </DialogFooter>
       </DialogContent>

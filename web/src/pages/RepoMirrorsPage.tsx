@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, GitFork, Plus, Unlink, XCircle } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { createMirror, deleteMirror, listMirrors, type MirrorInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// same reason `list_mirrors_for_repo` is scoped to one repo rather than
 /// the scheduler's own unscoped global list.
 export function RepoMirrorsPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -63,7 +65,7 @@ export function RepoMirrorsPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -76,20 +78,20 @@ export function RepoMirrorsPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Mirrors</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.mirrors")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New mirror
+          {t("repo_mirrors_page.new_mirror")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -111,7 +113,7 @@ export function RepoMirrorsPage() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-mono text-sm">{mirror.remote_url}</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {mirror.last_synced_at ? `last synced ${new Date(mirror.last_synced_at).toLocaleString()}` : "never synced yet"}
+                    {mirror.last_synced_at ? t("repo_mirrors_page.last_synced", { date: new Date(mirror.last_synced_at).toLocaleString(i18n.language) }) : t("repo_mirrors_page.never_synced")}
                   </p>
                 </div>
                 <SyncStatusBadge status={mirror.last_sync_status} />
@@ -120,14 +122,14 @@ export function RepoMirrorsPage() {
                   size="sm"
                   onClick={() => void detach(mirror.id)}
                   disabled={detaching === mirror.id}
-                  title="Stop syncing from the remote and make this an ordinary, independently-owned repository"
+                  title={t("repo_mirrors_page.detach_title")}
                 >
                   <Unlink className="size-3.5" />
-                  {detaching === mirror.id ? "Detaching…" : "Detach"}
+                  {detaching === mirror.id ? t("repo_mirrors_page.detaching") : t("repo_mirrors_page.detach")}
                 </Button>
               </li>
             ))}
-            {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No mirrors configured.</li>}
+            {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_mirrors_page.no_mirrors")}</li>}
           </ul>
         </Card>
       )}
@@ -145,8 +147,9 @@ export function RepoMirrorsPage() {
 /// an ellipsis and the full text on hover via `title`, rather than left
 /// to grow the badge past the row.
 function SyncStatusBadge({ status }: { status?: string }) {
+  const { t } = useTranslation();
   if (!status) {
-    return <Badge variant="outline">pending</Badge>;
+    return <Badge variant="outline">{t("repo_mirrors_page.pending")}</Badge>;
   }
   if (status.startsWith("error")) {
     return (
@@ -175,6 +178,7 @@ function CreateMirrorDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [remoteUrl, setRemoteUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -198,10 +202,10 @@ function CreateMirrorDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New pull mirror</DialogTitle>
+          <DialogTitle>{t("repo_mirrors_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="https://example.com/upstream.git" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
+          <Input placeholder={t("repo_mirrors_page.create_dialog.remote_url_placeholder")} value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -210,7 +214,7 @@ function CreateMirrorDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !remoteUrl.trim()}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_mirrors_page.create_dialog.creating") : t("repo_mirrors_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>

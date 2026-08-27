@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, KeyRound, Pencil, Plus, Trash2, Webhook } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, rotateWebhookSecret, type WebhookConfigInfo } from "@/api";
 import { WebhookDeliveriesPanel } from "@/components/WebhookDeliveriesPanel";
@@ -33,6 +34,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// (`CASCADE`-deletes the whole delivery log), unlike a merely-annoying
 /// URL typo.
 export function RepoWebhooksPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -78,7 +80,7 @@ export function RepoWebhooksPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -91,20 +93,20 @@ export function RepoWebhooksPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>Webhooks</BreadcrumbPage>
+              <BreadcrumbPage>{t("repo_nav.webhooks")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
         <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
           <Plus className="size-3.5" />
-          New webhook
+          {t("repo_webhooks_page.new_webhook")}
         </Button>
       </div>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -136,24 +138,24 @@ export function RepoWebhooksPage() {
                     <Webhook className="size-4 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
                       <p className="truncate font-mono text-sm">{hook.url}</p>
-                      <p className="mt-0.5 text-xs text-muted-foreground">registered {new Date(hook.created_at).toLocaleString()}</p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">{t("repo_webhooks_page.registered", { date: new Date(hook.created_at).toLocaleString(i18n.language) })}</p>
                     </div>
                   </button>
-                  {hook.has_transform && <Badge variant="outline">transform</Badge>}
-                  <Button variant="ghost" size="sm" title="Edit webhook URL" onClick={() => setEditing(hook)}>
+                  {hook.has_transform && <Badge variant="outline">{t("repo_webhooks_page.transform")}</Badge>}
+                  <Button variant="ghost" size="sm" title={t("repo_webhooks_page.edit_webhook_url")} onClick={() => setEditing(hook)}>
                     <Pencil className="size-3.5" />
                   </Button>
-                  <Button variant="ghost" size="sm" title="Rotate signing secret" onClick={() => setRotatingId(hook.id)}>
+                  <Button variant="ghost" size="sm" title={t("repo_webhooks_page.rotate_signing_secret")} onClick={() => setRotatingId(hook.id)}>
                     <KeyRound className="size-3.5" />
                   </Button>
-                  <Button variant="ghost" size="sm" title="Delete webhook" disabled={pendingDelete === hook.id} onClick={() => void remove(hook.id)}>
+                  <Button variant="ghost" size="sm" title={t("repo_webhooks_page.delete_webhook")} disabled={pendingDelete === hook.id} onClick={() => void remove(hook.id)}>
                     <Trash2 className="size-3.5" />
                   </Button>
                 </div>
                 {expandedId === hook.id && <WebhookDeliveriesPanel repoId={repoId} webhookId={hook.id} />}
               </li>
             ))}
-            {webhooks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No webhooks configured.</li>}
+            {webhooks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_webhooks_page.no_webhooks")}</li>}
           </ul>
         </Card>
       )}
@@ -176,6 +178,7 @@ function CreateWebhookDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -201,20 +204,21 @@ function CreateWebhookDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New webhook</DialogTitle>
+          <DialogTitle>{t("repo_webhooks_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="https://example.com/hooks/git" value={url} onChange={(e) => setUrl(e.target.value)} />
+          <Input placeholder={t("repo_webhooks_page.create_dialog.url_placeholder")} value={url} onChange={(e) => setUrl(e.target.value)} />
           <Input
             type="password"
-            placeholder="Signing secret"
+            placeholder={t("repo_webhooks_page.create_dialog.secret_placeholder")}
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
             autoComplete="new-password"
           />
           <p className="text-xs text-muted-foreground">
-            The secret signs every delivery (<code>X-Hub-Signature-256</code>) and is shown only once -- it isn't stored in plaintext and can't be
-            read back afterward.
+            {t("repo_webhooks_page.create_dialog.secret_notice_prefix")}
+            <code>X-Hub-Signature-256</code>
+            {t("repo_webhooks_page.create_dialog.secret_notice_suffix")}
           </p>
           {error && (
             <Alert variant="destructive">
@@ -224,7 +228,7 @@ function CreateWebhookDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !url.trim() || !secret.trim()}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_webhooks_page.create_dialog.creating") : t("repo_webhooks_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -248,6 +252,7 @@ function EditWebhookDialog({
   onOpenChange: (open: boolean) => void;
   onUpdated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -278,10 +283,10 @@ function EditWebhookDialog({
     <Dialog open={webhook !== null} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Edit webhook URL</DialogTitle>
+          <DialogTitle>{t("repo_webhooks_page.edit_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="https://example.com/hooks/git" value={url} onChange={(e) => setUrl(e.target.value)} />
+          <Input placeholder={t("repo_webhooks_page.edit_dialog.url_placeholder")} value={url} onChange={(e) => setUrl(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -290,7 +295,7 @@ function EditWebhookDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !url.trim()}>
-            {submitting ? "Saving…" : "Save"}
+            {submitting ? t("repo_webhooks_page.edit_dialog.saving") : t("repo_webhooks_page.edit_dialog.save")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -315,6 +320,7 @@ function RotateWebhookSecretDialog({
   onOpenChange: (open: boolean) => void;
   onRotated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [secret, setSecret] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -345,19 +351,17 @@ function RotateWebhookSecretDialog({
     <Dialog open={webhookId !== null} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Rotate signing secret</DialogTitle>
+          <DialogTitle>{t("repo_webhooks_page.rotate_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <Input
             type="password"
-            placeholder="New signing secret"
+            placeholder={t("repo_webhooks_page.rotate_dialog.secret_placeholder")}
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
             autoComplete="new-password"
           />
-          <p className="text-xs text-muted-foreground">
-            Replaces the signing key in place -- the delivery log is untouched, and every delivery from this point on is signed with the new secret.
-          </p>
+          <p className="text-xs text-muted-foreground">{t("repo_webhooks_page.rotate_dialog.notice")}</p>
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -366,7 +370,7 @@ function RotateWebhookSecretDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !secret.trim()}>
-            {submitting ? "Rotating…" : "Rotate"}
+            {submitting ? t("repo_webhooks_page.rotate_dialog.rotating") : t("repo_webhooks_page.rotate_dialog.rotate")}
           </Button>
         </DialogFooter>
       </DialogContent>
