@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { getCommitDiff, listCheckRuns, type CheckRunInfo, type CommitDiff } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,6 +21,7 @@ import { RationalePanel } from "@/components/RationalePanel";
 /// so comments fall back to `listComments(repoId, sha)` -- exactly right
 /// for one specific historical commit, not an MR's own moving range.
 export function CommitDiffPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "", sha = "" } = useParams<{ repoId: string; sha: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
@@ -57,7 +59,7 @@ export function CommitDiffPage() {
         <BreadcrumbList>
           <BreadcrumbItem>
             <BreadcrumbLink asChild>
-              <Link to="/">Repositories</Link>
+              <Link to="/">{t("common.repositories")}</Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
           <BreadcrumbSeparator />
@@ -72,7 +74,7 @@ export function CommitDiffPage() {
           <BreadcrumbItem>
             <BreadcrumbLink asChild>
               <Link to={`/repos/${repoId}/commits`} state={{ repoPath: repoName }}>
-                History
+                {t("repo_nav.history")}
               </Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
@@ -86,7 +88,7 @@ export function CommitDiffPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -115,7 +117,7 @@ export function CommitDiffPage() {
               </div>
               {body && <p className="whitespace-pre-wrap font-mono text-xs text-muted-foreground">{body}</p>}
               <p className="text-xs text-muted-foreground">
-                {diff.commit.author.name} &lt;{diff.commit.author.email}&gt; · {new Date(diff.commit.author_time).toLocaleString()}
+                {diff.commit.author.name} &lt;{diff.commit.author.email}&gt; · {new Date(diff.commit.author_time).toLocaleString(i18n.language)}
               </p>
             </Card>
           );

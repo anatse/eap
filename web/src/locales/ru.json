@@ -255,5 +255,14 @@
     "role_reader": "читатель",
     "effect_allow": "разрешено",
     "effect_deny": "запрещено"
+  },
+  "commit_history_page": {
+    "history": "История",
+    "not_found": "Не найдено",
+    "no_commits_yet": "Пока нет коммитов.",
+    "committed": "закоммитил(а)",
+    "view_commit": "Просмотреть коммит {{sha}}",
+    "loading": "Загрузка…",
+    "load_more": "Показать ещё"
   }
 }

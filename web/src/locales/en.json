@@ -255,5 +255,14 @@
     "role_reader": "reader",
     "effect_allow": "allow",
     "effect_deny": "deny"
+  },
+  "commit_history_page": {
+    "history": "History",
+    "not_found": "Not found",
+    "no_commits_yet": "No commits yet.",
+    "committed": "committed",
+    "view_commit": "View commit {{sha}}",
+    "loading": "Loading…",
+    "load_more": "Load more"
   }
 }

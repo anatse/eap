@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, GitCommitHorizontal } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getCommits, isNotFound, type CommitInfo } from "@/api";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
@@ -22,6 +23,7 @@ function firstLine(message: string): string {
 }
 
 export function CommitHistoryPage() {
+  const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -104,7 +106,7 @@ export function CommitHistoryPage() {
           <BreadcrumbList>
             <BreadcrumbItem>
               <BreadcrumbLink asChild>
-                <Link to="/">Repositories</Link>
+                <Link to="/">{t("common.repositories")}</Link>
               </BreadcrumbLink>
             </BreadcrumbItem>
             <BreadcrumbSeparator />
@@ -117,7 +119,7 @@ export function CommitHistoryPage() {
             </BreadcrumbItem>
             <BreadcrumbSeparator />
             <BreadcrumbItem>
-              <BreadcrumbPage>History</BreadcrumbPage>
+              <BreadcrumbPage>{t("commit_history_page.history")}</BreadcrumbPage>
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
@@ -135,7 +137,7 @@ export function CommitHistoryPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -143,7 +145,7 @@ export function CommitHistoryPage() {
       {notFoundReason && !error && (
         <Alert className="mb-4">
           <AlertCircle />
-          <AlertTitle>Not found</AlertTitle>
+          <AlertTitle>{t("commit_history_page.not_found")}</AlertTitle>
           <AlertDescription>{notFoundReason}</AlertDescription>
         </Alert>
       )}
@@ -181,20 +183,20 @@ export function CommitHistoryPage() {
                     />
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {commit.author.name} committed {new Date(commit.author_time).toLocaleString()}
+                    {commit.author.name} {t("commit_history_page.committed")} {new Date(commit.author_time).toLocaleString(i18n.language)}
                   </p>
                 </div>
                 <Link
                   to={`/repos/${repoId}/commits/${commit.oid}`}
                   state={{ repoPath: repoName }}
-                  aria-label={`View commit ${commit.oid}`}
+                  aria-label={t("commit_history_page.view_commit", { sha: commit.oid })}
                   className="shrink-0 font-mono text-xs text-muted-foreground hover:underline"
                 >
                   {commit.oid.slice(0, 7)}
                 </Link>
               </li>
             ))}
-            {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">No commits yet.</li>}
+            {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("commit_history_page.no_commits_yet")}</li>}
           </ul>
         </Card>
       )}
@@ -202,7 +204,7 @@ export function CommitHistoryPage() {
       {!loading && nextCursor && (
         <div className="mt-4 flex justify-center">
           <Button variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
-            {loadingMore ? "Loading…" : "Load more"}
+            {loadingMore ? t("commit_history_page.loading") : t("commit_history_page.load_more")}
           </Button>
         </div>
       )}
