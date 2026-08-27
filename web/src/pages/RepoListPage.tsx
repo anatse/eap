@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, FolderGit2, Plus, RefreshCw, Search } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -16,6 +17,7 @@ type SortKey = "path" | "org" | "updated_at";
 type SortDir = "asc" | "desc";
 
 export function RepoListPage() {
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
   // Real org paths, not just ids -- found live: with only `org_id` to go
@@ -148,19 +150,19 @@ export function RepoListPage() {
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
-        <h1 className="font-heading text-lg font-medium">Repositories</h1>
+        <h1 className="font-heading text-lg font-medium">{t("repo_list_page.title")}</h1>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
             <Plus className="size-3.5" />
-            New repository
+            {t("repo_list_page.new_repository")}
           </Button>
           <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
             <Download className="size-3.5" />
-            Import repository
+            {t("repo_list_page.import_repository")}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={loading ? "animate-spin" : ""} />
-            Refresh
+            {t("repo_list_page.refresh")}
           </Button>
         </div>
       </div>
@@ -168,7 +170,7 @@ export function RepoListPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("repo_list_page.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
@@ -187,7 +189,7 @@ export function RepoListPage() {
             <div className="relative mb-3">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder={`Find a repository or organization… (${repos.length} total)`}
+                placeholder={t("repo_list_page.find_placeholder", { count: repos.length })}
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 className="pl-8"
@@ -199,13 +201,13 @@ export function RepoListPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>
-                    <SortButton column="path">Repository</SortButton>
+                    <SortButton column="path">{t("repo_list_page.column_repository")}</SortButton>
                   </TableHead>
                   <TableHead>
-                    <SortButton column="org">Organization</SortButton>
+                    <SortButton column="org">{t("repo_list_page.column_organization")}</SortButton>
                   </TableHead>
                   <TableHead>
-                    <SortButton column="updated_at">Last updated</SortButton>
+                    <SortButton column="updated_at">{t("repo_list_page.column_last_updated")}</SortButton>
                   </TableHead>
                 </TableRow>
               </TableHeader>
@@ -226,7 +228,7 @@ export function RepoListPage() {
                         </Link>
                       </TableCell>
                       <TableCell>
-                        {org ? <Badge variant="outline">{org}</Badge> : <span className="text-xs text-muted-foreground">— (no organization)</span>}
+                        {org ? <Badge variant="outline">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}
                       </TableCell>
                       <TableCell className="text-sm text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
                         {new Date(repo.updated_at).toLocaleString()}
@@ -237,14 +239,14 @@ export function RepoListPage() {
                 {repos.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={3} className="whitespace-normal py-6 text-center text-sm text-muted-foreground">
-                      No repositories yet.
+                      {t("repo_list_page.no_repositories_yet")}
                     </TableCell>
                   </TableRow>
                 )}
                 {repos.length > 0 && visibleRepos.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={3} className="whitespace-normal py-6 text-center text-sm text-muted-foreground">
-                      No repository matches "{filter}".
+                      {t("repo_list_page.no_match", { filter })}
                     </TableCell>
                   </TableRow>
                 )}
@@ -254,11 +256,9 @@ export function RepoListPage() {
           {visibleCount < visibleRepos.length && (
             <div className="mt-4 flex flex-col items-center gap-1">
               <Button variant="outline" onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}>
-                Load more
+                {t("repo_list_page.load_more")}
               </Button>
-              <p className="text-xs text-muted-foreground">
-                Showing {pagedRepos.length} of {visibleRepos.length}
-              </p>
+              <p className="text-xs text-muted-foreground">{t("repo_list_page.showing_x_of_y", { shown: pagedRepos.length, total: visibleRepos.length })}</p>
             </div>
           )}
         </>
@@ -305,6 +305,7 @@ function CreateRepoDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (repo: RepoSummary) => void;
 }) {
+  const { t } = useTranslation();
   const [path, setPath] = useState("");
   const [orgId, setOrgId] = useState("");
   const [orgs, setOrgs] = useState<OrgSummary[] | null>(null);
@@ -346,14 +347,20 @@ function CreateRepoDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New repository</DialogTitle>
+          <DialogTitle>{t("repo_list_page.create_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="my-project" value={path} onChange={(e) => setPath(e.target.value)} />
+          <Input placeholder={t("repo_list_page.create_dialog.path_placeholder")} value={path} onChange={(e) => setPath(e.target.value)} />
           <Select value={orgId} onValueChange={setOrgId} disabled={orgs === null || orgs.length === 0}>
             <SelectTrigger className="w-full">
               <SelectValue
-                placeholder={orgs === null ? "Loading organizations…" : orgs.length === 0 ? "No organization you can create in" : "Select an organization"}
+                placeholder={
+                  orgs === null
+                    ? t("repo_list_page.create_dialog.loading_organizations")
+                    : orgs.length === 0
+                      ? t("repo_list_page.create_dialog.no_organization_available")
+                      : t("repo_list_page.create_dialog.select_organization")
+                }
               />
             </SelectTrigger>
             <SelectContent>
@@ -366,7 +373,7 @@ function CreateRepoDialog({
           </Select>
           {orgs?.length === 0 && (
             <p className="text-xs text-muted-foreground">
-              You need to be an admin on an organization to create a repository in it. <Link to="/orgs">Create one first.</Link>
+              {t("repo_list_page.create_dialog.need_admin_hint")} <Link to="/orgs">{t("repo_list_page.create_dialog.create_one_first")}</Link>
             </p>
           )}
           {error && (
@@ -377,7 +384,7 @@ function CreateRepoDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !path.trim() || !orgId}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("repo_list_page.create_dialog.creating") : t("repo_list_page.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -407,6 +414,7 @@ function ImportRepoDialog({
   onOpenChange: (open: boolean) => void;
   onImported: (repo: ImportedRepo) => void;
 }) {
+  const { t } = useTranslation();
   const [path, setPath] = useState("");
   const [orgId, setOrgId] = useState("");
   const [remoteUrl, setRemoteUrl] = useState("");
@@ -445,14 +453,20 @@ function ImportRepoDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Import repository</DialogTitle>
+          <DialogTitle>{t("repo_list_page.import_dialog.title")}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="my-imported-project" value={path} onChange={(e) => setPath(e.target.value)} />
+          <Input placeholder={t("repo_list_page.import_dialog.path_placeholder")} value={path} onChange={(e) => setPath(e.target.value)} />
           <Select value={orgId} onValueChange={setOrgId} disabled={orgs === null || orgs.length === 0}>
             <SelectTrigger className="w-full">
               <SelectValue
-                placeholder={orgs === null ? "Loading organizations…" : orgs.length === 0 ? "No organization you can create in" : "Select an organization"}
+                placeholder={
+                  orgs === null
+                    ? t("repo_list_page.import_dialog.loading_organizations")
+                    : orgs.length === 0
+                      ? t("repo_list_page.import_dialog.no_organization_available")
+                      : t("repo_list_page.import_dialog.select_organization")
+                }
               />
             </SelectTrigger>
             <SelectContent>
@@ -465,14 +479,13 @@ function ImportRepoDialog({
           </Select>
           {orgs?.length === 0 && (
             <p className="text-xs text-muted-foreground">
-              You need to be an admin on an organization to import a repository into it. <Link to="/orgs">Create one first.</Link>
+              {t("repo_list_page.import_dialog.need_admin_hint")} <Link to="/orgs">{t("repo_list_page.import_dialog.create_one_first")}</Link>
             </p>
           )}
-          <Input placeholder="https://example.com/upstream.git" value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
+          <Input placeholder={t("repo_list_page.import_dialog.remote_url_placeholder")} value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
           <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
             <Download className="mt-0.5 size-3.5 shrink-0" />
-            Pulls the full history from the remote before this dialog closes — large repositories may take a while. Keeps
-            syncing on a schedule afterward until you detach it.
+            {t("repo_list_page.import_dialog.pull_notice")}
           </p>
           {error && (
             <Alert variant="destructive">
@@ -483,11 +496,11 @@ function ImportRepoDialog({
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !path.trim() || !orgId || !remoteUrl.trim()}>
             {submitting ? (
-              "Importing…"
+              t("repo_list_page.import_dialog.importing")
             ) : (
               <>
                 <CheckCircle2 className="size-3.5" />
-                Import
+                {t("repo_list_page.import_dialog.import")}
               </>
             )}
           </Button>

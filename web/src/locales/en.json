@@ -1,0 +1,52 @@
+{
+  "app_header": {
+    "brand": "Enterprise Git Platform",
+    "organizations": "Organizations",
+    "search": "Search",
+    "cluster": "Cluster",
+    "ssh_keys": "SSH keys",
+    "agent_grants": "Agent grants",
+    "sign_out": "Sign out",
+    "language": "Language"
+  },
+  "repo_list_page": {
+    "title": "Repositories",
+    "new_repository": "New repository",
+    "import_repository": "Import repository",
+    "refresh": "Refresh",
+    "something_went_wrong": "Something went wrong",
+    "find_placeholder": "Find a repository or organization… ({{count}} total)",
+    "column_repository": "Repository",
+    "column_organization": "Organization",
+    "column_last_updated": "Last updated",
+    "no_organization": "— (no organization)",
+    "no_repositories_yet": "No repositories yet.",
+    "no_match": "No repository matches \"{{filter}}\".",
+    "load_more": "Load more",
+    "showing_x_of_y": "Showing {{shown}} of {{total}}",
+    "create_dialog": {
+      "title": "New repository",
+      "path_placeholder": "my-project",
+      "loading_organizations": "Loading organizations…",
+      "no_organization_available": "No organization you can create in",
+      "select_organization": "Select an organization",
+      "need_admin_hint": "You need to be an admin on an organization to create a repository in it.",
+      "create_one_first": "Create one first.",
+      "creating": "Creating…",
+      "create": "Create"
+    },
+    "import_dialog": {
+      "title": "Import repository",
+      "path_placeholder": "my-imported-project",
+      "loading_organizations": "Loading organizations…",
+      "no_organization_available": "No organization you can create in",
+      "select_organization": "Select an organization",
+      "need_admin_hint": "You need to be an admin on an organization to import a repository into it.",
+      "create_one_first": "Create one first.",
+      "remote_url_placeholder": "https://example.com/upstream.git",
+      "pull_notice": "Pulls the full history from the remote before this dialog closes — large repositories may take a while. Keeps syncing on a schedule afterward until you detach it.",
+      "importing": "Importing…",
+      "import": "Import"
+    }
+  }
+}

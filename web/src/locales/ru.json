@@ -1,0 +1,52 @@
+{
+  "app_header": {
+    "brand": "Enterprise Git Platform",
+    "organizations": "Организации",
+    "search": "Поиск",
+    "cluster": "Кластер",
+    "ssh_keys": "SSH-ключи",
+    "agent_grants": "Доступы агентов",
+    "sign_out": "Выйти",
+    "language": "Язык"
+  },
+  "repo_list_page": {
+    "title": "Репозитории",
+    "new_repository": "Новый репозиторий",
+    "import_repository": "Импортировать репозиторий",
+    "refresh": "Обновить",
+    "something_went_wrong": "Что-то пошло не так",
+    "find_placeholder": "Найти репозиторий или организацию… (всего {{count}})",
+    "column_repository": "Репозиторий",
+    "column_organization": "Организация",
+    "column_last_updated": "Последнее обновление",
+    "no_organization": "— (без организации)",
+    "no_repositories_yet": "Пока нет репозиториев.",
+    "no_match": "Ничего не найдено по запросу «{{filter}}».",
+    "load_more": "Показать ещё",
+    "showing_x_of_y": "Показано {{shown}} из {{total}}",
+    "create_dialog": {
+      "title": "Новый репозиторий",
+      "path_placeholder": "my-project",
+      "loading_organizations": "Загрузка организаций…",
+      "no_organization_available": "Нет организации, в которой можно создавать репозитории",
+      "select_organization": "Выберите организацию",
+      "need_admin_hint": "Чтобы создать репозиторий в организации, нужны права администратора.",
+      "create_one_first": "Сначала создайте организацию.",
+      "creating": "Создание…",
+      "create": "Создать"
+    },
+    "import_dialog": {
+      "title": "Импорт репозитория",
+      "path_placeholder": "my-imported-project",
+      "loading_organizations": "Загрузка организаций…",
+      "no_organization_available": "Нет организации, в которой можно создавать репозитории",
+      "select_organization": "Выберите организацию",
+      "need_admin_hint": "Чтобы импортировать репозиторий в организацию, нужны права администратора.",
+      "create_one_first": "Сначала создайте организацию.",
+      "remote_url_placeholder": "https://example.com/upstream.git",
+      "pull_notice": "Перед закрытием этого диалога подтягивается вся история из удалённого репозитория — для крупных репозиториев это может занять время. После импорта репозиторий продолжает синхронизироваться по расписанию, пока вы его не отключите.",
+      "importing": "Импорт…",
+      "import": "Импортировать"
+    }
+  }
+}
