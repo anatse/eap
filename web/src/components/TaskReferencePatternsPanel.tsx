@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Plus, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { createTaskReferencePattern, deleteTaskReferencePattern, listTaskReferencePatterns, type TaskReferencePatternInfo } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -13,6 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// need `admin` on the org, same standing `RoleBindingsPanel` (this
 /// panel's own structural template) needs for its own listing.
 export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
+  const { t } = useTranslation();
   const [patterns, setPatterns] = useState<TaskReferencePatternInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [trackerName, setTrackerName] = useState("");
@@ -61,10 +63,8 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
 
   return (
     <div>
-      <h2 className="mb-2 font-heading text-sm font-medium">Task reference patterns</h2>
-      <p className="mb-3 text-xs text-muted-foreground">
-        Regexes that turn text like "ACME-123" in a commit message into a real link to your tracker.
-      </p>
+      <h2 className="mb-2 font-heading text-sm font-medium">{t("task_reference_patterns_panel.title")}</h2>
+      <p className="mb-3 text-xs text-muted-foreground">{t("task_reference_patterns_panel.description")}</p>
 
       {error && (
         <Alert variant="destructive" className="mb-3">
@@ -92,29 +92,29 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
                   {p.url_template}
                 </span>
               ) : (
-                <span className="flex-1 text-xs text-muted-foreground italic">no link configured</span>
+                <span className="flex-1 text-xs text-muted-foreground italic">{t("task_reference_patterns_panel.no_link_configured")}</span>
               )}
-              <Button variant="ghost" size="sm" title="Remove pattern" onClick={() => void remove(p.id)}>
+              <Button variant="ghost" size="sm" title={t("task_reference_patterns_panel.remove_pattern")} onClick={() => void remove(p.id)}>
                 <Trash2 className="size-3.5" />
               </Button>
             </li>
           ))}
-          {patterns.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">No task reference patterns configured.</li>}
+          {patterns.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("task_reference_patterns_panel.no_patterns")}</li>}
         </ul>
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <Input placeholder="Tracker name (e.g. jira)" value={trackerName} onChange={(e) => setTrackerName(e.target.value)} className="w-40" />
-        <Input placeholder="Pattern (regex, e.g. [A-Z]+-[0-9]+)" value={pattern} onChange={(e) => setPattern(e.target.value)} className="flex-1 font-mono text-xs" />
+        <Input placeholder={t("task_reference_patterns_panel.tracker_name_placeholder")} value={trackerName} onChange={(e) => setTrackerName(e.target.value)} className="w-40" />
+        <Input placeholder={t("task_reference_patterns_panel.pattern_placeholder")} value={pattern} onChange={(e) => setPattern(e.target.value)} className="flex-1 font-mono text-xs" />
         <Input
-          placeholder="URL template, optional (https://.../browse/{ref})"
+          placeholder={t("task_reference_patterns_panel.url_template_placeholder")}
           value={urlTemplate}
           onChange={(e) => setUrlTemplate(e.target.value)}
           className="flex-1 font-mono text-xs"
         />
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !trackerName.trim() || !pattern.trim()}>
           <Plus className="size-3.5" />
-          Add pattern
+          {t("task_reference_patterns_panel.add_pattern")}
         </Button>
       </div>
     </div>

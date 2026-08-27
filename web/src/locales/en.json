@@ -406,5 +406,68 @@
       "not_editable_here": "{{path}} is reported as binary or empty of readable content -- can't be edited here.",
       "default_title": "Update {{path}}"
     }
+  },
+  "role_bindings_panel": {
+    "title": "Role bindings",
+    "no_bindings": "No role bindings on this org.",
+    "remove_binding": "Remove binding",
+    "select_a_user": "Select a user…",
+    "search_users_placeholder": "Search users by name or email…",
+    "loading": "Loading…",
+    "no_matching_users": "No matching users.",
+    "use_as_raw_subject_prefix": "Use",
+    "use_as_raw_subject_suffix": "as a raw subject",
+    "role_maintainer": "maintainer",
+    "add": "Add"
+  },
+  "org_branch_protection_defaults_panel": {
+    "title": "Branch protection defaults",
+    "description": "Applies to every repository under this organization unless a repository declares its own rule for the same pattern.",
+    "no_direct_push": "no direct push",
+    "no_force_push": "no force push",
+    "approvals_one": "{{count}} approval",
+    "approvals_other": "{{count}} approvals",
+    "remove_default": "Remove default",
+    "no_defaults": "No org-level defaults configured.",
+    "pattern_placeholder": "Pattern (e.g. main, release/*)",
+    "block_direct_push": "Block direct push",
+    "block_force_push": "Block force push",
+    "approvals_required": "Approvals required",
+    "add_default": "Add default"
+  },
+  "task_reference_patterns_panel": {
+    "title": "Task reference patterns",
+    "description": "Regexes that turn text like \"ACME-123\" in a commit message into a real link to your tracker.",
+    "no_link_configured": "no link configured",
+    "remove_pattern": "Remove pattern",
+    "no_patterns": "No task reference patterns configured.",
+    "tracker_name_placeholder": "Tracker name (e.g. jira)",
+    "pattern_placeholder": "Pattern (regex, e.g. [A-Z]+-[0-9]+)",
+    "url_template_placeholder": "URL template, optional (https://.../browse/{ref})",
+    "add_pattern": "Add pattern"
+  },
+  "branch_protection_panel": {
+    "restricted_to_pushers_one": "restricted to {{count}} pusher",
+    "restricted_to_pushers_other": "restricted to {{count}} pushers",
+    "remove_rule": "Remove rule",
+    "no_rules": "No protection rules on this repo.",
+    "from": "from",
+    "overridden": "overridden by this repo's own rule",
+    "pattern_placeholder": "Pattern (e.g. main, release/*)",
+    "allowed_pushers_placeholder": "Allowed pushers (comma-separated, e.g. alice, team:release-managers)",
+    "add_rule": "Add rule"
+  },
+  "org_repos_panel": {
+    "title": "Repositories",
+    "browse_files": "Browse files",
+    "no_repos": "No repositories in this org."
+  },
+  "project_panel": {
+    "title": "Project",
+    "badge": "Project",
+    "mark_as_project": "Mark this node as a project",
+    "doc_placeholder": "Describe this project and how its repositories/services relate to each other — for both AI agents and humans.",
+    "saving": "Saving…",
+    "save": "Save"
   }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Building2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import { getOrg, type OrgSummary } from "@/api";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
@@ -14,6 +15,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function OrgDetailPage() {
+  const { t } = useTranslation();
   const { orgId = "" } = useParams<{ orgId: string }>();
   const [org, setOrg] = useState<OrgSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,7 +32,7 @@ export function OrgDetailPage() {
         <BreadcrumbList>
           <BreadcrumbItem>
             <BreadcrumbLink asChild>
-              <Link to="/orgs">Organizations</Link>
+              <Link to="/orgs">{t("app_header.organizations")}</Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
           <BreadcrumbSeparator />
@@ -43,7 +45,7 @@ export function OrgDetailPage() {
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
-          <AlertTitle>Something went wrong</AlertTitle>
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}

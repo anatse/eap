@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, ExternalLink, FolderGit2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { listRepos, type RepoSummary } from "@/api";
 import { BranchProtectionPanel } from "@/components/BranchProtectionPanel";
@@ -11,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// filter (closing UI-3c's own previously-named scope limit — this used
 /// to fetch every repo the caller could read and filter client-side).
 export function OrgReposPanel({ orgId }: { orgId: string }) {
+  const { t } = useTranslation();
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -23,7 +25,7 @@ export function OrgReposPanel({ orgId }: { orgId: string }) {
 
   return (
     <div>
-      <h2 className="mb-2 font-heading text-sm font-medium">Repositories</h2>
+      <h2 className="mb-2 font-heading text-sm font-medium">{t("org_repos_panel.title")}</h2>
 
       {error && (
         <Alert variant="destructive" className="mb-3">
@@ -61,7 +63,7 @@ export function OrgReposPanel({ orgId }: { orgId: string }) {
                 <Link
                   to={`/repos/${repo.id}/tree`}
                   state={{ repoPath: repo.path, orgId: repo.org_id }}
-                  title="Browse files"
+                  title={t("org_repos_panel.browse_files")}
                   className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground"
                 >
                   <ExternalLink className="size-3.5" />
@@ -70,7 +72,7 @@ export function OrgReposPanel({ orgId }: { orgId: string }) {
               {expandedId === repo.id && <BranchProtectionPanel repoId={repo.id} />}
             </li>
           ))}
-          {repos.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">No repositories in this org.</li>}
+          {repos.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("org_repos_panel.no_repos")}</li>}
         </ul>
       )}
     </div>

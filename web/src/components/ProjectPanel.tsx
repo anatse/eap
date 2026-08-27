@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, FolderKanban } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { updateOrgProjectFields, type OrgSummary } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +18,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// which already give a project everything else the original sketch
 /// asked for (multiple repos, a "team" via role bindings) for free.
 export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (org: OrgSummary) => void }) {
+  const { t } = useTranslation();
   const [isProject, setIsProject] = useState(org.is_project);
   const [doc, setDoc] = useState(org.architecture_doc ?? "");
   const [error, setError] = useState<string | null>(null);
@@ -47,11 +49,11 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
   return (
     <div>
       <div className="mb-2 flex items-center gap-2">
-        <h2 className="font-heading text-sm font-medium">Project</h2>
+        <h2 className="font-heading text-sm font-medium">{t("project_panel.title")}</h2>
         {org.is_project && (
           <Badge variant="secondary" className="gap-1">
             <FolderKanban className="size-3" />
-            Project
+            {t("project_panel.badge")}
           </Badge>
         )}
       </div>
@@ -65,19 +67,19 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
 
       <label className="mb-3 flex items-center gap-2 text-sm">
         <Checkbox checked={isProject} onCheckedChange={(checked) => setIsProject(checked === true)} />
-        Mark this node as a project
+        {t("project_panel.mark_as_project")}
       </label>
 
       <Textarea
         value={doc}
         onChange={(e) => setDoc(e.target.value)}
-        placeholder="Describe this project and how its repositories/services relate to each other — for both AI agents and humans."
+        placeholder={t("project_panel.doc_placeholder")}
         className="min-h-32 font-mono text-sm"
       />
 
       <div className="mt-2 flex justify-end">
         <Button size="sm" disabled={!dirty || saving} onClick={() => void save()}>
-          {saving ? "Saving…" : "Save"}
+          {saving ? t("project_panel.saving") : t("project_panel.save")}
         </Button>
       </div>
     </div>

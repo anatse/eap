@@ -414,5 +414,72 @@
       "not_editable_here": "{{path}} помечен как бинарный или без читаемого содержимого — здесь его нельзя редактировать.",
       "default_title": "Обновление {{path}}"
     }
+  },
+  "role_bindings_panel": {
+    "title": "Права доступа",
+    "no_bindings": "В этой организации нет прав доступа.",
+    "remove_binding": "Удалить право",
+    "select_a_user": "Выберите пользователя…",
+    "search_users_placeholder": "Поиск пользователей по имени или email…",
+    "loading": "Загрузка…",
+    "no_matching_users": "Совпадающих пользователей нет.",
+    "use_as_raw_subject_prefix": "Использовать",
+    "use_as_raw_subject_suffix": "как есть",
+    "role_maintainer": "мейнтейнер",
+    "add": "Добавить"
+  },
+  "org_branch_protection_defaults_panel": {
+    "title": "Правила защиты веток по умолчанию",
+    "description": "Применяется ко всем репозиториям в этой организации, если сам репозиторий не задал собственное правило для того же шаблона.",
+    "no_direct_push": "без прямого пуша",
+    "no_force_push": "без force push",
+    "approvals_one": "{{count}} подтверждение",
+    "approvals_few": "{{count}} подтверждения",
+    "approvals_many": "{{count}} подтверждений",
+    "approvals_other": "{{count}} подтверждения",
+    "remove_default": "Удалить правило",
+    "no_defaults": "Правила по умолчанию для организации не настроены.",
+    "pattern_placeholder": "Шаблон (например, main, release/*)",
+    "block_direct_push": "Блокировать прямой пуш",
+    "block_force_push": "Блокировать force push",
+    "approvals_required": "Требуется подтверждений",
+    "add_default": "Добавить правило"
+  },
+  "task_reference_patterns_panel": {
+    "title": "Шаблоны ссылок на задачи",
+    "description": "Регулярные выражения, которые превращают текст вида «ACME-123» в сообщении коммита в настоящую ссылку на ваш трекер задач.",
+    "no_link_configured": "ссылка не настроена",
+    "remove_pattern": "Удалить шаблон",
+    "no_patterns": "Шаблоны ссылок на задачи не настроены.",
+    "tracker_name_placeholder": "Название трекера (например, jira)",
+    "pattern_placeholder": "Шаблон (regex, например [A-Z]+-[0-9]+)",
+    "url_template_placeholder": "Шаблон URL, необязательно (https://.../browse/{ref})",
+    "add_pattern": "Добавить шаблон"
+  },
+  "branch_protection_panel": {
+    "restricted_to_pushers_one": "ограничено {{count}} отправителем",
+    "restricted_to_pushers_few": "ограничено {{count}} отправителями",
+    "restricted_to_pushers_many": "ограничено {{count}} отправителями",
+    "restricted_to_pushers_other": "ограничено {{count}} отправителя",
+    "remove_rule": "Удалить правило",
+    "no_rules": "У этого репозитория нет правил защиты.",
+    "from": "из",
+    "overridden": "переопределено собственным правилом репозитория",
+    "pattern_placeholder": "Шаблон (например, main, release/*)",
+    "allowed_pushers_placeholder": "Разрешённые отправители (через запятую, например alice, team:release-managers)",
+    "add_rule": "Добавить правило"
+  },
+  "org_repos_panel": {
+    "title": "Репозитории",
+    "browse_files": "Просмотреть файлы",
+    "no_repos": "В этой организации нет репозиториев."
+  },
+  "project_panel": {
+    "title": "Проект",
+    "badge": "Проект",
+    "mark_as_project": "Отметить этот узел как проект",
+    "doc_placeholder": "Опишите этот проект и то, как связаны между собой его репозитории/сервисы — для ИИ-агентов и людей.",
+    "saving": "Сохранение…",
+    "save": "Сохранить"
   }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, ChevronsUpDown, Trash2, UserPlus } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { createRoleBinding, deleteRoleBinding, listRoleBindings, listUsers, type RoleBindingInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -12,6 +13,32 @@ const ROLES = ["reader", "developer", "maintainer", "owner"];
 
 function userLabel(u: UserInfo): string {
   return u.display_name ?? u.username;
+}
+
+function roleLabel(t: (key: string) => string, role: string): string {
+  switch (role) {
+    case "owner":
+      return t("repo_access_page.role_owner");
+    case "developer":
+      return t("repo_access_page.role_developer");
+    case "reader":
+      return t("repo_access_page.role_reader");
+    case "maintainer":
+      return t("role_bindings_panel.role_maintainer");
+    default:
+      return role;
+  }
+}
+
+function effectLabel(t: (key: string) => string, effect: string): string {
+  switch (effect) {
+    case "allow":
+      return t("repo_access_page.effect_allow");
+    case "deny":
+      return t("repo_access_page.effect_deny");
+    default:
+      return effect;
+  }
 }
 
 /// UI-17: who can do what in this org -- `GET/POST/DELETE
@@ -29,6 +56,7 @@ function userLabel(u: UserInfo): string {
 /// with no matching Keycloak user (a stale PAT identity, say) is still
 /// enterable.
 export function RoleBindingsPanel({ orgId }: { orgId: string }) {
+  const { t } = useTranslation();
   const [bindings, setBindings] = useState<RoleBindingInfo[] | null>(null);
   const [users, setUsers] = useState<UserInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +118,7 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
 
   return (
     <div>
-      <h2 className="mb-2 font-heading text-sm font-medium">Role bindings</h2>
+      <h2 className="mb-2 font-heading text-sm font-medium">{t("role_bindings_panel.title")}</h2>
 
       {error && (
         <Alert variant="destructive" className="mb-3">
@@ -117,15 +145,15 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
                   <div className="truncate font-mono">{b.subject}</div>
                   {resolved && <div className="truncate text-xs text-muted-foreground">{userLabel(resolved)}</div>}
                 </div>
-                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{b.role}</span>
-                <span className="text-xs text-muted-foreground">{b.effect}</span>
-                <Button variant="ghost" size="sm" title="Remove binding" onClick={() => void remove(b.id)}>
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, b.role)}</span>
+                <span className="text-xs text-muted-foreground">{effectLabel(t, b.effect)}</span>
+                <Button variant="ghost" size="sm" title={t("role_bindings_panel.remove_binding")} onClick={() => void remove(b.id)}>
                   <Trash2 className="size-3.5" />
                 </Button>
               </li>
             );
           })}
-          {bindings.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">No role bindings on this org.</li>}
+          {bindings.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("role_bindings_panel.no_bindings")}</li>}
         </ul>
       )}
 
@@ -134,17 +162,17 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
           <PopoverTrigger asChild>
             <Button variant="outline" size="sm" className="flex-1 justify-between font-normal">
               <span className="truncate">
-                {selectedUser ? userLabel(selectedUser) : subject || "Select a user…"}
+                {selectedUser ? userLabel(selectedUser) : subject || t("role_bindings_panel.select_a_user")}
               </span>
               <ChevronsUpDown className="size-3.5 shrink-0 opacity-50" />
             </Button>
           </PopoverTrigger>
           <PopoverContent className="w-80 p-0">
             <Command shouldFilter>
-              <CommandInput placeholder="Search users by name or email…" value={query} onValueChange={setQuery} />
+              <CommandInput placeholder={t("role_bindings_panel.search_users_placeholder")} value={query} onValueChange={setQuery} />
               <CommandList>
-                {users === null && <div className="px-3 py-6 text-center text-sm text-muted-foreground">Loading…</div>}
-                <CommandEmpty>No matching users.</CommandEmpty>
+                {users === null && <div className="px-3 py-6 text-center text-sm text-muted-foreground">{t("role_bindings_panel.loading")}</div>}
+                <CommandEmpty>{t("role_bindings_panel.no_matching_users")}</CommandEmpty>
                 <CommandGroup>
                   {users?.map((u) => (
                     <CommandItem
@@ -176,7 +204,7 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
                         setPickerOpen(false);
                       }}
                     >
-                      Use <span className="mx-1 font-mono">{query.trim()}</span> as a raw subject
+                      {t("role_bindings_panel.use_as_raw_subject_prefix")} <span className="mx-1 font-mono">{query.trim()}</span> {t("role_bindings_panel.use_as_raw_subject_suffix")}
                     </CommandItem>
                   </CommandGroup>
                 )}
@@ -191,7 +219,7 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
           <SelectContent>
             {ROLES.map((r) => (
               <SelectItem key={r} value={r}>
-                {r}
+                {roleLabel(t, r)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -201,13 +229,13 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="allow">allow</SelectItem>
-            <SelectItem value="deny">deny</SelectItem>
+            <SelectItem value="allow">{t("repo_access_page.effect_allow")}</SelectItem>
+            <SelectItem value="deny">{t("repo_access_page.effect_deny")}</SelectItem>
           </SelectContent>
         </Select>
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !subject.trim()}>
           <UserPlus className="size-3.5" />
-          Add
+          {t("role_bindings_panel.add")}
         </Button>
       </div>
     </div>

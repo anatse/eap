@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Layers, ShieldPlus, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import {
   createBranchProtectionRule,
   deleteBranchProtectionRule,
@@ -21,6 +22,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// default a repo-level rule shadows is still listed, flagged, not
 /// silently hidden.
 export function BranchProtectionPanel({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
   const [rules, setRules] = useState<BranchProtectionRule[] | null>(null);
   const [inherited, setInherited] = useState<InheritedBranchProtectionRule[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -97,20 +99,22 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
           {rules.map((r) => (
             <li key={r.id} className="flex items-center gap-3 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1 truncate font-mono">{r.pattern}</span>
-              {r.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no direct push</span>}
-              {r.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no force push</span>}
-              {r.required_approvals > 0 && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{r.required_approvals} approval(s)</span>}
+              {r.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.no_direct_push")}</span>}
+              {r.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.no_force_push")}</span>}
+              {r.required_approvals > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.approvals", { count: r.required_approvals })}</span>
+              )}
               {r.allowed_pushers.length > 0 && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs" title={r.allowed_pushers.join(", ")}>
-                  restricted to {r.allowed_pushers.length} pusher(s)
+                  {t("branch_protection_panel.restricted_to_pushers", { count: r.allowed_pushers.length })}
                 </span>
               )}
-              <Button variant="ghost" size="sm" title="Remove rule" onClick={() => void remove(r.id)}>
+              <Button variant="ghost" size="sm" title={t("branch_protection_panel.remove_rule")} onClick={() => void remove(r.id)}>
                 <Trash2 className="size-3.5" />
               </Button>
             </li>
           ))}
-          {rules.length === 0 && <li className="px-3 py-3 text-center text-xs text-muted-foreground">No protection rules on this repo.</li>}
+          {rules.length === 0 && <li className="px-3 py-3 text-center text-xs text-muted-foreground">{t("branch_protection_panel.no_rules")}</li>}
         </ul>
       )}
 
@@ -120,13 +124,17 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
             <li key={d.id} className="flex items-center gap-3 px-3 py-2 text-sm">
               <Layers className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1 truncate font-mono">{d.pattern}</span>
-              <span className="text-xs text-muted-foreground">from {d.org_path}</span>
-              {d.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no direct push</span>}
-              {d.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">no force push</span>}
-              {d.required_approvals > 0 && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{d.required_approvals} approval(s)</span>}
+              <span className="text-xs text-muted-foreground">
+                {t("branch_protection_panel.from")} {d.org_path}
+              </span>
+              {d.block_direct_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.no_direct_push")}</span>}
+              {d.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.no_force_push")}</span>}
+              {d.required_approvals > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.approvals", { count: d.required_approvals })}</span>
+              )}
               {d.shadowed_by_repo_rule && (
                 <Badge variant="outline" className="text-[10px]">
-                  overridden by this repo's own rule
+                  {t("branch_protection_panel.overridden")}
                 </Badge>
               )}
             </li>
@@ -135,17 +143,17 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <Input placeholder="Pattern (e.g. main, release/*)" value={pattern} onChange={(e) => setPattern(e.target.value)} className="w-48" />
+        <Input placeholder={t("branch_protection_panel.pattern_placeholder")} value={pattern} onChange={(e) => setPattern(e.target.value)} className="w-48" />
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <input type="checkbox" checked={blockDirectPush} onChange={(e) => setBlockDirectPush(e.target.checked)} />
-          Block direct push
+          {t("org_branch_protection_defaults_panel.block_direct_push")}
         </label>
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <input type="checkbox" checked={blockForcePush} onChange={(e) => setBlockForcePush(e.target.checked)} />
-          Block force push
+          {t("org_branch_protection_defaults_panel.block_force_push")}
         </label>
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          Approvals required
+          {t("org_branch_protection_defaults_panel.approvals_required")}
           <Input
             type="number"
             min={0}
@@ -155,14 +163,14 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
           />
         </label>
         <Input
-          placeholder="Allowed pushers (comma-separated, e.g. alice, team:release-managers)"
+          placeholder={t("branch_protection_panel.allowed_pushers_placeholder")}
           value={allowedPushers}
           onChange={(e) => setAllowedPushers(e.target.value)}
           className="w-72"
         />
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !pattern.trim()}>
           <ShieldPlus className="size-3.5" />
-          Add rule
+          {t("branch_protection_panel.add_rule")}
         </Button>
       </div>
     </div>
