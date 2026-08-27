@@ -85,6 +85,7 @@ fn error_response(e: Error) -> Response {
     }
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, repo_id: RepoId, action: Action) -> Result<Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;

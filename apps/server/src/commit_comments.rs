@@ -46,6 +46,8 @@ fn error_response(e: Error) -> axum::response::Response {
     }
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(
     state: &AppState,
     headers: &HeaderMap,

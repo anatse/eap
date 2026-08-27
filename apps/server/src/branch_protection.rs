@@ -204,6 +204,8 @@ fn error_response(e: Error) -> axum::response::Response {
 
 /// Authenticates, then requires `admin` on repo `id` — the one place every
 /// branch-protection route's gate is written, mirroring `orgs::authorize`.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId) -> Result<auth::Claims, axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;
     state
@@ -362,6 +364,7 @@ pub async fn delete_rule(
 
 /// Authenticates, then requires `admin` on org `id` -- the org-level
 /// mirror of [`authorize`] above.
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize_org(state: &AppState, headers: &HeaderMap, id: common::OrgId) -> Result<auth::Claims, axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;

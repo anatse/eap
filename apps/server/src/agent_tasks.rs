@@ -36,6 +36,7 @@ use metadata::{AgentTask, AgentTaskPriority, AgentTaskStatus};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
@@ -99,6 +100,7 @@ impl From<AgentTask> for AgentTaskResponse {
     }
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 fn parse_priority(s: &str) -> Result<AgentTaskPriority, Response> {
     AgentTaskPriority::parse(s).map_err(|_| (StatusCode::BAD_REQUEST, format!("priority must be one of low/normal/high/urgent, got {s:?}")).into_response())

@@ -133,6 +133,8 @@ fn error_response(e: Error) -> axum::response::Response {
 /// `branch_protection::authorize`. Registering (or reading the delivery
 /// history of) a webhook is a structural change to the repository, the
 /// same class `admin` already covers for branch protection.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId) -> Result<auth::Claims, axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(id), Action::Admin).await.map_err(authn::forbidden)?;

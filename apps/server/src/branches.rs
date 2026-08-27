@@ -42,6 +42,8 @@ pub struct BranchResponse {
     pub behind: i64,
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(id), action).await.map_err(authn::forbidden)?;

@@ -141,13 +141,11 @@ pub struct ArchitectureResponse {
 /// source repo — `read` on the source repository itself (see this
 /// module's own doc for why).
 ///
-/// `Result<(), Response>`'s `Err` is the same `>=128`-byte
-/// `axum::response::Response` every other `authorize`-shaped helper in
-/// `apps/server` already returns (`repo_role_bindings::authorize`,
-/// `branch_protection::authorize`, `orgs::authorize`, ...) — the accepted,
-/// unchanging `clippy::result_large_err` baseline this workspace already
-/// carries; matching that shape here rather than being the one function
-/// that boxes it.
+/// `Result<(), Response>`'s `Err` is the same `axum::response::Response`
+/// every other `authorize`-shaped helper in `apps/server` already returns
+/// (`repo_role_bindings::authorize`, `branch_protection::authorize`,
+/// `orgs::authorize`, ...).
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize_shape(state: &AppState, claims: &Claims, repo_id: RepoId, org_id: Option<Uuid>) -> Result<(), Response> {
     let resource = match org_id {

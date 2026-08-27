@@ -34,6 +34,27 @@ use common::Error;
 /// path is identical (return it) — and because the 401 has to carry a
 /// `WWW-Authenticate` header that a plain error type would lose (see
 /// [`unauthorized`]).
+///
+/// **Canonical note on `clippy::result_large_err` for this whole family.**
+/// `Result<Claims, Response>` is the deliberate shape of every `authenticate`
+/// / `authorize` helper in this codebase (~29 of them, one per route module,
+/// e.g. `orgs::authorize`, `branch_protection::authorize`,
+/// `agent_tasks::authorize`) and their ~100 call sites: "return either the
+/// claims or the ready-to-return HTTP response", so a handler's failure path
+/// is always just `?` or `if let Err(response) = ...`. `axum::Response` is
+/// large, which is exactly what trips this lint — but boxing it (as one call
+/// site briefly did) would add a deref at every one of those ~100 call sites
+/// and a heap allocation on every request, to save a couple hundred bytes of
+/// stack on what is already a cold path (auth failures are the exception,
+/// not the norm). Per `IMPLEMENTATION_PRINCIPLES.md` §4a, that makes this a
+/// deliberate design choice, not a lint to silently work around — so it is
+/// silenced explicitly, here and at every sibling site, each with a comment
+/// pointing back to this one. The genuinely better long-term shape — a small
+/// `AuthzRejection` enum implementing `IntoResponse`, so the error is small
+/// for real instead of suppressed — is a real refactor of the idiom across
+/// every handler and call site, deliberately out of scope for the lint
+/// cleanup that added this note; see `tasks/phase-9-context.md`.
+#[allow(clippy::result_large_err)]
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, Response> {
     let Some(header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return Err(unauthorized("missing Authorization header"));
@@ -71,6 +92,8 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claim
 /// success (a private repo would 404/403 instead of the caller learning
 /// their token is bad) instead of the clear "your credentials are wrong"
 /// `authenticate`'s own contract already gives every other route.
+// Deliberate: see `authenticate`'s own note on this idiom, above.
+#[allow(clippy::result_large_err)]
 pub async fn authenticate_or_anonymous(state: &AppState, headers: &HeaderMap) -> Result<Option<Claims>, Response> {
     if headers.get(AUTHORIZATION).is_none() {
         return Ok(None);

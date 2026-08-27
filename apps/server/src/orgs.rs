@@ -66,6 +66,7 @@ use uuid::Uuid;
 /// not fall through to `update_project_fields`' own `Error::Other` path
 /// (which `error_response` maps to `500`). Same shape as
 /// `agent_tasks::parse_priority`.
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 fn parse_kind(s: &str) -> Result<OrgKind, axum::response::Response> {
     OrgKind::parse(s).map_err(|_| (StatusCode::BAD_REQUEST, format!("kind must be one of ORGANIZATION/GROUP/SYSTEM, got {s:?}")).into_response())
@@ -152,6 +153,8 @@ fn error_response(e: Error) -> axum::response::Response {
 /// Authenticates, then requires `action` on org `id`. The one place every
 /// org route's gate is written, so a new route can't quietly ship without
 /// one.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn authorize(
     state: &AppState,
     headers: &HeaderMap,

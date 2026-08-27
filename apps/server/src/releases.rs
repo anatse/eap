@@ -54,6 +54,7 @@ const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// short enough that a leaked presigned URL doesn't stay valid forever.
 const PRESIGN_TTL: Duration = Duration::from_secs(900);
 
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
@@ -102,6 +103,7 @@ async fn get_owned_asset(state: &AppState, release_id: Uuid, asset_id: Uuid) -> 
 /// creates it via the same allow/deny + `update_ref` sequence
 /// `branches.rs::create_branch` runs, if it doesn't already exist.
 /// Returns the tag's real target either way.
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn resolve_or_create_tag(state: &AppState, repo_id: RepoId, actor: &str, tag_name: &str, target: &str) -> Result<Oid, Response> {
     let refname = format!("refs/tags/{tag_name}");

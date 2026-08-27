@@ -55,6 +55,7 @@ fn error_response(e: Error) -> Response {
 /// Parses the `role` string of a `POST` request — an unknown role is the
 /// caller's mistake, not ours, so it must surface as `400`. Same shape
 /// as `orgs::parse_kind`/`agent_tasks::parse_priority`.
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 fn parse_role(s: &str) -> Result<SystemRepositoryRole, Response> {
     SystemRepositoryRole::parse(s).map_err(|_| {
@@ -74,30 +75,23 @@ fn parse_role(s: &str) -> Result<SystemRepositoryRole, Response> {
 /// isn't a System" rather than an unrelated 403, matching this
 /// module's own DoD (a non-SYSTEM node in the path is a 400, full stop).
 ///
-/// **`Box<Response>`, not the bare `Response` every sibling `authorize`
-/// helper elsewhere in this crate returns** (`orgs::authorize`,
-/// `repo_role_bindings::authorize`, etc.) — those are pre-existing,
-/// accepted `clippy::result_large_err` debt (the workspace's own
-/// unchanging baseline of 16). A 17th warning is real, fixable debt this
-/// task introduces fresh, so it gets a real fix instead of joining that
-/// baseline: `axum::response::Response` is the large `Err` payload
-/// clippy is flagging, and `Box<T>`'s blanket `From<T>` impl means every
-/// `?`/`map_err` below still reads the same, only the return type
-/// changed. Per `IMPLEMENTATION_PRINCIPLES.md` §4a: fix a real warning
-/// for real, don't `#[allow]` it away.
-async fn authorize_system(state: &AppState, headers: &HeaderMap, id: OrgId, action: Action) -> Result<Claims, Box<Response>> {
+/// Same `Result<Claims, Response>` shape every sibling `authorize` helper
+/// in this crate returns (`orgs::authorize`, `repo_role_bindings::authorize`,
+/// etc.), not `Box<Response>` — see authn.rs's own note on this idiom for
+/// why boxing it is the wrong tradeoff.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
+async fn authorize_system(state: &AppState, headers: &HeaderMap, id: OrgId, action: Action) -> Result<Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
-    let org = state.organizations.get_organization(id).await.map_err(|e| Box::new(error_response(e)))?;
+    let org = state.organizations.get_organization(id).await.map_err(error_response)?;
     if org.kind != metadata::OrgKind::System {
-        return Err(Box::new(
-            (
-                StatusCode::BAD_REQUEST,
-                format!("org {id} is not a System (kind = {:?}) -- system-repositories only apply to a SYSTEM node", org.kind.as_str()),
-            )
-                .into_response(),
-        ));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("org {id} is not a System (kind = {:?}) -- system-repositories only apply to a SYSTEM node", org.kind.as_str()),
+        )
+            .into_response());
     }
-    state.authorizer.enforce(&claims, Resource::Organization(id), action).await.map_err(|e| Box::new(authn::forbidden(e)))?;
+    state.authorizer.enforce(&claims, Resource::Organization(id), action).await.map_err(authn::forbidden)?;
     Ok(claims)
 }
 
@@ -133,7 +127,7 @@ pub async fn list_system_repositories(State(state): State<AppState>, headers: He
     let system_id = OrgId::new(id);
     let claims = match authorize_system(&state, &headers, system_id, Action::Read).await {
         Ok(claims) => claims,
-        Err(response) => return *response,
+        Err(response) => return response,
     };
 
     let members = match state.system_repositories.list_for_system(system_id).await {
@@ -163,7 +157,7 @@ pub async fn add_system_repository(
     let system_id = OrgId::new(id);
     let claims = match authorize_system(&state, &headers, system_id, Action::Admin).await {
         Ok(claims) => claims,
-        Err(response) => return *response,
+        Err(response) => return response,
     };
 
     let repo_id = RepoId::new(req.repo_id);
@@ -212,7 +206,7 @@ pub async fn remove_system_repository(State(state): State<AppState>, headers: He
     let system_id = OrgId::new(id);
     let claims = match authorize_system(&state, &headers, system_id, Action::Admin).await {
         Ok(claims) => claims,
-        Err(response) => return *response,
+        Err(response) => return response,
     };
 
     let repo_id = RepoId::new(repo_id);

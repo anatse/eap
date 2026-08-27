@@ -309,3 +309,29 @@ schemas + paths. Applied cleanly to the real dev Postgres via `./scripts/migrate
   9's frontend work starts, most naturally alongside whatever task first needs the composition to be
   human-visible (candidate: whichever of 9a's later rows, or 9b, first has something worth showing on
   the System's own org-detail page).
+
+## `clippy::result_large_err` baseline retired (lint-debt cleanup, post-9a-1)
+
+- **The "16 pre-existing, accepted `result_large_err` warnings" mentioned in 9a-1's own entry above
+  was exactly the thing `IMPLEMENTATION_PRINCIPLES.md` §4a forbids in its own words** — "not 'zero
+  *new* warnings' or 'N pre-existing, accepted.'" `make lint` had been permanently red on `master`,
+  and the codebase was answering the same lint three different ways at once: 16 unsuppressed sites,
+  13 sites already carrying `#[allow(clippy::result_large_err)]`, and one site (9a-1's own
+  `system_repositories::authorize_system`) boxing the error instead. A gate that is always red can't
+  distinguish healthy from regressed.
+- **Resolved by unifying on one pattern**: `#[allow(clippy::result_large_err)]` with a reason
+  comment, at every site, including `authorize_system` — reverted from `Result<Claims, Box<Response>>`
+  back to the same `Result<Claims, Response>` shape every sibling `authorize` helper uses. The full
+  "why" (`Result<Claims, Response>`/`Result<_, Response>` is a deliberate idiom across ~29 handlers
+  and ~100 call sites — boxing would add a deref at every call site and a heap allocation on a cold
+  path, to save a couple hundred bytes of stack) now lives once, as a doc comment on
+  `authn::authenticate` in `apps/server/src/authn.rs`; every other site carries a one-line
+  `// Deliberate: see authn.rs's own note on this idiom.` pointing back to it, per §4a's own test
+  ("is this a deliberate design choice?", not "is it technically fixable"). `make lint` now exits
+  `xtask clippy-report: OK — zero warnings.`
+- **Not taken now, and not to be forgotten:** the genuinely better long-term shape is making the
+  `authorize`/`authenticate` family return a small `AuthzRejection` enum implementing `IntoResponse`,
+  so the `Err` is actually small instead of suppressed — no boxing, no lint allow, no tradeoff. That
+  is a real refactor of the idiom across every one of those ~29 handlers and ~100 call sites, out of
+  scope for this lint-debt cleanup, but it is the eventual right answer and should be picked up as
+  its own task rather than re-litigated piecemeal at individual sites.

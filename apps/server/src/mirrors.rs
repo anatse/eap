@@ -125,6 +125,8 @@ fn error_response(e: Error) -> axum::response::Response {
 
 /// Authenticates, then requires `admin` on repo `id` — same shape as
 /// `branch_protection::authorize`.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId) -> Result<auth::Claims, axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;
     state.authorizer.enforce(&claims, Resource::Repository(id), Action::Admin).await.map_err(authn::forbidden)?;

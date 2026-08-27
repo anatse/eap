@@ -63,6 +63,8 @@ impl From<auth::ssh_key::SshPublicKey> for SshKeyResponse {
     }
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authenticate_caller(state: &AppState, headers: &HeaderMap) -> Result<auth::Claims, Response> {
     let Some(token) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) else {
         return Err((StatusCode::UNAUTHORIZED, "missing Bearer token").into_response());

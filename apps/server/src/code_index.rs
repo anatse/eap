@@ -102,9 +102,8 @@ fn decompress_gzip_with_limit(compressed: &[u8]) -> Result<Vec<u8>, DecompressEr
 
 /// `check_runs.rs`'s own `authorize` shape (`Write`, same repo-write
 /// control a check-run publish already gets) — see that module's own
-/// doc; matched here rather than being the one function that boxes its
-/// `Response`, the same `clippy::result_large_err` baseline `8a-7`'s
-/// `architecture_api::authorize_shape` already established.
+/// doc.
+// Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
 async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<Claims, Response> {
     let claims = authn::authenticate(state, headers).await?;
