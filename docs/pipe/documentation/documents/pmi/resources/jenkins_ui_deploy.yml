@@ -1,5 +1,0 @@
-fields_end:
-   - name: DB_TAG_ROLLBACK
-      class: String
-      defaultValue: 'not_found'
-      description: Кастомное поле для установления тега отката БД

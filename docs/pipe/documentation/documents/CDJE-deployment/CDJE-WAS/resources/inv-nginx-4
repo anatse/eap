@@ -1,9 +1,0 @@
-[nginx_was_ii]
-{ HOST_NAME_12 } ansible_host={ HOST_NAME_12 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
-{ HOST_NAME_13 } ansible_host={ HOST_NAME_13 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
-[nginx_was_mm]
-{ HOST_NAME_10 } ansible_host={ HOST_NAME_10 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
-{ HOST_NAME_11 } ansible_host={ HOST_NAME_11 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
-[nginx_was_ii_init]
-{ HOST_NAME_12 } ansible_host={ HOST_NAME_12 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"
-{ HOST_NAME_13 } ansible_host={ HOST_NAME_13 } ansible_user="{{ DMGR_SSH_USER }}" ansible_ssh_pass="{{ DMGR_SSH_PASS }}"

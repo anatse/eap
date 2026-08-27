@@ -73,4 +73,5 @@
     <include file="0059-org-branch-protection-default.sql" relativeToChangelogFile="true"/>
     <include file="0060-repo-description-and-stars.sql" relativeToChangelogFile="true"/>
     <include file="0061-releases-and-assets.sql" relativeToChangelogFile="true"/>
+    <include file="0062-agent-task.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

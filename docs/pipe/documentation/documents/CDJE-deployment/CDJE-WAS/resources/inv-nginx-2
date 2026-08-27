@@ -1,3 +1,0 @@
-[nginx_was_mm]
-{ HOST_NAME_1 } ansible_host={ HOST_NAME_1 }
-{ HOST_NAME_2 } ansible_host={ HOST_NAME_2 }

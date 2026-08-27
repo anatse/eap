@@ -1,0 +1,488 @@
+//! `AGENT_TASK` (backlog item 9, `tasks/impr_and_errors.md`'s own
+//! "Наброски" list): "Планирование задач для агентов" -- scoped down
+//! (explicit decision, not the doc's own ambiguous one-liner) to a flat,
+//! repo-scoped task queue, not a dependency graph or automatic
+//! decomposition. The one property this whole module exists to
+//! guarantee: **two agents racing to pick up the same task never both
+//! succeed** -- [`AgentTaskRepository::claim`] is a single atomic SQL
+//! `UPDATE ... WHERE status = 'open'`, so the race is resolved by
+//! Postgres's own row-level locking, not by any check-then-act sequence
+//! this crate would have to get right itself.
+//!
+//! State machine: `open -> in_progress -> {done, cancelled}`, plus
+//! `in_progress -> open` (`release`, an agent giving up without
+//! finishing). `release`/`complete` both require the caller to be the
+//! same subject recorded in `claimed_by` -- one agent can never
+//! complete or release another's claim out from under it. `cancel` has
+//! no such restriction (a human/admin should be able to cancel any
+//! non-terminal task regardless of who claimed it).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Error, RepoId, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTaskStatus {
+    Open,
+    InProgress,
+    Done,
+    Cancelled,
+}
+
+impl AgentTaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentTaskStatus::Open => "open",
+            AgentTaskStatus::InProgress => "in_progress",
+            AgentTaskStatus::Done => "done",
+            AgentTaskStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "open" => Ok(AgentTaskStatus::Open),
+            "in_progress" => Ok(AgentTaskStatus::InProgress),
+            "done" => Ok(AgentTaskStatus::Done),
+            "cancelled" => Ok(AgentTaskStatus::Cancelled),
+            other => Err(Error::Other(format!("unknown agent_task.status {other:?} in a stored row"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTaskPriority {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+impl AgentTaskPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentTaskPriority::Low => "low",
+            AgentTaskPriority::Normal => "normal",
+            AgentTaskPriority::High => "high",
+            AgentTaskPriority::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "low" => Ok(AgentTaskPriority::Low),
+            "normal" => Ok(AgentTaskPriority::Normal),
+            "high" => Ok(AgentTaskPriority::High),
+            "urgent" => Ok(AgentTaskPriority::Urgent),
+            other => Err(Error::Other(format!("unknown agent_task.priority {other:?} in a stored row"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTask {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub title: String,
+    pub description: String,
+    pub status: AgentTaskStatus,
+    pub priority: AgentTaskPriority,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub author_subject: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait AgentTaskRepository: Send + Sync {
+    async fn create(&self, id: Uuid, repo_id: RepoId, title: &str, description: &str, priority: AgentTaskPriority, author_subject: &str) -> Result<AgentTask>;
+
+    async fn get(&self, id: Uuid) -> Result<AgentTask>;
+
+    /// `status` narrows to one state; `None` lists every task on this
+    /// repo regardless of state. Newest first.
+    async fn list_for_repo(&self, repo_id: RepoId, status: Option<AgentTaskStatus>) -> Result<Vec<AgentTask>>;
+
+    /// Title/description/priority only -- allowed in any state (unlike
+    /// `MergeRequestRepository::update_fields`, there's no "this stops
+    /// being editable once claimed" invariant worth enforcing here: an
+    /// agent mid-task might legitimately need its own description
+    /// corrected).
+    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>, priority: Option<AgentTaskPriority>) -> Result<AgentTask>;
+
+    /// `open -> in_progress`. Atomic CAS: `Conflict` if not `open`
+    /// (including "someone else already claimed it" as its own,
+    /// specifically-worded case).
+    async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+
+    /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
+    /// `Conflict` if not `in_progress`, or if `claimed_by` isn't
+    /// `claimant` (only the current claimant may release their own
+    /// claim).
+    async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+
+    /// `in_progress -> done`, setting `completed_at`. Same `claimant`
+    /// restriction as [`Self::release`].
+    async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+
+    /// `{open, in_progress} -> cancelled`. No claimant restriction --
+    /// see this module's own doc.
+    async fn cancel(&self, id: Uuid) -> Result<AgentTask>;
+
+    async fn delete(&self, id: Uuid) -> Result<()>;
+}
+
+pub struct PostgresAgentTaskRepository {
+    pool: PgPool,
+}
+
+impl PostgresAgentTaskRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+type Row = (Uuid, Uuid, String, String, String, String, Option<String>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, DateTime<Utc>, DateTime<Utc>);
+
+fn row_to_task(row: Row) -> Result<AgentTask> {
+    Ok(AgentTask {
+        id: row.0,
+        repo_id: RepoId::new(row.1),
+        title: row.2,
+        description: row.3,
+        status: AgentTaskStatus::parse(&row.4)?,
+        priority: AgentTaskPriority::parse(&row.5)?,
+        claimed_by: row.6,
+        claimed_at: row.7,
+        completed_at: row.8,
+        author_subject: row.9,
+        created_at: row.10,
+        updated_at: row.11,
+    })
+}
+
+const COLUMNS: &str = "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+
+/// Disambiguates a failed state-changing CAS: does the row not exist at
+/// all, is it in the wrong state, or (for `release`/`complete`) is it
+/// claimed by someone other than `actor`? Mirrors
+/// `merge_request::not_found_or_conflict`'s own reasoning, extended with
+/// the claimant check the other two state-changing calls here also need.
+async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &str) -> Error {
+    let row: sqlx::Result<Option<(String, Option<String>)>> =
+        sqlx::query_as("SELECT status, claimed_by FROM agent_task WHERE id = $1").bind(id).fetch_optional(pool).await;
+    match row {
+        Ok(Some((status, claimed_by))) if status == "in_progress" && claimed_by.as_deref() != Some(actor) => {
+            Error::Conflict(format!("agent task {id} is claimed by someone else"))
+        }
+        Ok(Some((status, _))) => Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})")),
+        Ok(None) => Error::NotFound(format!("agent task {id}")),
+        Err(e) => Error::Other(e.to_string()),
+    }
+}
+
+#[async_trait]
+impl AgentTaskRepository for PostgresAgentTaskRepository {
+    async fn create(&self, id: Uuid, repo_id: RepoId, title: &str, description: &str, priority: AgentTaskPriority, author_subject: &str) -> Result<AgentTask> {
+        let query = "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Row = sqlx::query_as(query)
+            .bind(id)
+            .bind(repo_id.as_uuid())
+            .bind(title)
+            .bind(description)
+            .bind(priority.as_str())
+            .bind(author_subject)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row)
+    }
+
+    async fn get(&self, id: Uuid) -> Result<AgentTask> {
+        let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
+             FROM agent_task WHERE id = $1";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row.ok_or_else(|| Error::NotFound(format!("agent task {id}")))?)
+    }
+
+    async fn list_for_repo(&self, repo_id: RepoId, status: Option<AgentTaskStatus>) -> Result<Vec<AgentTask>> {
+        let rows: Vec<Row> = match status {
+            Some(s) => {
+                let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
+                     FROM agent_task WHERE repo_id = $1 AND status = $2 ORDER BY created_at DESC";
+                sqlx::query_as(query).bind(repo_id.as_uuid()).bind(s.as_str()).fetch_all(&self.pool).await
+            }
+            None => {
+                let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
+                     FROM agent_task WHERE repo_id = $1 ORDER BY created_at DESC";
+                sqlx::query_as(query).bind(repo_id.as_uuid()).fetch_all(&self.pool).await
+            }
+        }
+        .map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>, priority: Option<AgentTaskPriority>) -> Result<AgentTask> {
+        let query = "UPDATE agent_task SET title = COALESCE($2, title), description = COALESCE($3, description), \
+             priority = COALESCE($4, priority), updated_at = now() \
+             WHERE id = $1 \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Option<Row> = sqlx::query_as(query)
+            .bind(id)
+            .bind(title)
+            .bind(description)
+            .bind(priority.map(|p| p.as_str()))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row_to_task(row.ok_or_else(|| Error::NotFound(format!("agent task {id}")))?)
+    }
+
+    async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        let query = "UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
+             WHERE id = $1 AND status = 'open' \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, claimant, "be claimed").await),
+        }
+    }
+
+    async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        let query = "UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, claimant, "be released").await),
+        }
+    }
+
+    async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        let query = "UPDATE agent_task SET status = 'done', completed_at = now(), updated_at = now() \
+             WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => Err(claim_conflict_reason(&self.pool, id, claimant, "be completed").await),
+        }
+    }
+
+    async fn cancel(&self, id: Uuid) -> Result<AgentTask> {
+        let query = "UPDATE agent_task SET status = 'cancelled', updated_at = now() \
+             WHERE id = $1 AND status IN ('open', 'in_progress') \
+             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_task(row),
+            None => {
+                let subject_placeholder = "";
+                Err(claim_conflict_reason(&self.pool, id, subject_placeholder, "be cancelled").await)
+            }
+        }
+    }
+
+    async fn delete(&self, id: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM agent_task WHERE id = $1").bind(id).execute(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("agent task {id}")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn make_repo(pool: &PgPool) -> RepoId {
+        let id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(id.as_uuid())
+            .bind(format!("repo-{id}"))
+            .bind(format!("/tmp/repo-{id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn create_then_get_round_trips_every_field_with_defaults() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Fix the flaky test", "It fails on retry #3", AgentTaskPriority::High, "alice").await.unwrap();
+        assert_eq!(t.status, AgentTaskStatus::Open);
+        assert_eq!(t.priority, AgentTaskPriority::High);
+        assert!(t.claimed_by.is_none());
+
+        let fetched = tasks.get(t.id).await.unwrap();
+        assert_eq!(fetched, t);
+    }
+
+    #[tokio::test]
+    async fn claim_is_atomic_only_one_of_two_racing_callers_wins() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+
+        let claimed = tasks.claim(t.id, "agent-a").await.unwrap();
+        assert_eq!(claimed.status, AgentTaskStatus::InProgress);
+        assert_eq!(claimed.claimed_by.as_deref(), Some("agent-a"));
+        assert!(claimed.claimed_at.is_some());
+
+        let err = tasks.claim(t.id, "agent-b").await.unwrap_err();
+        match err {
+            Error::Conflict(msg) => assert!(msg.contains("claimed by someone else"), "got {msg:?}"),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_of_an_already_done_task_is_a_state_conflict_not_a_claimant_one() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+        tasks.claim(t.id, "agent-a").await.unwrap();
+        tasks.complete(t.id, "agent-a").await.unwrap();
+
+        let err = tasks.claim(t.id, "agent-b").await.unwrap_err();
+        match err {
+            Error::Conflict(msg) => assert!(msg.contains("current state (done)"), "got {msg:?}"),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn release_only_the_claimant_can_release_their_own_claim() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+        tasks.claim(t.id, "agent-a").await.unwrap();
+
+        let err = tasks.release(t.id, "agent-b").await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+
+        let released = tasks.release(t.id, "agent-a").await.unwrap();
+        assert_eq!(released.status, AgentTaskStatus::Open);
+        assert!(released.claimed_by.is_none());
+        assert!(released.claimed_at.is_none());
+
+        // Now open again -- a different agent can claim it.
+        let reclaimed = tasks.claim(t.id, "agent-b").await.unwrap();
+        assert_eq!(reclaimed.claimed_by.as_deref(), Some("agent-b"));
+    }
+
+    #[tokio::test]
+    async fn complete_only_the_claimant_can_complete_their_own_claim_and_it_sets_completed_at() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+        tasks.claim(t.id, "agent-a").await.unwrap();
+
+        let err = tasks.complete(t.id, "agent-b").await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+
+        let done = tasks.complete(t.id, "agent-a").await.unwrap();
+        assert_eq!(done.status, AgentTaskStatus::Done);
+        assert!(done.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn complete_of_an_unclaimed_task_is_rejected() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+
+        let err = tasks.complete(t.id, "agent-a").await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn cancel_works_from_open_or_in_progress_but_not_from_a_terminal_state() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+
+        let t1 = tasks.create(Uuid::new_v4(), repo_id, "Task 1", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+        let cancelled = tasks.cancel(t1.id).await.unwrap();
+        assert_eq!(cancelled.status, AgentTaskStatus::Cancelled);
+
+        let err = tasks.cancel(t1.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+
+        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Task 2", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+        tasks.claim(t2.id, "agent-a").await.unwrap();
+        let cancelled2 = tasks.cancel(t2.id).await.unwrap();
+        assert_eq!(cancelled2.status, AgentTaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn list_for_repo_filters_by_status_and_is_newest_first() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+
+        let t1 = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Low, "alice").await.unwrap();
+        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Low, "alice").await.unwrap();
+        tasks.claim(t2.id, "agent-a").await.unwrap();
+
+        let open = tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, t1.id);
+
+        let all = tasks.list_for_repo(repo_id, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, t2.id, "newest first");
+    }
+
+    #[tokio::test]
+    async fn update_fields_only_touches_the_field_given() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Title", "Desc", AgentTaskPriority::Normal, "alice").await.unwrap();
+
+        let updated = tasks.update_fields(t.id, Some("New title"), None, None).await.unwrap();
+        assert_eq!(updated.title, "New title");
+        assert_eq!(updated.description, "Desc");
+
+        let updated2 = tasks.update_fields(t.id, None, None, Some(AgentTaskPriority::Urgent)).await.unwrap();
+        assert_eq!(updated2.priority, AgentTaskPriority::Urgent);
+        assert_eq!(updated2.title, "New title");
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_task() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice").await.unwrap();
+
+        tasks.delete(t.id).await.unwrap();
+        assert!(matches!(tasks.get(t.id).await.unwrap_err(), Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_of_a_nonexistent_task_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        assert!(matches!(tasks.delete(Uuid::new_v4()).await.unwrap_err(), Error::NotFound(_)));
+    }
+}

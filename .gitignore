@@ -29,6 +29,7 @@ Cargo.lock.bak
 /demo/ssh_host_key
 
 tasks/common
+tasks/pipeline_docs
 data
 
 # xtask clippy-report/weblint-report/build-report (build.sh): generated
