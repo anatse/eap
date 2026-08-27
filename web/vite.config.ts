@@ -46,6 +46,22 @@ export default defineConfig(({ mode }) => {
       // shadcn/ui's own generated components import via `@/lib/utils` etc.
       alias: { '@': path.resolve(import.meta.dirname, './src') },
     },
+    optimizeDeps: {
+      // mermaid loads each diagram implementation through a *dynamic*
+      // import (`import("./flowDiagram-....js")`), and the dev-time dep
+      // optimizer breaks exactly that path: it rewrites the lazy import
+      // with a `?v=` hash its own `optimizedDepsMiddleware` then rejects
+      // with `504 Outdated Optimize Dep`, so every diagram fails at
+      // render time with "error loading dynamically imported module"
+      // while the very same chunk serves fine without the query. Found
+      // by following the real request chain from the served
+      // `mermaid.js` to the exact URL it stamps into its own lazy
+      // import, not guessed. Excluding mermaid keeps its own ESM
+      // (and its lazy chunks) as ordinary source requests with no
+      // optimizer hash to go stale. Dev-server only: `vite build` never
+      // runs the optimizer, so production bundling is unaffected.
+      exclude: ['mermaid'],
+    },
     server: {
       // UI-1b: `127.0.0.1`, not Vite's own default (`localhost`, which
       // resolves to `::1` here and leaves the server unreachable at
