@@ -59,7 +59,7 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 | **9a-3** | New crate `crates/spec` + parser for `openspec/specs/<capability>/spec.md` → Capability / Requirement / Scenario with stable IDs. Missing ID → a **finding** (requirement still projected under a provisional key, so it is visible); duplicate ID within a System → **error** (**D5**) | Unit tests over real fixture files, round-trip; both error paths pinned by a test that fails if the check is removed | **Opus** | `DONE` |
 | **9a-4** | Schema + store: `spec_source` (PK `repo_id`, plus `system_id`, `scope ∈ {SYSTEM, REPOSITORY}`, `source_sha`, `last_good_sha`, `parse_error`), `spec_capability`, `spec_requirement`, `spec_scenario`. Pure projection — safe to rebuild wholesale (**contrast D19**) | Real Postgres; **a push of a broken spec file records the error and leaves the last good projection intact** — verified by breaking it, not assumed | Sonnet | `DONE` |
 | **9a-5** | Reimport trigger on push to the System's `role = SPEC` repository's default branch (reuse the architecture-import trigger shape) + REST read: capabilities, requirements, one requirement by ID | A real push to a real repository produces a real projection, read back over real HTTP | Sonnet | `DONE` |
-| **9a-6** | ID allocation: `POST /systems/{id}/spec/requirement-ids?prefix=REL` → next free `REQ-REL-00N` (**D5**) | Two concurrent allocations do not collide (real concurrent test, real Postgres) | Sonnet | `TODO` |
+| **9a-6** | ID allocation: `POST /systems/{id}/spec/requirement-ids?prefix=REL` → next free `REQ-REL-00N` (**D5**) | Two concurrent allocations do not collide (real concurrent test, real Postgres) | Sonnet | `DONE` |
 
 ## 9b — System-level changes
 

@@ -694,3 +694,168 @@ passed all 14 on a from-scratch rerun. `make lint` ends with
 beyond the one already-established `#[allow(clippy::result_large_err)]` idiom
 `architecture_api::authorize_shape` already uses, mirrored onto `spec_api::authorize` for the
 same reason.
+
+---
+
+## 9a-6 — ID allocation: `POST /systems/{id}/spec/requirement-ids`
+
+`db/changelogs/0066-spec-requirement-id-allocation.sql` (`spec_requirement_id_allocation`,
+registered after `0065`) + `SpecStore::allocate_requirement_ids` (`crates/spec/src/store.rs`) +
+`spec_api::allocate_requirement_ids` (`apps/server/src/spec_api.rs`), wired into `main.rs` next to
+the other spec routes. Every decision in the brief was implemented as specified; nothing here was
+re-litigated. What follows is what turned out to matter in the doing.
+
+**The whole allocation is one `INSERT ... ON CONFLICT (system_id, prefix) DO UPDATE SET
+next_number = next_number + $count RETURNING next_number`**, no `SELECT` first, no advisory lock —
+exactly the brief's shape. Worth writing down *why* this is safe even though the seed (item 3, next
+paragraph) is computed by a separate `SELECT` beforehand: the `VALUES` clause's seed is only ever
+used by whichever concurrent caller's `INSERT` actually wins the race to create the row for that
+`(system_id, prefix)`; every other concurrent caller — including one that computed a now-stale seed
+from before the winner committed — takes the `DO UPDATE` branch, which ignores the `VALUES` seed
+entirely and adds `count` to the row that is *actually* there. A losing racer's own seed being
+wrong is therefore harmless. The brief's own instruction to compute the seed and perform the upsert
+"in one transaction" is followed literally (`db_pool.begin()` wraps both), even though the atomicity
+argument above shows the transaction wrapper isn't the load-bearing part of the correctness proof —
+the `INSERT ... ON CONFLICT` statement's own row-level serialization is. Recorded here so a future
+reader doesn't have to re-derive why removing the transaction wrapper (as opposed to breaking the
+`ON CONFLICT` itself) would not actually reintroduce the collision.
+
+**Seeding** is `MAX` of the numeric tail over `spec_requirement` joined to `spec_source` on
+`system_id`, matching `requirement_key`s of exactly the requested prefix via
+`regexp_match(requirement_key, '^REQ-' || $prefix || '-([0-9]+)$')` — `MAX` over an aggregate
+ignores the `NULL`s a non-matching key produces, so no separate `WHERE` filter is needed. `prefix`
+is concatenated into that pattern as a bind parameter (never `format!`), and is safe from regex
+injection only because the REST layer already restricted it to `[A-Z][A-Z0-9]*` before the store
+ever sees it — the store's own doc comment says this explicitly rather than leaving it to be
+independently re-derived.
+
+**Format**: `REQ-<PREFIX>-<NNN>`, zero-padded via Rust's own `{:03}`, which grows past 999 to 4
+digits (and beyond) for free — pinned by
+`store::tests::allocate_requirement_ids_grows_past_three_digits_without_truncating`, which
+fast-forwards the counter directly to 998 rather than looping 998 real allocations. The format is
+proven against the *real* parser, not a re-implementation of `STABLE_ID`'s regex (§4b): 
+`store::tests::a_freshly_allocated_id_is_accepted_by_the_real_parser_as_stable` allocates a real id,
+embeds it in a minimal `<!-- id: ... -->` body, and calls `crate::parser::parse` on it, asserting
+`RequirementId::Stable` and zero findings.
+
+**Authorization is deliberately not `read`/`admin` on the System** — the one real fork from every
+sibling System-scoped route (`system_repositories.rs`, the 9a-5 read routes). An allocated id is
+destined for one specific repository (the System's `role = SPEC` member), so `spec_api::
+allocate_requirement_ids` resolves that repository via `SystemRepositoryRepository::
+list_for_system` and checks `Action::Write` on *it*, not on the System's own org node. A System
+with no `SPEC` repository bound gets `409`, not `404` (the System itself is real) or a silent
+allocation into nothing. `{id}` not naming a `kind = SYSTEM` org node is `400`, mirroring
+`system_repositories::authorize_system`'s own gate ordering (kind check before the authorization
+check, so a caller with no standing at all on a non-System node learns "this isn't a System" rather
+than an unrelated 403).
+
+**A caught-for-real bug in the test fixtures, not the production code**, worth recording because it
+is exactly the kind of mistake the negative test exists to catch: the first draft of
+`a_caller_with_write_on_the_spec_repo_alone_can_allocate_ids` called
+`bind_repo_and_invalidate(&state, system_id, spec_repo, "bob", ...)`, passing the **System's** org
+id as the binding's parent org instead of the SPEC repo's own owning org. `bind_repo_and_invalidate`
+creates the repo's synthetic authorization node as a *child of whatever org id it's given*, so this
+silently placed `spec_repo`'s authorization node under the System's own subtree — meaning `alice`
+(Owner of the System) inherited standing on it by accident, and the "Owner of the System alone must
+be refused" assertion in the same test failed with `left: 200` instead of the expected `403`. This
+was caught by the test itself, not by review — the fixture bug and the negative assertion it was
+supposed to prove were both wrong in a way that happened to look plausible until run. Fixed by
+having `create_spec_repo` return `(RepoId, OrgId)` so tests can pass the SPEC repo's real owning org
+into `bind_repo_and_invalidate`, not the System's.
+
+**REST coverage** (`spec_requirement_id_allocation_tests` in `main.rs`): the happy path allocates a
+batch of 3 then a further default-count-1 call and asserts the sequence continues across requests
+(`REQ-REL-001..004`), proven under a caller (`bob`) with `Write` on the SPEC repo alone and nothing
+on the System, and the mirror case (`alice`, Owner of the System, no standing on the SPEC repo at
+all) is refused with `403`. Separately: `409` for a System with no bound SPEC repository, `400` for
+a malformed/empty/oversized prefix (five bad values in one test, including a trailing-space prefix
+sent as a real percent-encoded query string, not a hand-constructed struct) and for `count` of `0`
+or `51`, and `400` for `{id}` naming a non-SYSTEM org node.
+
+### DoD, done for real — two independent red-tests, both watched fail, both restored
+
+**1. The concurrency property, broken by swapping the atomic upsert for a `SELECT` then a separate
+literal-overwrite `UPDATE`/`INSERT`** (not `+=`, so two callers that read the same row before either
+commits both compute and write the same value — a deliberate `pg_sleep(0.02)` between the read and
+the write widens the race window so a same-machine Postgres round trip doesn't dodge it by being too
+fast). Re-ran `store::tests::many_concurrent_allocations_never_collide` (40 concurrent
+`tokio::spawn`ed callers against one real, shared `ephemeral_db_pool`, the same "prove it against
+the real database" shape `lease.rs::exactly_one_of_many_concurrent_claimants_wins` already
+established):
+
+```
+thread 'store::tests::many_concurrent_allocations_never_collide' (2553017) panicked at crates/spec/src/store.rs:836:9:
+assertion `left == right` failed: 40 concurrent allocations must yield 40 distinct ids, got duplicates: ["REQ-REL-001", "REQ-REL-001", "REQ-REL-001", "REQ-REL-001", "REQ-REL-001", "REQ-REL-002", "REQ-REL-002", "REQ-REL-002", "REQ-REL-002", "REQ-REL-002", "REQ-REL-003", "REQ-REL-003", "REQ-REL-003", "REQ-REL-003", "REQ-REL-003", "REQ-REL-004", "REQ-REL-004", "REQ-REL-004", "REQ-REL-004", "REQ-REL-004", "REQ-REL-005", "REQ-REL-005", "REQ-REL-005", "REQ-REL-005", "REQ-REL-005", "REQ-REL-006", "REQ-REL-006", "REQ-REL-006", "REQ-REL-006", "REQ-REL-006", "REQ-REL-007", "REQ-REL-007", "REQ-REL-007", "REQ-REL-007", "REQ-REL-007", "REQ-REL-008", "REQ-REL-008", "REQ-REL-008", "REQ-REL-008", "REQ-REL-008"]
+  left: 8
+ right: 40
+```
+
+Real duplicates, not a panic on a unique-constraint violation — each of 8 distinct values was
+independently produced by 5 different concurrent callers (the pool's `max_connections(5)` batching
+them into groups of 5 that raced each other). Reverted to the real atomic `ON CONFLICT DO UPDATE
+... next_number + $count`; the same test is green again.
+
+**2. The seeding rule, broken by hard-coding the seed to `0` regardless of the computed value**
+(ignoring `MAX` over the projection entirely). Re-ran
+`store::tests::first_allocation_seeds_above_an_id_already_present_in_the_projection` (a capability
+claiming `REQ-REL-005` is stored via a real `replace_specs` call first, then the *very first*
+allocation call for `(system_id, "REL")` is made):
+
+```
+thread 'store::tests::first_allocation_seeds_above_an_id_already_present_in_the_projection' (2554386) panicked at crates/spec/src/store.rs:771:9:
+assertion `left == right` failed: the seed must start above REQ-REL-005, which already exists in the projection
+  left: ["REQ-REL-001"]
+ right: ["REQ-REL-006"]
+```
+
+`left` is exactly the D5 collision the brief warned about — a fresh allocation landing on an id a
+hand-written spec already claims. Reverted the break; the same test is green again.
+
+### Tests run
+
+`cargo test -p spec`: 26 tests (14 `store::tests` including the two red-tests above and
+`allocate_requirement_ids_starts_at_1_and_increments_sequentially`,
+`allocate_requirement_ids_returns_count_consecutive_ids_in_one_call`,
+`allocate_requirement_ids_is_scoped_independently_per_prefix`,
+`seeding_is_scoped_to_the_exact_prefix_not_the_whole_system`; 12 `tests/parse.rs`). `cargo test -p
+server --tests` scoped to `spec_requirement_id_allocation_tests::*` (5), `spec_lifecycle::*` (2),
+`spec_import::*` (7), `system_repositories_tests::*` (6), `openapi_contract::*` (4), and
+`every_gated_route_rejects_an_unauthenticated_request` (1) — 25 passed, 0 failed, run together on a
+from-scratch build. `make lint` ends with `xtask clippy-report: OK — zero warnings.` No new
+`#[allow]`s were needed.
+
+**Slice 9a is now feature-complete** except `9a-2d` (the submodule-gitlink browse 500, explicitly
+deferred to 9d by its own row). Exit criterion 1 for the bounded slice (9a-9c) — "a real
+`openspec/` tree, pushed to a real repository, produces a real projection, with a broken push proven
+not to destroy it" — has been true since 9a-5; 9a-6 adds the write half (id allocation) that 9b's
+`spec_change`/`spec_change_delta` will need to mint new requirement ids for a drafted change.
+
+### 9a-6 review note (supervisor): the counter can be overtaken, and the database is the backstop
+
+Verified 9a-6 independently by breaking both load-bearing mechanisms rather than trusting the
+report. Replacing the atomic upsert with a read-then-write made 40 concurrent allocations return
+**10 distinct ids instead of 40** — so the concurrency test genuinely detects the failure it exists
+for, which is the one thing that could not be taken on faith here (a sequential "allocate ten, assert
+they differ" test would have passed against that same broken implementation — `self-ident.md`'s
+write-lease lesson). Forcing the seed to 0 made the first allocation return `REQ-REL-001` where the
+projection already claimed it (`left: ["REQ-REL-001"], right: ["REQ-REL-006"]`).
+
+**A real limitation worth naming rather than discovering later.** The seed is consulted *only* when
+the counter row for a `(system_id, prefix)` does not yet exist. Afterwards the counter advances on
+its own and never re-reads the projection, so this sequence is possible:
+
+1. counter reaches 5; ids `REQ-REL-001..005` are in use;
+2. someone hand-writes `REQ-REL-010` in the spec repo and pushes it;
+3. allocation keeps handing out 006, 007, ... and eventually reaches 010 — a **collision with an id
+   that was never allocated through the endpoint**.
+
+This is not hypothetical for the target system: the user's real 16-repository system has hand-written
+specs, and mixed hand-authoring with allocation is exactly the migration path. It is *caught* — the
+`UNIQUE (repo_id, requirement_key)` constraint from 9a-4 turns it into an import-time `parse_error`
+rather than two requirements sharing an identity — so D5 still holds and nothing is silently wrong.
+But the failure surfaces at push time, on the author who did nothing wrong, not at allocation time.
+
+Deliberately not fixed now: the honest fix is for the importer to advance the counter past any id it
+projects (making the counter a high-water mark over both sources), which is a change to the *import*
+path and belongs with the dogfooding work where mixed authoring first happens for real — not bolted
+onto the allocation endpoint speculatively. Recorded here so it is a known risk, not a surprise.

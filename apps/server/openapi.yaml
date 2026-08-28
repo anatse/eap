@@ -2842,6 +2842,79 @@ paths:
           description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
         "404":
           description: This repository has never declared an openspec/specs/ tree, or no requirement with this key exists in the current projection.
+  /systems/{id}/spec/requirement-ids:
+    post:
+      operationId: allocateRequirementIds
+      summary: Allocate stable requirement ids for a System (Phase 9, 9a-6, D4/D5).
+      description: >
+        Hands out `count` (default 1, max 50) consecutive, previously-
+        unused `REQ-<prefix>-NNN` ids for `{id}`'s System — a reservation,
+        not a fact: an allocated id may never appear in any file (an
+        agent abandons a draft), and gaps in the sequence are expected,
+        never an error. Ids are never reclaimed or compacted.
+
+
+        Backed by a dedicated counter (`spec_requirement_id_allocation`),
+        not `MAX(...)` over the projection — two concurrent callers on
+        the same `(system_id, prefix)` never collide, verified against a
+        real concurrent load on real Postgres, not reasoned about. The
+        first allocation for a given prefix seeds above any id already
+        present in the System's projection, so a System with hand-
+        written specs that predate this endpoint is still safe on its
+        very first call.
+
+
+        `prefix` must match `^[A-Z][A-Z0-9]*$` (at most 32 characters).
+        `count` must be between 1 and 50.
+
+
+        Authorization is deliberately **not** `read`/`admin` on the
+        System, unlike every other route under `/systems/{id}` or
+        `/orgs/{id}/system-repositories` — an allocated id is destined
+        for one specific repository (the System's `role = SPEC` member,
+        9a-1), so the real permission question is `write` on *that*
+        repository. A System with no bound `SPEC` repository has nowhere
+        for an id to land.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: prefix
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Z][A-Z0-9]*$"
+        - name: count
+          in: query
+          required: false
+          description: Defaults to 1. Must be between 1 and 50.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 50
+      responses:
+        "200":
+          description: The allocated ids, in order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AllocateRequirementIdsResponse"
+        "400":
+          description: "`{id}` is not a SYSTEM org node, `prefix` fails its pattern/length check, or `count` is 0 or over 50."
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on the System's SPEC repository.
+        "409":
+          description: This System has no `role = SPEC` repository bound (task 9a-1) — there is nowhere for an allocated id to land.
   /audit-events:
     get:
       operationId: listAuditEvents
@@ -5586,6 +5659,15 @@ components:
             $ref: "#/components/schemas/SpecScenario"
         capability_key:
           type: string
+    AllocateRequirementIdsResponse:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          items:
+            type: string
+          description: The allocated ids, in order (e.g. ["REQ-REL-001", "REQ-REL-002"]).
     ProposeSourceEditRequest:
       type: object
       required: [source_sha, path, content, branch, title]

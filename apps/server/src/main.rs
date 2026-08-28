@@ -1087,6 +1087,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/spec/capabilities/{key}", get(spec_api::get_spec_capability))
         // One requirement by its stable or provisional id, with its owning capability.
         .route("/repos/{id}/spec/requirements/{requirement_key}", get(spec_api::get_spec_requirement))
+        // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
+        .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
         // P1-13: paginated audit-event query API (`audit.rs`).
         .route("/audit-events", get(audit::list_audit_events))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
@@ -1555,6 +1557,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
@@ -9414,6 +9417,161 @@ mod tests {
             let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/requirements/REQ-REL-001")).await;
             assert_eq!(status, StatusCode::OK, "the last good requirement must still be readable by id: {body}");
             assert_eq!(body["capability_key"], "release");
+        }
+    }
+
+    /// Phase 9, task 9a-6 (`tasks/phase-9-context.md` D4/D5):
+    /// `POST /systems/{id}/spec/requirement-ids`'s REST surface --
+    /// authorization, validation, and the "no SPEC repo yet" 409. The
+    /// concurrency and seeding properties this task's own DoD is really
+    /// about are pinned directly against `SpecStore::allocate_requirement_ids`
+    /// (`crates/spec/src/store.rs`'s own tests, against a real Postgres
+    /// pool with real `tokio::spawn`ed concurrent callers); this module
+    /// only proves the route wires that store method up correctly.
+    mod spec_requirement_id_allocation_tests {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}_{}", Uuid::new_v4().simple())
+        }
+
+        async fn create_system_org(state: &AppState, owner: &str) -> common::OrgId {
+            let id = common::OrgId::generate();
+            state.organizations.create_organization(id, None, "System", common::OrgSlug::new(unique("system")).unwrap()).await.unwrap();
+            state.organizations.update_project_fields(id, metadata::OrgKind::System, None).await.unwrap();
+            bind_and_invalidate(state, id, owner, metadata::Role::Owner, metadata::Effect::Allow).await;
+            id
+        }
+
+        async fn create_plain_org(state: &AppState, owner: &str) -> common::OrgId {
+            let id = common::OrgId::generate();
+            state.organizations.create_organization(id, None, "Org", common::OrgSlug::new(unique("org")).unwrap()).await.unwrap();
+            bind_and_invalidate(state, id, owner, metadata::Role::Owner, metadata::Effect::Allow).await;
+            id
+        }
+
+        /// Creates and binds `system_id`'s `role = SPEC` repository,
+        /// deliberately owned by a *separate* org subtree (D12, matching
+        /// `system_repositories_tests`'s own fixtures) so a test granting
+        /// `Write` on the repo alone (never on the System) is a real
+        /// authorization test, not an accident of shared ownership.
+        async fn create_spec_repo(state: &AppState, system_id: common::OrgId, owner: &str) -> (RepoId, common::OrgId) {
+            let owning_org = create_plain_org(state, owner).await;
+            let repo_id = create_repo_in_org(state, owning_org, &unique("spec-repo")).await;
+            state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+            (repo_id, owning_org)
+        }
+
+        /// The happy path, and the authorization posture this module's
+        /// own doc states explicitly: `bob` has `Write` on the SPEC
+        /// repository itself and **no binding at all** on the System —
+        /// the allocation must still succeed, because the real authority
+        /// boundary is the repository the id will land in, not the
+        /// System. Two calls in a row prove the sequence really
+        /// continues across requests, not just within one.
+        #[tokio::test]
+        async fn a_caller_with_write_on_the_spec_repo_alone_can_allocate_ids() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let bob = authenticated_as(&pool, "bob").await;
+
+            let system_id = create_system_org(&state, "alice").await;
+            // Owned by a persona neither `alice` nor `bob` is bound on,
+            // so neither inherits standing on it through org ownership --
+            // only the explicit `bind_repo_and_invalidate` below grants
+            // `bob` anything.
+            let (spec_repo, owning_org) = create_spec_repo(&state, system_id, "carol").await;
+            bind_repo_and_invalidate(&state, owning_org, spec_repo, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
+            // `bob` really has nothing on the System itself.
+            let app = build_app(state);
+
+            let (status, body) = post_empty_as(&app, Some(&bob), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL&count=3")).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            let ids: Vec<&str> = body["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(ids, vec!["REQ-REL-001", "REQ-REL-002", "REQ-REL-003"]);
+
+            let (status, body) = post_empty_as(&app, Some(&bob), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL")).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert_eq!(body["ids"].as_array().unwrap().len(), 1, "default count is 1: {body}");
+            assert_eq!(body["ids"][0], "REQ-REL-004", "the sequence continues across requests");
+
+            // The mirror image: a caller with no standing on the SPEC
+            // repository at all -- not even `alice`, who is `Owner` of
+            // the System itself but was never bound on `spec_repo`'s own
+            // org subtree (D12: they're deliberately different trees) --
+            // must be refused, confirming `read`/`admin` on the System
+            // alone is not enough.
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "Owner of the System alone, with no standing on the SPEC repo, must be refused: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_system_with_no_spec_repository_refuses_allocation_with_409() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let system_id = create_system_org(&state, "alice").await;
+            let app = build_app(state);
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_malformed_prefix_is_rejected_with_400() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let system_id = create_system_org(&state, "alice").await;
+            let (spec_repo, owning_org) = create_spec_repo(&state, system_id, "alice").await;
+            bind_repo_and_invalidate(&state, owning_org, spec_repo, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            for bad in ["rel", "REL-1", "", "1REL", "REL "] {
+                let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/requirement-ids?prefix={}", urlencoding_space(bad))).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "prefix {bad:?} should have been rejected, body: {body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn count_zero_and_count_over_the_cap_are_rejected_with_400() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let system_id = create_system_org(&state, "alice").await;
+            let (spec_repo, owning_org) = create_spec_repo(&state, system_id, "alice").await;
+            bind_repo_and_invalidate(&state, owning_org, spec_repo, "alice", metadata::Role::Developer, metadata::Effect::Allow).await;
+            let app = build_app(state);
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL&count=0")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/requirement-ids?prefix=REL&count=51")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_non_system_org_node_is_rejected_with_400() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let plain_org = create_plain_org(&state, "alice").await;
+            let app = build_app(state);
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/systems/{plain_org}/spec/requirement-ids?prefix=REL")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        }
+
+        /// A tiny helper so the malformed-prefix test above can send an
+        /// empty-string prefix and one containing a space through a real
+        /// query string without hand-rolling percent-encoding.
+        fn urlencoding_space(s: &str) -> String {
+            s.replace(' ', "%20")
         }
     }
 

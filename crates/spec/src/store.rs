@@ -275,6 +275,100 @@ impl SpecStore {
         Ok(())
     }
 
+    /// Allocates `count` consecutive, previously-unused requirement ids
+    /// of the shape `REQ-<prefix>-<NNN>` (zero-padded to at least 3
+    /// digits, growing naturally past 999) for `system_id`, task 9a-6
+    /// (**D5**: a requirement id is claimed once across a whole System).
+    /// `prefix`/`count` are assumed already validated by the caller (the
+    /// REST handler) — this only allocates.
+    ///
+    /// **Why a dedicated counter, not `SELECT MAX(...)` over
+    /// `spec_requirement`:** that table only holds ids that have already
+    /// been *pushed*. Two agents drafting a change concurrently would
+    /// both read the same `MAX` and both pick the same next id, and
+    /// neither would be wrong *at read time* — by the time either push
+    /// lands it's too late. `spec_requirement_id_allocation` (`0066`) is
+    /// a reservation that exists before the file that will carry the id
+    /// does.
+    ///
+    /// **Concurrency-safe by construction, not by locking:** the whole
+    /// allocation (seed included) is a single `INSERT ... ON CONFLICT
+    /// (system_id, prefix) DO UPDATE SET next_number = next_number +
+    /// $count RETURNING next_number`. Two concurrent callers targeting
+    /// the same `(system_id, prefix)` serialize on that row's own unique
+    /// index — whichever `INSERT` loses the race sees the winner's
+    /// already-committed `next_number` in its own `DO UPDATE`, never a
+    /// value either caller read itself. There is no `SELECT` immediately
+    /// before the write, and no advisory lock.
+    ///
+    /// **Seeding on first use:** the very first allocation for a
+    /// `(system_id, prefix)` pair must start above any id that already
+    /// exists in the System's *projection* — a real System may carry
+    /// hand-written ids that were never allocated through this table at
+    /// all, and colliding with one on the first call would itself be a
+    /// D5 violation. The seed (`MAX` of the numeric tail over
+    /// `spec_requirement` joined to `spec_source` by `system_id`,
+    /// matching `requirement_key`s of exactly this prefix, or `0` if
+    /// none match) is computed and used in the same transaction as the
+    /// upsert, so a concurrent first call can't seed from a stale read.
+    /// It only ever supplies the value for a genuinely fresh `INSERT`
+    /// (the `DO UPDATE` branch ignores it entirely and adds to the row
+    /// that's actually there), so a losing racer's own seed computation
+    /// being stale is harmless — only the winner's seed is ever stored.
+    ///
+    /// **A returned id is a reservation, not a fact** — it may never
+    /// appear in any file (an agent abandons a draft after allocating).
+    /// Gaps in the sequence are expected and are not an error. Ids are
+    /// never reclaimed or compacted: D4 makes them immutable once
+    /// written, and reuse would silently re-point history onto a
+    /// different requirement.
+    pub async fn allocate_requirement_ids(&self, system_id: Uuid, prefix: &str, count: i64) -> Result<Vec<String>> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+
+        // Seed: one past the highest numeric tail already present in this
+        // System's projection for this exact prefix, or 0 (so the first
+        // allocated id is 1) if none match. `regexp_match` returns NULL
+        // (excluded by MAX) for a `requirement_key` that doesn't match --
+        // `prefix` is already validated to contain only `[A-Z0-9]`, so no
+        // regex metacharacter can sneak in through the concatenation.
+        let seed: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX((regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT) \
+             FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+             WHERE s.system_id = $1",
+        )
+        .bind(system_id)
+        .bind(prefix)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to compute the allocation seed: {e}")))?;
+        let seed = seed.unwrap_or(0);
+
+        // The single atomic statement (this method's own doc): the
+        // `VALUES` seed is only ever used by whichever caller's `INSERT`
+        // actually wins the race for this `(system_id, prefix)`; every
+        // other concurrent caller takes the `DO UPDATE` branch and adds
+        // `count` to the row that's actually committed.
+        let next_number: i64 = sqlx::query_scalar(
+            "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (system_id, prefix) DO UPDATE \
+                 SET next_number = spec_requirement_id_allocation.next_number + $4 \
+             RETURNING next_number",
+        )
+        .bind(system_id)
+        .bind(prefix)
+        .bind(seed + count)
+        .bind(count)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
+
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the id allocation: {e}")))?;
+
+        let start = next_number - count;
+        Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect())
+    }
+
     /// Reads back the stored projection for `repo_id`, or `None` if this
     /// repo has never declared a spec tree at all. Returns `Some` even
     /// when `parse_error` is set: a first-ever import that failed to
@@ -576,5 +670,176 @@ mod tests {
         let err = store.replace_specs(repo_id, None, SpecScope::Repository, "sha1", &duplicating).await.unwrap_err();
         let message = err.to_string();
         assert!(message.contains("REQ-DUP-001") || message.to_lowercase().contains("duplicate") || message.to_lowercase().contains("unique"), "unexpected error: {message}");
+    }
+
+    // -----------------------------------------------------------------
+    // Task 9a-6: id allocation (`spec_requirement_id_allocation`, `0066`).
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn allocate_requirement_ids_starts_at_1_and_increments_sequentially() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+
+        let first = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        assert_eq!(first, vec!["REQ-REL-001".to_string()]);
+
+        let second = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        assert_eq!(second, vec!["REQ-REL-002".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn allocate_requirement_ids_returns_count_consecutive_ids_in_one_call() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+
+        let batch = store.allocate_requirement_ids(system_id, "REL", 5).await.unwrap();
+        assert_eq!(
+            batch,
+            vec!["REQ-REL-001".to_string(), "REQ-REL-002".to_string(), "REQ-REL-003".to_string(), "REQ-REL-004".to_string(), "REQ-REL-005".to_string()]
+        );
+
+        // The next call, of any size, continues right after the batch.
+        let next = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        assert_eq!(next, vec!["REQ-REL-006".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn allocate_requirement_ids_grows_past_three_digits_without_truncating() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+
+        // Fast-forward the counter directly rather than looping 998 real
+        // allocations -- what's under test is the formatting at the
+        // rollover, not the loop itself. `next_number = 998` means 998
+        // ids have already been allocated (REQ-REL-001..REQ-REL-998), so
+        // the next allocation must start at 999.
+        sqlx::query("INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) VALUES ($1, 'REL', 998)")
+            .bind(system_id)
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+
+        let ids = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        assert_eq!(ids, vec!["REQ-REL-999".to_string(), "REQ-REL-1000".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn allocate_requirement_ids_is_scoped_independently_per_prefix() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+
+        let rel = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        let bil = store.allocate_requirement_ids(system_id, "BIL", 1).await.unwrap();
+        assert_eq!(rel, vec!["REQ-REL-001".to_string()]);
+        assert_eq!(bil, vec!["REQ-BIL-001".to_string()], "a different prefix on the same System starts its own sequence at 1");
+    }
+
+    /// **The seeding rule, stated in this method's own doc**: the first
+    /// allocation for a `(system_id, prefix)` must start above any id
+    /// already present in the System's *projection* — a real System's
+    /// spec repository may carry hand-written ids that predate this
+    /// endpoint entirely. Broken deliberately and watched fail: see
+    /// `tasks/phase-9-context.md`'s 9a-6 section for the transcript.
+    #[tokio::test]
+    async fn first_allocation_seeds_above_an_id_already_present_in_the_projection() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+
+        let existing = vec![Capability {
+            id: "release".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement { id: stable("REQ-REL-005"), name: "Hand-written".to_string(), text: "text".to_string(), scenarios: vec![] }],
+            findings: vec![],
+        }];
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &existing).await.unwrap();
+
+        // This is the very first call to `allocate_requirement_ids` for
+        // this (system_id, "REL") pair -- nothing has ever been written
+        // to `spec_requirement_id_allocation` for it.
+        let allocated = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        assert_eq!(allocated, vec!["REQ-REL-006".to_string()], "the seed must start above REQ-REL-005, which already exists in the projection");
+    }
+
+    /// A prefix that shares no requirements with an existing projection
+    /// still seeds independently at 1, even when *other* prefixes in the
+    /// same System's projection have high numbers -- the seed query is
+    /// scoped to the exact prefix, not the System as a whole.
+    #[tokio::test]
+    async fn seeding_is_scoped_to_the_exact_prefix_not_the_whole_system() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+
+        let existing = vec![Capability {
+            id: "release".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement { id: stable("REQ-REL-050"), name: "Hand-written".to_string(), text: "text".to_string(), scenarios: vec![] }],
+            findings: vec![],
+        }];
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &existing).await.unwrap();
+
+        let allocated = store.allocate_requirement_ids(system_id, "BIL", 1).await.unwrap();
+        assert_eq!(allocated, vec!["REQ-BIL-001".to_string()]);
+    }
+
+    /// **The concurrency property this whole task exists for.** Many
+    /// simultaneous allocations against a real, shared Postgres pool must
+    /// never produce the same id twice -- the same "prove it against the
+    /// real database, not by reasoning about it" discipline
+    /// `lease.rs::exactly_one_of_many_concurrent_claimants_wins` already
+    /// established. Broken deliberately (atomic upsert swapped for a
+    /// SELECT-then-UPDATE) and watched fail: see `tasks/phase-9-context.md`'s
+    /// 9a-6 section for the transcript.
+    #[tokio::test]
+    async fn many_concurrent_allocations_never_collide() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..40 {
+            let pool = pool.clone();
+            handles.push(tokio::spawn(async move {
+                let store = SpecStore::new(pool);
+                store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap()
+            }));
+        }
+
+        let mut all_ids = Vec::with_capacity(handles.len());
+        for h in handles {
+            all_ids.extend(h.await.unwrap());
+        }
+
+        assert_eq!(all_ids.len(), 40);
+        let unique: std::collections::HashSet<&String> = all_ids.iter().collect();
+        assert_eq!(unique.len(), 40, "40 concurrent allocations must yield 40 distinct ids, got duplicates: {all_ids:?}");
+    }
+
+    /// The other half of task 9a-6's own DoD note (item 5): a freshly
+    /// allocated id must round-trip through the *real* parser as
+    /// [`RequirementId::Stable`] -- exercising `crate::parser::parse`
+    /// itself, not a re-implementation of its `STABLE_ID` regex (`§4b`),
+    /// which is the one check that keeps allocation and parsing from
+    /// silently drifting apart.
+    #[tokio::test]
+    async fn a_freshly_allocated_id_is_accepted_by_the_real_parser_as_stable() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let store = SpecStore::new(pool);
+
+        let allocated = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
+        let id = &allocated[0];
+
+        let content = format!("### Requirement: A freshly allocated requirement\n<!-- id: {id} -->\nSome requirement text.\n");
+        let cap = crate::parser::parse("release", &content).expect("a minimal spec carrying a freshly allocated id must parse");
+
+        assert_eq!(cap.requirements.len(), 1);
+        assert_eq!(cap.requirements[0].id, RequirementId::Stable(id.clone()), "the allocated id must be accepted as a stable identity, not fall back to provisional");
+        assert!(cap.findings.is_empty(), "a well-formed, correctly-placed id must not produce any finding: {:?}", cap.findings);
     }
 }
