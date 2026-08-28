@@ -16358,7 +16358,10 @@ mod tests {
 
         let (status, body) = get_json_as(&app, Some(&alice), "/users?search=demo").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let users = body.as_array().unwrap();
+        // Backlog item 8 turned this route's response from a bare array
+        // into `{items, has_more}` so a caller can tell a full page from
+        // a truncated one — the users themselves still live under `items`.
+        let users = body["items"].as_array().unwrap_or_else(|| panic!("expected an items array, got {body}"));
         let demo = users.iter().find(|u| u["username"] == "demo").unwrap_or_else(|| panic!("expected demo among {users:?}"));
         assert_eq!(demo["email"], "demo@platform.dev");
         assert!(demo["sub"].as_str().is_some_and(|s| !s.is_empty()), "expected a real, non-empty sub, got {demo}");
