@@ -859,3 +859,36 @@ Deliberately not fixed now: the honest fix is for the importer to advance the co
 projects (making the counter a high-water mark over both sources), which is a change to the *import*
 path and belongs with the dogfooding work where mixed authoring first happens for real — not bolted
 onto the allocation endpoint speculatively. Recorded here so it is a known risk, not a surprise.
+
+## 9b-1a — change parser + projection store (9b-1 split in two)
+
+**Why the split.** 9b-1 was scoped as "schema + parser" with an end-to-end DoD, which is one task too
+wide: it is the same shape 9a already ran as two rows (9a-4 schema+store, then 9a-5 trigger+REST).
+The implementing agent was cut off by a session rate limit partway through, leaving the crate
+half-wired — exactly the state §2 forbids. Rather than hold the work uncommitted until agents were
+available again, the finished half (migration `0067`, `crates/spec/src/change.rs`, and the
+`replace_changes`/`get_changes`/`get_change` store methods) was tested and committed as **9b-1a**,
+and the importer/REST half became **9b-1b**. The parser tests were written afterwards, by the
+supervisor, because the agent never reached them: the code was complete and clean but **entirely
+uncovered**, and shipping it that way would have failed DoD #2 outright.
+
+**Fixtures are the real tool's own output again.** `openspec-delta.md`, `openspec-tasks.md` and
+`openspec-proposal.md` are the verbatim files `@fission-ai/openspec@1.11.0` produced during the 9a-2
+spike — a real change authored, validated and then `archive`d with the real CLI. That matters most
+for the archive rule: the fixture's directory name, `2026-08-27-add-release-notes`, is the tool's
+own, not one I invented to match my expectation.
+
+**Two decisions this pins, both verified by breaking them:**
+
+- **An archived change's identity is its slug, never the directory basename.** The archive directory
+  carries a `<YYYY-MM-DD>-` prefix; folding it into the identity would make an archived change look
+  like a *different* change from the one that was archived, silently orphaning every link into it.
+  Break (`slug = name`): `left: "2026-08-27-add-release-notes", right: "add-release-notes"`.
+- **A delta referencing a not-yet-existing requirement is valid, not an error** — the row's own DoD.
+  An `ADDED` delta is by definition about a requirement the specs do not have, and its author may not
+  have allocated an id yet, so it gets a provisional key and a finding, and projects normally
+  (**D9**: link by stable id, never by name; existence is never checked here). Break (missing id →
+  error): `an_added_delta_whose_requirement_has_no_id_yet_is_valid` FAILED.
+
+36 tests green in `crates/spec` (14 store + 12 spec parser + 10 change parser); `make lint` zero
+warnings.

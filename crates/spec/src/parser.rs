@@ -216,9 +216,51 @@ enum Sink {
     ScenarioBody,
 }
 
+/// One `## <heading>`-delimited run of `### Requirement:` sections, in the
+/// order they appeared. A capability file (`## Requirements`) has exactly
+/// one meaningful group; a change delta file (`## ADDED/MODIFIED/REMOVED
+/// Requirements`, [`crate::change`]) has up to three, and *which* group a
+/// requirement fell under is exactly the operation it carries. Requirements
+/// appearing before any `## ` heading at all land in an implicit group
+/// whose `heading` is empty — legal (and exercised by existing tests) for
+/// a capability file that skips straight to `### Requirement:`, meaningless
+/// for a change delta file, whose caller rejects it.
+pub(crate) struct RequirementGroup {
+    pub heading: String,
+    pub requirements: Vec<Requirement>,
+}
+
+/// The result of scanning one file's shared `### Requirement:`/`####
+/// Scenario:`/`<!-- id: -->` shape — everything [`parse`] and
+/// [`crate::change`]'s delta-file parsing have in common, factored out so
+/// neither is a second copy of the other (`IMPLEMENTATION_PRINCIPLES.md`
+/// §4b's spirit: one artifact, one implementation). [`parse`] flattens
+/// [`ParsedDocument::groups`] into one list, discarding the heading text
+/// — a capability doesn't care which `## ` heading a requirement sat
+/// under. [`crate::change`] keeps the heading text, because there it
+/// *is* the ADDED/MODIFIED/REMOVED operation.
+pub(crate) struct ParsedDocument {
+    pub title: Option<String>,
+    pub purpose: Option<String>,
+    pub groups: Vec<RequirementGroup>,
+    pub findings: Vec<Finding>,
+}
+
 /// Parse one capability file. `capability_id` is the *directory* name,
 /// which is the capability's identity — see [`Capability::id`].
 pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseError> {
+    let doc = parse_document(capability_id, content)?;
+    let requirements = doc.groups.into_iter().flat_map(|g| g.requirements).collect();
+    Ok(Capability { id: capability_id.to_string(), title: doc.title, purpose: doc.purpose, requirements, findings: doc.findings })
+}
+
+/// The shared scan itself — see [`ParsedDocument`]'s own doc for why this
+/// is a separate function from [`parse`] rather than inlined into it.
+/// `capability_id` is validated and used for provisional-key derivation
+/// exactly as [`parse`] always did; a change delta file's own capability
+/// directory name is the same kind of value, so [`crate::change`] passes
+/// its own `<capability>` path segment here unchanged.
+pub(crate) fn parse_document(capability_id: &str, content: &str) -> Result<ParsedDocument, ParseError> {
     if content.len() > MAX_FILE_BYTES {
         return Err(ParseError::TooLarge { limit_bytes: MAX_FILE_BYTES, actual_bytes: content.len() });
     }
@@ -226,14 +268,26 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
         return Err(ParseError::InvalidCapabilityId { id: capability_id.to_string() });
     }
 
-    let mut cap = Capability { id: capability_id.to_string(), title: None, purpose: None, requirements: Vec::new(), findings: Vec::new() };
+    let mut title: Option<String> = None;
     // Bodies are collected as line vectors and only joined once, so that
     // trailing blank lines can be trimmed without re-splitting.
     let mut purpose: Vec<&str> = Vec::new();
+    let mut groups: Vec<RequirementGroup> = vec![RequirementGroup { heading: String::new(), requirements: Vec::new() }];
     let mut req_bodies: Vec<Vec<String>> = Vec::new();
     let mut scenario_bodies: Vec<Vec<Vec<String>>> = Vec::new();
-    // The raw id found in each requirement's body position, if any.
+    // The raw id found in each requirement's body position, if any --
+    // flat across every group, aligned with `req_bodies`/`scenario_bodies`
+    // by the order requirements were pushed, not by group.
     let mut req_ids: Vec<Option<String>> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut total_requirements: usize = 0;
+    // The most recently pushed requirement's name, tracked independently
+    // of `groups.last()` -- a `## ` heading between a requirement and a
+    // misplaced id comment opens a *new*, empty group, so "the current
+    // group's last requirement" would wrongly come back empty. This is
+    // "the last requirement seen anywhere in the file so far", exactly
+    // what the pre-refactor `cap.requirements.last()` always meant.
+    let mut last_requirement_name: Option<String> = None;
     let mut sink = Sink::Preamble;
 
     for (idx, raw_line) in content.lines().enumerate() {
@@ -246,7 +300,8 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
             if name.is_empty() {
                 return Err(ParseError::EmptyScenarioName { line: line_no });
             }
-            let Some(req) = cap.requirements.last_mut() else {
+            let current = groups.last_mut().expect("groups always holds at least the implicit leading group");
+            let Some(req) = current.requirements.last_mut() else {
                 return Err(ParseError::ScenarioOutsideRequirement { name: name.to_string(), line: line_no });
             };
             if req.scenarios.len() >= MAX_SCENARIOS_PER_REQUIREMENT {
@@ -263,27 +318,40 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
             if name.is_empty() {
                 return Err(ParseError::EmptyRequirementName { line: line_no });
             }
-            if cap.requirements.len() >= MAX_REQUIREMENTS {
-                return Err(ParseError::TooManyRequirements { limit: MAX_REQUIREMENTS, actual: cap.requirements.len() + 1 });
+            if total_requirements >= MAX_REQUIREMENTS {
+                return Err(ParseError::TooManyRequirements { limit: MAX_REQUIREMENTS, actual: total_requirements + 1 });
             }
             // Identity is resolved in a second pass, once the whole body
             // has been seen; a placeholder keeps the vectors aligned.
-            cap.requirements.push(Requirement { id: RequirementId::Provisional(String::new()), name: name.to_string(), text: String::new(), scenarios: Vec::new() });
+            groups.last_mut().expect("groups always holds at least the implicit leading group").requirements.push(Requirement {
+                id: RequirementId::Provisional(String::new()),
+                name: name.to_string(),
+                text: String::new(),
+                scenarios: Vec::new(),
+            });
             req_bodies.push(Vec::new());
             scenario_bodies.push(Vec::new());
             req_ids.push(None);
+            total_requirements += 1;
+            last_requirement_name = Some(name.to_string());
             sink = Sink::RequirementBody;
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix("## ") {
-            sink = if rest.trim().eq_ignore_ascii_case("purpose") { Sink::Purpose } else { Sink::Preamble };
+            let heading_text = rest.trim();
+            if heading_text.eq_ignore_ascii_case("purpose") {
+                sink = Sink::Purpose;
+            } else {
+                sink = Sink::Preamble;
+                groups.push(RequirementGroup { heading: heading_text.to_string(), requirements: Vec::new() });
+            }
             continue;
         }
 
-        if cap.title.is_none() {
+        if title.is_none() {
             if let Some(rest) = trimmed.strip_prefix("# ") {
-                cap.title = Some(rest.trim().to_string());
+                title = Some(rest.trim().to_string());
                 continue;
             }
         }
@@ -294,13 +362,13 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
             let value = caps[1].to_string();
             match sink {
                 Sink::RequirementBody => {
-                    let req_index = cap.requirements.len() - 1;
-                    let name = cap.requirements[req_index].name.clone();
+                    let req_index = total_requirements - 1;
+                    let name = last_requirement_name.clone().expect("RequirementBody sink implies a requirement was just pushed");
                     if let Some(first) = &req_ids[req_index] {
                         return Err(ParseError::AmbiguousRequirementId { requirement: name, first: first.clone(), second: value });
                     }
                     if !STABLE_ID.is_match(&value) {
-                        cap.findings.push(Finding {
+                        findings.push(Finding {
                             kind: FindingKind::MalformedId,
                             requirement: Some(name),
                             detail: format!("{value:?} is not a well-formed requirement id (expected e.g. REQ-REL-001); a provisional key is used instead"),
@@ -316,14 +384,14 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
                     continue;
                 }
                 _ => {
-                    let requirement = cap.requirements.last().map(|r| r.name.clone());
+                    let requirement = last_requirement_name.clone();
                     let detail = match sink {
                         Sink::ScenarioBody => format!(
                             "id {value} sits after a `#### Scenario:` heading, so OpenSpec reads it as part of that scenario's text, not as a requirement id"
                         ),
                         _ => format!("id {value} does not sit inside any requirement's body"),
                     };
-                    cap.findings.push(Finding { kind: FindingKind::MisplacedId, requirement, detail });
+                    findings.push(Finding { kind: FindingKind::MisplacedId, requirement, detail });
                     // Falls through to the sink so the bytes survive a
                     // round-trip rather than being silently dropped.
                 }
@@ -345,36 +413,43 @@ pub fn parse(capability_id: &str, content: &str) -> Result<Capability, ParseErro
         }
     }
 
-    // Second pass: settle identity and collapse the collected bodies.
+    // Second pass: settle identity and collapse the collected bodies, in
+    // the same flat order requirements were pushed (spanning every
+    // group), which is what keeps `req_bodies`/`scenario_bodies`/`req_ids`
+    // aligned with `flat_index` below.
     let purpose_text = join_block(purpose.iter().map(|s| s.to_string()));
-    cap.purpose = (!purpose_text.is_empty()).then_some(purpose_text);
+    let purpose = (!purpose_text.is_empty()).then_some(purpose_text);
 
     let mut by_id: BTreeMap<String, String> = BTreeMap::new();
-    for (i, req) in cap.requirements.iter_mut().enumerate() {
-        req.text = join_block(req_bodies[i].iter().cloned());
-        for (j, scenario) in req.scenarios.iter_mut().enumerate() {
-            scenario.text = join_block(scenario_bodies[i][j].iter().cloned());
-        }
-        match req_ids[i].take() {
-            Some(id) => {
-                if let Some(first) = by_id.get(&id) {
-                    return Err(ParseError::DuplicateRequirementId { id, first: first.clone(), second: req.name.clone() });
+    let mut flat_index = 0usize;
+    for group in groups.iter_mut() {
+        for req in group.requirements.iter_mut() {
+            req.text = join_block(req_bodies[flat_index].iter().cloned());
+            for (j, scenario) in req.scenarios.iter_mut().enumerate() {
+                scenario.text = join_block(scenario_bodies[flat_index][j].iter().cloned());
+            }
+            match req_ids[flat_index].take() {
+                Some(id) => {
+                    if let Some(first) = by_id.get(&id) {
+                        return Err(ParseError::DuplicateRequirementId { id, first: first.clone(), second: req.name.clone() });
+                    }
+                    by_id.insert(id.clone(), req.name.clone());
+                    req.id = RequirementId::Stable(id);
                 }
-                by_id.insert(id.clone(), req.name.clone());
-                req.id = RequirementId::Stable(id);
+                None => {
+                    req.id = RequirementId::Provisional(provisional_id(capability_id, &req.name));
+                    findings.push(Finding {
+                        kind: FindingKind::MissingId,
+                        requirement: Some(req.name.clone()),
+                        detail: format!("no `<!-- id: -->` comment; projected under the provisional key {}", req.id.as_str()),
+                    });
+                }
             }
-            None => {
-                req.id = RequirementId::Provisional(provisional_id(capability_id, &req.name));
-                cap.findings.push(Finding {
-                    kind: FindingKind::MissingId,
-                    requirement: Some(req.name.clone()),
-                    detail: format!("no `<!-- id: -->` comment; projected under the provisional key {}", req.id.as_str()),
-                });
-            }
+            flat_index += 1;
         }
     }
 
-    Ok(cap)
+    Ok(ParsedDocument { title, purpose, groups, findings })
 }
 
 /// **D5**: a requirement ID is unique across the whole System, not just

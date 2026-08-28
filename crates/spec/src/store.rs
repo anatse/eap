@@ -28,7 +28,8 @@
 //! commit sha against [`SpecStore::current_source_sha`] and acts on any
 //! divergence; this module does not try to reconstruct history itself.
 
-use crate::{Capability, Finding, FindingKind, Requirement, RequirementId, Scenario};
+use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, Requirement, RequirementId, Scenario};
+use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -88,6 +89,75 @@ impl FindingKind {
             other => unreachable!("spec_finding.kind {other:?} was never written by FindingKind::as_db_str"),
         }
     }
+}
+
+impl ChangeOperation {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            ChangeOperation::Added => "ADDED",
+            ChangeOperation::Modified => "MODIFIED",
+            ChangeOperation::Removed => "REMOVED",
+        }
+    }
+
+    /// Same "never written by anything but our own match arm" guarantee
+    /// as [`SpecScope::from_db_str`]/[`FindingKind::from_db_str`].
+    fn from_db_str(raw: &str) -> ChangeOperation {
+        match raw {
+            "ADDED" => ChangeOperation::Added,
+            "MODIFIED" => ChangeOperation::Modified,
+            "REMOVED" => ChangeOperation::Removed,
+            other => unreachable!("spec_change_delta.operation {other:?} was never written by ChangeOperation::as_db_str"),
+        }
+    }
+}
+
+/// One `openspec/changes/<slug>/` (or its archived counterpart), ready for
+/// [`SpecStore::replace_changes`] — the store-facing input shape,
+/// mirroring [`SpecStore::replace_specs`]'s own `&[Capability]` parameter:
+/// the caller (`apps/server/src/spec_import.rs`) assembles this from
+/// several separately-read files (`proposal.md`, `tasks.md`, one
+/// `specs/<capability>/spec.md` per capability, via [`crate::change`]'s
+/// own per-file parse functions) before handing it to the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedChangeInput {
+    pub slug: String,
+    pub title: Option<String>,
+    pub proposal: Option<String>,
+    pub created_from_sha: String,
+    /// The archival fact read from the `openspec/changes/archive/
+    /// <YYYY-MM-DD>-<slug>/` directory name (`crate::change::
+    /// parse_archived_dir_name`), at midnight UTC — `None` for a change
+    /// that is still active. **The identity is `slug`, never the
+    /// directory basename** — see `0067`'s own migration comment.
+    pub archived_at: Option<DateTime<Utc>>,
+    pub deltas: Vec<ChangeDelta>,
+    pub tasks: Vec<ChangeTask>,
+}
+
+/// [`SpecStore::get_changes`]'s own row shape — a summary, not the full
+/// deltas/tasks (that's [`SpecStore::get_change`], one change at a time;
+/// task 9b-4 is expected to flesh the read side out further).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChangeSummary {
+    pub slug: String,
+    pub title: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub delta_count: usize,
+    pub task_count: usize,
+}
+
+/// One change, in full — [`SpecStore::get_change`]'s own return shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChange {
+    pub slug: String,
+    pub title: Option<String>,
+    pub proposal: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub deltas: Vec<ChangeDelta>,
+    pub tasks: Vec<ChangeTask>,
 }
 
 /// The full stored projection for one repo's spec tree, as
@@ -464,6 +534,176 @@ impl SpecStore {
             capabilities,
             findings,
         }))
+    }
+
+    // -------------------------------------------------------------------
+    // Task 9b-1: `openspec/changes/<slug>/` (`spec_change`/
+    // `spec_change_delta`/`spec_change_task`, `0067`). Same "pure
+    // projection, wholesale delete-then-insert keyed by repo_id" shape as
+    // `replace_specs` above — nothing about a change's own declared
+    // content (proposal, deltas, tasks) is agent-mutated the way a future
+    // `repository_change` (9b-2, D19) will be, so it needs no
+    // reconciliation.
+    // -------------------------------------------------------------------
+
+    /// Replaces every change currently projected for `repo_id` with
+    /// `changes` — delete-then-insert in one transaction, `replace_specs`'s
+    /// own discipline. `system_id` is required (unlike `spec_source`'s own
+    /// optional one): `spec_change.system_id` is `NOT NULL` (`0067`'s own
+    /// migration comment explains why), so a caller must only call this
+    /// for a repository that is actually a System's `role = 'SPEC'`
+    /// member — `apps/server/src/spec_import.rs` enforces that by simply
+    /// never calling this method when `spec::spec_scope` resolved to
+    /// [`SpecScope::Repository`].
+    pub async fn replace_changes(&self, repo_id: RepoId, system_id: Uuid, changes: &[ParsedChangeInput]) -> Result<()> {
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+
+        // `spec_change`'s own `ON DELETE CASCADE` chain takes
+        // `spec_change_delta`/`spec_change_task` with it.
+        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
+            Error::Other(format!("failed to clear the previous changes: {e}"))
+        })?;
+
+        for change in changes {
+            let change_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO spec_change (id, system_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(change_id)
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .bind(&change.slug)
+            .bind(&change.title)
+            .bind(&change.proposal)
+            .bind(&change.created_from_sha)
+            .bind(change.archived_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to insert spec_change {:?}: {e}", change.slug)))?;
+
+            for (position, delta) in change.deltas.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(change_id)
+                .bind(&delta.capability_key)
+                .bind(&delta.requirement_key)
+                .bind(delta.operation.as_db_str())
+                .bind(&delta.name)
+                .bind(&delta.text)
+                .bind(position as i32)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to insert a delta for change {:?}: {e}", change.slug)))?;
+            }
+
+            for (position, task) in change.tasks.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(change_id)
+                .bind(&task.section)
+                .bind(&task.number)
+                .bind(&task.text)
+                .bind(task.done)
+                .bind(position as i32)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to insert a task for change {:?}: {e}", change.slug)))?;
+            }
+        }
+
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the change import: {e}")))?;
+        Ok(())
+    }
+
+    /// Every change projected for `system_id`, newest-slug-first is *not*
+    /// promised — ordered by `slug` for a stable, boring listing (9b-4 is
+    /// expected to add richer ordering/filtering). Delta/task counts come
+    /// from one grouped query rather than N+1 round trips.
+    pub async fn get_changes(&self, system_id: Uuid) -> Result<Vec<StoredChangeSummary>> {
+        type ChangeSummaryRow = (String, Option<String>, String, Option<DateTime<Utc>>, i64, i64);
+        let rows: Vec<ChangeSummaryRow> = sqlx::query_as(
+            "SELECT c.slug, c.title, c.created_from_sha, c.archived_at, \
+                    COUNT(DISTINCT d.id), COUNT(DISTINCT t.id) \
+             FROM spec_change c \
+             LEFT JOIN spec_change_delta d ON d.spec_change_id = c.id \
+             LEFT JOIN spec_change_task t ON t.spec_change_id = c.id \
+             WHERE c.system_id = $1 \
+             GROUP BY c.id, c.slug, c.title, c.created_from_sha, c.archived_at \
+             ORDER BY c.slug",
+        )
+        .bind(system_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_change: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(slug, title, created_from_sha, archived_at, delta_count, task_count)| StoredChangeSummary {
+                slug,
+                title,
+                created_from_sha,
+                archived_at,
+                delta_count: delta_count as usize,
+                task_count: task_count as usize,
+            })
+            .collect())
+    }
+
+    /// One change by its slug — **the slug, never an archive directory's
+    /// date-prefixed basename** (`0067`'s own migration comment) — with
+    /// its deltas and tasks in the source file's own order.
+    pub async fn get_change(&self, system_id: Uuid, slug: &str) -> Result<Option<StoredChange>> {
+        type ChangeRow = (Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>);
+        let Some((id, title, proposal, created_from_sha, archived_at)) = sqlx::query_as::<_, ChangeRow>(
+            "SELECT id, title, proposal, created_from_sha, archived_at FROM spec_change WHERE system_id = $1 AND slug = $2",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_change: {e}")))?
+        else {
+            return Ok(None);
+        };
+
+        type DeltaRow = (String, String, String, String, String, i32);
+        let delta_rows: Vec<DeltaRow> = sqlx::query_as(
+            "SELECT capability_key, requirement_key, operation, name, text, position \
+             FROM spec_change_delta WHERE spec_change_id = $1 ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_change_delta: {e}")))?;
+        let deltas = delta_rows
+            .into_iter()
+            .map(|(capability_key, requirement_key, operation, name, text, _position)| ChangeDelta {
+                capability_key,
+                requirement_key,
+                operation: ChangeOperation::from_db_str(&operation),
+                name,
+                text,
+            })
+            .collect();
+
+        type TaskRow = (Option<String>, Option<String>, String, bool, i32);
+        let task_rows: Vec<TaskRow> = sqlx::query_as(
+            "SELECT section, number, text, done, position FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_change_task: {e}")))?;
+        let tasks = task_rows.into_iter().map(|(section, number, text, done, _position)| ChangeTask { section, number, text, done }).collect();
+
+        Ok(Some(StoredChange { slug: slug.to_string(), title, proposal, created_from_sha, archived_at, deltas, tasks }))
     }
 }
 

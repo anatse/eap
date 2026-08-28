@@ -78,4 +78,5 @@
     <include file="0064-system-repository.sql" relativeToChangelogFile="true"/>
     <include file="0065-spec-projection.sql" relativeToChangelogFile="true"/>
     <include file="0066-spec-requirement-id-allocation.sql" relativeToChangelogFile="true"/>
+    <include file="0067-spec-change.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

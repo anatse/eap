@@ -37,13 +37,18 @@
 //!   a [`Finding`] rather than silently binding it to the wrong
 //!   requirement.
 
+mod change;
 mod parser;
 mod render;
 mod store;
 
+pub use change::{
+    is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_tasks, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
+    ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
+};
 pub use parser::{
     check_unique_ids, parse, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario, MAX_FILE_BYTES, MAX_REQUIREMENTS,
     MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use render::render;
-pub use store::{SpecScope, SpecStore, StoredSpecs};
+pub use store::{SpecScope, SpecStore, StoredChange, StoredChangeSummary, StoredSpecs};
