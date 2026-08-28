@@ -508,5 +508,27 @@
     "doc_placeholder": "Describe this project and how its repositories/services relate to each other — for both AI agents and humans.",
     "saving": "Saving…",
     "save": "Save"
+  },
+  "system_repositories_panel": {
+    "title": "System repositories",
+    "no_members": "This system has no member repositories yet.",
+    "remove_member": "Remove from system",
+    "select_a_repo": "Select a repository…",
+    "search_repos_placeholder": "Search repositories by path…",
+    "no_matching_repos": "No matching repositories.",
+    "add": "Add",
+    "role_spec": "spec",
+    "role_implementation": "implementation",
+    "role_infrastructure": "infrastructure",
+    "role_documentation": "documentation",
+    "role_test": "test",
+    "role_sdk": "sdk",
+    "role_other": "other",
+    "remove_dialog": {
+      "title": "Remove repository from system?",
+      "description": "{{repo}} will no longer be part of this system's composition. This does not affect the repository itself or who can access it.",
+      "cancel": "Cancel",
+      "confirm": "Remove"
+    }
   }
 }

@@ -7,6 +7,7 @@ import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtecti
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
+import { SystemRepositoriesPanel } from "@/components/SystemRepositoriesPanel";
 import { TaskReferencePatternsPanel } from "@/components/TaskReferencePatternsPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -90,6 +91,12 @@ export function OrgDetailPage() {
       {org && (
         <Card className="flex flex-col gap-6 p-4">
           <ProjectPanel org={org} onUpdated={setOrg} />
+          {org.kind === "SYSTEM" && (
+            <>
+              <Separator />
+              <SystemRepositoriesPanel orgId={org.id} />
+            </>
+          )}
           <Separator />
           <RoleBindingsPanel orgId={org.id} />
           <Separator />

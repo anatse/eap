@@ -89,6 +89,25 @@ export interface RoleBindingInfo {
   effect: string;
 }
 
+/// Task 9a-1's `SystemRepositoryRole` enum (`system_repositories.rs`,
+/// `metadata::SystemRepository`) -- the exact set the server's own
+/// `parse_role` accepts, in the same order its 400 message lists them.
+export type SystemRepositoryRole = "SPEC" | "IMPLEMENTATION" | "INFRASTRUCTURE" | "DOCUMENTATION" | "TEST" | "SDK" | "OTHER";
+
+/// One row of a System's engineering composition
+/// (`GET /orgs/{id}/system-repositories`) -- deliberately just
+/// `{system_id, repo_id, role, created_at}`, the server's own
+/// `SystemRepositoryResponse` shape. No repository path/name here: this
+/// is composition, not ownership (`system_repositories.rs`'s own module
+/// doc), so the human-readable path is resolved client-side against
+/// `listRepos()`, not denormalized onto this row.
+export interface SystemRepositoryInfo {
+  system_id: string;
+  repo_id: string;
+  role: SystemRepositoryRole;
+  created_at: string;
+}
+
 /// UI-18: one resolved, real applicable-to-this-repo permission --
 /// `scope` distinguishes *where* it's granted (`repo_role_bindings.rs`'s
 /// own doc): `"repo"` (this repository's own synthetic node, NF-25),
@@ -987,6 +1006,37 @@ export async function createRoleBinding(orgId: string, subject: string, role: st
 export async function deleteRoleBinding(orgId: string, bindingId: string): Promise<void> {
   const res = await apiMutate(`/orgs/${orgId}/role-bindings/${bindingId}`, "DELETE");
   await expectOk(res, "DELETE role binding");
+}
+
+/// `GET /orgs/{id}/system-repositories` (task 9a-1) -- a System's
+/// explicit engineering composition, ACL-filtered per row server-side
+/// (`system_repositories.rs`'s own D18 doc: a member repo the caller
+/// can't `Read` is silently absent, not a 403 for the whole call).
+/// `id` must name a `kind = 'SYSTEM'` org node or the server 400s.
+export async function listSystemRepositories(orgId: string): Promise<SystemRepositoryInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/system-repositories`), "GET system repositories");
+  return (await res.json()) as SystemRepositoryInfo[];
+}
+
+/// `POST /orgs/{id}/system-repositories` -- requires `admin` on the
+/// System **and** `admin` on `repoId` itself (D18: membership must not
+/// be mintable by someone with no standing on the repository). A `403`
+/// here is the caller lacking that repo-level admin, by design, not a
+/// bug -- surface it verbatim via `expectOk`'s thrown error. A second
+/// `SPEC` repository (D14: at most one) or a repo already a member both
+/// come back as a real `409`, same treatment.
+export async function addSystemRepository(orgId: string, repoId: string, role: SystemRepositoryRole): Promise<SystemRepositoryInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/system-repositories`, "POST", { repo_id: repoId, role });
+  await expectOk(res, "POST system repository");
+  return (await res.json()) as SystemRepositoryInfo;
+}
+
+/// `DELETE /orgs/{id}/system-repositories/{repoId}` -- `admin` on the
+/// System alone (removing a repo from a System's composition takes
+/// nothing away from whoever actually owns/administers it).
+export async function removeSystemRepository(orgId: string, repoId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/system-repositories/${repoId}`, "DELETE");
+  await expectOk(res, "DELETE system repository");
 }
 
 /// `GET /repos/{id}/permissions` (UI-18) -- requires `admin` on the
