@@ -458,6 +458,7 @@
     "search_users_placeholder": "Поиск пользователей по имени или email…",
     "loading": "Загрузка…",
     "no_matching_users": "Совпадающих пользователей нет.",
+    "load_more_users": "Показать ещё",
     "use_as_raw_subject_prefix": "Использовать",
     "use_as_raw_subject_suffix": "как есть",
     "role_maintainer": "мейнтейнер",

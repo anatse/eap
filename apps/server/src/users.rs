@@ -8,16 +8,36 @@
 //! capability grant (looking someone up doesn't let you do anything to
 //! them), and gating it would make the picker itself unusable for anyone
 //! who isn't already an org admin somewhere.
+//!
+//! **Backlog item 8: real server-side paging.** `search` existed end to
+//! end since NF-26 but the frontend never actually sent one (it fetched
+//! once on mount and filtered client-side), and `first`/`max` were never
+//! threaded to Keycloak at all -- together, a caller could only ever see
+//! whichever page Keycloak's own default happened to return. `offset`/
+//! `limit` fix both: `limit` defaults to [`DEFAULT_LIMIT`], capped at
+//! [`MAX_LIMIT`] (a `400` above the cap, never a silent clamp), and the
+//! response's `has_more` tells the caller whether to ask for the next
+//! page.
 
 use crate::authn;
 use crate::state::AppState;
 use axum::{
     extract::{Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
+
+/// Backlog item 8: the default page size when the caller doesn't say --
+/// small enough that a picker's first render is fast, large enough that
+/// a short list never needs a second round trip.
+const DEFAULT_LIMIT: u32 = 20;
+/// The hard cap. A caller asking for more than this is refused with a
+/// real `400`, not silently handed fewer than it asked for -- the same
+/// "never quietly give less than requested" posture a clamp would
+/// violate.
+const MAX_LIMIT: u32 = 100;
 
 #[derive(Debug, Deserialize)]
 pub struct ListUsersQuery {
@@ -26,6 +46,25 @@ pub struct ListUsersQuery {
     /// `KeycloakAdminClient::list_users`'s own doc).
     #[serde(default)]
     pub search: Option<String>,
+    /// 0-based row offset into the (server-side, Keycloak-ordered)
+    /// result set. Absent starts from the first row.
+    #[serde(default)]
+    pub offset: Option<u32>,
+    /// Page size. Absent defaults to [`DEFAULT_LIMIT`]; anything above
+    /// [`MAX_LIMIT`] is a `400`, not a silent clamp.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Backlog item 8: the response grew from a bare array to this, so a
+/// caller can tell "there is more" without a second request. `has_more`
+/// is derived from asking Keycloak for one extra row
+/// (`limit + 1` as `max`) and checking whether it came back -- cheaper
+/// than a separate call to Keycloak's own `users/count`.
+#[derive(Debug, Serialize)]
+pub struct ListUsersResponse {
+    pub items: Vec<UserResponse>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,11 +95,22 @@ pub async fn list_users(State(state): State<AppState>, headers: HeaderMap, Query
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
     }
-    match state.keycloak.list_users(query.search.as_deref()).await {
-        Ok(users) => Json(users.into_iter().map(UserResponse::from).collect::<Vec<_>>()).into_response(),
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 || limit > MAX_LIMIT {
+        return (StatusCode::BAD_REQUEST, format!("limit must be between 1 and {MAX_LIMIT}, got {limit}")).into_response();
+    }
+    // Ask for one extra row -- its presence alone proves there is a next
+    // page, without a second call to Keycloak's own `users/count`.
+    match state.keycloak.list_users(query.search.as_deref(), offset, limit + 1).await {
+        Ok(mut users) => {
+            let has_more = users.len() as u32 > limit;
+            users.truncate(limit as usize);
+            Json(ListUsersResponse { items: users.into_iter().map(UserResponse::from).collect(), has_more }).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to list users from Keycloak");
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "failed to list users").into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list users").into_response()
         }
     }
 }

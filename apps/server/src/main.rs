@@ -9366,6 +9366,129 @@ mod tests {
         assert_eq!(me_bob["subject"], "bob");
     }
 
+    /// Backlog item 8: real users created directly against the real dev
+    /// Keycloak via the bootstrap admin (`docker-compose.yml`'s
+    /// `KEYCLOAK_ADMIN`/`KEYCLOAK_ADMIN_PASSWORD`) -- same fixture shape
+    /// `crates/auth/src/keycloak_admin.rs`'s own tests already
+    /// established. This file's `GET /users` route talks to the *same*
+    /// real Keycloak realm `test_state_real_db`/`build_state` already
+    /// wire `state.keycloak` to (`http://127.0.0.1:8081`, realm
+    /// `platform`).
+    async fn keycloak_admin_token() -> String {
+        #[derive(serde::Deserialize)]
+        struct TokenResponse {
+            access_token: String,
+        }
+        reqwest::Client::new()
+            .post("http://127.0.0.1:8081/realms/master/protocol/openid-connect/token")
+            .form(&[("grant_type", "password"), ("client_id", "admin-cli"), ("username", "admin"), ("password", "admin")])
+            .send()
+            .await
+            .expect("admin token request should complete")
+            .json::<TokenResponse>()
+            .await
+            .expect("admin token response should be JSON")
+            .access_token
+    }
+
+    async fn create_keycloak_user(admin_token: &str, username: &str) {
+        let resp = reqwest::Client::new()
+            .post("http://127.0.0.1:8081/admin/realms/platform/users")
+            .bearer_auth(admin_token)
+            .json(&serde_json::json!({ "username": username, "enabled": true }))
+            .send()
+            .await
+            .expect("user creation request should complete");
+        assert!(resp.status().is_success(), "creating fixture user {username} should succeed, got {}", resp.status());
+    }
+
+    /// Backlog item 8's own decisive test, over real HTTP: `offset`/
+    /// `limit` are real paging against real Keycloak, not decoration --
+    /// the first page is capped at `limit`, `has_more` is true while a
+    /// further page exists and false on the last one, and the two pages
+    /// are disjoint and together cover every fixture user exactly once.
+    #[tokio::test]
+    async fn list_users_pages_through_real_keycloak_results() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let admin = keycloak_admin_token().await;
+        let prefix = format!("nf-item8-http-{}", Uuid::new_v4().simple());
+        let mut created = Vec::new();
+        for i in 0..5 {
+            let username = format!("{prefix}-{i}");
+            create_keycloak_user(&admin, &username).await;
+            created.push(username);
+        }
+
+        let (status, page1) = get_json_as(&app, Some(&alice), &format!("/users?search={prefix}&offset=0&limit=3")).await;
+        assert_eq!(status, StatusCode::OK, "{page1}");
+        let items1 = page1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 3, "a limit=3 page must be capped at 3, got {page1}");
+        assert_eq!(page1["has_more"], serde_json::json!(true), "3 of 5 seen -- more must remain: {page1}");
+
+        let (status, page2) = get_json_as(&app, Some(&alice), &format!("/users?search={prefix}&offset=3&limit=3")).await;
+        assert_eq!(status, StatusCode::OK, "{page2}");
+        let items2 = page2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 2, "the second page must hold the remaining 2, got {page2}");
+        assert_eq!(page2["has_more"], serde_json::json!(false), "the last page must report no further page: {page2}");
+
+        let usernames1: std::collections::HashSet<String> = items1.iter().map(|u| u["username"].as_str().unwrap().to_string()).collect();
+        let usernames2: std::collections::HashSet<String> = items2.iter().map(|u| u["username"].as_str().unwrap().to_string()).collect();
+        assert!(usernames1.is_disjoint(&usernames2), "the two pages must not overlap: {page1} / {page2}");
+
+        let mut all: Vec<String> = usernames1.into_iter().chain(usernames2).collect();
+        all.sort();
+        let mut expected = created;
+        expected.sort();
+        assert_eq!(all, expected, "together the two pages must cover every fixture user, no more, no less");
+    }
+
+    /// Never silently give the caller fewer results than it asked for --
+    /// a `limit` above the cap is a real `400`.
+    #[tokio::test]
+    async fn list_users_rejects_a_limit_above_the_cap() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/users?limit=101").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    /// Backlog item 8's other real defect: `search` existed end to end
+    /// since NF-26 but nothing server-side or client-side actually
+    /// exercised it with a real, narrowing term. Proven here by a
+    /// negative: a search string that is a strict superset of the real
+    /// fixture username (so it cannot match as a substring) must exclude
+    /// that user, while the real prefix must include it -- the query is
+    /// reaching Keycloak and actually filtering, not just being ignored.
+    #[tokio::test]
+    async fn list_users_search_narrows_the_result_against_real_keycloak() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let admin = keycloak_admin_token().await;
+        let username = format!("nf-item8-search-{}", Uuid::new_v4().simple());
+        create_keycloak_user(&admin, &username).await;
+
+        let (status, matched) = get_json_as(&app, Some(&alice), &format!("/users?search={username}")).await;
+        assert_eq!(status, StatusCode::OK, "{matched}");
+        let items = matched["items"].as_array().unwrap();
+        assert!(items.iter().any(|u| u["username"] == username), "expected {username} among {items:?}");
+
+        let non_matching_search = format!("{username}-does-not-exist-suffix");
+        let (status, unmatched) = get_json_as(&app, Some(&alice), &format!("/users?search={non_matching_search}")).await;
+        assert_eq!(status, StatusCode::OK, "{unmatched}");
+        let items2 = unmatched["items"].as_array().unwrap();
+        assert!(items2.iter().all(|u| u["username"] != username), "a narrower search must exclude {username}: {items2:?}");
+    }
+
     /// The real server-side motivation for `?org_id=` on `GET /repos`
     /// (`repos::ListReposQuery`'s own doc): a caller asking for one
     /// org's repos must not have to fetch every repo the platform

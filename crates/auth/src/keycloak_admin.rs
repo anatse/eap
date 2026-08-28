@@ -108,18 +108,31 @@ impl KeycloakAdminClient {
             .await
     }
 
-    /// `GET /admin/realms/{realm}/users?search=...` — Keycloak's own fuzzy
-    /// match across username/email/first/last name. `None` lists every
-    /// user (fine at this project's real scale; a production deployment
-    /// with a large realm would want this to always carry a query, not a
-    /// concern this task's own DoD asks to solve).
-    pub async fn list_users(&self, search: Option<&str>) -> Result<Vec<KeycloakUser>> {
+    /// `GET /admin/realms/{realm}/users?search=&first=&max=` — Keycloak's
+    /// own fuzzy match across username/email/first/last name, and its own
+    /// pagination (`first` is a 0-based row offset, `max` a row count).
+    /// `None` for `search` lists every user.
+    ///
+    /// Backlog item 8: `first`/`max` used to be entirely unthreaded, so
+    /// Keycloak silently answered with its own default page and there was
+    /// no way to reach anything past it. The caller (`users::list_users`)
+    /// requests `max = limit + 1` and uses the extra row's presence to
+    /// report "there is more" without a second round trip to Keycloak's
+    /// own `users/count`.
+    pub async fn list_users(&self, search: Option<&str>, first: u32, max: u32) -> Result<Vec<KeycloakUser>> {
         let token = self.token().await?;
-        let mut req = self.http.get(format!("{}/admin/realms/{}/users", self.base_url, self.realm)).bearer_auth(token);
+        let mut query = vec![("first", first.to_string()), ("max", max.to_string())];
         if let Some(q) = search {
-            req = req.query(&[("search", q)]);
+            query.push(("search", q.to_string()));
         }
-        let resp = req.send().await.map_err(|e| Error::Other(format!("keycloak list-users request failed: {e}")))?;
+        let resp = self
+            .http
+            .get(format!("{}/admin/realms/{}/users", self.base_url, self.realm))
+            .bearer_auth(token)
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| Error::Other(format!("keycloak list-users request failed: {e}")))?;
         if !resp.status().is_success() {
             return Err(Error::Other(format!(
                 "keycloak list-users request returned {}: {}",
@@ -269,15 +282,63 @@ mod tests {
     /// every environment that imports this realm has.
     #[tokio::test]
     async fn list_users_finds_the_real_seed_user_by_search() {
-        let users = client().list_users(Some("demo")).await.unwrap();
+        let users = client().list_users(Some("demo"), 0, 100).await.unwrap();
         let demo = users.iter().find(|u| u.username == "demo").unwrap_or_else(|| panic!("expected to find demo among {users:?}"));
         assert_eq!(demo.email.as_deref(), Some("demo@platform.dev"));
     }
 
     #[tokio::test]
     async fn list_users_with_no_search_still_returns_the_real_seed_user() {
-        let users = client().list_users(None).await.unwrap();
+        let users = client().list_users(None, 0, 100).await.unwrap();
         assert!(users.iter().any(|u| u.username == "demo"), "expected demo among {users:?}");
+    }
+
+    /// Backlog item 8's own decisive test, at the layer that actually
+    /// talks to Keycloak: creates enough real, uniquely-named users (via
+    /// the bootstrap admin, the same fixture pattern
+    /// `create_test_group_with_demo_as_member` already established) that
+    /// a `max`-limited page cannot possibly contain all of them, then
+    /// proves `first`/`max` are real Keycloak-side paging, not ignored --
+    /// the first and second page are disjoint, and together they cover
+    /// every fixture user created.
+    #[tokio::test]
+    async fn list_users_first_and_max_page_through_real_keycloak_results() {
+        let admin = admin_token().await;
+        let http = reqwest::Client::new();
+        let prefix = format!("nf-item8-{}", uuid::Uuid::new_v4().simple());
+        let mut created = Vec::new();
+        for i in 0..5 {
+            let username = format!("{prefix}-{i}");
+            let resp = http
+                .post(format!("{BASE_URL}/admin/realms/{REALM}/users"))
+                .bearer_auth(&admin)
+                .json(&serde_json::json!({ "username": username, "enabled": true }))
+                .send()
+                .await
+                .expect("user creation request should complete");
+            assert!(resp.status().is_success(), "creating fixture user {username} should succeed, got {}", resp.status());
+            created.push(username);
+        }
+
+        // `search` narrows to just this fixture's own users -- otherwise
+        // this test would be paging over every real user in the shared
+        // dev realm, which is exactly the "real page, not a guess" this
+        // test needs to control for.
+        let page1 = client().list_users(Some(&prefix), 0, 3).await.unwrap();
+        assert_eq!(page1.len(), 3, "a max=3 page must be capped at 3, got {page1:?}");
+
+        let page2 = client().list_users(Some(&prefix), 3, 3).await.unwrap();
+        assert_eq!(page2.len(), 2, "the second page must hold the remaining 2, got {page2:?}");
+
+        let page1_ids: std::collections::HashSet<_> = page1.iter().map(|u| &u.id).collect();
+        let page2_ids: std::collections::HashSet<_> = page2.iter().map(|u| &u.id).collect();
+        assert!(page1_ids.is_disjoint(&page2_ids), "the two pages must not overlap: {page1:?} / {page2:?}");
+
+        let mut all_usernames: Vec<String> = page1.iter().chain(page2.iter()).map(|u| u.username.clone()).collect();
+        all_usernames.sort();
+        let mut expected = created.clone();
+        expected.sort();
+        assert_eq!(all_usernames, expected, "together the two pages must cover every fixture user, no more, no less");
     }
 
     /// The real round trip `authz::OrgRoleBindingAdapter`'s team-binding

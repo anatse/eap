@@ -81,8 +81,13 @@ export function RepoAccessPage() {
     // Best-effort, same "degrade to raw subjects, never fatal" reasoning
     // `RoleBindingsPanel` already established -- a resolved-name hint is
     // a nicety, not something this view's own correctness depends on.
-    void listUsers()
-      .then(setUsers)
+    // Backlog item 8: `limit: 100` (the server's own hard cap) rather
+    // than the new default of 20 -- this is a bulk display-name
+    // resolver for whatever subjects `permissions` already lists, not a
+    // search picker, so it should still try to resolve as many as it
+    // reasonably can in one call.
+    void listUsers({ limit: 100 })
+      .then((page) => setUsers(page.items))
       .catch(() => setUsers([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId]);

@@ -3025,7 +3025,7 @@ paths:
   /users:
     get:
       operationId: listUsers
-      summary: Search real Keycloak users (NF-26) — the real user picker's own data source.
+      summary: Search real Keycloak users (NF-26, paged per backlog item 8) — the real user picker's own data source.
       description: >
         Requires authentication only, same posture as `GET /agent-tools`:
         a user's own `sub`/username/email is identity metadata, not a
@@ -3033,6 +3033,10 @@ paths:
         picker unusable for anyone who isn't already an org admin
         somewhere. `search` is Keycloak's own fuzzy match across
         username/email/first/last name; omitted lists every user.
+        `offset`/`limit` are real server-side paging against Keycloak
+        itself (`limit` defaults to 20, capped at 100 — a request above
+        the cap is a 400, never silently clamped); `has_more` in the
+        response says whether a further page exists.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -3042,15 +3046,30 @@ paths:
           required: false
           schema:
             type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            maximum: 100
       responses:
         "200":
-          description: Matching users.
+          description: Matching users, one page.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/UserResponse"
+                $ref: "#/components/schemas/ListUsersResponse"
+        "400":
+          description: limit above 100.
         "401":
           description: Missing or invalid credentials.
   /me:
@@ -6596,6 +6615,17 @@ components:
         display_name:
           type: string
           nullable: true
+    ListUsersResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserResponse"
+        has_more:
+          type: boolean
+          description: True when a further page exists past this one (offset + limit).
     MeResponse:
       type: object
       required: [subject, display_name, realm_roles]

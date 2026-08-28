@@ -11,6 +11,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 const ROLES = ["reader", "developer", "maintainer", "owner"];
 
+/// Backlog item 8: the picker's own page size, and the debounce before a
+/// keystroke turns into a real `GET /users` request -- short enough to
+/// feel live, long enough that a fast typist doesn't fire one request
+/// per character.
+const PICKER_PAGE_SIZE = 20;
+const SEARCH_DEBOUNCE_MS = 250;
+
 function userLabel(u: UserInfo): string {
   return u.display_name ?? u.username;
 }
@@ -55,10 +62,19 @@ function effectLabel(t: (key: string) => string, effect: string): string {
 /// hard-depends on Keycloak's Admin API being reachable, and a subject
 /// with no matching Keycloak user (a stale PAT identity, say) is still
 /// enterable.
+///
+/// **Backlog item 8: the picker now queries the server as you type**,
+/// debounced, instead of filtering one client-side array fetched once on
+/// mount -- that old shape meant a user outside whatever page Keycloak's
+/// own default happened to return could never be found at all. A
+/// separate, small `resolveUsers` fetch (unpaged up to the server's own
+/// cap) still exists purely to turn already-listed bindings' raw
+/// subjects into display names -- unrelated to the picker's own live
+/// search.
 export function RoleBindingsPanel({ orgId }: { orgId: string }) {
   const { t } = useTranslation();
   const [bindings, setBindings] = useState<RoleBindingInfo[] | null>(null);
-  const [users, setUsers] = useState<UserInfo[] | null>(null);
+  const [resolveUsers, setResolveUsers] = useState<UserInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [subject, setSubject] = useState("");
   const [selectedUser, setSelectedUser] = useState<UserInfo | null>(null);
@@ -67,6 +83,13 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
   const [role, setRole] = useState("reader");
   const [effect, setEffect] = useState<"allow" | "deny">("allow");
   const [submitting, setSubmitting] = useState(false);
+
+  // The picker's own live, server-paged search results -- independent of
+  // `resolveUsers` above.
+  const [pickerUsers, setPickerUsers] = useState<UserInfo[]>([]);
+  const [pickerHasMore, setPickerHasMore] = useState(false);
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerLimit, setPickerLimit] = useState(PICKER_PAGE_SIZE);
 
   async function load() {
     try {
@@ -81,14 +104,56 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
     // Best-effort: a failure here degrades the picker to its own raw-
     // subject escape hatch (see this component's own doc), not a fatal
     // panel error -- role administration must not hard-depend on
-    // Keycloak's Admin API being reachable.
-    void listUsers()
-      .then(setUsers)
-      .catch(() => setUsers([]));
+    // Keycloak's Admin API being reachable. `limit: 100` (the server's
+    // own hard cap): this is a bulk resolver for whatever bindings are
+    // already listed, not the live picker below.
+    void listUsers({ limit: 100 })
+      .then((page) => setResolveUsers(page.items))
+      .catch(() => setResolveUsers([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
 
-  const usersBySub = useMemo(() => new Map((users ?? []).map((u) => [u.sub, u])), [users]);
+  const usersBySub = useMemo(() => new Map(resolveUsers.map((u) => [u.sub, u])), [resolveUsers]);
+
+  // A fresh query starts back at the first page -- a stale, larger
+  // `pickerLimit` left over from an earlier "load more" click must not
+  // silently reveal a giant result set the instant the next keystroke
+  // lands.
+  useEffect(() => {
+    setPickerLimit(PICKER_PAGE_SIZE);
+  }, [query]);
+
+  // Debounced, real server-side search as the user types -- `search`
+  // reaching Keycloak (not just existing on the route) is the whole
+  // point of backlog item 8.
+  useEffect(() => {
+    if (!pickerOpen) return;
+    let cancelled = false;
+    setPickerLoading(true);
+    const timer = setTimeout(() => {
+      void listUsers({ search: query.trim() || undefined, limit: pickerLimit })
+        .then((page) => {
+          if (cancelled) return;
+          setPickerUsers(page.items);
+          setPickerHasMore(page.has_more);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          // A Keycloak failure degrades the picker to its empty state
+          // (the raw-subject escape hatch below still works) -- never
+          // breaks the panel.
+          setPickerUsers([]);
+          setPickerHasMore(false);
+        })
+        .finally(() => {
+          if (!cancelled) setPickerLoading(false);
+        });
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [pickerOpen, query, pickerLimit]);
 
   async function submit() {
     setSubmitting(true);
@@ -168,16 +233,21 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
             </Button>
           </PopoverTrigger>
           <PopoverContent className="w-80 p-0">
-            <Command shouldFilter>
+            {/* shouldFilter={false}: results are already server-filtered
+                by `search` -- filtering them again client-side against
+                cmdk's own fuzzy matcher would silently drop real matches
+                whose accessible `value` string doesn't happen to score
+                against the raw query. */}
+            <Command shouldFilter={false}>
               <CommandInput placeholder={t("role_bindings_panel.search_users_placeholder")} value={query} onValueChange={setQuery} />
               <CommandList>
-                {users === null && <div className="px-3 py-6 text-center text-sm text-muted-foreground">{t("role_bindings_panel.loading")}</div>}
-                <CommandEmpty>{t("role_bindings_panel.no_matching_users")}</CommandEmpty>
+                {pickerLoading && <div className="px-3 py-6 text-center text-sm text-muted-foreground">{t("role_bindings_panel.loading")}</div>}
+                {!pickerLoading && <CommandEmpty>{t("role_bindings_panel.no_matching_users")}</CommandEmpty>}
                 <CommandGroup>
-                  {users?.map((u) => (
+                  {pickerUsers.map((u) => (
                     <CommandItem
                       key={u.sub}
-                      value={`${u.username} ${u.display_name ?? ""} ${u.email ?? ""}`}
+                      value={u.sub}
                       onSelect={() => {
                         setSelectedUser(u);
                         setSubject(u.sub);
@@ -194,6 +264,21 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
                     </CommandItem>
                   ))}
                 </CommandGroup>
+                {!pickerLoading && pickerHasMore && (
+                  <div className="border-t p-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setPickerLimit((n) => n + PICKER_PAGE_SIZE);
+                      }}
+                    >
+                      {t("role_bindings_panel.load_more_users")}
+                    </Button>
+                  </div>
+                )}
                 {query.trim() && (
                   <CommandGroup>
                     <CommandItem

@@ -1029,13 +1029,27 @@ export interface UserInfo {
   display_name?: string;
 }
 
+/// Backlog item 8: `GET /users` grew real server-side paging -- the
+/// response is now one page, not a bare array.
+export interface UserPage {
+  items: UserInfo[];
+  has_more: boolean;
+}
+
 /// `GET /users` -- any authenticated caller (identity lookup, not a
 /// capability grant, `users.rs`'s own doc). `search` is Keycloak's own
-/// fuzzy match; omitted lists every user.
-export async function listUsers(search?: string): Promise<UserInfo[]> {
-  const qs = search ? `?${new URLSearchParams({ search }).toString()}` : "";
-  const res = await expectOk(await apiFetch(`/users${qs}`), "GET users");
-  return (await res.json()) as UserInfo[];
+/// fuzzy match; omitted lists every user. `limit` defaults to 20
+/// server-side, capped at 100 (a request above the cap is a 400); `offset`
+/// pages past the first `limit` rows. `has_more` says whether a further
+/// page exists.
+export async function listUsers(opts?: { search?: string; offset?: number; limit?: number }): Promise<UserPage> {
+  const qs = new URLSearchParams();
+  if (opts?.search) qs.set("search", opts.search);
+  if (opts?.offset !== undefined) qs.set("offset", String(opts.offset));
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString();
+  const res = await expectOk(await apiFetch(`/users${suffix ? `?${suffix}` : ""}`), "GET users");
+  return (await res.json()) as UserPage;
 }
 
 /// `GET /orgs/{id}/task-reference-patterns` (UI-8c) -- requires `admin`

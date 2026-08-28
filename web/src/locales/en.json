@@ -450,6 +450,7 @@
     "search_users_placeholder": "Search users by name or email…",
     "loading": "Loading…",
     "no_matching_users": "No matching users.",
+    "load_more_users": "Load more",
     "use_as_raw_subject_prefix": "Use",
     "use_as_raw_subject_suffix": "as a raw subject",
     "role_maintainer": "maintainer",
