@@ -93,8 +93,23 @@ pub trait OrganizationRepository: Send + Sync {
     async fn move_organization(&self, id: OrgId, new_parent_id: Option<OrgId>) -> Result<Organization>;
     /// Changes `id`'s own slug in place (parent unchanged) — the same
     /// trigger rewrites descendants' paths, since their paths embed this
-    /// org's slug too.
+    /// org's slug too. Returns [`Error::Conflict`] (not a bare `Other`,
+    /// which `apps/server` would otherwise surface as an opaque `500`)
+    /// when `new_slug` collides with a sibling's own slug -- the unique
+    /// indexes `organization_parent_slug_key`/`organization_root_slug_key`
+    /// (`0007-organization.sql`) are what actually enforce this.
     async fn rename_organization(&self, id: OrgId, new_slug: OrgSlug) -> Result<Organization>;
+    /// Changes `id`'s own display `name` in place -- everything else
+    /// (`slug`, `parent_id`, `path`) untouched. Backlog item 5: before
+    /// this method existed, `PatchOrgRequest` had no `name` field at all,
+    /// so the UI's "rename" dialog could only ever change the *slug* --
+    /// this is the method that actually changes what the user means by
+    /// "rename." `new_name` is caller-validated (non-empty after
+    /// trimming, a sane max length) in `apps/server::orgs::patch_org`
+    /// before this is ever called, the same split `parse_kind` already
+    /// established (caller-shape validation is a `400`, not this crate's
+    /// problem).
+    async fn set_name(&self, id: OrgId, new_name: &str) -> Result<Organization>;
     /// Sets `kind`/`architecture_doc` in place — deliberately its own
     /// narrow method, not folded into `rename_organization` (a different
     /// real operation on a different pair of fields, the same "one
@@ -146,6 +161,24 @@ pub trait OrganizationRepository: Send + Sync {
     /// table doesn't accumulate empty nodes. A no-op, not an error, if
     /// bindings remain or no node exists at all.
     async fn delete_repo_node_if_no_bindings_remain(&self, repo_id: RepoId) -> Result<()>;
+
+    /// Backlog item 3: deletes org `id` outright. Everything else that
+    /// references it cascades away by FK already (role bindings, branch
+    /// protection defaults, task reference patterns, ...) -- what this
+    /// method itself refuses, each with [`Error::Conflict`] naming which
+    /// condition tripped, rather than a silent cascade that could destroy
+    /// a subtree or orphan a repository in one click:
+    ///
+    /// - `id` has any child organization (`parent_id = id`) -- the caller
+    ///   deletes children first, so a whole subtree is never destroyed by
+    ///   one request.
+    /// - any `repository` row still has `org_id = id` -- repositories
+    ///   must never be orphaned; move or delete them first.
+    /// - `id` is itself a synthetic per-repo node (`organization.repo_id
+    ///   IS NOT NULL`, `0039-repo-scoped-role-binding.sql`) -- those are
+    ///   managed by [`delete_repo_node_if_no_bindings_remain`], not by
+    ///   hand.
+    async fn delete_organization(&self, id: OrgId) -> Result<()>;
 }
 
 pub struct PostgresOrganizationRepository {
@@ -234,6 +267,32 @@ impl OrganizationRepository for PostgresOrganizationRepository {
              RETURNING id, parent_id, name, slug, path::text, created_at, kind, architecture_doc",
         )
         .bind(new_slug.as_str())
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            // Backlog item 5's own defect: a sibling already owning
+            // `new_slug` used to surface as a bare `Error::Other`, which
+            // `apps/server::orgs::error_response` maps to an opaque `500`
+            // -- same pattern `ssh_key::register` already established for
+            // its own unique-violation constraint.
+            match e.as_database_error().and_then(|d| d.constraint()) {
+                Some("organization_parent_slug_key") | Some("organization_root_slug_key") => {
+                    Error::Conflict(format!("an organization with slug {new_slug:?} already exists among this node's siblings"))
+                }
+                _ => Error::Other(e.to_string()),
+            }
+        })?;
+
+        row_to_organization(row.ok_or_else(|| Error::NotFound(format!("organization {id}")))?)
+    }
+
+    async fn set_name(&self, id: OrgId, new_name: &str) -> Result<Organization> {
+        let row: Option<OrganizationRow> = sqlx::query_as(
+            "UPDATE organization SET name = $1 WHERE id = $2 \
+             RETURNING id, parent_id, name, slug, path::text, created_at, kind, architecture_doc",
+        )
+        .bind(new_name)
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
@@ -372,6 +431,49 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_organization(&self, id: OrgId) -> Result<()> {
+        // One query for existence + the synthetic-node check together --
+        // `repo_id` is not on the public `Organization` struct (nothing
+        // outside this check needs it), so it's read directly here rather
+        // than via `get_organization`.
+        let row: Option<(Option<uuid::Uuid>,)> =
+            sqlx::query_as("SELECT repo_id FROM organization WHERE id = $1").bind(id.as_uuid()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some((repo_id,)) = row else {
+            return Err(Error::NotFound(format!("organization {id}")));
+        };
+        if let Some(repo_id) = repo_id {
+            return Err(Error::Conflict(format!(
+                "organization {id} is a synthetic per-repo node (repo_id {repo_id}) -- it is managed by the role-binding machinery, not deletable directly"
+            )));
+        }
+
+        let (has_child,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM organization WHERE parent_id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        if has_child {
+            return Err(Error::Conflict(format!("organization {id} has at least one child organization -- delete its children first")));
+        }
+
+        let (has_repo,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM repository WHERE org_id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        if has_repo {
+            return Err(Error::Conflict(format!("organization {id} still has at least one repository directly under it -- move or delete them first")));
+        }
+
+        // Everything else references `organization` via `ON DELETE
+        // CASCADE` (role bindings, branch protection defaults, task
+        // reference patterns, ...) -- this is the one statement that
+        // triggers all of it, same shape as `PostgresMetadataRepository::
+        // delete_repository`'s own doc.
+        sqlx::query("DELETE FROM organization WHERE id = $1").bind(id.as_uuid()).execute(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         Ok(())
     }
 }
@@ -828,5 +930,166 @@ mod tests {
             "the repo node's path must reflect acme's new ancestor, exactly like any other descendant"
         );
         assert_ne!(node_after.path, node_before.path, "the path must actually have changed, not just still parse");
+    }
+
+    /// Backlog item 5: `set_name` changes `name` in place and leaves
+    /// `slug`/`path` untouched -- the two fields are genuinely
+    /// independent now, unlike the old UI, which conflated "rename" with
+    /// "change the slug."
+    #[tokio::test]
+    async fn set_name_changes_the_display_name_and_leaves_slug_and_path_alone() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let id = OrgId::generate();
+        let created = repo.create_organization(id, None, "Old Name", unique_slug("stable")).await.unwrap();
+
+        let renamed = repo.set_name(id, "New Name").await.unwrap();
+        assert_eq!(renamed.name, "New Name");
+        assert_eq!(renamed.slug, created.slug, "set_name must not touch the slug");
+        assert_eq!(renamed.path, created.path, "set_name must not touch the path");
+
+        let fetched = repo.get_organization(id).await.unwrap();
+        assert_eq!(fetched, renamed);
+    }
+
+    #[tokio::test]
+    async fn set_name_on_an_unknown_id_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let err = repo.set_name(OrgId::generate(), "Whatever").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    /// Backlog item 5's own 500 defect, at the layer that actually
+    /// produces the error: a rename that collides with a sibling's slug
+    /// must come back as `Error::Conflict`, not the bare `Error::Other`
+    /// that `apps/server::orgs::error_response` maps to a `500`.
+    #[tokio::test]
+    async fn renaming_to_a_slug_a_sibling_already_owns_is_a_conflict_not_other() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let parent_id = OrgId::generate();
+        repo.create_organization(parent_id, None, "Parent", unique_slug("parent")).await.unwrap();
+        let taken_slug = unique_slug("taken");
+        repo.create_organization(OrgId::generate(), Some(parent_id), "First", taken_slug.clone()).await.unwrap();
+        let second_id = OrgId::generate();
+        repo.create_organization(second_id, Some(parent_id), "Second", unique_slug("second")).await.unwrap();
+
+        let err = repo.rename_organization(second_id, taken_slug).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a real Conflict, got {err:?}");
+    }
+
+    /// Root siblings hit the other partial unique index
+    /// (`organization_root_slug_key`) -- proven separately from the
+    /// sub-org case above since it's a genuinely different constraint.
+    #[tokio::test]
+    async fn renaming_a_root_org_to_a_slug_another_root_owns_is_a_conflict() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let taken_slug = unique_slug("root_taken");
+        repo.create_organization(OrgId::generate(), None, "First Root", taken_slug.clone()).await.unwrap();
+        let second_id = OrgId::generate();
+        repo.create_organization(second_id, None, "Second Root", unique_slug("root_second")).await.unwrap();
+
+        let err = repo.rename_organization(second_id, taken_slug).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a real Conflict, got {err:?}");
+    }
+
+    /// Backlog item 3's own DoD: an empty org (no children, no
+    /// repositories) deletes cleanly.
+    #[tokio::test]
+    async fn delete_organization_succeeds_on_an_empty_org() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let id = OrgId::generate();
+        repo.create_organization(id, None, "Doomed", unique_slug("doomed")).await.unwrap();
+
+        repo.delete_organization(id).await.unwrap();
+        let err = repo.get_organization(id).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "the org must really be gone");
+    }
+
+    #[tokio::test]
+    async fn delete_organization_on_an_unknown_id_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let err = repo.delete_organization(OrgId::generate()).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    /// Backlog item 3: a parent with a live child is refused, not
+    /// cascaded -- deleting the child first, then the parent, must
+    /// actually succeed afterward (proving the refusal really is just
+    /// "children first," not a permanent lock).
+    #[tokio::test]
+    async fn delete_organization_refuses_a_parent_with_a_child_until_the_child_is_gone() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = PostgresOrganizationRepository::new(pool);
+
+        let parent = OrgId::generate();
+        repo.create_organization(parent, None, "Parent", unique_slug("parent")).await.unwrap();
+        let child = OrgId::generate();
+        repo.create_organization(child, Some(parent), "Child", unique_slug("child")).await.unwrap();
+
+        let err = repo.delete_organization(parent).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a Conflict naming the child, got {err:?}");
+        if let Error::Conflict(msg) = &err {
+            assert!(msg.contains("child organization"), "message should say why: {msg:?}");
+        }
+
+        // The parent must still be there -- a refused delete is not a
+        // partial one.
+        repo.get_organization(parent).await.unwrap();
+
+        repo.delete_organization(child).await.unwrap();
+        repo.delete_organization(parent).await.unwrap();
+        let err = repo.get_organization(parent).await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "the parent must really be gone once its child is");
+    }
+
+    /// Backlog item 3: an org still holding a repository is refused too
+    /// -- repositories must never be orphaned by an org delete.
+    #[tokio::test]
+    async fn delete_organization_refuses_an_org_that_still_holds_a_repository() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+
+        let id = OrgId::generate();
+        orgs.create_organization(id, None, "Has A Repo", unique_slug("hasrepo")).await.unwrap();
+        create_test_repository(pool, id.as_uuid()).await;
+
+        let err = orgs.delete_organization(id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a Conflict naming the repository, got {err:?}");
+        if let Error::Conflict(msg) = &err {
+            assert!(msg.contains("repository"), "message should say why: {msg:?}");
+        }
+        orgs.get_organization(id).await.unwrap();
+    }
+
+    /// Backlog item 3: a synthetic per-repo node is not deletable through
+    /// this method at all, even though it has neither children nor a
+    /// repository "directly under it" in the `org_id` sense -- it *is*
+    /// the repo's own node.
+    #[tokio::test]
+    async fn delete_organization_refuses_a_synthetic_repo_node() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+
+        let acme = OrgId::generate();
+        orgs.create_organization(acme, None, "Acme", unique_slug("acme")).await.unwrap();
+        let repo_id = create_test_repository(pool, acme.as_uuid()).await;
+        let node = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
+
+        let err = orgs.delete_organization(node.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a Conflict naming the synthetic node, got {err:?}");
+        if let Error::Conflict(msg) = &err {
+            assert!(msg.contains("synthetic"), "message should say why: {msg:?}");
+        }
     }
 }

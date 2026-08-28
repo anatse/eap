@@ -1,28 +1,37 @@
 import { useState } from "react";
-import { FolderPlus, Move, PenLine } from "lucide-react";
-import { createOrg, moveOrg, renameOrg, type OrgSummary } from "@/api";
+import { FolderPlus, Move, PenLine, Trash2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { createOrg, deleteOrg, moveOrg, renameOrg, type OrgSummary } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
-/// The three org-tree mutations UI-3b's own DoD names -- add a sub-org,
-/// rename (change the slug of) this org, and move it to a different
-/// parent. Each is its own small dialog rather than one mega-dialog with
-/// a mode switch, since the three forms share almost no fields.
+/// The four org-tree mutations UI-3b's own DoD names, plus backlog item
+/// 3's delete -- add a sub-org, rename (name and/or slug) this org, move
+/// it to a different parent, and delete it. Each is its own small dialog
+/// rather than one mega-dialog with a mode switch, since the forms share
+/// almost no fields. Backlog item 4/5: fully internationalized end to
+/// end (`org_actions.*`) -- this used to be the only fully-untranslated
+/// component in the org flow, and its rename dialog used to edit only
+/// the slug even though it was labeled "Rename."
 export function OrgActions({ org, onChanged }: { org: OrgSummary; onChanged: () => Promise<void> }) {
-  const [openDialog, setOpenDialog] = useState<"create" | "rename" | "move" | null>(null);
+  const { t } = useTranslation();
+  const [openDialog, setOpenDialog] = useState<"create" | "rename" | "move" | "delete" | null>(null);
 
   return (
     <>
-      <Button variant="ghost" size="sm" title="Add sub-organization" onClick={() => setOpenDialog("create")}>
+      <Button variant="ghost" size="sm" title={t("org_actions.add_sub_org")} onClick={() => setOpenDialog("create")}>
         <FolderPlus className="size-3.5" />
       </Button>
-      <Button variant="ghost" size="sm" title="Rename" onClick={() => setOpenDialog("rename")}>
+      <Button variant="ghost" size="sm" title={t("org_actions.rename")} onClick={() => setOpenDialog("rename")}>
         <PenLine className="size-3.5" />
       </Button>
-      <Button variant="ghost" size="sm" title="Move to a different parent" onClick={() => setOpenDialog("move")}>
+      <Button variant="ghost" size="sm" title={t("org_actions.move")} onClick={() => setOpenDialog("move")}>
         <Move className="size-3.5" />
+      </Button>
+      <Button variant="ghost" size="sm" title={t("org_actions.delete")} className="text-destructive hover:text-destructive" onClick={() => setOpenDialog("delete")}>
+        <Trash2 className="size-3.5" />
       </Button>
 
       <CreateSubOrgDialog
@@ -33,6 +42,7 @@ export function OrgActions({ org, onChanged }: { org: OrgSummary; onChanged: () 
       />
       <RenameOrgDialog org={org} open={openDialog === "rename"} onOpenChange={(open) => setOpenDialog(open ? "rename" : null)} onRenamed={onChanged} />
       <MoveOrgDialog org={org} open={openDialog === "move"} onOpenChange={(open) => setOpenDialog(open ? "move" : null)} onMoved={onChanged} />
+      <DeleteOrgDialog org={org} open={openDialog === "delete"} onOpenChange={(open) => setOpenDialog(open ? "delete" : null)} onDeleted={onChanged} />
     </>
   );
 }
@@ -48,6 +58,7 @@ function CreateSubOrgDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -73,11 +84,11 @@ function CreateSubOrgDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>New sub-organization under {parent.name}</DialogTitle>
+          <DialogTitle>{t("org_actions.create_dialog.title", { parent: parent.name })}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <Input placeholder="Slug" value={slug} onChange={(e) => setSlug(e.target.value)} />
+          <Input placeholder={t("org_actions.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder={t("org_actions.slug_placeholder")} value={slug} onChange={(e) => setSlug(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -86,7 +97,7 @@ function CreateSubOrgDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !name || !slug}>
-            {submitting ? "Creating…" : "Create"}
+            {submitting ? t("org_actions.create_dialog.creating") : t("org_actions.create_dialog.create")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -94,6 +105,14 @@ function CreateSubOrgDialog({
   );
 }
 
+/// Backlog item 5: edits **Название (name) first**, keeping **Код
+/// (slug)** as a real second field rather than dropping that ability --
+/// the two are genuinely independent server-side (`renameOrg`'s own
+/// updated doc). Only the field(s) actually changed from the org's
+/// current values are sent, so a plain "open, don't touch anything,
+/// save" round trip doesn't trigger a needless slug rename (and its own
+/// policy-cache invalidation) or fail if the caller only has `admin`,
+/// not something stricter some fields might one day need.
 function RenameOrgDialog({
   org,
   open,
@@ -105,6 +124,8 @@ function RenameOrgDialog({
   onOpenChange: (open: boolean) => void;
   onRenamed: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
+  const [name, setName] = useState(org.name);
   const [slug, setSlug] = useState(org.slug);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -113,7 +134,10 @@ function RenameOrgDialog({
     setSubmitting(true);
     setError(null);
     try {
-      await renameOrg(org.id, slug);
+      const updates: { name?: string; slug?: string } = {};
+      if (name !== org.name) updates.name = name;
+      if (slug !== org.slug) updates.slug = slug;
+      await renameOrg(org.id, updates);
       onOpenChange(false);
       await onRenamed();
     } catch (e) {
@@ -127,10 +151,11 @@ function RenameOrgDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Rename {org.name}</DialogTitle>
+          <DialogTitle>{t("org_actions.rename_dialog.title", { org: org.name })}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <Input placeholder="Slug" value={slug} onChange={(e) => setSlug(e.target.value)} />
+          <Input placeholder={t("org_actions.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder={t("org_actions.slug_placeholder")} value={slug} onChange={(e) => setSlug(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -138,8 +163,8 @@ function RenameOrgDialog({
           )}
         </div>
         <DialogFooter>
-          <Button onClick={() => void submit()} disabled={submitting || !slug}>
-            {submitting ? "Saving…" : "Save"}
+          <Button onClick={() => void submit()} disabled={submitting || !name || !slug || (name === org.name && slug === org.slug)}>
+            {submitting ? t("org_actions.rename_dialog.saving") : t("org_actions.rename_dialog.save")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -158,6 +183,7 @@ function MoveOrgDialog({
   onOpenChange: (open: boolean) => void;
   onMoved: () => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [newParentId, setNewParentId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -181,14 +207,11 @@ function MoveOrgDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Move {org.name}</DialogTitle>
+          <DialogTitle>{t("org_actions.move_dialog.title", { org: org.name })}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-3">
-          <p className="text-sm text-muted-foreground">
-            The new parent org's own ID (UUID) — copy it from the org you want to move {org.name} under. Moving to the root
-            isn't supported; only creating a new root org can mint one.
-          </p>
-          <Input placeholder="New parent org ID" value={newParentId} onChange={(e) => setNewParentId(e.target.value)} />
+          <p className="text-sm text-muted-foreground">{t("org_actions.move_dialog.description", { org: org.name })}</p>
+          <Input placeholder={t("org_actions.move_dialog.placeholder")} value={newParentId} onChange={(e) => setNewParentId(e.target.value)} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -197,7 +220,85 @@ function MoveOrgDialog({
         </div>
         <DialogFooter>
           <Button onClick={() => void submit()} disabled={submitting || !newParentId.trim()}>
-            {submitting ? "Moving…" : "Move"}
+            {submitting ? t("org_actions.move_dialog.moving") : t("org_actions.move_dialog.move")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/// Backlog item 3's frontend half: a confirmation step that actually
+/// **names the organization** -- typing its slug back (not just
+/// clicking "Yes") is the same "hard to do by accident" bar destructive
+/// confirmations elsewhere in this codebase use. The server is the real
+/// authority on whether the delete is even allowed (children, a
+/// repository still pointing at it, a synthetic per-repo node --
+/// `orgs.rs`'s own doc), so a `409`'s message surfaces here verbatim via
+/// the same `error` Alert every other dialog in this file already uses.
+function DeleteOrgDialog({
+  org,
+  open,
+  onOpenChange,
+  onDeleted,
+}: {
+  org: OrgSummary;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onDeleted: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [confirmText, setConfirmText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await deleteOrg(org.id);
+      setConfirmText("");
+      onOpenChange(false);
+      await onDeleted();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setConfirmText("");
+        onOpenChange(next);
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("org_actions.delete_dialog.title", { org: org.name })}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Alert variant="destructive">
+            <AlertDescription>{t("org_actions.delete_dialog.warning")}</AlertDescription>
+          </Alert>
+          <p className="text-sm text-muted-foreground">{t("org_actions.delete_dialog.confirm_label", { slug: org.slug })}</p>
+          <Input
+            placeholder={org.slug}
+            value={confirmText}
+            onChange={(e) => setConfirmText(e.target.value)}
+            className="font-mono"
+          />
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="destructive" onClick={() => void submit()} disabled={submitting || confirmText !== org.slug}>
+            {submitting ? t("org_actions.delete_dialog.deleting") : t("org_actions.delete_dialog.delete")}
           </Button>
         </DialogFooter>
       </DialogContent>

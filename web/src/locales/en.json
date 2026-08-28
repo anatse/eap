@@ -1,13 +1,15 @@
 {
   "app_header": {
     "brand": "Enterprise Git Platform",
+    "repositories": "Repositories",
     "organizations": "Organizations",
     "search": "Search",
     "cluster": "Cluster",
     "ssh_keys": "SSH keys",
     "agent_grants": "Agent grants",
     "sign_out": "Sign out",
-    "language": "Language"
+    "language": "Language",
+    "signed_in_as": "Signed in as {{subject}}"
   },
   "repo_list_page": {
     "title": "Repositories",
@@ -32,6 +34,7 @@
       "select_organization": "Select an organization",
       "need_admin_hint": "You need to be an admin on an organization to create a repository in it.",
       "create_one_first": "Create one first.",
+      "creating_in": "Creating in {{org}}",
       "creating": "Creating…",
       "create": "Create"
     },
@@ -213,6 +216,38 @@
       "slug_placeholder": "Slug",
       "creating": "Creating…",
       "create": "Create"
+    }
+  },
+  "org_actions": {
+    "add_sub_org": "Add sub-organization",
+    "rename": "Rename",
+    "move": "Move to a different parent",
+    "delete": "Delete",
+    "name_placeholder": "Name",
+    "slug_placeholder": "Slug",
+    "create_dialog": {
+      "title": "New sub-organization under {{parent}}",
+      "creating": "Creating…",
+      "create": "Create"
+    },
+    "rename_dialog": {
+      "title": "Rename {{org}}",
+      "saving": "Saving…",
+      "save": "Save"
+    },
+    "move_dialog": {
+      "title": "Move {{org}}",
+      "description": "The new parent org's own ID (UUID) — copy it from the org you want to move {{org}} under. Moving to the root isn't supported; only creating a new root org can mint one.",
+      "placeholder": "New parent org ID",
+      "moving": "Moving…",
+      "move": "Move"
+    },
+    "delete_dialog": {
+      "title": "Delete {{org}}",
+      "warning": "This permanently deletes the organization. This cannot be undone. Refused if it has sub-organizations, still has repositories, or is a system-managed node.",
+      "confirm_label": "Type {{slug}} to confirm.",
+      "deleting": "Deleting…",
+      "delete": "Delete"
     }
   },
   "mr_detail_page": {

@@ -1,5 +1,5 @@
 //! Org CRUD API (P1-4, `P1-T3a`, `ARCHITECTURE.md` §4.4a): create, read,
-//! move, and rename nodes in the org tree.
+//! move, rename, and (backlog item 3) delete nodes in the org tree.
 //!
 //! **P1-5 closes this module's tracked "no auth check" gap.** Every route
 //! authenticates, and each one names the action it needs on the node it
@@ -11,7 +11,8 @@
 //! | `POST /orgs` with a `parent_id` | `admin` on the parent |
 //! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
 //! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent; `parent_id` must not be null (see Finding 8 below) |
-//! | `PATCH /orgs/{id}` (rename, and/or the "Project" fields `kind`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
+//! | `PATCH /orgs/{id}` (name, and/or rename via `slug`, and/or the "Project" fields `kind`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
+//! | `DELETE /orgs/{id}` | `admin` on the org; refused (`409`) with children, repositories, or if the node is itself synthetic — see [`OrganizationRepository::delete_organization`](metadata::OrganizationRepository::delete_organization)'s own doc |
 //!
 //! **Cross-architecture review Finding 8 (2026-07-28), resolved 2026-07-29
 //! — moving a node to the root is forbidden outright.** The original
@@ -42,10 +43,14 @@
 //! only the creator, can act inside the new tree until they grant someone
 //! else in.
 //!
-//! **Delete is deliberately not exposed** (unchanged from P1-4). What
-//! "delete an org" should even mean — refuse if it has children or repos,
-//! cascade, reparent orphans — is a real design decision `ARCHITECTURE.md`
-//! §4.4a doesn't make and no DoD requires.
+//! **Delete (backlog item 3) refuses rather than cascades or reparents.**
+//! P1-4 deliberately left this unbuilt pending a real design decision;
+//! the user's call, made now: a delete never silently destroys a subtree
+//! or orphans a repository. `delete_org` is a thin route wrapper —
+//! `OrganizationRepository::delete_organization`'s own doc lists exactly
+//! what it refuses and why (a child org, a repository still pointing at
+//! it via `org_id`, or the node being a synthetic per-repo node), each as
+//! `409 Conflict`, not a bare cascade.
 
 use crate::authn;
 use crate::state::AppState;
@@ -92,6 +97,16 @@ pub struct MoveOrgRequest {
 /// from the old rename-only `RenameOrgRequest`.
 #[derive(Debug, Deserialize, Default)]
 pub struct PatchOrgRequest {
+    /// Backlog item 5: the org's real display `name` -- until this field
+    /// existed, nothing in this API could change it at all
+    /// (`organization.name` has existed since `0007-organization.sql`,
+    /// but no route ever wrote to it after creation). Validated
+    /// (non-empty after trimming, a sane max length) by
+    /// [`validate_org_name`] -- an invalid value is a `400`, same
+    /// "caller's mistake, not ours" split `parse_kind` already
+    /// established for `kind`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub slug: Option<String>,
     /// "Наброски" idea #1 (`tasks/impr_and_errors.md`), typed per Phase 9
@@ -143,11 +158,40 @@ fn error_response(e: Error) -> axum::response::Response {
     match e {
         Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
         Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        // Backlog item 5: a rename that collides with a sibling's slug
+        // (or, item 3, a delete this module itself refuses -- see
+        // `delete_org`) used to fall through to the catch-all `500`
+        // below. `Error::Conflict` already exists in `common` for
+        // exactly this "well-formed, authorized, but the resource's
+        // current state rules it out" shape -- it just had no handler
+        // here yet.
+        Error::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
         other => {
             tracing::error!(error = %other, "org API request failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
     }
+}
+
+/// Validates the `name` string of a `PATCH /orgs/{id}` request the same
+/// way `parse_kind` validates `kind` -- a caller mistake (empty after
+/// trimming, absurdly long) is a `400`, never allowed to reach
+/// `OrganizationRepository::set_name` and surface as something else.
+/// 255 matches no particular schema constraint (`organization.name` is
+/// unbounded `TEXT`) -- picked as a sane display-name ceiling, the same
+/// kind of caller-side sanity bound `OrgSlug`'s own charset check is for
+/// `slug`.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
+fn validate_org_name(raw: String) -> Result<String, axum::response::Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "organization name must not be empty").into_response());
+    }
+    if trimmed.chars().count() > 255 {
+        return Err((StatusCode::BAD_REQUEST, "organization name must be at most 255 characters").into_response());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Authenticates, then requires `action` on org `id`. The one place every
@@ -382,9 +426,10 @@ pub async fn move_org(
     }
 }
 
-/// Handles both the pre-existing rename (via `slug`) and the "Project"
-/// fields (`kind`/`architecture_doc`) in one PATCH, each applied only if
-/// the caller actually sent it — see `PatchOrgRequest`'s own doc.
+/// Handles the display `name`, the pre-existing rename (via `slug`), and
+/// the "Project" fields (`kind`/`architecture_doc`) in one PATCH, each
+/// applied only if the caller actually sent it — see `PatchOrgRequest`'s
+/// own doc.
 pub async fn patch_org(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -400,6 +445,20 @@ pub async fn patch_org(
         Ok(org) => org,
         Err(e) => return error_response(e),
     };
+
+    if let Some(raw_name) = req.name {
+        let name = match validate_org_name(raw_name) {
+            Ok(name) => name,
+            Err(response) => return response,
+        };
+        // Unlike slug/move, the display name is never part of `path` --
+        // no policy invalidation needed, same reasoning `architecture_doc`
+        // below already relies on implicitly.
+        current = match state.organizations.set_name(id, &name).await {
+            Ok(org) => org,
+            Err(e) => return error_response(e),
+        };
+    }
 
     if let Some(raw_slug) = req.slug {
         let slug = match OrgSlug::new(raw_slug) {
@@ -439,4 +498,32 @@ pub async fn patch_org(
     }
 
     Json(OrgResponse::from(current)).into_response()
+}
+
+/// `DELETE /orgs/{id}` — backlog item 3. Requires `admin` on `id`, same
+/// gate every other mutating org route uses. The real refusal logic
+/// lives in `OrganizationRepository::delete_organization` (its own doc
+/// lists exactly what it refuses and why) — this handler is a thin
+/// wrapper: authorize, capture the path for cache invalidation (same
+/// "a route mutation might leave the authorizer's cache holding stale
+/// facts for this path" concern `repos::delete_repo` already handles for
+/// a deleted repository), delete, invalidate.
+pub async fn delete_org(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let id = OrgId::new(id);
+    if let Err(response) = authorize(&state, &headers, id, Action::Admin).await {
+        return response;
+    }
+
+    let path = match state.organizations.get_organization(id).await {
+        Ok(org) => org.path,
+        Err(e) => return error_response(e),
+    };
+
+    match state.organizations.delete_organization(id).await {
+        Ok(()) => {
+            crate::policy_relay::notify_policy_changed(state.authorizer.as_ref(), &state.event_producer, &path).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
 }

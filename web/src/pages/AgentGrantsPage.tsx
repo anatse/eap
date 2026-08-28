@@ -288,8 +288,8 @@ function CreateAgentGrantDialog({
                 <AlertTitle>{t("agent_grants_page.create_dialog.copy_now_title")}</AlertTitle>
                 <AlertDescription>{t("agent_grants_page.create_dialog.copy_now_desc")}</AlertDescription>
               </Alert>
-              <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2">
-                <code className="min-w-0 flex-1 truncate font-mono text-xs">{issuedToken}</code>
+              <div className="flex items-start gap-2 rounded-md border bg-muted/40 px-3 py-2">
+                <code className="min-w-0 flex-1 select-all break-all font-mono text-xs">{issuedToken}</code>
                 <Button variant="ghost" size="sm" onClick={() => void copyToken()}>
                   {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                 </Button>

@@ -1048,7 +1048,7 @@ fn build_app(state: AppState) -> Router {
         .route("/ssh-keys/{id}", axum::routing::delete(ssh_keys::revoke_ssh_key))
         // UI-3a: org-tree discovery entry point (`orgs::list_orgs`).
         .route("/orgs", get(orgs::list_orgs).post(orgs::create_org))
-        .route("/orgs/{id}", get(orgs::get_org).patch(orgs::patch_org))
+        .route("/orgs/{id}", get(orgs::get_org).patch(orgs::patch_org).delete(orgs::delete_org))
         .route("/orgs/{id}/descendants", get(orgs::list_descendants))
         .route("/orgs/{id}/ancestors", get(orgs::list_ancestors))
         .route("/orgs/{id}/move", post(orgs::move_org))
@@ -1095,6 +1095,7 @@ fn build_app(state: AppState) -> Router {
         .route("/agent-tools", get(agent_tools::list_agent_tools))
         // NF-26: real Keycloak user lookup, for UI-17's user picker.
         .route("/users", get(users::list_users))
+        .route("/me", get(users::get_me))
         // P1-14: webhook admin CRUD + delivery log (`webhooks.rs`).
         .route(
             "/repos/{id}/webhooks",
@@ -1518,6 +1519,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/orgs", body: Some(r#"{"name":"x","slug":"x"}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/orgs/{id}", body: Some(r#"{"slug":"x"}"#) },
+        RouteSpec { method: "DELETE", path: "/orgs/{id}", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/descendants", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/ancestors", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/move", body: Some(r#"{"parent_id":null}"#) },
@@ -1601,6 +1603,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/users", body: None },
+        RouteSpec { method: "GET", path: "/me", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/webhooks/{webhook_id}", body: None },
@@ -9180,6 +9183,187 @@ mod tests {
 
         let (status, _) = patch_json_as(&app, Some(&mallory), &format!("/orgs/{org_id}"), serde_json::json!({ "kind": "SYSTEM" })).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no standing on alice's own org at all");
+    }
+
+    /// Backlog item 5's first real defect: `PATCH /orgs/{id}` had no
+    /// `name` field at all, so the UI's rename dialog could only ever
+    /// change the *slug*. This proves the field now really changes the
+    /// display name, over real HTTP, and leaves `slug`/`path` untouched
+    /// -- and that a later independent `GET` reflects it (not just an
+    /// echo of the PATCH's own response).
+    #[tokio::test]
+    async fn patch_org_name_changes_the_display_name_and_leaves_slug_and_path_alone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, org) =
+            post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Old Name", "slug": format!("named{}", Uuid::new_v4().simple()) })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, patched) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "name": "New Name" })).await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["name"], "New Name");
+        assert_eq!(patched["slug"], org["slug"], "changing name must not touch slug");
+        assert_eq!(patched["path"], org["path"], "changing name must not touch path");
+
+        let (_, fetched) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
+        assert_eq!(fetched["name"], "New Name", "a real, independent re-read must see the new name too");
+    }
+
+    /// `validate_org_name`'s own contract: empty-after-trimming is a 400,
+    /// never allowed to reach `set_name`.
+    #[tokio::test]
+    async fn patch_org_rejects_a_blank_name_with_bad_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Real Name", "slug": format!("blank{}", Uuid::new_v4().simple()) })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, _) = patch_json_as(&app, Some(&alice), &format!("/orgs/{org_id}"), serde_json::json!({ "name": "   " })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "whitespace-only must not be accepted as a real name");
+    }
+
+    /// Backlog item 5's second real defect, proven at the HTTP boundary:
+    /// a `PATCH` renaming (slug) to one a sibling already owns used to
+    /// surface as a bare `500`. It must now be a real `409`, naming the
+    /// conflicting slug.
+    #[tokio::test]
+    async fn patch_org_slug_conflict_with_a_sibling_is_409_not_500() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, parent) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Parent", "slug": format!("parent_{suffix}") })).await;
+        let parent_id = parent["id"].as_str().unwrap();
+
+        let taken_slug = format!("taken_{suffix}");
+        post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "First", "slug": taken_slug, "parent_id": parent_id })).await;
+        let (_, second) =
+            post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Second", "slug": format!("second_{suffix}"), "parent_id": parent_id })).await;
+        let second_id = second["id"].as_str().unwrap();
+
+        let (status, body) = patch_json_as(&app, Some(&alice), &format!("/orgs/{second_id}"), serde_json::json!({ "slug": taken_slug })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a sibling slug collision must be a real 409, not a 500: {body}");
+    }
+
+    /// Backlog item 3: `DELETE /orgs/{id}` on an empty org (no children,
+    /// no repositories) succeeds and the org is really gone afterward,
+    /// not just reported gone by the delete's own response.
+    #[tokio::test]
+    async fn delete_org_succeeds_on_an_empty_org() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Doomed", "slug": format!("doomed{}", Uuid::new_v4().simple()) })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the org must really be gone");
+    }
+
+    /// Backlog item 3's own DoD: deleting an org with a child is refused
+    /// (409), not cascaded -- deleting the child first, then the parent,
+    /// must actually succeed afterward.
+    #[tokio::test]
+    async fn delete_org_refuses_an_org_with_a_child_until_the_child_is_deleted() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, parent) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Parent", "slug": format!("parent_{suffix}") })).await;
+        let parent_id = parent["id"].as_str().unwrap();
+        let (_, child) =
+            post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Child", "slug": format!("child_{suffix}"), "parent_id": parent_id })).await;
+        let child_id = child["id"].as_str().unwrap();
+
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/orgs/{parent_id}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "must refuse rather than cascade-destroy the child: {body}");
+
+        // Not a partial failure -- the parent must still be fully there.
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/orgs/{parent_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/orgs/{child_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/orgs/{parent_id}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "once the child is gone, deleting the now-empty parent must succeed");
+    }
+
+    /// Backlog item 3's own DoD: deleting an org still holding a
+    /// repository is refused too -- a repository must never be orphaned.
+    #[tokio::test]
+    async fn delete_org_refuses_an_org_that_still_holds_a_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let (org_id, _disk_path, _address) = create_test_repo_in_new_org(&state).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let app = build_app(state);
+
+        let (status, body) = delete_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "must refuse rather than orphan the repository: {body}");
+
+        let (status, _) = get_json_as(&app, Some(&alice), &format!("/orgs/{org_id}")).await;
+        assert_eq!(status, StatusCode::OK, "the org must still be there");
+    }
+
+    #[tokio::test]
+    async fn delete_org_requires_admin_on_the_org() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let mallory = authenticated_as(&state.db_pool, "mallory").await;
+        let app = build_app(state);
+
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Guarded", "slug": format!("delguard{}", Uuid::new_v4().simple()) })).await;
+        let org_id = org["id"].as_str().unwrap();
+
+        let (status, _) = delete_as(&app, Some(&mallory), &format!("/orgs/{org_id}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no standing on alice's own org at all");
+    }
+
+    /// Backlog item 7: `GET /me` returns the *caller's own* identity, read
+    /// from the server-verified token -- not decoded client-side, not
+    /// some other subject's. `authenticated_as` mints a real PAT, whose
+    /// resolved `Claims` (`Claims::for_subject`) carry no
+    /// `preferred_username`/`client_id`/roles -- exactly the "service
+    /// account-shaped" case `MeResponse`'s own doc calls out, so this
+    /// also proves `username`/`client_id` are really omitted (not `null`)
+    /// when absent, and `display_name` really falls back to `subject`.
+    #[tokio::test]
+    async fn get_me_returns_the_callers_own_identity() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let bob = authenticated_as(&state.db_pool, "bob").await;
+        let app = build_app(state);
+
+        let (status, me) = get_json_as(&app, Some(&alice), "/me").await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert_eq!(me["subject"], "alice");
+        assert_eq!(me["display_name"], "alice", "must fall back to subject when preferred_username is absent");
+        assert!(me.get("username").is_none(), "a PAT-resolved identity carries no preferred_username -- must be omitted, not null: {me}");
+        assert!(me.get("client_id").is_none(), "a PAT-resolved identity carries no azp -- must be omitted, not null: {me}");
+        assert_eq!(me["realm_roles"], serde_json::json!([]));
+
+        // A different caller sees their own identity, not alice's.
+        let (status, me_bob) = get_json_as(&app, Some(&bob), "/me").await;
+        assert_eq!(status, StatusCode::OK, "{me_bob}");
+        assert_eq!(me_bob["subject"], "bob");
     }
 
     /// The real server-side motivation for `?org_id=` on `GET /repos`

@@ -2081,15 +2081,19 @@ paths:
           description: No such org.
     patch:
       operationId: patchOrg
-      summary: Rename an org node and/or set its "Project" fields (all fields optional, applied independently).
+      summary: Rename an org node's name/slug and/or set its "Project" fields (all fields optional, applied independently).
       description: >
-        slug renames the node (and so its path). kind marks this node's
-        type (ORGANIZATION, GROUP, or SYSTEM), a pure UI/navigation
-        marker never consulted by authorization; an unknown kind is a
-        400. architecture_doc sets the project architecture doc; an
-        empty string clears it back to null; omitting it entirely leaves
-        whatever is already stored untouched. Any subset of the three
-        may be sent in one request.
+        name sets the org's real display name (non-empty after trimming,
+        at most 255 characters, or 400). slug renames the node's path
+        segment (and so its path) — a separate operation from name, not
+        an alias for it. kind marks this node's type (ORGANIZATION,
+        GROUP, or SYSTEM), a pure UI/navigation marker never consulted
+        by authorization; an unknown kind is a 400. architecture_doc
+        sets the project architecture doc; an empty string clears it
+        back to null; omitting it entirely leaves whatever is already
+        stored untouched. Any subset of these fields may be sent in one
+        request. A slug that collides with a sibling's own slug is a
+        409, not a 500.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -2114,13 +2118,46 @@ paths:
               schema:
                 $ref: "#/components/schemas/OrgResponse"
         "400":
-          description: Invalid slug.
+          description: Invalid name, slug, or kind.
         "401":
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `admin` on this org.
         "404":
           description: No such org.
+        "409":
+          description: The new slug collides with a sibling's own slug.
+    delete:
+      operationId: deleteOrg
+      summary: Delete an org node.
+      description: >
+        Refused with 409 (not a silent cascade) if the org has any child
+        organization, if any repository still has org_id pointing at it,
+        or if the node is itself a synthetic per-repo node
+        (organization.repo_id IS NOT NULL). Everything else attached to
+        the org (role bindings, branch protection defaults, task
+        reference patterns, ...) cascades away by foreign key.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this org.
+        "404":
+          description: No such org.
+        "409":
+          description: Refused — has a child org, still has a repository, or is a synthetic per-repo node.
   /orgs/{id}/descendants:
     get:
       operationId: listOrgDescendants
@@ -3014,6 +3051,27 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/UserResponse"
+        "401":
+          description: Missing or invalid credentials.
+  /me:
+    get:
+      operationId: getMe
+      summary: The caller's own identity (backlog item 7), read from the server-verified token.
+      description: >
+        Authentication only — any valid token may read its own identity,
+        no authorization check beyond that. client_id lets the frontend
+        visibly distinguish a token issued to an agent grant from a
+        human login.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: The caller's identity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
         "401":
           description: Missing or invalid credentials.
   /repos/{id}/webhooks:
@@ -5279,6 +5337,11 @@ components:
     PatchOrgRequest:
       type: object
       properties:
+        name:
+          type: string
+          description: >
+            The org's display name. Non-empty after trimming, at most 255
+            characters, or 400. Does not touch slug/path.
         slug:
           type: string
         kind:
@@ -6533,6 +6596,28 @@ components:
         display_name:
           type: string
           nullable: true
+    MeResponse:
+      type: object
+      required: [subject, display_name, realm_roles]
+      properties:
+        subject:
+          type: string
+          description: The stable Keycloak subject id every binding's `subject` is keyed on.
+        username:
+          type: string
+          nullable: true
+          description: From `preferred_username`. Absent for a service-account/agent-grant token.
+        display_name:
+          type: string
+          description: Always present — `preferred_username` when the token carries one, `subject` otherwise.
+        client_id:
+          type: string
+          nullable: true
+          description: From `azp` — which OAuth client this token was issued to; distinguishes an agent-grant token from a human login.
+        realm_roles:
+          type: array
+          items:
+            type: string
     CreateWebhookRequest:
       type: object
       required: [url, secret]

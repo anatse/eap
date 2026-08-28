@@ -909,11 +909,29 @@ export async function createOrg(name: string, slug: string, parentId?: string): 
   return (await res.json()) as OrgSummary;
 }
 
-/// `PATCH /orgs/{id}` -- renames (changes the slug of) an org in place.
-export async function renameOrg(orgId: string, slug: string): Promise<OrgSummary> {
-  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", { slug });
+/// `PATCH /orgs/{id}` -- backlog item 5: `name` and `slug` are two real,
+/// independent fields (`name` is the org's display name; `slug` is its
+/// path segment) -- this used to accept only `slug` and call that a
+/// "rename," which meant the UI's rename dialog could never actually
+/// change what the user means by "rename." Either field may be sent
+/// alone or together; `undefined` leaves that field untouched.
+export async function renameOrg(orgId: string, updates: { name?: string; slug?: string }): Promise<OrgSummary> {
+  const body: Record<string, unknown> = {};
+  if (updates.name !== undefined) body.name = updates.name;
+  if (updates.slug !== undefined) body.slug = updates.slug;
+  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", body);
   await expectOk(res, "PATCH org");
   return (await res.json()) as OrgSummary;
+}
+
+/// `DELETE /orgs/{id}` -- backlog item 3. Refused (409) server-side with
+/// a child org, a repository still pointing at it, or if the node is a
+/// synthetic per-repo node -- see `orgs.rs`'s own doc for exactly which
+/// condition maps to which message. `expectOk` surfaces that message
+/// (via its own `HTTP {status}: {text}` shape) to the caller unchanged.
+export async function deleteOrg(orgId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}`, "DELETE");
+  await expectOk(res, "DELETE org");
 }
 
 /// `PATCH /orgs/{id}` -- the "Project" fields half ("Наброски" idea #1,
@@ -978,6 +996,26 @@ export async function deleteRoleBinding(orgId: string, bindingId: string): Promi
 export async function listRepoPermissions(repoId: string): Promise<RepoPermissionInfo[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/permissions`), "GET repo permissions");
   return (await res.json()) as RepoPermissionInfo[];
+}
+
+/// `GET /me` (backlog item 7) -- the caller's own identity, read from
+/// the server-verified token, not decoded client-side (`auth.ts` never
+/// decodes the JWT -- the server already verified signature/issuer/
+/// expiry, so it's the honest source, and this also makes the check
+/// reusable by an agent acting through a grant). `client_id` is what
+/// lets the header visibly distinguish a token issued to an agent grant
+/// from a human login.
+export interface CurrentUser {
+  subject: string;
+  username?: string;
+  display_name: string;
+  client_id?: string;
+  realm_roles: string[];
+}
+
+export async function getCurrentUser(): Promise<CurrentUser> {
+  const res = await expectOk(await apiFetch("/me"), "GET /me");
+  return (await res.json()) as CurrentUser;
 }
 
 /// UI-17: one real Keycloak user (`GET /users`, NF-26). `sub` is the

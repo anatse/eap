@@ -1,13 +1,15 @@
 {
   "app_header": {
     "brand": "Enterprise Git Platform",
+    "repositories": "Репозитории",
     "organizations": "Организации",
     "search": "Поиск",
     "cluster": "Кластер",
     "ssh_keys": "SSH-ключи",
     "agent_grants": "Доступы агентов",
     "sign_out": "Выйти",
-    "language": "Язык"
+    "language": "Язык",
+    "signed_in_as": "Вы вошли как {{subject}}"
   },
   "repo_list_page": {
     "title": "Репозитории",
@@ -32,6 +34,7 @@
       "select_organization": "Выберите организацию",
       "need_admin_hint": "Чтобы создать репозиторий в организации, нужны права администратора.",
       "create_one_first": "Сначала создайте организацию.",
+      "creating_in": "Создание в {{org}}",
       "creating": "Создание…",
       "create": "Создать"
     },
@@ -210,9 +213,41 @@
     "create_dialog": {
       "title": "Новая корневая организация",
       "name_placeholder": "Название",
-      "slug_placeholder": "Слаг",
+      "slug_placeholder": "Код",
       "creating": "Создание…",
       "create": "Создать"
+    }
+  },
+  "org_actions": {
+    "add_sub_org": "Добавить подорганизацию",
+    "rename": "Переименовать",
+    "move": "Переместить в другую организацию",
+    "delete": "Удалить",
+    "name_placeholder": "Название",
+    "slug_placeholder": "Код",
+    "create_dialog": {
+      "title": "Новая подорганизация в {{parent}}",
+      "creating": "Создание…",
+      "create": "Создать"
+    },
+    "rename_dialog": {
+      "title": "Переименовать {{org}}",
+      "saving": "Сохранение…",
+      "save": "Сохранить"
+    },
+    "move_dialog": {
+      "title": "Переместить {{org}}",
+      "description": "ID (UUID) новой родительской организации — скопируйте его из организации, в которую хотите переместить {{org}}. Перемещение в корень не поддерживается; создать новую корневую организацию можно только через создание.",
+      "placeholder": "ID новой родительской организации",
+      "moving": "Перемещение…",
+      "move": "Переместить"
+    },
+    "delete_dialog": {
+      "title": "Удалить {{org}}",
+      "warning": "Это необратимо удалит организацию. Отменить нельзя. В удалении будет отказано, если у неё есть подорганизации, репозитории или это системный узел.",
+      "confirm_label": "Введите {{slug}}, чтобы подтвердить.",
+      "deleting": "Удаление…",
+      "delete": "Удалить"
     }
   },
   "mr_detail_page": {

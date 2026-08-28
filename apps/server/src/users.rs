@@ -64,3 +64,53 @@ pub async fn list_users(State(state): State<AppState>, headers: HeaderMap, Query
         }
     }
 }
+
+/// Backlog item 7: `GET /me` — the caller's own identity, read from the
+/// token the server already verified (signature, issuer, expiry), not
+/// decoded a second time client-side (`web/src/auth.ts` never has, and
+/// this route is the honest reason not to start: a client-side decode
+/// would show *unverified* claims and duplicate logic `Claims::from_raw`
+/// already owns). Reusable later by an agent acting through a grant that
+/// wants to ask "who am I."
+#[derive(Debug, Serialize)]
+pub struct MeResponse {
+    /// The stable `sub` -- every binding's `subject` is keyed on this,
+    /// never `username` (which can change).
+    pub subject: String,
+    /// From `preferred_username` -- absent for a service-account/agent
+    /// token (`Claims`'s own struct doc). Omitted from the JSON entirely
+    /// when absent, not serialized as `null`, so the frontend's "no
+    /// username in this token" case can't be confused with "an empty
+    /// string."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// `Claims::display_name()` -- always present (`preferred_username`
+    /// when the token carries one, `subject` otherwise).
+    pub display_name: String,
+    /// From `azp` -- which OAuth client this token was issued to. An
+    /// agent-grant-minted token carries the agent-gateway client id here;
+    /// a human login's browser session normally does not, which is
+    /// exactly the "visibly distinguish an agent from a human" signal
+    /// this field exists for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    pub realm_roles: Vec<String>,
+}
+
+/// Authentication only, no further authorization check -- any valid
+/// token may read its own identity, the same posture `list_users` above
+/// already has for identity metadata in general.
+pub async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    Json(MeResponse {
+        subject: claims.subject.clone(),
+        username: claims.preferred_username.clone(),
+        display_name: claims.display_name().to_string(),
+        client_id: claims.client_id.clone(),
+        realm_roles: claims.realm_roles.clone(),
+    })
+    .into_response()
+}

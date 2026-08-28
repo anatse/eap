@@ -296,14 +296,25 @@ export function RepoListPage() {
 /// personal-namespace-per-owner default is a real, named follow-up once
 /// NF-11's backfill design is decided -- see that row's own doc; until
 /// then, a silent default here would just be a guess).
-function CreateRepoDialog({
+/// Backlog item 1: exported (not module-private) so `OrgDetailPage` can
+/// reuse this exact dialog -- the same "org picker filtered to
+/// `action=admin` so it can never offer an org that 403s on submit"
+/// behavior this page's own header button already relies on -- rather
+/// than duplicating a second create-repo form. `lockedOrg`, when given,
+/// preselects that org and hides the picker entirely (still fetches the
+/// admin-org list first, so submitting still 403s honestly if the
+/// caller's standing on it changed since the page loaded, instead of
+/// skipping that check).
+export function CreateRepoDialog({
   open,
   onOpenChange,
   onCreated,
+  lockedOrg,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated: (repo: RepoSummary) => void;
+  lockedOrg?: { id: string; path: string };
 }) {
   const { t } = useTranslation();
   const [path, setPath] = useState("");
@@ -315,7 +326,7 @@ function CreateRepoDialog({
   useEffect(() => {
     if (!open) return;
     setPath("");
-    setOrgId("");
+    setOrgId(lockedOrg?.id ?? "");
     setError(null);
     setOrgs(null);
     // NF-8: `action=admin` -- POST /repos requires admin on the chosen
@@ -327,7 +338,7 @@ function CreateRepoDialog({
       .then(setOrgs)
       .catch((e: unknown) => setError(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, lockedOrg?.id]);
 
   async function submit() {
     setSubmitting(true);
@@ -351,27 +362,33 @@ function CreateRepoDialog({
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <Input placeholder={t("repo_list_page.create_dialog.path_placeholder")} value={path} onChange={(e) => setPath(e.target.value)} />
-          <Select value={orgId} onValueChange={setOrgId} disabled={orgs === null || orgs.length === 0}>
-            <SelectTrigger className="w-full">
-              <SelectValue
-                placeholder={
-                  orgs === null
-                    ? t("repo_list_page.create_dialog.loading_organizations")
-                    : orgs.length === 0
-                      ? t("repo_list_page.create_dialog.no_organization_available")
-                      : t("repo_list_page.create_dialog.select_organization")
-                }
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {orgs?.map((org) => (
-                <SelectItem key={org.id} value={org.id}>
-                  {org.path}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {orgs?.length === 0 && (
+          {lockedOrg ? (
+            <p className="text-sm text-muted-foreground">
+              {t("repo_list_page.create_dialog.creating_in", { org: lockedOrg.path })}
+            </p>
+          ) : (
+            <Select value={orgId} onValueChange={setOrgId} disabled={orgs === null || orgs.length === 0}>
+              <SelectTrigger className="w-full">
+                <SelectValue
+                  placeholder={
+                    orgs === null
+                      ? t("repo_list_page.create_dialog.loading_organizations")
+                      : orgs.length === 0
+                        ? t("repo_list_page.create_dialog.no_organization_available")
+                        : t("repo_list_page.create_dialog.select_organization")
+                  }
+                />
+              </SelectTrigger>
+              <SelectContent>
+                {orgs?.map((org) => (
+                  <SelectItem key={org.id} value={org.id}>
+                    {org.path}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          {!lockedOrg && orgs?.length === 0 && (
             <p className="text-xs text-muted-foreground">
               {t("repo_list_page.create_dialog.need_admin_hint")} <Link to="/orgs">{t("repo_list_page.create_dialog.create_one_first")}</Link>
             </p>
