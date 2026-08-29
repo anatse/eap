@@ -119,6 +119,7 @@ use common::{Oid, RepoId};
 use git::GitBackend;
 use metadata::{SystemRepositoryRepository, SystemRepositoryRole};
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use serde::Deserialize;
 use spec::{Capability, ParsedChangeInput, SpecScope, SpecStore};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -130,6 +131,36 @@ const SPEC_IMPORT_DLQ_TOPIC: &str = "spec-import.dlq";
 const SPECS_DIR_PATH: &str = "openspec/specs";
 /// `openspec/changes/<slug>/` — same 9a-2 spike, task 9b-1b.
 const CHANGES_DIR_PATH: &str = "openspec/changes";
+
+/// Platform-owned extension to an OpenSpec change. OpenSpec ignores this
+/// file, while the platform uses stable repository UUIDs to create the
+/// execution rows for a multi-repository change (D15). Paths are not used:
+/// a repository may be renamed without changing the intended scope.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeScopeFile {
+    #[serde(default)]
+    repositories: Vec<ChangeScopeRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeScopeRepository {
+    repo_id: Uuid,
+}
+
+fn parse_scope_file(slug: &str, content: &str) -> Result<Vec<Uuid>, ChangesReadError> {
+    let parsed: ChangeScopeFile = serde_yaml::from_str(content)
+        .map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, scope.yaml is invalid: {e}")))?;
+    let mut repository_ids = Vec::with_capacity(parsed.repositories.len());
+    for repository in parsed.repositories {
+        if repository_ids.contains(&repository.repo_id) {
+            return Err(ChangesReadError::ParseFailed(format!("change {slug:?}, scope.yaml lists repository {} more than once", repository.repo_id)));
+        }
+        repository_ids.push(repository.repo_id);
+    }
+    Ok(repository_ids)
+}
 
 #[derive(Clone)]
 pub struct SpecImportDeps {
@@ -453,6 +484,12 @@ async fn read_one_change(
         None => Vec::new(),
     };
 
+    let scope_path = format!("{dir_path}/scope.yaml");
+    let repository_ids = match read_blob_text(deps, repo_id, oid, &scope_path).await? {
+        Some(content) => parse_scope_file(slug, &content)?,
+        None => Vec::new(),
+    };
+
     let specs_dir_path = format!("{dir_path}/specs");
     let mut deltas = Vec::new();
     let capability_entries = deps
@@ -485,6 +522,7 @@ async fn read_one_change(
         proposal: proposal.map(|p| p.raw),
         created_from_sha: source_sha.to_string(),
         archived_at,
+        repository_ids,
         deltas,
         tasks,
     })

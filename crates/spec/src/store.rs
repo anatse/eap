@@ -31,6 +31,7 @@
 use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
+use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -112,6 +113,84 @@ impl ChangeOperation {
     }
 }
 
+/// Execution lifecycle for one repository participating in a system-level
+/// change (D15). This is deliberately separate from the Git-authored
+/// `spec_change` projection: scope is reconciled from `scope.yaml`, while
+/// this status is mutated by execution and must survive a reimport (D19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RepositoryChangeStatus {
+    Planned,
+    Ready,
+    InProgress,
+    Completed,
+    Verified,
+    Merged,
+}
+
+impl RepositoryChangeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "PLANNED",
+            Self::Ready => "READY",
+            Self::InProgress => "IN_PROGRESS",
+            Self::Completed => "COMPLETED",
+            Self::Verified => "VERIFIED",
+            Self::Merged => "MERGED",
+        }
+    }
+
+    fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "PLANNED" => Self::Planned,
+            "READY" => Self::Ready,
+            "IN_PROGRESS" => Self::InProgress,
+            "COMPLETED" => Self::Completed,
+            "VERIFIED" => Self::Verified,
+            "MERGED" => Self::Merged,
+            other => unreachable!("repository_change.status {other:?} was never written by RepositoryChangeStatus::as_str"),
+        }
+    }
+
+    fn can_advance_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Planned, Self::Ready)
+                | (Self::Ready, Self::InProgress)
+                | (Self::InProgress, Self::Completed)
+                | (Self::Completed, Self::Verified)
+                | (Self::Verified, Self::Merged)
+        )
+    }
+}
+
+/// One repository's execution state for a system-level change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRepositoryChange {
+    pub id: Uuid,
+    pub spec_change_id: Uuid,
+    pub repo_id: RepoId,
+    pub status: RepositoryChangeStatus,
+}
+
+/// Input for taking the immutable baseline of one repository participating
+/// in a system-level change. The caller resolves `base_sha` from the real
+/// repository default branch; this crate stores the resulting fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSnapshotInput {
+    pub repo_id: RepoId,
+    pub base_sha: String,
+}
+
+/// One immutable baseline row for a system-level change (D16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChangeSnapshot {
+    pub spec_change_id: Uuid,
+    pub repo_id: RepoId,
+    pub base_sha: String,
+    pub taken_at: DateTime<Utc>,
+}
+
 /// One `openspec/changes/<slug>/` (or its archived counterpart), ready for
 /// [`SpecStore::replace_changes`] — the store-facing input shape,
 /// mirroring [`SpecStore::replace_specs`]'s own `&[Capability]` parameter:
@@ -131,6 +210,11 @@ pub struct ParsedChangeInput {
     /// that is still active. **The identity is `slug`, never the
     /// directory basename** — see `0067`'s own migration comment.
     pub archived_at: Option<DateTime<Utc>>,
+    /// Repository ids declared by the optional platform-owned
+    /// `scope.yaml`. An empty list means the change has no implementation
+    /// scope yet; the parser/importer keeps that valid so a draft can be
+    /// projected before planning is complete.
+    pub repository_ids: Vec<Uuid>,
     pub deltas: Vec<ChangeDelta>,
     pub tasks: Vec<ChangeTask>,
 }
@@ -537,18 +621,15 @@ impl SpecStore {
     }
 
     // -------------------------------------------------------------------
-    // Task 9b-1: `openspec/changes/<slug>/` (`spec_change`/
+    // Task 9b: `openspec/changes/<slug>/` (`spec_change`/
     // `spec_change_delta`/`spec_change_task`, `0067`). Same "pure
-    // projection, wholesale delete-then-insert keyed by repo_id" shape as
-    // `replace_specs` above — nothing about a change's own declared
-    // content (proposal, deltas, tasks) is agent-mutated the way a future
-    // `repository_change` (9b-2, D19) will be, so it needs no
-    // reconciliation.
+    // projection's content is reconciled separately from the execution
+    // state in `repository_change` (9b-2, D19). A change row keeps its id
+    // across imports, and scope rows are upserted without touching status.
     // -------------------------------------------------------------------
 
-    /// Replaces every change currently projected for `repo_id` with
-    /// `changes` — delete-then-insert in one transaction, `replace_specs`'s
-    /// own discipline. `system_id` is required (unlike `spec_source`'s own
+    /// Reconciles every change currently projected for `repo_id` with
+    /// `changes` in one transaction. `system_id` is required (unlike `spec_source`'s own
     /// optional one): `spec_change.system_id` is `NOT NULL` (`0067`'s own
     /// migration comment explains why), so a caller must only call this
     /// for a repository that is actually a System's `role = 'SPEC'`
@@ -558,19 +639,27 @@ impl SpecStore {
     pub async fn replace_changes(&self, repo_id: RepoId, system_id: Uuid, changes: &[ParsedChangeInput]) -> Result<()> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
 
-        // `spec_change`'s own `ON DELETE CASCADE` chain takes
-        // `spec_change_delta`/`spec_change_task` with it.
-        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| {
-            Error::Other(format!("failed to clear the previous changes: {e}"))
-        })?;
+        let slugs: Vec<String> = changes.iter().map(|change| change.slug.clone()).collect();
+        // Only changes that disappeared from Git are deleted. Existing rows
+        // keep their id, so repository_change foreign keys and execution
+        // status survive an unrelated edit in the spec repository.
+        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1 AND NOT (slug = ANY($2::text[]))")
+            .bind(repo_id.as_uuid())
+            .bind(&slugs)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to remove deleted changes: {e}")))?;
 
         for change in changes {
-            let change_id = Uuid::new_v4();
-            sqlx::query(
+            let change_id: Uuid = sqlx::query_scalar(
                 "INSERT INTO spec_change (id, system_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 ON CONFLICT (system_id, slug) DO UPDATE SET \
+                   repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, proposal = EXCLUDED.proposal, \
+                   created_from_sha = EXCLUDED.created_from_sha, archived_at = EXCLUDED.archived_at \
+                 RETURNING id",
             )
-            .bind(change_id)
+            .bind(Uuid::new_v4())
             .bind(system_id)
             .bind(repo_id.as_uuid())
             .bind(&change.slug)
@@ -578,9 +667,22 @@ impl SpecStore {
             .bind(&change.proposal)
             .bind(&change.created_from_sha)
             .bind(change.archived_at)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|e| Error::Other(format!("failed to insert spec_change {:?}: {e}", change.slug)))?;
+            .map_err(|e| Error::Other(format!("failed to upsert spec_change {:?}: {e}", change.slug)))?;
+
+            // The content rows are a pure projection and may be rebuilt;
+            // repository_change rows are deliberately not children of
+            // these tables, so deleting them cannot reset execution state.
+            sqlx::query("DELETE FROM spec_change_delta WHERE spec_change_id = $1")
+                .bind(change_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to clear deltas for change {:?}: {e}", change.slug)))?;
+            // Task rows can already be linked to agent_task by 9c-2. Keep
+            // their identity stable across a reimport so the queue link is
+            // not broken by a harmless spec push. Unlinked stale rows are
+            // removed after the current task set is reconciled below.
 
             for (position, delta) in change.deltas.iter().enumerate() {
                 sqlx::query(
@@ -600,26 +702,330 @@ impl SpecStore {
                 .map_err(|e| Error::Other(format!("failed to insert a delta for change {:?}: {e}", change.slug)))?;
             }
 
+            let mut current_task_ids = Vec::with_capacity(change.tasks.len());
             for (position, task) in change.tasks.iter().enumerate() {
-                sqlx::query(
-                    "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                let existing: Option<(Uuid,)> = sqlx::query_as(
+                    "SELECT id FROM spec_change_task \
+                     WHERE spec_change_id = $1 \
+                       AND section IS NOT DISTINCT FROM $2 \
+                       AND number IS NOT DISTINCT FROM $3 \
+                     ORDER BY position, id LIMIT 1",
                 )
-                .bind(Uuid::new_v4())
                 .bind(change_id)
                 .bind(&task.section)
                 .bind(&task.number)
-                .bind(&task.text)
-                .bind(task.done)
-                .bind(position as i32)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to find existing task for change {:?}: {e}", change.slug)))?;
+                let task_id = if let Some((task_id,)) = existing {
+                    sqlx::query("UPDATE spec_change_task SET text = $2, done = $3, position = $4 WHERE id = $1")
+                        .bind(task_id)
+                        .bind(&task.text)
+                        .bind(task.done)
+                        .bind(position as i32)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Error::Other(format!("failed to update a task for change {:?}: {e}", change.slug)))?;
+                    task_id
+                } else {
+                    let task_id = Uuid::new_v4();
+                    sqlx::query(
+                        "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    )
+                    .bind(task_id)
+                    .bind(change_id)
+                    .bind(&task.section)
+                    .bind(&task.number)
+                    .bind(&task.text)
+                    .bind(task.done)
+                    .bind(position as i32)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to insert a task for change {:?}: {e}", change.slug)))?;
+                    task_id
+                };
+                current_task_ids.push(task_id);
+            }
+            sqlx::query(
+                "DELETE FROM spec_change_task sct \
+                 WHERE sct.spec_change_id = $1 \
+                   AND NOT (sct.id = ANY($2::uuid[])) \
+                   AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id)",
+            )
+            .bind(change_id)
+            .bind(&current_task_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to remove stale tasks for change {:?}: {e}", change.slug)))?;
+
+            let repository_ids = &change.repository_ids;
+            sqlx::query("DELETE FROM repository_change WHERE spec_change_id = $1 AND NOT (repo_id = ANY($2::uuid[]))")
+                .bind(change_id)
+                .bind(repository_ids)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| Error::Other(format!("failed to insert a task for change {:?}: {e}", change.slug)))?;
+                .map_err(|e| Error::Other(format!("failed to remove repositories no longer in change {:?} scope: {e}", change.slug)))?;
+            for repo_id in repository_ids {
+                sqlx::query(
+                    "INSERT INTO repository_change (id, spec_change_id, repo_id, status) \
+                     VALUES ($1, $2, $3, 'PLANNED') \
+                     ON CONFLICT (spec_change_id, repo_id) DO NOTHING",
+                )
+                .bind(Uuid::new_v4())
+                .bind(change_id)
+                .bind(repo_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to reconcile repository {repo_id} in change {:?} scope: {e}", change.slug)))?;
             }
         }
 
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the change import: {e}")))?;
         Ok(())
+    }
+
+    /// Lists the mutable execution rows for one change. Scope is ordered by
+    /// repository UUID to keep agent reads deterministic; status is never
+    /// inferred from the spec tree.
+    pub async fn list_repository_changes(&self, system_id: Uuid, slug: &str) -> Result<Vec<StoredRepositoryChange>> {
+        type RepositoryChangeRow = (Uuid, Uuid, Uuid, String);
+        let rows: Vec<RepositoryChangeRow> = sqlx::query_as(
+            "SELECT rc.id, rc.spec_change_id, rc.repo_id, rc.status \
+             FROM repository_change rc \
+             JOIN spec_change c ON c.id = rc.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $2 \
+             ORDER BY rc.repo_id",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read repository_change: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, spec_change_id, repo_id, status)| StoredRepositoryChange {
+                id,
+                spec_change_id,
+                repo_id: RepoId::new(repo_id),
+                status: RepositoryChangeStatus::from_db_str(&status),
+            })
+            .collect())
+    }
+
+    /// Returns the SPEC repository plus every repository declared in the
+    /// change scope. `UNION` intentionally de-duplicates the SPEC repository
+    /// if a scope file mentions it; D16 stores one baseline per repository.
+    pub async fn list_snapshot_targets(&self, system_id: Uuid, slug: &str) -> Result<Vec<RepoId>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT repo_id FROM (\
+                 SELECT c.repo_id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 \
+                 UNION \
+                 SELECT rc.repo_id FROM repository_change rc \
+                 JOIN spec_change c ON c.id = rc.spec_change_id \
+                 WHERE c.system_id = $1 AND c.slug = $2\
+             ) AS targets ORDER BY repo_id",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read snapshot targets: {e}")))?;
+        Ok(rows.into_iter().map(|(repo_id,)| RepoId::new(repo_id)).collect())
+    }
+
+    /// Takes an immutable baseline for every repository participating in one
+    /// change. The set must exactly match the current SPEC repository plus
+    /// the declared scope. Repeating the same request is idempotent; trying
+    /// to replace an existing repository's SHA is rejected (D16).
+    pub async fn create_change_snapshot(&self, system_id: Uuid, slug: &str, inputs: &[ChangeSnapshotInput]) -> Result<Vec<StoredChangeSnapshot>> {
+        let mut requested = HashMap::with_capacity(inputs.len());
+        for input in inputs {
+            if input.base_sha.trim().is_empty() {
+                return Err(Error::InvalidInput(format!("snapshot base sha for repository {} is empty", input.repo_id)));
+            }
+            if requested.insert(input.repo_id.as_uuid(), input.base_sha.as_str()).is_some() {
+                return Err(Error::InvalidInput(format!("snapshot lists repository {} more than once", input.repo_id)));
+            }
+        }
+
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start snapshot transaction: {e}")))?;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(system_id)
+            .bind(slug)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to find spec change for snapshot: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+
+        let expected_rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT repo_id FROM (\
+                 SELECT repo_id FROM spec_change WHERE id = $1 \
+                 UNION \
+                 SELECT repo_id FROM repository_change WHERE spec_change_id = $1 \
+             ) AS targets ORDER BY repo_id",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read snapshot target set: {e}")))?;
+        let expected: Vec<Uuid> = expected_rows.into_iter().map(|(repo_id,)| repo_id).collect();
+        let mut actual: Vec<Uuid> = requested.keys().copied().collect();
+        actual.sort_unstable();
+        if actual != expected {
+            return Err(Error::InvalidInput(format!("snapshot repository set does not match change scope: expected {expected:?}, got {actual:?}")));
+        }
+
+        let taken_at = Utc::now();
+        for input in inputs {
+            sqlx::query(
+                "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (spec_change_id, repo_id) DO NOTHING",
+            )
+            .bind(spec_change_id)
+            .bind(input.repo_id.as_uuid())
+            .bind(&input.base_sha)
+            .bind(taken_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to insert immutable snapshot for repository {}: {e}", input.repo_id)))?;
+
+            let stored_sha: String = sqlx::query_scalar("SELECT base_sha FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2")
+                .bind(spec_change_id)
+                .bind(input.repo_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to verify immutable snapshot for repository {}: {e}", input.repo_id)))?;
+            if stored_sha != input.base_sha {
+                return Err(Error::InvalidInput(format!("snapshot for repository {} is immutable: stored {}, requested {}", input.repo_id, stored_sha, input.base_sha)));
+            }
+        }
+
+        let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT spec_change_id, repo_id, base_sha, taken_at \
+             FROM spec_change_snapshot WHERE spec_change_id = $1 ORDER BY repo_id",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read created snapshot: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit snapshot transaction: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(spec_change_id, repo_id, base_sha, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, taken_at })
+            .collect())
+    }
+
+    /// Reads the immutable baseline for one change. This read is intentionally
+    /// separate from mutable `repository_change` status (D16).
+    pub async fn list_change_snapshots(&self, system_id: Uuid, slug: &str) -> Result<Vec<StoredChangeSnapshot>> {
+        let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT s.spec_change_id, s.repo_id, s.base_sha, s.taken_at \
+             FROM spec_change_snapshot s \
+             JOIN spec_change c ON c.id = s.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $2 ORDER BY s.repo_id",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec change snapshot: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(spec_change_id, repo_id, base_sha, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, taken_at })
+            .collect())
+    }
+
+    /// Advances one repository change by exactly one lifecycle edge. The
+    /// explicit transition check prevents an agent from jumping from
+    /// PLANNED straight to MERGED and keeps the lifecycle in D15 honest.
+    pub async fn advance_repository_change(
+        &self,
+        system_id: Uuid,
+        slug: &str,
+        repo_id: RepoId,
+        next: RepositoryChangeStatus,
+    ) -> Result<StoredRepositoryChange> {
+        let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT rc.id, rc.spec_change_id, rc.status \
+             FROM repository_change rc \
+             JOIN spec_change c ON c.id = rc.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read repository_change before advancing: {e}")))?;
+        let Some((id, spec_change_id, current_raw)) = row else {
+            return Err(Error::NotFound(format!("repository_change for {slug:?} and repo {repo_id}")));
+        };
+        let current = RepositoryChangeStatus::from_db_str(&current_raw);
+        if !current.can_advance_to(next) {
+            return Err(Error::InvalidInput(format!("repository_change cannot advance from {} to {}", current.as_str(), next.as_str())));
+        }
+        sqlx::query("UPDATE repository_change SET status = $1 WHERE id = $2")
+            .bind(next.as_str())
+            .bind(id)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to advance repository_change: {e}")))?;
+        Ok(StoredRepositoryChange { id, spec_change_id, repo_id, status: next })
+    }
+
+    /// Adoption consumes the planning/readiness boundary and makes one
+    /// implementation repository active. The two legal edges are performed
+    /// in one transaction, so callers observe `PLANNED -> IN_PROGRESS` as a
+    /// single adoption action while the D15 state machine remains explicit.
+    /// Re-adopting an already active repository is idempotent.
+    pub async fn mark_repository_change_in_progress(&self, system_id: Uuid, slug: &str, repo_id: RepoId) -> Result<StoredRepositoryChange> {
+        let mut tx = self
+            .db_pool
+            .begin()
+            .await
+            .map_err(|e| Error::Other(format!("failed to start adoption transaction: {e}")))?;
+        let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT rc.id, rc.spec_change_id, rc.status \
+             FROM repository_change rc \
+             JOIN spec_change c ON c.id = rc.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3 \
+             FOR UPDATE",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to lock repository_change for adoption: {e}")))?;
+        let Some((id, spec_change_id, current_raw)) = row else {
+            return Err(Error::NotFound(format!("repository_change for {slug:?} and repo {repo_id}")));
+        };
+        let current = RepositoryChangeStatus::from_db_str(&current_raw);
+        match current {
+            RepositoryChangeStatus::InProgress => {}
+            RepositoryChangeStatus::Planned | RepositoryChangeStatus::Ready => {
+                if current == RepositoryChangeStatus::Planned {
+                    sqlx::query("UPDATE repository_change SET status = 'READY' WHERE id = $1")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Error::Other(format!("failed to advance repository_change to READY: {e}")))?;
+                }
+                sqlx::query("UPDATE repository_change SET status = 'IN_PROGRESS' WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to advance repository_change to IN_PROGRESS: {e}")))?;
+            }
+            other => {
+                return Err(Error::InvalidInput(format!("repository_change cannot be adopted from {}", other.as_str())));
+            }
+        }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit repository adoption: {e}")))?;
+        Ok(StoredRepositoryChange { id, spec_change_id, repo_id, status: RepositoryChangeStatus::InProgress })
     }
 
     /// Every change projected for `system_id`, newest-slug-first is *not*

@@ -864,6 +864,7 @@ async fn main() {
             state.db_pool.clone(),
             state.authorizer.clone(),
             state.metadata.clone(),
+            state.spec.clone(),
             state.git_backend.clone(),
             state.search_index.clone(),
             state.merge_requests.clone(),
@@ -1087,6 +1088,13 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/spec/capabilities/{key}", get(spec_api::get_spec_capability))
         // One requirement by its stable or provisional id, with its owning capability.
         .route("/repos/{id}/spec/requirements/{requirement_key}", get(spec_api::get_spec_requirement))
+        // Phase 9, 9b-1b: System-level OpenSpec changes. The change
+        // projection is read by System/slug because an archived directory's
+        // date prefix is metadata, not identity.
+        .route("/systems/{id}/spec/changes", get(spec_api::get_spec_changes))
+        .route("/systems/{id}/spec/changes/{slug}", get(spec_api::get_spec_change))
+        .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
+        .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
         .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
         // P1-13: paginated audit-event query API (`audit.rs`).
@@ -1185,6 +1193,7 @@ fn build_app(state: AppState) -> Router {
                 state.db_pool.clone(),
                 state.authorizer.clone(),
                 state.metadata.clone(),
+                state.spec.clone(),
                 state.git_backend.clone(),
                 state.search_index.clone(),
                 state.merge_requests.clone(),
@@ -1559,6 +1568,10 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
+        RouteSpec { method: "GET", path: "/systems/{id}/spec/changes", body: None },
+        RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}", body: None },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
@@ -9626,6 +9639,18 @@ mod tests {
             rev_parse_local(dir, branch).await
         }
 
+        async fn create_system_with_reader(state: &AppState, subject: &str) -> common::OrgId {
+            let system_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(system_id, None, "Release Platform", common::OrgSlug::new(unique("system").replace('-', "_")).unwrap())
+                .await
+                .unwrap();
+            state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+            bind_and_invalidate(state, system_id, subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+            system_id
+        }
+
         fn spec_import_deps(state: &AppState) -> crate::spec_import::SpecImportDeps {
             crate::spec_import::SpecImportDeps { git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), store: (*state.spec).clone() }
         }
@@ -9724,6 +9749,377 @@ mod tests {
             let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec/requirements/REQ-REL-001")).await;
             assert_eq!(status, StatusCode::OK, "the last good requirement must still be readable by id: {body}");
             assert_eq!(body["capability_key"], "release");
+        }
+
+        /// Task 9b-1b's missing vertical proof: one real push contains an
+        /// active and an archived change in a System SPEC repository; the
+        /// importer reads the real git tree and the REST routes read the
+        /// resulting real Postgres projection. The archived directory's
+        /// date-prefixed basename must not leak into the stable slug.
+        #[tokio::test]
+        async fn a_real_push_projects_active_and_archived_changes_readable_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-changes")).await;
+            state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            const PROPOSAL: &str = "# Add release notes\n\n## Why\nReleases need operator-facing notes.\n";
+            const DELTA: &str = "## ADDED Requirements\n\n### Requirement: Releases expose notes\n<!-- id: REQ-REL-002 -->\nEvery release MUST expose operator-facing notes.\n\n#### Scenario: Notes are visible\n- **WHEN** an operator opens a release\n- **THEN** the release notes are shown\n";
+            const TASKS: &str = "## Implementation\n\n- [ ] 1.1 Add the release-notes endpoint\n- [x] 1.2 Add coverage\n";
+            const ARCHIVED_PROPOSAL: &str = "# Retire legacy release feed\n\n## Why\nThe legacy feed is no longer supported.\n";
+
+            init_branch_with_commit(
+                &disk_path,
+                "main",
+                "openspec/specs/release/spec.md",
+                RELEASE_SPEC.as_bytes(),
+            )
+            .await;
+            // Add both forms to the same subsequent real commit so the
+            // importer proves it sees the complete pushed tip, not only the
+            // first change encountered in the tree.
+            let sha = push_second_commit_with_files(
+                &disk_path,
+                "main",
+                &[
+                    ("openspec/changes/add-release-notes/proposal.md", PROPOSAL),
+                    ("openspec/changes/add-release-notes/tasks.md", TASKS),
+                    ("openspec/changes/add-release-notes/specs/release/spec.md", DELTA),
+                    ("openspec/changes/archive/2026-08-28-retire-legacy-feed/proposal.md", ARCHIVED_PROPOSAL),
+                    ("openspec/changes/archive/2026-08-28-retire-legacy-feed/tasks.md", TASKS),
+                ],
+            )
+            .await;
+
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            let app = build_app(state);
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let changes = body.as_array().expect("change list must be an array");
+            assert_eq!(changes.len(), 2, "{body}");
+            assert_eq!(changes[0]["slug"], "add-release-notes");
+            assert_eq!(changes[0]["delta_count"], 1);
+            assert_eq!(changes[0]["task_count"], 2);
+            assert_eq!(changes[1]["slug"], "retire-legacy-feed");
+            assert!(changes[1]["archived_at"].as_str().is_some(), "archive date must be projected: {body}");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/add-release-notes")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["slug"], "add-release-notes");
+            assert_eq!(body["title"], "Add release notes");
+            assert_eq!(body["created_from_sha"], sha);
+            assert_eq!(body["deltas"][0]["operation"], "ADDED");
+            assert_eq!(body["deltas"][0]["requirement_key"], "REQ-REL-002");
+            assert_eq!(body["tasks"][0]["done"], false);
+            assert_eq!(body["tasks"][1]["done"], true);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/retire-legacy-feed")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["slug"], "retire-legacy-feed", "the archive basename must not become the identity");
+            assert_eq!(body["archived_at"], "2026-08-28T00:00:00Z");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/no-such-change")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
+
+        /// The other half of 9b-1b's DoD: a broken change file records an
+        /// import error without replacing either projection. The oversized
+        /// tasks file is generated from the parser's published limit, so
+        /// this test exercises the real parser guard rather than copying a
+        /// regular expression or a magic threshold.
+        #[tokio::test]
+        async fn a_broken_change_push_keeps_the_last_good_specs_and_changes_readable() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-broken-change")).await;
+            state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            const PROPOSAL: &str = "# Add release notes\n\n## Why\nReleases need operator-facing notes.\n";
+            const DELTA: &str = "## ADDED Requirements\n\n### Requirement: Releases expose notes\n<!-- id: REQ-REL-002 -->\nEvery release MUST expose operator-facing notes.\n";
+            const TASKS: &str = "## Implementation\n\n- [ ] 1.1 Add the release-notes endpoint\n- [x] 1.2 Add coverage\n";
+            init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let good_sha = push_second_commit_with_files(
+                &disk_path,
+                "main",
+                &[
+                    ("openspec/changes/add-release-notes/proposal.md", PROPOSAL),
+                    ("openspec/changes/add-release-notes/tasks.md", TASKS),
+                    ("openspec/changes/add-release-notes/specs/release/spec.md", DELTA),
+                ],
+            )
+            .await;
+
+            let deps = spec_import_deps(&state);
+            let first = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &good_sha).await).await;
+            assert!(matches!(first, crate::dlq::HandlerOutcome::Handled), "got {first:?}");
+
+            let broken_tasks = (0..=spec::MAX_TASKS).map(|n| format!("- [ ] generated task {n}\n")).collect::<String>();
+            let broken_sha = push_second_commit(&disk_path, "main", "openspec/changes/add-release-notes/tasks.md", broken_tasks.as_bytes()).await;
+            let second = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &good_sha, &broken_sha).await).await;
+            assert!(matches!(second, crate::dlq::HandlerOutcome::Handled), "a parse failure is recorded, not retried: {second:?}");
+
+            let app = build_app(state);
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["source_sha"], broken_sha);
+            assert_eq!(body["last_good_sha"], good_sha);
+            assert!(body["parse_error"].as_str().unwrap_or_default().contains("tasks.md"), "{body}");
+            assert_eq!(body["capabilities"][0]["key"], "release", "last good spec projection must survive");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/add-release-notes")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["created_from_sha"], good_sha, "last good change projection must survive");
+            assert_eq!(body["tasks"].as_array().unwrap().len(), 2, "broken import must not replace the old task list");
+        }
+
+        /// Task 9b-2's D15/D19 proof: scope is declared in the real
+        /// OpenSpec tree for three real repositories, execution rows start
+        /// as PLANNED, one row advances, and a later unrelated edit to the
+        /// spec repository does not reset that status.
+        #[tokio::test]
+        async fn a_scoped_change_creates_planned_repository_changes_and_reimport_preserves_status() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (spec_repo, spec_disk_path) = create_test_repo(&state, &unique("spec-repo-scope")).await;
+            state.system_repositories.add(system_id, spec_repo, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            let mut implementation_repos = Vec::new();
+            for role in [
+                metadata::SystemRepositoryRole::Implementation,
+                metadata::SystemRepositoryRole::Infrastructure,
+                metadata::SystemRepositoryRole::Test,
+            ] {
+                let (repo_id, disk_path) = create_test_repo(&state, &unique("implementation-repo")).await;
+                state.system_repositories.add(system_id, repo_id, role).await.unwrap();
+                implementation_repos.push((repo_id, disk_path));
+            }
+            let scope_yaml = format!(
+                "repositories:\n  - repo_id: {}\n  - repo_id: {}\n  - repo_id: {}\n",
+                implementation_repos[0].0, implementation_repos[1].0, implementation_repos[2].0
+            );
+            const PROPOSAL: &str = "# Coordinate release notes\n\n## Why\nAll release components need the same contract.\n";
+            const DELTA: &str = "## ADDED Requirements\n\n### Requirement: Releases expose notes\n<!-- id: REQ-REL-003 -->\nEvery release MUST expose operator-facing notes.\n";
+            const TASKS: &str = "## Implementation\n\n- [ ] 1.1 Implement the contract in every repository\n";
+
+            init_branch_with_commit(&spec_disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let good_sha = push_second_commit_with_files(
+                &spec_disk_path,
+                "main",
+                &[
+                    ("openspec/changes/coordinate-release-notes/proposal.md", PROPOSAL),
+                    ("openspec/changes/coordinate-release-notes/tasks.md", TASKS),
+                    ("openspec/changes/coordinate-release-notes/scope.yaml", &scope_yaml),
+                    ("openspec/changes/coordinate-release-notes/specs/release/spec.md", DELTA),
+                ],
+            )
+            .await;
+            let deps = spec_import_deps(&state);
+            let first = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &"0".repeat(40), &good_sha).await).await;
+            assert!(matches!(first, crate::dlq::HandlerOutcome::Handled), "got {first:?}");
+
+            let planned = state.spec.list_repository_changes(system_id.as_uuid(), "coordinate-release-notes").await.unwrap();
+            assert_eq!(planned.len(), 3, "scope.yaml must create one execution row per repository");
+            assert!(planned.iter().all(|change| change.status == spec::RepositoryChangeStatus::Planned), "all rows start PLANNED: {planned:?}");
+
+            state
+                .spec
+                .advance_repository_change(
+                    system_id.as_uuid(),
+                    "coordinate-release-notes",
+                    implementation_repos[0].0,
+                    spec::RepositoryChangeStatus::Ready,
+                )
+                .await
+                .unwrap();
+            state
+                .spec
+                .advance_repository_change(
+                    system_id.as_uuid(),
+                    "coordinate-release-notes",
+                    implementation_repos[0].0,
+                    spec::RepositoryChangeStatus::InProgress,
+                )
+                .await
+                .unwrap();
+
+            let edited_proposal = "# Coordinate release notes\n\n## Why\nThe contract now includes rollout telemetry.\n";
+            let edited_sha = push_second_commit(&spec_disk_path, "main", "openspec/changes/coordinate-release-notes/proposal.md", edited_proposal.as_bytes()).await;
+            let second = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &good_sha, &edited_sha).await).await;
+            assert!(matches!(second, crate::dlq::HandlerOutcome::Handled), "got {second:?}");
+
+            let after_reimport = state.spec.list_repository_changes(system_id.as_uuid(), "coordinate-release-notes").await.unwrap();
+            assert_eq!(after_reimport.len(), 3, "scope rows remain complete after reimport");
+            let progressed = after_reimport.iter().find(|change| change.repo_id == implementation_repos[0].0).unwrap();
+            assert_eq!(progressed.status, spec::RepositoryChangeStatus::InProgress, "reimport must preserve execution status");
+            assert!(after_reimport.iter().filter(|change| change.repo_id != implementation_repos[0].0).all(|change| change.status == spec::RepositoryChangeStatus::Planned));
+        }
+
+        /// Tasks 9b-3/9b-4 proof: one immutable baseline is taken for the
+        /// real SPEC repository and every scoped implementation repository,
+        /// then the complete change is read back over the real HTTP router.
+        /// A later push changes a repository's live default-branch tip but
+        /// never changes the stored snapshot; attempting to re-baseline the
+        /// same change is rejected.
+        #[tokio::test]
+        async fn a_change_snapshot_pins_real_spec_and_scoped_repository_heads() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (spec_repo, spec_disk_path) = create_test_repo(&state, &unique("spec-repo-snapshot")).await;
+            state.system_repositories.add(system_id, spec_repo, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            let mut implementation_repos = Vec::new();
+            for role in [metadata::SystemRepositoryRole::Implementation, metadata::SystemRepositoryRole::Infrastructure, metadata::SystemRepositoryRole::Test] {
+                let (repo_id, disk_path) = create_test_repo(&state, &unique("implementation-repo-snapshot")).await;
+                state.system_repositories.add(system_id, repo_id, role).await.unwrap();
+                init_branch_with_commit(&disk_path, "main", "README.md", b"baseline\n").await;
+                implementation_repos.push((repo_id, disk_path));
+            }
+
+            const PROPOSAL: &str = "# Pin release baseline\n\n## Why\nEvery participating repository needs a reproducible starting point.\n";
+            const TASKS: &str = "## Implementation\n\n- [ ] 1.1 Record every repository baseline\n";
+            let scope_yaml = format!(
+                "repositories:\n  - repo_id: {}\n  - repo_id: {}\n  - repo_id: {}\n",
+                implementation_repos[0].0, implementation_repos[1].0, implementation_repos[2].0
+            );
+            init_branch_with_commit(&spec_disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let spec_sha = push_second_commit_with_files(
+                &spec_disk_path,
+                "main",
+                &[
+                    ("openspec/changes/pin-release-baseline/proposal.md", PROPOSAL),
+                    ("openspec/changes/pin-release-baseline/tasks.md", TASKS),
+                    ("openspec/changes/pin-release-baseline/scope.yaml", &scope_yaml),
+                ],
+            )
+            .await;
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &"0".repeat(40), &spec_sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            let targets = state.spec.list_snapshot_targets(system_id.as_uuid(), "pin-release-baseline").await.unwrap();
+            assert_eq!(targets.len(), 4, "snapshot must include SPEC plus all three scoped repositories");
+            assert!(targets.contains(&spec_repo), "the dedicated SPEC repository is part of the uniform baseline");
+
+            let mut inputs = Vec::new();
+            for repo_id in &targets {
+                let branch = state.git_backend.resolve_head(*repo_id).await.unwrap().expect("real fixture repositories have a default branch");
+                let tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), *repo_id, &branch).await.unwrap();
+                inputs.push(spec::ChangeSnapshotInput { repo_id: *repo_id, base_sha: tip.to_string() });
+            }
+            let snapshots = state.spec.create_change_snapshot(system_id.as_uuid(), "pin-release-baseline", &inputs).await.unwrap();
+            assert_eq!(snapshots.len(), 4, "one immutable snapshot row per target repository");
+            assert!(snapshots.iter().all(|snapshot| snapshot.base_sha.len() == 40), "baselines must contain real commit SHAs: {snapshots:?}");
+            let taken_at = snapshots[0].taken_at;
+            assert!(snapshots.iter().all(|snapshot| snapshot.taken_at == taken_at), "one snapshot operation shares one timestamp");
+
+            let repeated = state.spec.create_change_snapshot(system_id.as_uuid(), "pin-release-baseline", &inputs).await.unwrap();
+            assert_eq!(repeated, snapshots, "repeating the same snapshot request is idempotent");
+
+            let old_impl_sha = inputs.iter().find(|input| input.repo_id == implementation_repos[0].0).unwrap().base_sha.clone();
+            let live_new_impl_sha = push_second_commit(&implementation_repos[0].1, "main", "README.md", b"changed after baseline\n").await;
+            assert_ne!(live_new_impl_sha, old_impl_sha, "the real implementation repository must move after snapshot");
+            let stored = state.spec.list_change_snapshots(system_id.as_uuid(), "pin-release-baseline").await.unwrap();
+            let stored_impl = stored.iter().find(|snapshot| snapshot.repo_id == implementation_repos[0].0).unwrap();
+            assert_eq!(stored_impl.base_sha, old_impl_sha, "a later push must not mutate the immutable baseline");
+            assert_eq!(stored_impl.taken_at, taken_at);
+
+            let mut attempted_rebaseline = inputs;
+            attempted_rebaseline.iter_mut().find(|input| input.repo_id == implementation_repos[0].0).unwrap().base_sha = live_new_impl_sha;
+            let error = state.spec.create_change_snapshot(system_id.as_uuid(), "pin-release-baseline", &attempted_rebaseline).await.unwrap_err();
+            assert!(matches!(error, common::Error::InvalidInput(ref message) if message.contains("immutable")), "re-baselining must be rejected: {error:?}");
+            let after_rejection = state.spec.list_change_snapshots(system_id.as_uuid(), "pin-release-baseline").await.unwrap();
+            assert_eq!(after_rejection, snapshots, "a rejected re-baseline must not partially mutate any snapshot row");
+
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let app = build_app(state);
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/pin-release-baseline")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["slug"], "pin-release-baseline");
+            assert_eq!(body["deltas"].as_array().unwrap().len(), 0, "the change has no delta files in this fixture");
+            assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
+            assert_eq!(body["scope"].as_array().unwrap().len(), 3, "HTTP must expose the three repositories declared in scope.yaml");
+            assert_eq!(body["repository_changes"].as_array().unwrap().len(), 3, "HTTP must expose all scoped repository execution rows");
+            assert!(body["repository_changes"].as_array().unwrap().iter().all(|row| row["status"] == "PLANNED"), "snapshot creation does not mutate lifecycle status: {body}");
+            assert_eq!(body["snapshots"].as_array().unwrap().len(), 4, "HTTP must expose SPEC plus three immutable baselines");
+            assert!(body["snapshots"].as_array().unwrap().iter().all(|row| row["base_sha"].as_str().unwrap().len() == 40), "HTTP must expose real baseline SHAs: {body}");
+        }
+
+        /// 9b-5's route-level proof: the baseline action resolves the
+        /// current tips of one real SPEC repository and three real scoped
+        /// repositories through the application router. The store-level
+        /// test above proves immutability; this test proves the HTTP action
+        /// does not accept a caller-fabricated SHA or silently assume N=1.
+        #[tokio::test]
+        async fn snapshot_action_pins_one_spec_and_three_real_repository_heads_over_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (spec_repo, spec_disk_path) = create_test_repo(&state, &unique("spec-repo-route-snapshot")).await;
+            state.system_repositories.add(system_id, spec_repo, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            let mut implementation_repos = Vec::new();
+            for role in [metadata::SystemRepositoryRole::Implementation, metadata::SystemRepositoryRole::Infrastructure, metadata::SystemRepositoryRole::Test] {
+                let (repo_id, disk_path) = create_test_repo(&state, &unique("implementation-repo-route-snapshot")).await;
+                state.system_repositories.add(system_id, repo_id, role).await.unwrap();
+                init_branch_with_commit(&disk_path, "main", "README.md", b"real baseline\n").await;
+                implementation_repos.push(repo_id);
+            }
+
+            const PROPOSAL: &str = "# Route snapshot\n\n## Why\nThe route must capture the whole change baseline.\n";
+            const TASKS: &str = "## Implementation\n\n- [ ] 1.1 Capture all repository tips\n";
+            let scope_yaml = format!(
+                "repositories:\n  - repo_id: {}\n  - repo_id: {}\n  - repo_id: {}\n",
+                implementation_repos[0], implementation_repos[1], implementation_repos[2]
+            );
+            init_branch_with_commit(&spec_disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let spec_sha = push_second_commit_with_files(
+                &spec_disk_path,
+                "main",
+                &[
+                    ("openspec/changes/route-snapshot/proposal.md", PROPOSAL),
+                    ("openspec/changes/route-snapshot/tasks.md", TASKS),
+                    ("openspec/changes/route-snapshot/scope.yaml", &scope_yaml),
+                ],
+            )
+            .await;
+            let deps = spec_import_deps(&state);
+            let imported = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &"0".repeat(40), &spec_sha).await).await;
+            assert!(matches!(imported, crate::dlq::HandlerOutcome::Handled), "got {imported:?}");
+
+            let snapshot_uri = format!("/systems/{system_id}/spec/changes/route-snapshot/snapshot");
+            let app = build_app(state);
+            let (status, body) = post_json_as(&app, Some(&alice), &snapshot_uri, serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let snapshots = body.as_array().expect("snapshot response must be an array");
+            assert_eq!(snapshots.len(), 4, "the action must cover SPEC plus all three scoped repositories");
+            assert!(snapshots.iter().all(|row| row["base_sha"].as_str().unwrap_or_default().len() == 40), "all baselines must be real commit SHAs: {body}");
+        }
+
+        async fn push_second_commit_with_files(disk_path: &std::path::Path, branch: &str, files: &[(&str, &str)]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", branch, disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            for (file_name, content) in files {
+                let file_path = work_dir.path().join(file_name);
+                std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+                std::fs::write(file_path, content).unwrap();
+            }
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-m", "add OpenSpec changes"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, "HEAD").await
         }
     }
 
@@ -16802,6 +17198,7 @@ mod tests {
                 pool.clone(),
                 state.authorizer.clone(),
                 state.metadata.clone(),
+                state.spec.clone(),
                 git_backend.clone(),
                 state.search_index.clone(),
                 merge_requests.clone(),
@@ -16924,6 +17321,7 @@ mod tests {
                 pool.clone(),
                 state.authorizer.clone(),
                 state.metadata.clone(),
+                state.spec.clone(),
                 git_backend.clone(),
                 state.search_index.clone(),
                 merge_requests.clone(),

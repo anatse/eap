@@ -2879,6 +2879,182 @@ paths:
           description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
         "404":
           description: This repository has never declared an openspec/specs/ tree, or no requirement with this key exists in the current projection.
+  /systems/{id}/spec/changes:
+    get:
+      operationId: getSpecChanges
+      summary: List the current OpenSpec changes for a System (Phase 9, 9b-1b).
+      description: >
+        Reads the System-level change projection imported from the SPEC
+        repository's `openspec/changes/` tree. The list is ordered by the
+        stable change slug. Archived changes remain addressable by their
+        original slug; their archive date is returned separately as
+        `archived_at`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The projected OpenSpec changes, possibly an empty list.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SpecChangeSummary"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
+  /systems/{id}/spec/changes/{slug}:
+    get:
+      operationId: getSpecChange
+      summary: Read one OpenSpec change by its stable slug (Phase 9, 9b-4).
+      description: >
+        Returns the raw proposal, parsed requirement deltas and parsed
+        checklist tasks, plus the repositories in scope, their execution
+        lifecycle and immutable baseline snapshots. For an archived change,
+        `slug` is the original active slug rather than the date-prefixed
+        archive directory name.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The complete projected change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChange"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
+        "404":
+          description: No change with this slug exists in the current projection.
+  /systems/{id}/spec/changes/{slug}/snapshot:
+    post:
+      operationId: createSpecChangeSnapshot
+      summary: Pin the current baseline for a multi-repository OpenSpec change (Phase 9, 9b-5).
+      description: >
+        Resolves the real default-branch tip of the SPEC repository and every
+        repository declared by scope.yaml, then stores one immutable baseline
+        per repository. The request body is {} and caller-supplied SHAs are
+        not accepted. Authorization is write access to the SPEC repository.
+        Repeating the same request is idempotent; a changed live tip never
+        rewrites an existing snapshot.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Immutable baselines for the SPEC repository and all scoped repositories.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SpecChangeSnapshot"
+        "400":
+          description: The path does not name a SYSTEM node or the change data is invalid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write access to the SPEC repository.
+        "404":
+          description: No change with this slug exists.
+        "409":
+          description: A target repository has no committed default branch.
+  /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt:
+    post:
+      operationId: adoptSpecChange
+      summary: Adopt one OpenSpec change into a repository's agent queue (Phase 9, 9c-2).
+      description: >
+        Materializes every task from the System change into the selected
+        implementation repository's agent_task queue. The operation is
+        idempotent, preserves links to the source spec_change_task and
+        repository_change rows, and advances that repository change to
+        IN_PROGRESS. It requires write access to the System and read access
+        to the implementation repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Adopted queue tasks and the repository change's active status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChangeAdoptionResponse"
+        "400":
+          description: The change has no tasks or cannot be started from its current lifecycle state.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write access to the System or read access to the repository.
+        "404":
+          description: The change or repository is not in the declared scope.
   /systems/{id}/spec/requirement-ids:
     post:
       operationId: allocateRequirementIds
@@ -5192,6 +5368,33 @@ components:
         updated_at:
           type: string
           format: date-time
+        spec_change_task_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Source OpenSpec task, when this queue item was adopted from a System change.
+        repository_change_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: System change execution row, when this queue item was adopted.
+    SpecChangeAdoptionResponse:
+      type: object
+      required: [repo_id, repository_change_id, repository_change_status, tasks]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        repository_change_id:
+          type: string
+          format: uuid
+        repository_change_status:
+          type: string
+          enum: [in_progress]
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentTaskResponse"
     BlameLineResponse:
       type: object
       required: [oid, author, author_time, summary, line_number, content]
@@ -5741,6 +5944,133 @@ components:
             $ref: "#/components/schemas/SpecScenario"
         capability_key:
           type: string
+    SpecChangeSummary:
+      type: object
+      required: [slug, created_from_sha, delta_count, task_count]
+      properties:
+        slug:
+          type: string
+          description: Stable change identity, independent of archive directory naming.
+        title:
+          type: string
+          nullable: true
+        created_from_sha:
+          type: string
+          description: Commit whose tree produced this projection.
+        archived_at:
+          type: string
+          format: date-time
+          nullable: true
+        delta_count:
+          type: integer
+        task_count:
+          type: integer
+    SpecChangeDelta:
+      type: object
+      required: [capability_key, requirement_key, operation, name, text]
+      properties:
+        capability_key:
+          type: string
+        requirement_key:
+          type: string
+          description: Stable or provisional requirement id; it may not exist in the current spec yet.
+        operation:
+          type: string
+          enum: [ADDED, MODIFIED, REMOVED]
+        name:
+          type: string
+        text:
+          type: string
+    SpecChangeTask:
+      type: object
+      required: [text, done]
+      properties:
+        section:
+          type: string
+          nullable: true
+        number:
+          type: string
+          nullable: true
+        text:
+          type: string
+        done:
+          type: boolean
+    SpecChange:
+      type: object
+      required: [slug, created_from_sha, deltas, tasks, scope, repository_changes, snapshots]
+      properties:
+        slug:
+          type: string
+        title:
+          type: string
+          nullable: true
+        proposal:
+          type: string
+          nullable: true
+        created_from_sha:
+          type: string
+        archived_at:
+          type: string
+          format: date-time
+          nullable: true
+        deltas:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecChangeDelta"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecChangeTask"
+        scope:
+          type: array
+          description: Repository UUIDs declared by scope.yaml; the SPEC repository is not included here.
+          items:
+            type: string
+            format: uuid
+        repository_changes:
+          type: array
+          description: Mutable execution state for every repository declared in scope.yaml.
+          items:
+            $ref: "#/components/schemas/SpecRepositoryChange"
+        snapshots:
+          type: array
+          description: Immutable baseline SHA for the SPEC repository and scoped repositories.
+          items:
+            $ref: "#/components/schemas/SpecChangeSnapshot"
+    SpecRepositoryChange:
+      type: object
+      required: [id, spec_change_id, repo_id, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        spec_change_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PLANNED, READY, IN_PROGRESS, COMPLETED, VERIFIED, MERGED]
+      description: One repository's mutable execution state; reimport does not reset it.
+    SpecChangeSnapshot:
+      type: object
+      required: [spec_change_id, repo_id, base_sha, taken_at]
+      properties:
+        spec_change_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        base_sha:
+          type: string
+          description: Commit SHA pinned when the baseline was taken.
+        taken_at:
+          type: string
+          format: date-time
+      description: Immutable baseline for one repository participating in a change.
     AllocateRequirementIdsResponse:
       type: object
       required: [ids]

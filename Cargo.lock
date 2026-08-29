@@ -73,6 +73,7 @@ dependencies = [
  "search",
  "serde",
  "serde_json",
+ "spec",
  "sqlx",
  "tempfile",
  "test-support",

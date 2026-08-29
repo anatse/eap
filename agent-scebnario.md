@@ -65,3 +65,42 @@ OpenSpec projection, чтение требований и связка «спе�
 агента → изменение → проверка → MR» работают. Полного автономного planner-а,
 который превращает произвольную спецификацию в готовый код без участия
 агента, в текущей версии ещё нет.
+
+## Phase 9: multi-repository и adoption — новый зафиксированный прогон
+
+29 августа 2026 года отдельный стендовый сценарий создал один System,
+спецификацию и три независимых pull-зеркала с реальной Git-историей. Реальный
+агентский PAT через `/mcp` выполнил чтение возможностей и требования, увидел
+системное изменение с областью из трёх репозиториев и четыре immutable
+snapshot-а (SPEC плюс три implementation-репозитория).
+
+Затем агент вызвал `adopt_spec_change` для одного implementation-репозитория:
+две строки `agent_task` были созданы со ссылками на `spec_change_task` и
+`repository_change`, а статус изменился `PLANNED → IN_PROGRESS`. Агент реально
+захватил одну задачу, после reimport SPEC-репозитория завершил её; ссылки не
+исчезли. REST-эквивалент adoption также добавлен и задекларирован в OpenAPI.
+
+Итог живого прогона: **18 проверок пройдены, 0 ошибок**. Машинные ответы без
+токенов: [phase9-adoption-verified-3](demo/evidence/phase9-adoption-verified-3/).
+Ключевые файлы: [adoption](demo/evidence/phase9-adoption-verified-3/mcp-adopt-spec-change.json),
+[REST retry](demo/evidence/phase9-adoption-verified-3/rest-adopt-spec-change.json),
+[claim](demo/evidence/phase9-adoption-verified-3/mcp-claim-task.json),
+[complete](demo/evidence/phase9-adoption-verified-3/mcp-complete-task.json),
+[final change](demo/evidence/phase9-adoption-verified-3/mcp-get-spec-change.json).
+
+Профильные проверки после реализации: metadata **184/184**, server
+`tests::spec_lifecycle::` **7/7**, OpenAPI contract **4/4**, `cargo check`
+для `agentgw` и `server` — успешно. Миграция `0070-agent-task-spec-links.sql`
+применена к Minikube PostgreSQL. Коммит не создавался.
+
+### 9c-3: агент видит задачи изменения по репозиториям
+
+В следующем живом прогоне добавлена MCP-возможность `list_change_tasks`.
+После adoption агент получил агрегированный ответ по всем трём репозиториям
+из scope изменения: у выбранного implementation-репозитория были видны две
+задачи, и у каждой сохранились ссылки на исходную задачу спецификации и строку
+жизненного цикла репозитория.
+
+Итог прогона: **19 проверок пройдены, 0 ошибок**. Полные машинные результаты:
+[phase9-adoption-verified-5](demo/evidence/phase9-adoption-verified-5/).
+Ключевой артефакт: [агрегация задач через MCP](demo/evidence/phase9-adoption-verified-5/mcp-list-change-tasks.json).

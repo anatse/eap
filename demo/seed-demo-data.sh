@@ -21,6 +21,10 @@ set -eu
 
 BASE="${APP_BASE_URL:-http://127.0.0.1:8080}"
 KEYCLOAK_TOKEN_URL="${KEYCLOAK_TOKEN_URL:-http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token}"
+# Optional flags for the local HTTPS stand, e.g. `CURL_EXTRA_ARGS=-k`.
+# Plain HTTP remains the default for existing demo invocations.
+CURL_EXTRA_ARGS="${CURL_EXTRA_ARGS:-}"
+GIT_EXTRA_ARGS="${GIT_EXTRA_ARGS:-}"
 DEMO_USER_ID="11111111-1111-1111-1111-111111111111" # keycloak/realm-export.json's fixed "demo" user id
 
 WORKDIR="$(mktemp -d)"
@@ -28,7 +32,7 @@ trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "== waiting for the server to accept connections =="
 deadline=$(($(date +%s) + 60))
-while ! curl -sf -o /dev/null "$BASE/healthz"; do
+while ! curl $CURL_EXTRA_ARGS -sf -o /dev/null "$BASE/healthz"; do
   if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "server never came up at $BASE" >&2
     exit 1
@@ -44,7 +48,7 @@ echo "== fetching a real Keycloak-signed JWT (client_credentials, platform-serve
 # exit code. Splitting the fetch out lets both real failure modes ("could
 # not reach Keycloak at all" vs. "reached it, but the response wasn't a
 # token") get their own clear, actionable message.
-if ! TOKEN_RESPONSE="$(curl -sf -X POST "$KEYCLOAK_TOKEN_URL" \
+if ! TOKEN_RESPONSE="$(curl $CURL_EXTRA_ARGS -sf -X POST "$KEYCLOAK_TOKEN_URL" \
   -d grant_type=client_credentials -d client_id=platform-server -d client_secret=platform-server-secret)"; then
   echo "failed to reach Keycloak at $KEYCLOAK_TOKEN_URL -- is the keycloak container up and healthy?" >&2
   exit 1
@@ -57,13 +61,13 @@ fi
 AUTH="Authorization: Bearer $OWNER_TOKEN"
 
 echo "== checking whether the demo org already exists =="
-if curl -sf "$BASE/orgs?flat=true" -H "$AUTH" | jq -e '.[] | select(.slug == "demo")' >/dev/null 2>&1; then
+if curl $CURL_EXTRA_ARGS -sf "$BASE/orgs?flat=true" -H "$AUTH" | jq -e '.[] | select(.slug == "demo")' >/dev/null 2>&1; then
   echo "demo org already exists -- already seeded, nothing to do."
   exit 0
 fi
 
 echo "== 1. creating the 'demo' org =="
-ORG_RESP="$(curl -s -o "$WORKDIR/org.json" -w '%{http_code}' -X POST "$BASE/orgs" \
+ORG_RESP="$(curl $CURL_EXTRA_ARGS -s -o "$WORKDIR/org.json" -w '%{http_code}' -X POST "$BASE/orgs" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"name":"Demo Platform","slug":"demo"}')"
 [ "$ORG_RESP" = "201" ] || { echo "POST /orgs -> $ORG_RESP (expected 201): $(cat "$WORKDIR/org.json")" >&2; exit 1; }
@@ -71,7 +75,7 @@ ORG_ID="$(jq -r '.id' "$WORKDIR/org.json")"
 ORG_PATH="$(jq -r '.path' "$WORKDIR/org.json")"
 
 echo "== 2. granting the real 'demo' Keycloak user Owner on it =="
-curl -sf -o /dev/null -X POST "$BASE/orgs/$ORG_ID/role-bindings" \
+curl $CURL_EXTRA_ARGS -sf -o /dev/null -X POST "$BASE/orgs/$ORG_ID/role-bindings" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"subject\":\"$DEMO_USER_ID\",\"role\":\"owner\"}"
 
@@ -81,7 +85,7 @@ seed_repo() {
 
   echo "== creating repository '$repo_leaf' =="
   repo_resp_file="$WORKDIR/$repo_leaf.json"
-  status="$(curl -s -o "$repo_resp_file" -w '%{http_code}' -X POST "$BASE/repos" \
+  status="$(curl $CURL_EXTRA_ARGS -s -o "$repo_resp_file" -w '%{http_code}' -X POST "$BASE/repos" \
     -H "$AUTH" -H 'Content-Type: application/json' \
     -d "{\"path\":\"$repo_leaf\",\"org_id\":\"$ORG_ID\"}")"
   [ "$status" = "201" ] || { echo "POST /repos ($repo_leaf) -> $status: $(cat "$repo_resp_file")" >&2; exit 1; }
@@ -98,7 +102,7 @@ seed_repo() {
   git -C "$work" commit -q -m "Initial commit"
 
   git -C "$work" remote add origin "$clone_url"
-  git -C "$work" -c "http.extraHeader=$AUTH" push -q origin main
+  git -C "$work" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
   printf '%s\n' "$repo_id"
 }
@@ -121,7 +125,7 @@ EOF
 chmod +x "$WORK/greet.sh"
 git -C "$WORK" add greet.sh
 git -C "$WORK" commit -q -m "Add greet.sh"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin main
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
 echo "=== repo 2: sample-service (with an open merge request) ==="
 SAMPLE_ID="$(seed_repo "sample-service" "# sample-service
@@ -138,7 +142,7 @@ def handle(request):
 EOF
 git -C "$WORK" add src/main.py
 git -C "$WORK" commit -q -m "Add a minimal request handler"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin main
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
 git -C "$WORK" checkout -q -b feature/add-health-check
 cat >"$WORK/src/main.py" <<'EOF'
@@ -151,15 +155,15 @@ def health_check(request):
 EOF
 git -C "$WORK" add src/main.py
 git -C "$WORK" commit -q -m "Add a health_check endpoint"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin feature/add-health-check
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin feature/add-health-check
 
 MR_RESP_FILE="$WORKDIR/mr.json"
-status="$(curl -s -o "$MR_RESP_FILE" -w '%{http_code}' -X POST "$BASE/repos/$SAMPLE_ID/merge-requests" \
+status="$(curl $CURL_EXTRA_ARGS -s -o "$MR_RESP_FILE" -w '%{http_code}' -X POST "$BASE/repos/$SAMPLE_ID/merge-requests" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"source_branch":"feature/add-health-check","target_branch":"main","title":"Add a health_check endpoint","description":"Adds a simple health_check function alongside the existing handler."}')"
 if [ "$status" = "201" ]; then
   MR_ID="$(jq -r '.id' "$MR_RESP_FILE")"
-  curl -sf -o /dev/null -X POST "$BASE/repos/$SAMPLE_ID/merge-requests/$MR_ID/reviews" \
+  curl $CURL_EXTRA_ARGS -sf -o /dev/null -X POST "$BASE/repos/$SAMPLE_ID/merge-requests/$MR_ID/reviews" \
     -H "$AUTH" -H 'Content-Type: application/json' \
     -d '{"state":"commented","body":"Looks good -- might be worth adding a status code too, but fine as a first pass."}'
 else

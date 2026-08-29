@@ -79,6 +79,8 @@ pub struct AgentTaskResponse {
     pub author_subject: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub spec_change_task_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
 }
 
 impl From<AgentTask> for AgentTaskResponse {
@@ -96,6 +98,8 @@ impl From<AgentTask> for AgentTaskResponse {
             author_subject: t.author_subject,
             created_at: t.created_at,
             updated_at: t.updated_at,
+            spec_change_task_id: t.spec_change_task_id,
+            repository_change_id: t.repository_change_id,
         }
     }
 }

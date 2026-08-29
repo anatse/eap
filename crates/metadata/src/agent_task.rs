@@ -95,11 +95,29 @@ pub struct AgentTask {
     pub author_subject: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Present for tasks adopted from one OpenSpec change; NULL for a
+    /// manually-created queue item.
+    pub spec_change_task_id: Option<Uuid>,
+    /// Present together with `spec_change_task_id` and identifies the
+    /// implementation repository's execution row.
+    pub repository_change_id: Option<Uuid>,
 }
 
 #[async_trait]
 pub trait AgentTaskRepository: Send + Sync {
     async fn create(&self, id: Uuid, repo_id: RepoId, title: &str, description: &str, priority: AgentTaskPriority, author_subject: &str) -> Result<AgentTask>;
+
+    /// Idempotently adopts every source task of one repository change into
+    /// the repo-scoped queue. The unique pair in the database means a
+    /// repeated adoption or a concurrent retry cannot duplicate work.
+    async fn adopt(
+        &self,
+        spec_change_id: Uuid,
+        repository_change_id: Uuid,
+        repo_id: RepoId,
+        change_slug: &str,
+        author_subject: &str,
+    ) -> Result<Vec<AgentTask>>;
 
     async fn get(&self, id: Uuid) -> Result<AgentTask>;
 
@@ -146,7 +164,22 @@ impl PostgresAgentTaskRepository {
     }
 }
 
-type Row = (Uuid, Uuid, String, String, String, String, Option<String>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, DateTime<Utc>, DateTime<Utc>);
+type Row = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    String,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    Option<Uuid>,
+    Option<Uuid>,
+);
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
     Ok(AgentTask {
@@ -162,8 +195,12 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         author_subject: row.9,
         created_at: row.10,
         updated_at: row.11,
+        spec_change_task_id: row.12,
+        repository_change_id: row.13,
     })
 }
+
+const TASK_COLUMNS: &str = "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id";
 
 /// Disambiguates a failed state-changing CAS: does the row not exist at
 /// all, is it in the wrong state, or (for `release`/`complete`) is it
@@ -186,10 +223,10 @@ async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &st
 #[async_trait]
 impl AgentTaskRepository for PostgresAgentTaskRepository {
     async fn create(&self, id: Uuid, repo_id: RepoId, title: &str, description: &str, priority: AgentTaskPriority, author_subject: &str) -> Result<AgentTask> {
-        let query = "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject) \
+        let query = format!("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject) \
              VALUES ($1, $2, $3, $4, $5, $6) \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Row = sqlx::query_as(query)
+             RETURNING {TASK_COLUMNS}");
+        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
             .bind(repo_id.as_uuid())
             .bind(title)
@@ -202,24 +239,58 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         row_to_task(row)
     }
 
+    async fn adopt(
+        &self,
+        spec_change_id: Uuid,
+        repository_change_id: Uuid,
+        repo_id: RepoId,
+        change_slug: &str,
+        author_subject: &str,
+    ) -> Result<Vec<AgentTask>> {
+        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, spec_change_task_id, repository_change_id) \
+             SELECT gen_random_uuid(), $3, \
+                    'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
+                    CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
+                    'Adopted from OpenSpec change ' || $4 || ': ' || sct.text, \
+                    'normal', $5, sct.id, $2 \
+             FROM spec_change_task sct \
+             WHERE sct.spec_change_id = $1 \
+             ON CONFLICT (spec_change_task_id, repository_change_id) \
+             WHERE spec_change_task_id IS NOT NULL AND repository_change_id IS NOT NULL DO NOTHING";
+        sqlx::query(insert)
+            .bind(spec_change_id)
+            .bind(repository_change_id)
+            .bind(repo_id.as_uuid())
+            .bind(change_slug)
+            .bind(author_subject)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to adopt OpenSpec tasks: {e}")))?;
+
+        let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE repository_change_id = $1 ORDER BY created_at, id");
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(repository_change_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read adopted OpenSpec tasks: {e}")))?;
+        rows.into_iter().map(row_to_task).collect()
+    }
+
     async fn get(&self, id: Uuid) -> Result<AgentTask> {
-        let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
-             FROM agent_task WHERE id = $1";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE id = $1");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         row_to_task(row.ok_or_else(|| Error::NotFound(format!("agent task {id}")))?)
     }
 
     async fn list_for_repo(&self, repo_id: RepoId, status: Option<AgentTaskStatus>) -> Result<Vec<AgentTask>> {
         let rows: Vec<Row> = match status {
             Some(s) => {
-                let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
-                     FROM agent_task WHERE repo_id = $1 AND status = $2 ORDER BY created_at DESC";
-                sqlx::query_as(query).bind(repo_id.as_uuid()).bind(s.as_str()).fetch_all(&self.pool).await
+                let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE repo_id = $1 AND status = $2 ORDER BY created_at DESC");
+                sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(repo_id.as_uuid()).bind(s.as_str()).fetch_all(&self.pool).await
             }
             None => {
-                let query = "SELECT id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at \
-                     FROM agent_task WHERE repo_id = $1 ORDER BY created_at DESC";
-                sqlx::query_as(query).bind(repo_id.as_uuid()).fetch_all(&self.pool).await
+                let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE repo_id = $1 ORDER BY created_at DESC");
+                sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(repo_id.as_uuid()).fetch_all(&self.pool).await
             }
         }
         .map_err(|e| Error::Other(e.to_string()))?;
@@ -227,11 +298,11 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>, priority: Option<AgentTaskPriority>) -> Result<AgentTask> {
-        let query = "UPDATE agent_task SET title = COALESCE($2, title), description = COALESCE($3, description), \
+        let query = format!("UPDATE agent_task SET title = COALESCE($2, title), description = COALESCE($3, description), \
              priority = COALESCE($4, priority), updated_at = now() \
              WHERE id = $1 \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Option<Row> = sqlx::query_as(query)
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
             .bind(title)
             .bind(description)
@@ -243,10 +314,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
-        let query = "UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
+        let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be claimed").await),
@@ -254,10 +325,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn release(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
-        let query = "UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+        let query = format!("UPDATE agent_task SET status = 'open', claimed_by = NULL, claimed_at = NULL, updated_at = now() \
              WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be released").await),
@@ -265,10 +336,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
-        let query = "UPDATE agent_task SET status = 'done', completed_at = now(), updated_at = now() \
+        let query = format!("UPDATE agent_task SET status = 'done', completed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be completed").await),
@@ -276,10 +347,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn cancel(&self, id: Uuid) -> Result<AgentTask> {
-        let query = "UPDATE agent_task SET status = 'cancelled', updated_at = now() \
+        let query = format!("UPDATE agent_task SET status = 'cancelled', updated_at = now() \
              WHERE id = $1 AND status IN ('open', 'in_progress') \
-             RETURNING id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at";
-        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+             RETURNING {TASK_COLUMNS}");
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
             // A missing actor is safe here: the CAS above already
@@ -315,6 +386,75 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn adopt_is_idempotent_and_keeps_both_traceability_links() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        let source_task_one = Uuid::new_v4();
+        let source_task_two = Uuid::new_v4();
+
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("adoption-system-{system_id}"))
+            .bind(format!("adopt_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(spec_repo.as_uuid())
+            .bind(system_id)
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(spec_repo.as_uuid())
+            .bind("adopt-change")
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (task_id, number, text) in [(source_task_one, "1.1", "Implement the API"), (source_task_two, "1.2", "Add the regression test")] {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, $3, $4, $5, false, $6)")
+                .bind(task_id)
+                .bind(spec_change_id)
+                .bind("Implementation")
+                .bind(number)
+                .bind(text)
+                .bind(if number == "1.1" { 0 } else { 1 })
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(implementation_repo.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a").await.unwrap();
+        assert_eq!(adopted.len(), 2);
+        assert!(adopted.iter().all(|task| task.status == AgentTaskStatus::Open && task.spec_change_task_id.is_some() && task.repository_change_id == Some(repository_change_id)));
+        let first_ids: Vec<Uuid> = adopted.iter().map(|task| task.id).collect();
+
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a").await.unwrap();
+        let repeated_ids: Vec<Uuid> = repeated.iter().map(|task| task.id).collect();
+        assert_eq!(repeated_ids, first_ids, "re-adoption must not duplicate queue rows");
+
+        let claimed = tasks.claim(first_ids[0], "agent-a").await.unwrap();
+        assert_eq!(claimed.spec_change_task_id, adopted[0].spec_change_task_id);
+        assert_eq!(tasks.complete(first_ids[0], "agent-a").await.unwrap().status, AgentTaskStatus::Done);
     }
 
     #[tokio::test]

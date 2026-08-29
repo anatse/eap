@@ -39,6 +39,8 @@ export default defineConfig(({ mode }) => {
   // gitignored `.env.local` alongside a matching `https://` API base URL
   // and `APP_TLS_ENABLED=true` on the backend -- see `web/README.md`).
   const httpsEnabled = env.VITE_DEV_HTTPS === 'true'
+  const apiProxyTarget = env.VITE_API_PROXY_TARGET ??
+    (httpsEnabled ? 'https://127.0.0.1:8080' : 'http://127.0.0.1:8080')
 
   return {
     plugins: [react(), tailwindcss()],
@@ -59,6 +61,20 @@ export default defineConfig(({ mode }) => {
       // authenticated API call. Found by hand, not assumed.
       host: '127.0.0.1',
       https: httpsEnabled ? ensureDevCert() : undefined,
+      // The backend also uses a self-signed development certificate. A real
+      // browser may trust the Vite certificate after the one-time warning but
+      // still reject a second certificate on :8080, which surfaces in the UI
+      // as the unhelpful `TypeError: NetworkError`. Keep browser API traffic
+      // same-origin in the HTTPS dev stand; Vite validates neither the
+      // upstream certificate (`secure: false`) nor exposes :8080 directly.
+      proxy: {
+        '/api': {
+          target: apiProxyTarget,
+          changeOrigin: false,
+          secure: false,
+          rewrite: (path: string) => path.replace(/^\/api/, ''),
+        },
+      },
     },
   }
 })

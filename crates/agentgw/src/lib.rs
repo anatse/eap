@@ -1,7 +1,7 @@
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
 //!
-//! Exposes a first, real, read-only slice of platform capabilities as
+//! Exposes real, typed platform capabilities as
 //! typed MCP tools (`rmcp`, the official
 //! `modelcontextprotocol/rust-sdk` crate) so an agent consumes them
 //! without HTML scraping or a reverse-engineered REST client — the same
@@ -168,7 +168,7 @@
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
-use common::RepoId;
+use common::{OrgId, RepoId};
 use git::GitBackend;
 use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
@@ -274,6 +274,11 @@ pub struct AgentGateway {
     db_pool: PgPool,
     authorizer: Arc<dyn Authorizer>,
     metadata: Arc<dyn MetadataRepository>,
+    /// Phase 9/9c-1: the Postgres projection of Git-authored OpenSpec
+    /// capabilities, requirements and System-level changes. Git remains the
+    /// source of truth; MCP reads this projection just like the REST routes
+    /// do, so an agent never has to scrape markdown or rebuild scope.
+    spec: Arc<spec::SpecStore>,
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
@@ -351,6 +356,7 @@ impl AgentGateway {
         db_pool: PgPool,
         authorizer: Arc<dyn Authorizer>,
         metadata: Arc<dyn MetadataRepository>,
+        spec: Arc<spec::SpecStore>,
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
@@ -375,6 +381,7 @@ impl AgentGateway {
             db_pool,
             authorizer,
             metadata,
+            spec,
             git_backend,
             search_index,
             merge_requests,
@@ -470,6 +477,26 @@ impl AgentGateway {
             }
         }
         Ok(())
+    }
+
+    /// Phase 9/9c-1: System-scoped reads use the System as their resource,
+    /// just like the REST change routes. A change may name repositories the
+    /// caller cannot independently write, so checking one implementation
+    /// repository here would be both too broad and the wrong boundary.
+    async fn authorize_system_tool(&self, claims: &Claims, system_id: Uuid, action: Action, tool: &str) -> Result<(), McpError> {
+        let org = self
+            .organizations
+            .get_organization(OrgId::new(system_id))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve System: {e}"), None))?;
+        if org.kind != metadata::OrgKind::System {
+            return Err(McpError::invalid_request("system_id must identify an ORGANIZATION with kind SYSTEM", None));
+        }
+        self.authorizer
+            .enforce(claims, Resource::Organization(OrgId::new(system_id)), action)
+            .await
+            .map_err(|_| McpError::invalid_request(format!("not authorized to {} this System", action.as_str()), None))?;
+        self.check_tool_allowed(claims, tool)
     }
 
     /// A branch/tag short name, a full `refs/heads/...` name, or a raw
@@ -1090,6 +1117,162 @@ pub struct RepositorySummary {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListRepositoriesOutput {
     pub repositories: Vec<RepositorySummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListCapabilitiesParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CapabilitySummary {
+    pub key: String,
+    pub title: Option<String>,
+    pub purpose: Option<String>,
+    pub requirement_count: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListCapabilitiesOutput {
+    pub source_sha: String,
+    pub last_good_sha: Option<String>,
+    pub parse_error: Option<String>,
+    pub capabilities: Vec<CapabilitySummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetRequirementParams {
+    pub repo_id: Uuid,
+    pub requirement_key: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ScenarioOutput {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequirementOutput {
+    pub id: String,
+    pub is_stable: bool,
+    pub name: String,
+    pub text: String,
+    pub scenarios: Vec<ScenarioOutput>,
+    pub capability_key: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetRequirementOutput {
+    pub requirement: RequirementOutput,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListSpecChangesParams {
+    pub system_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SpecChangeSummaryOutput {
+    pub slug: String,
+    pub title: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub delta_count: usize,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListSpecChangesOutput {
+    pub changes: Vec<SpecChangeSummaryOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetSpecChangeParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SpecChangeDeltaOutput {
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub operation: String,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SpecChangeTaskOutput {
+    pub section: Option<String>,
+    pub number: Option<String>,
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RepositoryChangeOutput {
+    pub id: Uuid,
+    pub spec_change_id: Uuid,
+    pub repo_id: Uuid,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeSnapshotOutput {
+    pub spec_change_id: Uuid,
+    pub repo_id: Uuid,
+    pub base_sha: String,
+    pub taken_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetSpecChangeOutput {
+    pub slug: String,
+    pub title: Option<String>,
+    pub proposal: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deltas: Vec<SpecChangeDeltaOutput>,
+    pub tasks: Vec<SpecChangeTaskOutput>,
+    pub scope: Vec<Uuid>,
+    pub repository_changes: Vec<RepositoryChangeOutput>,
+    pub snapshots: Vec<ChangeSnapshotOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AdoptSpecChangeParams {
+    pub system_id: Uuid,
+    pub slug: String,
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AdoptSpecChangeOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub repository_change_status: String,
+    pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListChangeTasksParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeRepositoryTasksOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub repository_change_status: String,
+    pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListChangeTasksOutput {
+    pub slug: String,
+    pub repositories: Vec<ChangeRepositoryTasksOutput>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1969,6 +2152,8 @@ pub struct AgentTaskOutput {
     pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub author_subject: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub spec_change_task_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
 }
 
 impl From<AgentTask> for AgentTaskOutput {
@@ -1985,6 +2170,8 @@ impl From<AgentTask> for AgentTaskOutput {
             completed_at: t.completed_at,
             author_subject: t.author_subject,
             created_at: t.created_at,
+            spec_change_task_id: t.spec_change_task_id,
+            repository_change_id: t.repository_change_id,
         }
     }
 }
@@ -2060,6 +2247,267 @@ impl AgentGateway {
         }
 
         Ok(Json(ListRepositoriesOutput { repositories }))
+    }
+
+    /// Phase 9/9c-1: list the current projected capabilities of a
+    /// repository. This is a read of the platform's parsed OpenSpec model,
+    /// not a fresh markdown parse, so the agent also sees source health and
+    /// the last-good SHA when a later push was malformed.
+    #[tool(name = "list_capabilities", description = "List the projected OpenSpec capabilities in a repository, including projection health")]
+    async fn list_capabilities(
+        &self,
+        Parameters(params): Parameters<ListCapabilitiesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_capabilities", None).await?;
+        let stored = self
+            .spec
+            .get_specs(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no projected OpenSpec tree", None))?;
+        let capabilities = stored
+            .capabilities
+            .into_iter()
+            .map(|capability| CapabilitySummary {
+                key: capability.id,
+                title: capability.title,
+                purpose: capability.purpose,
+                requirement_count: capability.requirements.len(),
+            })
+            .collect();
+        Ok(Json(ListCapabilitiesOutput { source_sha: stored.source_sha, last_good_sha: stored.last_good_sha, parse_error: stored.parse_error, capabilities }))
+    }
+
+    /// Phase 9/9c-1: resolve one stable requirement id from the projected
+    /// model, returning its scenarios and owning capability so the agent can
+    /// use the requirement as a traceability root without reading markdown.
+    #[tool(name = "get_requirement", description = "Read one projected OpenSpec requirement by stable or provisional id")]
+    async fn get_requirement(
+        &self,
+        Parameters(params): Parameters<GetRequirementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetRequirementOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_requirement", None).await?;
+        let stored = self
+            .spec
+            .get_specs(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no projected OpenSpec tree", None))?;
+        let found = stored.capabilities.iter().find_map(|capability| {
+            capability
+                .requirements
+                .iter()
+                .find(|requirement| requirement.id.as_str() == params.requirement_key)
+                .map(|requirement| (capability.id.as_str(), requirement))
+        });
+        let Some((capability_key, requirement)) = found else {
+            return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
+        };
+        Ok(Json(GetRequirementOutput {
+            requirement: RequirementOutput {
+                id: requirement.id.as_str().to_string(),
+                is_stable: requirement.id.is_stable(),
+                name: requirement.name.clone(),
+                text: requirement.text.clone(),
+                scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
+                capability_key: capability_key.to_string(),
+            },
+        }))
+    }
+
+    /// Phase 9/9c-1: list System-level changes from the SPEC projection.
+    /// Authorization is deliberately on the System, not on every scoped
+    /// implementation repository: scope is the object the agent is reading.
+    #[tool(name = "list_spec_changes", description = "List projected OpenSpec changes for a System")]
+    async fn list_spec_changes(
+        &self,
+        Parameters(params): Parameters<ListSpecChangesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListSpecChangesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes").await?;
+        let changes = self
+            .spec
+            .get_changes(params.system_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list spec changes: {e}"), None))?;
+        Ok(Json(ListSpecChangesOutput {
+            changes: changes
+                .into_iter()
+                .map(|change| SpecChangeSummaryOutput {
+                    slug: change.slug,
+                    title: change.title,
+                    created_from_sha: change.created_from_sha,
+                    archived_at: change.archived_at,
+                    delta_count: change.delta_count,
+                    task_count: change.task_count,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9/9c-1: read a complete System-level change, including its
+    /// declared scope, mutable execution rows and immutable snapshots.
+    #[tool(name = "get_spec_change", description = "Read one projected OpenSpec change with scope, repository lifecycle and immutable snapshots")]
+    async fn get_spec_change(
+        &self,
+        Parameters(params): Parameters<GetSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetSpecChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change").await?;
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read change snapshots: {e}"), None))?;
+        Ok(Json(GetSpecChangeOutput {
+            slug: change.slug,
+            title: change.title,
+            proposal: change.proposal,
+            created_from_sha: change.created_from_sha,
+            archived_at: change.archived_at,
+            deltas: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            tasks: change
+                .tasks
+                .into_iter()
+                .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
+                .collect(),
+            scope: repository_changes.iter().map(|repository_change| repository_change.repo_id.as_uuid()).collect(),
+            repository_changes: repository_changes
+                .into_iter()
+                .map(|repository_change| RepositoryChangeOutput {
+                    id: repository_change.id,
+                    spec_change_id: repository_change.spec_change_id,
+                    repo_id: repository_change.repo_id.as_uuid(),
+                    status: repository_change.status.as_str().to_string(),
+                })
+                .collect(),
+            snapshots: snapshots
+                .into_iter()
+                .map(|snapshot| ChangeSnapshotOutput {
+                    spec_change_id: snapshot.spec_change_id,
+                    repo_id: snapshot.repo_id.as_uuid(),
+                    base_sha: snapshot.base_sha,
+                    taken_at: snapshot.taken_at,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Phase 9/9c-2: materializes one System change's source tasks into the
+    /// selected implementation repository's queue. Adoption is idempotent,
+    /// keeps the source-task and repository-change foreign keys, and moves
+    /// that repository's lifecycle row into `IN_PROGRESS` in the same user
+    /// action. Claiming and completing remain the queue's existing atomic
+    /// operations.
+    #[tool(name = "adopt_spec_change", description = "Adopt a System change into one repository's agent task queue and start its execution")]
+    async fn adopt_spec_change(
+        &self,
+        Parameters(params): Parameters<AdoptSpecChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "adopt_spec_change", None).await?;
+
+        let repository_change = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?
+            .into_iter()
+            .find(|row| row.repo_id == repo_id)
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} is not in change {:?} scope", params.slug), None))?;
+
+        let tasks = self
+            .agent_tasks
+            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject)
+            .await
+            .map_err(Self::map_task_error)?;
+        if tasks.is_empty() {
+            return Err(McpError::invalid_request("the change has no tasks to adopt", None));
+        }
+        let active = self
+            .spec
+            .mark_repository_change_in_progress(params.system_id, &params.slug, repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to start repository change: {e}"), None))?;
+        Ok(Json(AdoptSpecChangeOutput {
+            repo_id: repo_id.as_uuid(),
+            repository_change_id: active.id,
+            repository_change_status: active.status.as_str().to_string(),
+            tasks: tasks.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    /// Phase 9/9c-3: gives a coordinator one traceability-aware view of the
+    /// adopted queue for a System change. Repository ACLs are applied to each
+    /// group independently, so System visibility cannot be used to enumerate
+    /// tasks from an implementation repository the caller cannot read.
+    #[tool(name = "list_change_tasks", description = "List adopted agent tasks for a System change, grouped by readable repository")]
+    async fn list_change_tasks(
+        &self,
+        Parameters(params): Parameters<ListChangeTasksParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListChangeTasksOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_change_tasks").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(Self::map_task_error)?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(Into::into)
+                .collect();
+            repositories.push(ChangeRepositoryTasksOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                tasks,
+            });
+        }
+        Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
     }
 
     /// Lists the entries at `path` in a repository at a given ref — the
@@ -3084,10 +3532,9 @@ impl AgentGateway {
 
 /// Builds the real `tower::Service` `apps/server` mounts at its own MCP
 /// route (`/mcp`) via `axum::Router::route_service`. Stateless session
-/// management (`LocalSessionManager`, in-memory, per-process) — fine for
-/// a first slice with one read-only tool; revisited if/when a real
-/// multi-node deployment needs session affinity or a shared session
-/// store, not assumed needed now.
+/// management (`LocalSessionManager`, in-memory, per-process) is suitable for
+/// the current single-node demo; it must be revisited when a real multi-node
+/// deployment needs session affinity or a shared session store.
 pub fn service(gateway: AgentGateway) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
     StreamableHttpService::new(move || Ok(gateway.clone()), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default())
 }

@@ -892,3 +892,400 @@ own, not one I invented to match my expectation.
 
 36 tests green in `crates/spec` (14 store + 12 spec parser + 10 change parser); `make lint` zero
 warnings.
+
+## 2026-08-29 — 9b-1b tested: change projection is readable over REST
+
+The importer half of 9b-1b was already present in the working tree, but the promised minimal
+read surface was not wired: `SpecStore::get_changes`/`get_change` existed while `build_app` had no
+route and `openapi.yaml` had no contract. I completed that missing vertical slice, without
+reimplementing the importer:
+
+- `GET /systems/{id}/spec/changes` returns stable-slug summaries with title, source sha, archive
+  date, delta count and task count.
+- `GET /systems/{id}/spec/changes/{slug}` returns the raw proposal, parsed deltas and parsed
+  checklist tasks. Authorization is `read` on the `kind = SYSTEM` node, because a change belongs
+  to the System and may later span repositories (D6/D8/D14), not to one implementation repo.
+- `apps/server/openapi.yaml` and the shared gated-route list now describe both routes. An archived
+  directory such as `2026-08-28-retire-legacy-feed` is exposed under the stable slug
+  `retire-legacy-feed`; `archived_at` carries the date separately.
+
+### Evidence from real runs
+
+`tests::spec_lifecycle::a_real_push_projects_active_and_archived_changes_readable_over_real_http`
+passed. It creates a real bare repository, pushes a real `openspec/specs/` tree plus one active
+and one archived `openspec/changes/` tree, invokes the real `spec_import` path, then reads the
+projection through the real application router. Assertions observed: two changes, one ADDED
+delta, two tasks, the archived slug without its date prefix, the exact `archived_at` timestamp,
+and a 404 for an unknown slug.
+
+`tests::spec_lifecycle::a_broken_change_push_keeps_the_last_good_specs_and_changes_readable`
+passed. It first imports a good tree, then makes a real second commit whose `tasks.md` contains
+`MAX_TASKS + 1` checklist rows. The importer returned `Handled`, recorded `parse_error`, advanced
+`source_sha` to the attempted commit, preserved `last_good_sha`, and left both the previous spec
+capability and previous change task list readable over REST. The test generates the oversized
+fixture from the parser's exported limit and therefore exercises the real guard rather than
+copying its threshold.
+
+Additional verification passed:
+
+- all four `tests::spec_lifecycle::` tests: 4 passed;
+- all seven `spec_import::tests::`: 7 passed;
+- `cargo test -p spec`: 14 store + 10 change-parser + 12 parser tests passed;
+- OpenAPI contract test: passed;
+- unauthenticated-route sweep: passed, including both new routes;
+- `CCACHE_DISABLE=1 make lint`: dependency lint and clippy report passed with zero warnings.
+
+Two environment/fixture failures were caught and corrected during the run. The first integration
+attempt was blocked by the sandbox refusing local Postgres TCP access (`Operation not permitted`),
+so it was rerun with the approved external test permission. The first real test attempt then
+failed in its own fixture because `system-<uuid>` violates the project's ltree slug charset;
+changing the fixture to `system_<uuid>` fixed it and the same test passed. The initial plain
+`make lint` also failed because `ccache` tried to write to a read-only filesystem; rerunning with
+`CCACHE_DISABLE=1` passed. These are recorded as execution findings, not product defects.
+
+The task is intentionally `TESTED`, not `DONE`: the user explicitly instructed this session not
+to create commits, while this repository's status legend defines `DONE` as the post-commit state.
+The four modified files remain uncommitted for the user to review.
+
+## 2026-08-29 — 9b-2 tested: scoped repository changes reconcile without resetting status
+
+I completed the 9b-2 vertical slice. The scope contract is a platform-owned, optional file inside
+the OpenSpec change:
+
+```yaml
+repositories:
+  - repo_id: 11111111-1111-1111-1111-111111111111
+  - repo_id: 22222222-2222-2222-2222-222222222222
+```
+
+The identifiers are repository UUIDs rather than names or paths, so renaming a repository does not
+change the declared scope. The YAML parser is strict (`deny_unknown_fields`) and rejects duplicate
+repository IDs. An absent `scope.yaml` remains valid and means an empty scope, which keeps existing
+draft changes compatible.
+
+### Implementation
+
+- `db/changelogs/0068-repository-change.sql` adds `repository_change` with a foreign key to
+  `spec_change`, a foreign key to `repository`, the D15 lifecycle check, and a uniqueness guarantee
+  on `(spec_change_id, repo_id)`.
+- `SpecStore::replace_changes` now keeps an existing `spec_change.id`, rebuilds only pure projection
+  rows (`spec_change_delta` and `spec_change_task`), removes repositories that left the declared
+  scope, and inserts new scope rows as `PLANNED`.
+- Existing `(spec_change_id, repo_id)` rows use `ON CONFLICT DO NOTHING`; therefore an agent-mutated
+  status is never overwritten by an unrelated spec-repository push.
+- `advance_repository_change` permits only adjacent transitions:
+  `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED`.
+
+The migration was applied successfully to the local development database by `./scripts/migrate.sh`.
+
+### Real end-to-end evidence
+
+`tests::spec_lifecycle::a_scoped_change_creates_planned_repository_changes_and_reimport_preserves_status`
+passed against real PostgreSQL, real bare Git repositories, real commits and the real importer.
+The test:
+
+1. creates a System with one SPEC repository and three real repository members;
+2. pushes a real OpenSpec change with all three UUIDs in `scope.yaml`;
+3. observes exactly three `repository_change` rows, all `PLANNED`;
+4. advances one row through `READY` to `IN_PROGRESS`;
+5. pushes an unrelated proposal edit to the SPEC repository and reimports;
+6. observes that all three rows remain and the first remains `IN_PROGRESS`, while the others remain
+   `PLANNED`.
+
+The broader `tests::spec_lifecycle::` suite passed 5/5, including the earlier active/archived and
+broken-push preservation tests.
+
+### Falsification evidence
+
+To prove that the test protects D19, I temporarily changed the conflict clause to reset an existing
+row to `PLANNED`. The targeted test failed as intended:
+
+```text
+assertion `left == right` failed: reimport must preserve execution status
+left: Planned
+right: InProgress
+```
+
+The working implementation was restored and the same targeted test passed again. No commit was
+created. The task is therefore `TESTED`, not `DONE`.
+
+### Deliberate follow-ups
+
+- The scope file currently names UUIDs but does not yet expose a dedicated validation error when an
+  unknown or non-member repository is listed; the database foreign key rejects unknown IDs. A later
+  slice should decide whether to make this a user-facing parse/validation diagnostic and whether to
+  enforce System membership at import time.
+- REST exposure of scope and lifecycle rows belongs to 9b-4; agent adoption and MCP actions belong
+  to 9c.
+
+## 2026-08-29 — 9b-3 tested: change baselines are immutable across repositories
+
+I completed the 9b-3 vertical slice for decision D16. The new
+`spec_change_snapshot` table stores one row per `(spec_change_id, repo_id)`:
+
+- `base_sha` is the real commit at the repository's current default-branch tip;
+- `taken_at` is recorded for the snapshot operation;
+- the primary key prevents a second baseline for the same change and repository;
+- the SPEC repository and implementation repositories use exactly the same row shape;
+- the table has no mutable status and is separate from `repository_change`.
+
+The store API first derives the required target set from the SPEC repository plus the current
+`repository_change` scope. It rejects a snapshot whose repository set differs from that scope,
+rejects duplicate/empty inputs, inserts with `ON CONFLICT DO NOTHING`, and then verifies every
+existing SHA. Thus an identical retry is safe, while a changed SHA is rejected rather than silently
+re-baselining the change. A future re-baseline, if ever required, must be additive (for example,
+with `snapshot_seq`) and must not update this row.
+
+### Real end-to-end evidence
+
+`tests::spec_lifecycle::a_change_snapshot_pins_real_spec_and_scoped_repository_heads` passed against
+real PostgreSQL and four real bare Git repositories. The test creates and pushes:
+
+1. one SPEC repository containing a real OpenSpec change and `scope.yaml`;
+2. three real scoped repositories, each with a real `main` commit.
+
+It resolves each default-branch tip through the real `GitBackend`, creates four snapshot rows,
+checks that they contain real 40-character commit SHAs and share one timestamp, repeats the same
+operation successfully, then pushes a new commit to one implementation repository. The stored
+baseline remains the old SHA and its timestamp remains unchanged. A re-baseline attempt using the
+new SHA is rejected, and a final read proves no snapshot row was partially changed.
+
+### Falsification evidence
+
+To prove the test protects immutability rather than only testing the happy path, I temporarily
+changed the conflict clause to `DO UPDATE SET base_sha = EXCLUDED.base_sha`. The test then failed as
+intended because the re-baseline call returned `Ok` instead of an error:
+
+```text
+called `Result::unwrap_err()` on an `Ok` value: [StoredChangeSnapshot { ... }]
+```
+
+The conflict clause was restored to `DO NOTHING`, and the same target test passed again. No commit
+was created. The task is `TESTED`, not `DONE`.
+
+### Execution findings and follow-ups
+
+- The first snapshot test exposed three missing spaces in SQL strings that use Rust's backslash
+  newline concatenation (`$2UNION`, `sJOIN`, and `taken_atFROM`). These were implementation defects,
+  fixed immediately; the corrected test passed.
+- Snapshot creation is currently an explicit store operation; 9b-4 should expose its read/action
+  contract, and 9c should make the operation available to agents through MCP.
+- Empty repositories cannot produce a baseline SHA. The current caller must fail the snapshot
+  operation until every target has a real default-branch commit; a later product decision may
+  define an explicit "unborn repository" policy.
+
+## 2026-08-29 — 9b-4 tested: one change is readable over HTTP with execution and baseline data
+
+I completed the 9b-4 REST read slice. The existing
+`GET /systems/{id}/spec/changes/{slug}` response now returns the original Git-authored projection
+and explicit scope and related collections:
+
+- `scope`: UUIDs declared by `scope.yaml` for the implementation side of the change;
+- `repository_changes`: `{ id, spec_change_id, repo_id, status }`, where `status` is one of the D15
+  lifecycle values;
+- `snapshots`: `{ spec_change_id, repo_id, base_sha, taken_at }`, the immutable D16 baseline rows.
+
+The arrays are deliberately separate. `spec_change` content is rebuilt from Git, execution status
+is mutable and survives reimport, while snapshots are immutable facts. The endpoint still checks
+`read` on the SYSTEM node, not on each implementation repository, because the change is a
+System-level object (D6/D8/D14). The list endpoint remains backward-compatible and continues to
+return change summaries.
+
+`apps/server/openapi.yaml` now documents both response collections and their UUID/SHA/date-time
+fields, including the complete lifecycle enum. The route remains in the gated-route inventory.
+
+### Real HTTP evidence
+
+The real test
+`tests::spec_lifecycle::a_change_snapshot_pins_real_spec_and_scoped_repository_heads` now performs
+the final read through the actual application router after creating the projection and snapshot.
+It observed HTTP 200 and asserted:
+
+- the stable change slug, proposal and task list;
+- three `repository_changes` rows for the declared scope;
+- four `snapshots` rows — SPEC plus the three scoped repositories;
+- 40-character real commit SHAs in the HTTP response.
+
+The complete `tests::spec_lifecycle::` suite passed 6/6. The OpenAPI contract suite passed 4/4 and
+confirmed that the new route contract is declared. `CCACHE_DISABLE=1 make lint` passed with zero
+clippy warnings.
+
+### Execution finding
+
+An initial auth-gate command used `--exact` with only the function suffix and selected zero tests;
+this was a test-runner invocation issue, not a product result. The OpenAPI contract and the full
+spec lifecycle suite subsequently passed. No commit was created; 9b-4 is marked `TESTED`, not
+`DONE`.
+
+## 2026-08-29 — 9b-5 tested: three pull mirrors participate in one real change
+
+I continued Phase 9 with the first deliberately multi-repository black-box proof. The repository
+does not contain the user's real 16-repository upstream URLs, so I did not mislabel fixtures as
+that production system. Instead, demo/scenario_phase9_multirepo.sh supports both modes:
+
+- default fixture mode creates three independent upstream bare repositories with real Git history;
+- dogfood mode accepts three explicit UPSTREAM_REMOTE_1..3 URLs and imports those sources through
+  the same /repos/import path.
+
+The fixture run used the real HTTPS server, real Keycloak JWT, real PostgreSQL-backed metadata,
+real POST /repos/import, real Git fetches, the real OpenSpec push/import trigger and the real
+snapshot action. It produced:
+
+- System 02bb03f7-9224-4032-89f5-9df83fc1da4c;
+- three pull mirrors: 680c05f3-9ce1-496a-bb65-c711f56a0ea9,
+  a941929e-ca36-4001-87ec-2230384b8070, 1c9d12c4-9e09-4b93-8548-e62c2a562e57;
+- one real SPEC commit a32fcc3a026774f83bd809cffa9bf413c29f9117;
+- exactly three repository_change rows, all PLANNED;
+- exactly four immutable snapshots: SPEC plus the three scoped repositories;
+- independent Git comparison confirmed all three mirror tips equal their upstream tips.
+
+The scenario reported 10 checks passed, 0 failed. Token-free evidence is preserved in
+demo/evidence/phase9-multirepo-verified-2/, including manifest.json, the import responses,
+change.json and snapshots.json.
+
+### REST action added for the operational baseline
+
+9b-3 already had a store operation for immutable snapshots, but no caller-facing operation could
+drive it. POST /systems/{id}/spec/changes/{slug}/snapshot now resolves every target's real
+default-branch tip itself and writes the immutable rows. It accepts {} rather than caller SHA
+values, requires write on the SPEC repository, and is idempotent through the store's D16 guard.
+The route is documented in apps/server/openapi.yaml and included in the gated-route inventory.
+
+### Behavior evidence
+
+The new test
+tests::spec_lifecycle::snapshot_action_pins_one_spec_and_three_real_repository_heads_over_http
+passed against real PostgreSQL, real bare Git repositories and the application router. The full
+tests::spec_lifecycle:: group passed 7/7, and the OpenAPI contract group passed 4/4.
+CCACHE_DISABLE=1 cargo check -p server --tests passed, and git diff --check reported no
+whitespace errors.
+
+### Execution findings
+
+- The first live attempt reached the three-mirror projection but returned Git's "repository not
+  found" 404 for the new snapshot route because the port still belonged to stale server PID
+  106755; the freshly built binary had failed to bind with Address already in use. After
+  replacing that confirmed stale process, the same scenario passed end to end. This is an
+  operational runbook issue, not a route behavior result.
+- Running cargo test without elevated local-network access failed before test setup with
+  Postgres Operation not permitted; the same command with access to the real Minikube-backed
+  Postgres passed 7/7. This is a test-environment restriction, not a product failure.
+- cargo fmt --all -- --check reports a large pre-existing formatting delta across the workspace;
+  I did not reformat unrelated files. git diff --check is clean.
+- The production 16-repository proof remains outstanding until three real upstream URLs (or a
+  documented local mirror directory for that system) are supplied. The platform capability is
+  proven on three independent repositories; production-system onboarding itself is not claimed.
+
+No commit was created; 9b-5 is marked TESTED, not DONE.
+
+## 2026-08-29 — 9c-1 and 9c-2 tested: MCP reads and task adoption are real
+
+The agent-native SDD slice now has four read tools over the real Streamable HTTP
+MCP route:
+
+- `list_capabilities` and `get_requirement` read the stored OpenSpec projection,
+  including projection health, stable/provisional requirement identity, owning
+  capability and scenarios;
+- `list_spec_changes` and `get_spec_change` read System-level changes with
+  deltas, tasks, declared multi-repository scope, mutable lifecycle rows and
+  immutable snapshots;
+- every repository read re-applies the existing casbin `Action::Read` check;
+  System-level change reads authorize the System node, not an arbitrary scoped
+  implementation repository. The MCP token allowlist is checked as a separate
+  gate.
+
+9c-2 adds `adopt_spec_change` over MCP and
+`POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt` over REST.
+The action materializes one `agent_task` per source `spec_change_task` for the
+selected implementation repository. New nullable links point to both the source
+task and its `repository_change`; a partial unique index makes retries
+idempotent. Adoption moves the repository lifecycle to `IN_PROGRESS` while
+consuming the explicit `PLANNED -> READY -> IN_PROGRESS` edges in one database
+transaction. It rejects a repository outside the declared scope and a terminal
+repository-change state.
+
+The importer was changed from destructive task replacement to identity-aware
+reconciliation by `(spec_change_id, section, number)`. Existing linked tasks
+therefore retain their `spec_change_task_id` during a spec reimport; unlinked
+stale projection rows may still be removed. This closes the D19 failure mode
+from the queue side.
+
+### Real evidence
+
+`demo/scenario_phase9_multirepo.sh` now performs a complete black-box run:
+
+1. creates three independent local upstream bare repositories with real history;
+2. imports all three through the platform as pull mirrors;
+3. pushes a real SPEC repository containing baseline OpenSpec plus a
+   three-repository change;
+4. takes four immutable snapshots;
+5. authenticates a real agent PAT over `/mcp` and reads capabilities,
+   requirement, change list and complete change;
+6. adopts two tasks into one implementation repository, claims one, pushes an
+   unrelated SPEC reimport, then completes the same task;
+7. compares all three mirror tips with an independent Git oracle.
+
+The final run passed **18/18 checks**. Evidence is token-free in
+`demo/evidence/phase9-adoption-verified-3/`:
+
+- `mcp-list-capabilities.json`, `mcp-get-requirement.json`,
+  `mcp-list-spec-changes.json`, `mcp-get-spec-change.json`;
+- `mcp-adopt-spec-change.json` shows two tasks with both links and
+  `IN_PROGRESS`;
+- `mcp-claim-task.json` shows the atomic claim;
+- `rest-adopt-spec-change.json` proves the REST retry is idempotent;
+- `mcp-complete-task.json` shows `done` and both links still present after
+  reimport;
+- `manifest.json` records one System, one SPEC repository, three implementation
+  mirrors and four snapshots without any bearer token.
+
+The first adoption attempt exposed a real defect: PostgreSQL rejected the
+`ON CONFLICT` target because the unique index was partial. The query now names
+the same predicate explicitly; the fixed rerun passed.
+
+Verification after 9c-2: metadata **184/184**, server
+`tests::spec_lifecycle::` **7/7**, OpenAPI contract **4/4**, release build and
+`cargo check -p agentgw -p server --tests` successful, migration
+`0070-agent-task-spec-links.sql` applied to the Minikube PostgreSQL instance.
+No commit was created; 9c-1 and 9c-2 are `TESTED`, not `DONE`.
+
+### Remaining boundary before 9c exit
+
+9c-3 is still open: dogfood the next platform feature itself through
+specification → change → adopted task → commit/MR. The current proof validates
+the platform loop and task traceability, but does not claim that arbitrary
+OpenSpec prose is autonomously transformed into production code. The full
+16-repository upstream run also remains a separate dogfood exercise until its
+real upstream URLs are supplied.
+
+## 2026-08-29 — 9c-3 dogfood slice: typed task aggregation verified
+
+The repository now contains a real OpenSpec package for this capability:
+`openspec/specs/agent-native-sdd/spec.md` defines the stable agent-facing
+requirements, while `openspec/changes/list-adopted-tasks/` defines the change,
+scope and implementation tasks. The first next feature is implemented as the
+typed MCP tool `list_change_tasks`.
+
+The tool authorizes the System read and the MCP allowlist, then applies the
+existing repository read ACL independently to every repository in the declared
+change scope. It returns readable repositories grouped with their lifecycle
+row and the adopted `agent_task` records; each task carries both
+`spec_change_task_id` and `repository_change_id`. Repositories for which the
+agent has no read access are omitted.
+
+The live Minikube-backed run in
+`demo/evidence/phase9-adoption-verified-5/` passed **19/19 checks**. In
+addition to the earlier 9c-2 flow, it proved that `list_change_tasks` returns
+three repository groups and two linked tasks for the adopted implementation
+repository. The independent Git oracle still confirmed all three mirror tips.
+
+The first attempt after a cold server restart exposed a demo timing issue:
+large search-index recovery delayed the asynchronous OpenSpec projection beyond
+the old 40-second polling budget. The scenario now defaults to 120 attempts
+and allows an explicit `SPEC_PROJECTION_RETRIES` override. This is recorded as
+error 15 in `agent-scenario-errors.md`.
+
+9c-3 remains `TODO` in the phase table because its exit criterion explicitly
+requires the feature to ship through `specification → change → task → commit`.
+The specification, implementation and live evidence are present, but no
+commit was created. A commit requires explicit confirmation before execution.

@@ -7,7 +7,12 @@ export const config = {
   // checks the token's `iss` claim for an exact string match against its
   // own `127.0.0.1`-based default, and Keycloak stamps `iss` from
   // whichever literal host issued the auth request.
-  apiBaseUrl: import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8080",
+  // In the HTTPS dev stand, use Vite's same-origin `/api` proxy so the
+  // browser never has to trust the backend's separate self-signed cert on
+  // :8080. Plain HTTP keeps the historical direct local default.
+  apiBaseUrl:
+    import.meta.env.VITE_API_BASE_URL ??
+    (window.location.protocol === "https:" ? "/api" : "http://127.0.0.1:8080"),
   keycloakIssuer:
     import.meta.env.VITE_KEYCLOAK_ISSUER ??
     "http://127.0.0.1:8081/realms/platform",

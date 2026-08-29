@@ -23,6 +23,7 @@ level above `cargo test`.
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-agent-demo.sh    # partner showcase: real MCP -> scoped grant -> OpenSpec -> proposal/MR -> k8s check -> screenshots
+./demo/scenario_phase9_multirepo.sh  # Phase 9/9b-5: three real pull mirrors -> one cross-repo OpenSpec change -> immutable snapshot
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 

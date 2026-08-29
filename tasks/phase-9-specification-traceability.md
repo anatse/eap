@@ -26,8 +26,8 @@ MCP**. Anything else is a second OpenSpec CLI.
 | Slice | Scope | State |
 |---|---|---|
 | **9a** | System + specs foundation — `organization.kind`, `system_repository`, stable `REQ`/`CAP` identity, spec projection | `TODO` |
-| **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `TODO` |
-| **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `TODO` |
+| **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `DOING` |
+| **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `TESTED` |
 | — | **← payoff point: dogfood on this monorepo (N=1) →** | |
 | **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `TODO` (decompose when started) |
 | — | **← dogfood on the real 16-repository system →** | |
@@ -66,18 +66,18 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
 | **9b-1a** | Schema + parser + store for `openspec/changes/<slug>/`: `spec_change` (system-scoped, `created_from_sha`), `spec_change_delta` (`requirement_id`, `ADDED`/`MODIFIED`/`REMOVED`), `spec_change_task`. **No `parent_change_id` (D17)** | Parser tests over the real OpenSpec CLI's own output; a delta referencing a not-yet-existing requirement (`ADDED`) is valid, not an error | Sonnet | `DONE` |
-| **9b-1b** | Wire change projection into the existing `spec_import.rs` push trigger (parse everything, then write — a broken change file leaves the last good projection intact) + minimal REST read so the slice is verifiable end to end | **A real push of a real `openspec/changes/<slug>/` tree projects, read back over real HTTP**; an archived change projects under its slug with `archived_at` set | Sonnet | `TODO` |
-| **9b-2** | `repository_change`: scope declared in `openspec/changes/<slug>/scope.yaml`, lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` (**D15**). **Reconciling upsert on `(spec_change_id, repo_id)` — never wholesale replace (D19)** | A change declaring 3 repositories shows 3 `PLANNED` rows before any agent starts. **Then: advance one to `IN_PROGRESS`, push an unrelated edit to the spec repo, and prove the status survived** — this is the test that fails if D19 is violated | Sonnet | `TODO` |
-| **9b-3** | `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)` — immutable baseline covering the `SPEC` repo and implementation repos uniformly (**D16**) | Taking a snapshot pins every scoped repository's real current sha; a later push to any of them does not alter the recorded snapshot | Sonnet | `TODO` |
-| **9b-4** | REST read: changes, one change with its deltas, tasks, scope and snapshot | Real HTTP against a real projected change | Sonnet | `TODO` |
-| **9b-5** | **Falsification of `N = 1`.** Import 2–3 repositories from the real 16-repository system as pull mirrors; declare a `spec_change` spanning them; drive it through scope + snapshot | A change genuinely spanning three real repositories with real history projects correctly. **Any place that silently assumed a single repository is found here, not in 9d** | Sonnet | `TODO` |
+| **9b-1b** | Wire change projection into the existing `spec_import.rs` push trigger (parse everything, then write — a broken change file leaves the last good projection intact) + minimal REST read so the slice is verifiable end to end | **A real push of a real `openspec/changes/<slug>/` tree projects, read back over real HTTP**; an archived change projects under its slug with `archived_at` set | Sonnet | `TESTED` |
+| **9b-2** | `repository_change`: scope declared in `openspec/changes/<slug>/scope.yaml`, lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` (**D15**). **Reconciling upsert on `(spec_change_id, repo_id)` — never wholesale replace (D19)** | A change declaring 3 repositories shows 3 `PLANNED` rows before any agent starts. **Then: advance one to `IN_PROGRESS`, push an unrelated edit to the spec repo, and prove the status survived** — this is the test that fails if D19 is violated | Sonnet | `TESTED` |
+| **9b-3** | `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)` — immutable baseline covering the `SPEC` repo and implementation repos uniformly (**D16**) | Taking a snapshot pins every scoped repository's real current sha; a later push to any of them does not alter the recorded snapshot | Sonnet | `TESTED` |
+| **9b-4** | REST read: changes, one change with its deltas, tasks, scope and snapshot | Real HTTP against a real projected change | Sonnet | `TESTED` |
+| **9b-5** | **Falsification of `N = 1`.** Import 2–3 repositories from the real 16-repository system as pull mirrors; declare a `spec_change` spanning them; drive it through scope + snapshot | A change genuinely spanning three real repositories with real history projects correctly. **Any place that silently assumed a single repository is found here, not in 9d** | Sonnet | `TESTED` |
 
 ## 9c — Agent-native SDD
 
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
-| **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `TODO` |
-| **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `TODO` |
+| **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `TESTED` |
+| **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `TESTED` |
 | **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `TODO` |
 
 ---

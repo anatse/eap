@@ -101,10 +101,55 @@ ports_already_up() {
   return 0
 }
 
+# The primary development stack on this machine is the real bare-metal
+# Minikube cluster from k8s/dev-stack, not demo/docker-compose.yml.  It uses
+# hostNetwork for the same local-dev ports, so a port-only check cannot tell
+# the two stacks apart.  Detect the Kubernetes workloads first; otherwise
+# this script can accidentally try to initialise a Kubernetes-owned service
+# through Podman's container API (and fail even though the service is healthy).
+k8s_infra_ready() {
+  command -v kubectl >/dev/null 2>&1 || return 1
+  kubectl get namespace platform-dev >/dev/null 2>&1 || return 1
+
+  for app in postgres redpanda keycloak minio vault; do
+    kubectl -n platform-dev get pods -l "app=$app" \
+      --field-selector=status.phase=Running --no-headers 2>/dev/null | grep -q . || return 1
+  done
+  ports_already_up
+}
+
+init_k8s_dependencies() {
+  vault_pod="$(kubectl -n platform-dev get pod -l app=vault -o jsonpath='{.items[0].metadata.name}')"
+  minio_pod="$(kubectl -n platform-dev get pod -l app=minio -o jsonpath='{.items[0].metadata.name}')"
+
+  if kubectl -n platform-dev exec "$vault_pod" -- env VAULT_TOKEN=platform-dev-root-token \
+      vault secrets list -format=json 2>/dev/null | grep -q '"transit/"'; then
+    echo "vault transit engine already enabled (Kubernetes)"
+  else
+    kubectl -n platform-dev exec "$vault_pod" -- vault secrets enable transit
+  fi
+  kubectl -n platform-dev exec "$vault_pod" -- env VAULT_TOKEN=platform-dev-root-token \
+    vault write -f transit/keys/platform-secrets-kek >/dev/null
+  echo "vault transit ready (Kubernetes)"
+
+  kubectl -n platform-dev exec "$minio_pod" -- \
+    mc alias set local http://127.0.0.1:9000 platform platform123 >/dev/null
+  kubectl -n platform-dev exec "$minio_pod" -- \
+    mc mb local/blobtest --ignore-existing >/dev/null
+  echo "MinIO bucket ready (Kubernetes)"
+}
+
 cmd_up() {
-  if ports_already_up; then
+  infra_owner=""
+  if k8s_infra_ready; then
+    infra_owner="kubernetes"
+    echo "== Kubernetes/Minikube infrastructure is already up; reusing it (no Podman compose) =="
+    init_k8s_dependencies
+  elif ports_already_up; then
+    infra_owner="external"
     echo "== an equivalent stack is already up on the expected ports (5432/9092/8081/9000/8200) -- reusing it, not starting demo/docker-compose.yml =="
   else
+    infra_owner="demo"
     echo "== bringing up the demo stand (postgres, redpanda, keycloak, minio, vault) =="
     compose up -d postgres redpanda keycloak minio vault
     wait_healthy
@@ -115,18 +160,30 @@ cmd_up() {
   # won't have it), and `compose up -d jenkins` targeted at just this one
   # service is a harmless no-op if it's already running -- never touches
   # whatever `ports_already_up` found.
-  echo "== ensuring jenkins (P2-11) is up =="
-  compose up -d jenkins
-  wait_jenkins_healthy
+  if [ "$infra_owner" = "kubernetes" ]; then
+    echo "== Kubernetes mode: leaving Jenkins outside this infrastructure startup =="
+  else
+    echo "== ensuring jenkins (P2-11) is up =="
+    compose up -d jenkins
+    wait_jenkins_healthy
+  fi
 
   echo "== schema migration =="
   "$ROOT_DIR/scripts/migrate.sh"
 
   echo "== vault transit init =="
-  "$ROOT_DIR/scripts/init-vault-transit.sh"
+  if [ "$infra_owner" = "kubernetes" ]; then
+    : # Already initialised through kubectl above.
+  else
+    "$ROOT_DIR/scripts/init-vault-transit.sh"
+  fi
 
   echo "== minio bucket init =="
-  "$ROOT_DIR/scripts/init-minio-bucket.sh"
+  if [ "$infra_owner" = "kubernetes" ]; then
+    : # Already initialised through kubectl above.
+  else
+    "$ROOT_DIR/scripts/init-minio-bucket.sh"
+  fi
 
   echo "== building the real server binary (release) =="
   (cd "$ROOT_DIR" && cargo build --release -p server)

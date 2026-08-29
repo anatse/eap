@@ -79,4 +79,7 @@
     <include file="0065-spec-projection.sql" relativeToChangelogFile="true"/>
     <include file="0066-spec-requirement-id-allocation.sql" relativeToChangelogFile="true"/>
     <include file="0067-spec-change.sql" relativeToChangelogFile="true"/>
+    <include file="0068-repository-change.sql" relativeToChangelogFile="true"/>
+    <include file="0069-spec-change-snapshot.sql" relativeToChangelogFile="true"/>
+    <include file="0070-agent-task-spec-links.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

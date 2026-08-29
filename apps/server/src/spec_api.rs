@@ -28,6 +28,31 @@
 //! over HTTP without shell access; hiding it behind a 200-with-no-error-
 //! field would defeat the entire design.
 //!
+//! # `GET /systems/{id}/spec/changes` and `.../changes/{slug}` (tasks 9b-1b/9b-4)
+//!
+//! These routes read the System-level change projection created by
+//! [`spec_import`](crate::spec_import) from `openspec/changes/`. A change is
+//! deliberately addressed by its slug, not by an archive directory basename:
+//! the date prefix is archival metadata and must not change the identity of a
+//! change. Both routes require `read` on the System, which is the scope that
+//! owns the change rather than the implementation repositories it may later
+//! declare (D6/D8/D14). The single-change response also includes the
+//! declared scope, mutable per-repository lifecycle rows and immutable
+//! baseline snapshots; these remain separate from the Git-authored change
+//! projection (D15/D16/D19).
+//!
+//! # `POST /systems/{id}/spec/changes/{slug}/snapshot` (task 9b-5)
+//!
+//! [`create_spec_change_snapshot`] captures the current default-branch tip
+//! of the SPEC repository and every repository declared by `scope.yaml`.
+//! The operation is authorized by `write` on the SPEC repository (the same
+//! authority boundary used by requirement-id allocation), then delegates
+//! immutability and exact target-set validation to
+//! [`spec::SpecStore::create_change_snapshot`]. This is the operational
+//! bridge between a declared multi-repository change and a reproducible
+//! baseline; it deliberately resolves real Git heads rather than accepting
+//! caller-supplied SHAs.
+//!
 //! # `POST /systems/{id}/spec/requirement-ids` (task 9a-6)
 //!
 //! [`allocate_requirement_ids`] is the one *write* route in this module —
@@ -141,6 +166,54 @@ pub struct SpecRequirementWithCapabilityResponse {
     pub capability_key: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SpecChangeSummaryResponse {
+    pub slug: String,
+    pub title: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub delta_count: usize,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeResponse {
+    pub slug: String,
+    pub title: Option<String>,
+    pub proposal: Option<String>,
+    pub created_from_sha: String,
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deltas: Vec<spec::ChangeDelta>,
+    pub tasks: Vec<spec::ChangeTask>,
+    pub scope: Vec<Uuid>,
+    pub repository_changes: Vec<SpecRepositoryChangeResponse>,
+    pub snapshots: Vec<SpecChangeSnapshotResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecRepositoryChangeResponse {
+    pub id: Uuid,
+    pub spec_change_id: Uuid,
+    pub repo_id: Uuid,
+    pub status: spec::RepositoryChangeStatus,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeSnapshotResponse {
+    pub spec_change_id: Uuid,
+    pub repo_id: Uuid,
+    pub base_sha: String,
+    pub taken_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeAdoptionResponse {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub repository_change_status: spec::RepositoryChangeStatus,
+    pub tasks: Vec<crate::agent_tasks::AgentTaskResponse>,
+}
+
 fn scope_str(scope: SpecScope) -> &'static str {
     match scope {
         SpecScope::System => "SYSTEM",
@@ -181,6 +254,75 @@ fn requirement_response(r: &spec::Requirement) -> SpecRequirementResponse {
         text: r.text.clone(),
         scenarios: r.scenarios.iter().map(scenario_response).collect(),
     }
+}
+
+fn change_summary_response(c: spec::StoredChangeSummary) -> SpecChangeSummaryResponse {
+    SpecChangeSummaryResponse {
+        slug: c.slug,
+        title: c.title,
+        created_from_sha: c.created_from_sha,
+        archived_at: c.archived_at,
+        delta_count: c.delta_count,
+        task_count: c.task_count,
+    }
+}
+
+fn repository_change_response(c: spec::StoredRepositoryChange) -> SpecRepositoryChangeResponse {
+    SpecRepositoryChangeResponse { id: c.id, spec_change_id: c.spec_change_id, repo_id: c.repo_id.as_uuid(), status: c.status }
+}
+
+fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotResponse {
+    SpecChangeSnapshotResponse { spec_change_id: s.spec_change_id, repo_id: s.repo_id.as_uuid(), base_sha: s.base_sha, taken_at: s.taken_at }
+}
+
+fn change_response(c: spec::StoredChange, repository_changes: Vec<spec::StoredRepositoryChange>, snapshots: Vec<spec::StoredChangeSnapshot>) -> SpecChangeResponse {
+    let scope = repository_changes.iter().map(|change| change.repo_id.as_uuid()).collect();
+    SpecChangeResponse {
+        slug: c.slug,
+        title: c.title,
+        proposal: c.proposal,
+        created_from_sha: c.created_from_sha,
+        archived_at: c.archived_at,
+        deltas: c.deltas,
+        tasks: c.tasks,
+        scope,
+        repository_changes: repository_changes.into_iter().map(repository_change_response).collect(),
+        snapshots: snapshots.into_iter().map(snapshot_response).collect(),
+    }
+}
+
+/// Authenticates and authorizes a System-scoped spec read. Unlike a
+/// repository-scoped spec read, there is no source repository in the URL:
+/// the System is the resource whose engineering model is being read.
+// Deliberate: same response shape as the sibling authorization helpers.
+#[allow(clippy::result_large_err)]
+async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id: OrgId) -> Result<Claims, Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    let org = state.organizations.get_organization(system_id).await.map_err(error_response)?;
+    if org.kind != metadata::OrgKind::System {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("org {system_id} is not a System (kind = {:?}) -- system spec changes only apply to a SYSTEM node", org.kind.as_str()),
+        )
+            .into_response());
+    }
+    state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Read).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
+// Adoption creates queue rows and advances execution state, so it needs the
+// System's write authority. The implementation repository is checked
+// separately by the action below because a System membership is not itself a
+// repository ACL grant.
+#[allow(clippy::result_large_err)]
+async fn authorize_system_write(state: &AppState, headers: &HeaderMap, system_id: OrgId) -> Result<Claims, Response> {
+    let claims = authn::authenticate(state, headers).await?;
+    let org = state.organizations.get_organization(system_id).await.map_err(error_response)?;
+    if org.kind != metadata::OrgKind::System {
+        return Err((StatusCode::BAD_REQUEST, format!("org {system_id} is not a System (kind = {:?})", org.kind.as_str())).into_response());
+    }
+    state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Write).await.map_err(authn::forbidden)?;
+    Ok(claims)
 }
 
 pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
@@ -278,6 +420,157 @@ pub async fn get_spec_requirement(State(state): State<AppState>, headers: Header
         text: requirement.text.clone(),
         scenarios: requirement.scenarios.iter().map(scenario_response).collect(),
         capability_key: capability.id.clone(),
+    })
+    .into_response()
+}
+
+/// `GET /systems/{id}/spec/changes` — the current System-level change
+/// projection, ordered by slug for a stable agent-facing read.
+pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+    let system_id = OrgId::new(id);
+    if let Err(response) = authorize_system_read(&state, &headers, system_id).await {
+        return response;
+    }
+
+    match state.spec.get_changes(system_id.as_uuid()).await {
+        Ok(changes) => Json(changes.into_iter().map(change_summary_response).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /systems/{id}/spec/changes/{slug}` — one change by its stable slug,
+/// including the raw proposal, deltas, checklist tasks, scope/lifecycle and
+/// immutable baseline snapshots.
+pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, Path((id, slug)): Path<(Uuid, String)>) -> Response {
+    let system_id = OrgId::new(id);
+    if let Err(response) = authorize_system_read(&state, &headers, system_id).await {
+        return response;
+    }
+
+    match state.spec.get_change(system_id.as_uuid(), &slug).await {
+        Ok(Some(change)) => {
+            let repository_changes = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
+                Ok(rows) => rows,
+                Err(e) => return error_response(e),
+            };
+            let snapshots = match state.spec.list_change_snapshots(system_id.as_uuid(), &slug).await {
+                Ok(rows) => rows,
+                Err(e) => return error_response(e),
+            };
+            Json(change_response(change, repository_changes, snapshots)).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "no such spec change").into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /systems/{id}/spec/changes/{slug}/snapshot` — pin the current
+/// default-branch tips of the SPEC repository and every repository in the
+/// change scope. The request body is intentionally `{}`: callers cannot
+/// choose or rewrite a baseline SHA, which keeps D16's immutability and
+/// provenance meaningful.
+pub async fn create_spec_change_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, slug)): Path<(Uuid, String)>,
+    Json(_request): Json<serde_json::Value>,
+) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let org = match state.organizations.get_organization(system_id).await {
+        Ok(org) => org,
+        Err(e) => return error_response(e),
+    };
+    if org.kind != metadata::OrgKind::System {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("org {system_id} is not a System (kind = {:?}) -- snapshots only apply to a SYSTEM node", org.kind.as_str()),
+        )
+            .into_response();
+    }
+
+    let members = match state.system_repositories.list_for_system(system_id).await {
+        Ok(members) => members,
+        Err(e) => return error_response(e),
+    };
+    let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec) else {
+        return (StatusCode::CONFLICT, "this System has no spec repository (system_repository role=SPEC) to snapshot").into_response();
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(spec_repo.repo_id), Action::Write).await {
+        return authn::forbidden(e);
+    }
+
+    let targets = match state.spec.list_snapshot_targets(system_id.as_uuid(), &slug).await {
+        Ok(targets) => targets,
+        Err(e) => return error_response(e),
+    };
+    let mut inputs = Vec::with_capacity(targets.len());
+    for repo_id in targets {
+        let branch = match state.git_backend.resolve_head(repo_id).await {
+            Ok(Some(branch)) => branch,
+            Ok(None) => return (StatusCode::CONFLICT, format!("repository {repo_id} has no committed default branch")).into_response(),
+            Err(e) => return error_response(e),
+        };
+        let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
+            Ok(tip) => tip,
+            Err(e) => return error_response(e),
+        };
+        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string() });
+    }
+
+    match state.spec.create_change_snapshot(system_id.as_uuid(), &slug, &inputs).await {
+        Ok(snapshots) => Json(snapshots.into_iter().map(snapshot_response).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt`
+/// materializes the source checklist into the selected repository's queue.
+/// The metadata repository owns idempotence; the spec store owns the D15
+/// lifecycle transition.
+pub async fn adopt_spec_change(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((system_id, slug, repo_id)): Path<(Uuid, String, Uuid)>,
+) -> Response {
+    let system_id = OrgId::new(system_id);
+    let claims = match authorize_system_write(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let repo_id = RepoId::new(repo_id);
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    let repository_change = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
+        Ok(rows) => match rows.into_iter().find(|row| row.repo_id == repo_id) {
+            Some(row) => row,
+            None => return (StatusCode::NOT_FOUND, format!("repository {repo_id} is not in change {slug:?} scope")).into_response(),
+        },
+        Err(error) => return error_response(error),
+    };
+    let tasks = match state
+        .agent_tasks
+        .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &slug, &claims.subject)
+        .await
+    {
+        Ok(tasks) if !tasks.is_empty() => tasks,
+        Ok(_) => return (StatusCode::BAD_REQUEST, "the change has no tasks to adopt").into_response(),
+        Err(error) => return error_response(error),
+    };
+    let active = match state.spec.mark_repository_change_in_progress(system_id.as_uuid(), &slug, repo_id).await {
+        Ok(row) => row,
+        Err(error) => return error_response(error),
+    };
+    Json(SpecChangeAdoptionResponse {
+        repo_id: repo_id.as_uuid(),
+        repository_change_id: active.id,
+        repository_change_status: active.status,
+        tasks: tasks.into_iter().map(crate::agent_tasks::AgentTaskResponse::from).collect(),
     })
     .into_response()
 }
