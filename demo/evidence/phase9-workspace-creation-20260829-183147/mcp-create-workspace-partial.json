@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed to create workspace identity: error returned from database: relation \"agent_workspace\" does not exist at line 1449"}}

@@ -46,8 +46,14 @@ pub async fn list_agent_activity(State(state): State<AppState>, headers: HeaderM
 
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let entries: Result<Vec<AgentActivityEntry>, sqlx::Error> = sqlx::query_as(
-        "SELECT subject, token_kind, action, resource_ref, created_at, outcome FROM agent_provenance \
-         WHERE repo_id = $1 ORDER BY created_at DESC LIMIT $2",
+        "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
+                d.title AS decision_title, d.body AS decision_body, \
+                d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
+                p.model_id, p.session_id \
+         FROM agent_provenance p \
+         LEFT JOIN decision_record d \
+           ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
+         WHERE p.repo_id = $1 ORDER BY p.created_at DESC LIMIT $2",
     )
     .bind(repo_id.as_uuid())
     .bind(limit)

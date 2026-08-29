@@ -850,7 +850,10 @@ impl AgentGateway {
         // virtually every base image), but `/tmp` is conventionally
         // world-writable (mode 1777) everywhere.
         let script = format!(
-            "set -eu; git -c http.sslVerify=false clone --quiet {authenticated_clone_url} /tmp/workspace >/dev/null 2>&1; cd /tmp/workspace; git -c http.sslVerify=false checkout --quiet {sha}; {}",
+            // Keep clone diagnostics in the bounded Job log. Hiding both
+            // streams made a real failed validation indistinguishable from
+            // an opaque Kubernetes failure in the agent/UI history.
+            "set -eu; git -c http.sslVerify=false clone --quiet {authenticated_clone_url} /tmp/workspace; cd /tmp/workspace; git -c http.sslVerify=false checkout --quiet {sha}; {}",
             shell_join(command)
         );
 
@@ -2041,6 +2044,18 @@ pub struct AgentActivityEntry {
     pub resource_ref: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub outcome: Option<String>,
+    /// Human-readable context for actions that create a durable record.
+    /// `record_decision` stores its UUID in `resource_ref`; joining the
+    /// decision row here keeps the activity feed useful to people without
+    /// making them resolve an internal UUID by hand.
+    pub decision_title: Option<String>,
+    pub decision_body: Option<String>,
+    pub decision_commit_sha: Option<String>,
+    pub decision_mr_id: Option<Uuid>,
+    /// Attribution captured from the MCP request, when the caller supplied
+    /// it. This is deliberately optional for old provenance rows.
+    pub model_id: Option<String>,
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -3521,8 +3536,14 @@ impl AgentGateway {
 
         let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
         let entries: Vec<AgentActivityEntry> = sqlx::query_as(
-            "SELECT subject, token_kind, action, resource_ref, created_at, outcome FROM agent_provenance \
-             WHERE repo_id = $1 ORDER BY created_at DESC LIMIT $2",
+            "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
+                    d.title AS decision_title, d.body AS decision_body, \
+                    d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
+                    p.model_id, p.session_id \
+             FROM agent_provenance p \
+             LEFT JOIN decision_record d \
+               ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
+             WHERE p.repo_id = $1 ORDER BY p.created_at DESC LIMIT $2",
         )
         .bind(repo_id.as_uuid())
         .bind(limit)

@@ -370,7 +370,53 @@
   },
   "agent_activity_page": {
     "description": "Real actions AI agents have taken against this repository through the Agent Gateway (MCP), newest first.",
-    "no_activity_yet": "No agent activity recorded yet."
+    "no_activity_yet": "No agent activity recorded yet.",
+    "via_mcp": "via MCP",
+    "agent": "Agent",
+    "human": "Human",
+    "agent_actor": "Platform agent",
+    "agent_actor_with_model": "Platform agent · {{model}}",
+    "human_actor": "User",
+    "focused_activity": "Showing the action linked to this specification change",
+    "focused_activity_not_found": "The linked action was not found in the latest activity sample.",
+    "show_all_activity": "Show all activity",
+    "generic_action": "The agent performed an action in the repository.",
+    "decision_record": "Saved rationale",
+    "open_commit": "Open linked commit",
+    "technical_details": "Technical details",
+    "action": "Tool",
+    "subject": "Technical subject identifier",
+    "resource": "Related object",
+    "model": "Model",
+    "session": "MCP session",
+    "performed_at": "Performed: {{date}}",
+    "outcomes": {
+      "completed": "completed",
+      "timed_out": "timed out",
+      "job_failed": "validation failed"
+    },
+    "actions": {
+      "record_decision": {
+        "title": "Agent recorded a decision",
+        "description": "The agent saved why the change was made this way."
+      },
+      "propose_file_change": {
+        "title": "Agent proposed a code change",
+        "description": "The agent created a separate branch and an atomic commit with file changes."
+      },
+      "open_merge_request": {
+        "title": "Agent opened a Merge Request",
+        "description": "The agent submitted the change for review and agreement."
+      },
+      "validate_proposed_change": {
+        "title": "Agent validated a change",
+        "description": "The change was run in an isolated validation environment."
+      },
+      "submit_review": {
+        "title": "Agent submitted a review",
+        "description": "The agent submitted a result of reviewing the change."
+      }
+    }
   },
   "agent_grants_page": {
     "title": "Agent grants",
@@ -466,6 +512,12 @@
     "archived": "archived",
     "change_counts": "{{deltas}} requirement changes · {{tasks}} tasks",
     "created_from": "Created from commit",
+    "source_commit": "Source commit",
+    "agent_actions_count": "Agent actions: {{count}}",
+    "agent_traceability": "Agent actions linked to the commit",
+    "agent_traceability_note": "The link is built through the commit from which this specification change was imported.",
+    "no_agent_actions": "No agent actions were found for this commit.",
+    "open_in_agent_activity": "Open action",
     "affected_repositories": "Affected repositories",
     "tasks_progress": "Tasks: {{done}} of {{total}} complete",
     "proposal": "Proposal",

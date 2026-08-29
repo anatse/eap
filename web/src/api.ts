@@ -424,6 +424,12 @@ export interface AgentActivityEntry {
   resource_ref: string;
   created_at: string;
   outcome?: string;
+  decision_title?: string;
+  decision_body?: string;
+  decision_commit_sha?: string;
+  decision_mr_id?: string;
+  model_id?: string;
+  session_id?: string;
 }
 
 /// UI-12: one registered outbound webhook (`GET/POST /repos/{id}/webhooks`,
@@ -1785,6 +1791,7 @@ export interface SpecCapabilityInfo {
 /// current projection to load this history without making the repository
 /// page pretend that a multi-repository change belongs to one repo only.
 export interface SpecChangeSummaryInfo {
+  source_repo_id: string;
   slug: string;
   title: string | null;
   created_from_sha: string;

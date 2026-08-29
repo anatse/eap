@@ -91,6 +91,15 @@ impl From<auth::keycloak_admin::KeycloakUser> for UserResponse {
     }
 }
 
+fn keycloak_display_name(user: &auth::keycloak_admin::KeycloakUser) -> String {
+    match (&user.first_name, &user.last_name) {
+        (Some(first), Some(last)) => format!("{first} {last}"),
+        (Some(first), None) => first.clone(),
+        (None, Some(last)) => last.clone(),
+        (None, None) => user.username.clone(),
+    }
+}
+
 pub async fn list_users(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListUsersQuery>) -> Response {
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
@@ -134,8 +143,9 @@ pub struct MeResponse {
     /// string."
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// `Claims::display_name()` -- always present (`preferred_username`
-    /// when the token carries one, `subject` otherwise).
+    /// A human-readable name: the token's `preferred_username` when it is
+    /// present, otherwise the verified subject's Keycloak username/name when
+    /// the server can resolve it, with `subject` as the final fallback.
     pub display_name: String,
     /// From `azp` -- which OAuth client this token was issued to. An
     /// agent-grant-minted token carries the agent-gateway client id here;
@@ -155,10 +165,20 @@ pub async fn get_me(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    // Some Keycloak client scopes omit `preferred_username` even for a
+    // human browser session. Resolve that session's stable `sub` through
+    // the server's read-only Admin API so the UI can show `demo` (or a real
+    // display name) instead of a UUID. PAT-authenticated identities have no
+    // client id and intentionally keep their existing subject fallback.
+    let display_name = if claims.client_id.is_some() && claims.preferred_username.is_none() {
+        state.keycloak.get_user(&claims.subject).await.map(|user| keycloak_display_name(&user)).unwrap_or_else(|_| claims.display_name().to_string())
+    } else {
+        claims.display_name().to_string()
+    };
     Json(MeResponse {
         subject: claims.subject.clone(),
         username: claims.preferred_username.clone(),
-        display_name: claims.display_name().to_string(),
+        display_name,
         client_id: claims.client_id.clone(),
         realm_roles: claims.realm_roles.clone(),
     })

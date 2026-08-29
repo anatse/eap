@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"agent task operation failed: failed to adopt OpenSpec tasks: error returned from database: there is no unique or exclusion constraint matching the ON CONFLICT specification at line 948"}}

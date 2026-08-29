@@ -62,7 +62,7 @@ export function AppHeader({ onSignOut }: { onSignOut: () => void }) {
         {currentUser && (
           <div
             className="mr-1 hidden items-center gap-1.5 border-r pr-3 text-xs text-muted-foreground sm:flex"
-            title={t("app_header.signed_in_as", { subject: currentUser.subject })}
+            title={t("app_header.signed_in_as", { subject: currentUser.display_name })}
           >
             <UserRound className="size-3.5" />
             <span className="font-medium text-foreground">{currentUser.display_name}</span>

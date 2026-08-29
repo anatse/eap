@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, ScrollText } from "lucide-react";
+import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
@@ -10,11 +10,13 @@ import {
   type SpecRequirementInfo,
   type SpecChangeInfo,
   type SpecChangeSummaryInfo,
+  type AgentActivityEntry,
   getSpec,
   getSpecChange,
   getSpecCapability,
   getSpecChanges,
   isNotFound,
+  listAgentActivity,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -254,11 +256,13 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
 function SpecChangeHistory({ systemId }: { systemId: string | null }) {
   const { t } = useTranslation();
   const [changes, setChanges] = useState<SpecChangeSummaryInfo[] | null>(null);
+  const [agentActivity, setAgentActivity] = useState<AgentActivityEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!systemId) {
       setChanges([]);
+      setAgentActivity([]);
       return;
     }
     let cancelled = false;
@@ -267,7 +271,22 @@ function SpecChangeHistory({ systemId }: { systemId: string | null }) {
     void (async () => {
       try {
         const result = await getSpecChanges(systemId);
-        if (!cancelled) setChanges(result);
+        if (cancelled) return;
+        setChanges(result);
+
+        // A System change is authored in its SPEC repository. Fetching the
+        // activity from that repository lets the UI connect a change to real
+        // MCP actions while preserving ACLs: a 403 simply means the caller
+        // can read the System projection but not the SPEC repo's activity.
+        const sourceRepoId = result[0]?.source_repo_id;
+        if (sourceRepoId) {
+          try {
+            const activity = await listAgentActivity(sourceRepoId);
+            if (!cancelled) setAgentActivity(activity);
+          } catch {
+            if (!cancelled) setAgentActivity([]);
+          }
+        }
       } catch (e) {
         if (!cancelled) setError(String(e));
       }
@@ -298,14 +317,14 @@ function SpecChangeHistory({ systemId }: { systemId: string | null }) {
         <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_changes")}</Card>
       ) : (
         <div className="flex flex-col gap-2">
-          {changes.map((change) => <SpecChangeRow key={change.slug} systemId={systemId} change={change} />)}
+          {changes.map((change) => <SpecChangeRow key={change.slug} systemId={systemId} change={change} agentActivity={agentActivity} />)}
         </div>
       )}
     </div>
   );
 }
 
-function SpecChangeRow({ systemId, change }: { systemId: string; change: SpecChangeSummaryInfo }) {
+function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; change: SpecChangeSummaryInfo; agentActivity: AgentActivityEntry[] }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<SpecChangeInfo | null>(null);
@@ -341,26 +360,67 @@ function SpecChangeRow({ systemId, change }: { systemId: string; change: SpecCha
         <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
       </button>
 
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-xs text-muted-foreground">
+        <GitCommit className="size-3.5" />
+        <span>{t("repo_spec_page.source_commit")}</span>
+        <Link to={`/repos/${change.source_repo_id}/commits/${change.created_from_sha}`} className="font-mono text-primary hover:underline">
+          {shortSha(change.created_from_sha)}
+        </Link>
+        <span>·</span>
+        <span>{t("repo_spec_page.agent_actions_count", { count: relatedAgentActions(agentActivity, change).length })}</span>
+      </div>
+
       {expanded && (
         <div className="mt-3 flex flex-col gap-3 border-t pt-3">
           {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
           {!error && detail === null && <Skeleton className="h-24 w-full rounded-lg" />}
-          {detail && <SpecChangeDetail detail={detail} />}
+          {detail && <SpecChangeDetail detail={detail} agentActivity={relatedAgentActions(agentActivity, change)} />}
         </div>
       )}
     </Card>
   );
 }
 
-function SpecChangeDetail({ detail }: { detail: SpecChangeInfo }) {
+function relatedAgentActions(activity: AgentActivityEntry[], change: SpecChangeSummaryInfo): AgentActivityEntry[] {
+  return activity.filter((entry) => entry.resource_ref === change.created_from_sha || entry.decision_commit_sha === change.created_from_sha);
+}
+
+function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; agentActivity: AgentActivityEntry[] }) {
   const { t } = useTranslation();
   const doneTasks = detail.tasks.filter((task) => task.done).length;
   return (
     <div className="flex flex-col gap-3 text-xs">
       <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted-foreground">
-        <span>{t("repo_spec_page.created_from")}: <code className="font-mono">{detail.created_from_sha.slice(0, 10)}</code></span>
+        <span>{t("repo_spec_page.created_from")}: <Link to={`/repos/${detail.source_repo_id}/commits/${detail.created_from_sha}`} className="font-mono text-primary hover:underline">{detail.created_from_sha.slice(0, 10)}</Link></span>
         <span>{t("repo_spec_page.affected_repositories")}: {detail.scope.length}</span>
         <span>{t("repo_spec_page.tasks_progress", { done: doneTasks, total: detail.tasks.length })}</span>
+      </div>
+
+      <div className="rounded-lg border bg-muted/20 p-3">
+        <div className="flex flex-wrap items-center gap-2 font-medium">
+          <Bot className="size-4 text-muted-foreground" />
+          {t("repo_spec_page.agent_traceability")}
+          <Badge variant="outline" className="text-[10px]">{agentActivity.length}</Badge>
+        </div>
+        <p className="mt-1 text-muted-foreground">{t("repo_spec_page.agent_traceability_note")}</p>
+        {agentActivity.length > 0 ? (
+          <ul className="mt-2 flex flex-col gap-1.5">
+            {agentActivity.map((entry) => (
+              <li key={`${entry.action}-${entry.resource_ref}`} className="flex flex-wrap items-center gap-2">
+                <CheckCircle2 className="size-3.5 text-green-700" />
+                <span>{t(`agent_activity_page.actions.${entry.action}.title`, { defaultValue: entry.action })}</span>
+                {entry.outcome && <Badge variant="outline" className="text-[10px]">{entry.outcome}</Badge>}
+                {entry.decision_title && <span className="text-muted-foreground">— {entry.decision_title}</span>}
+                <Link
+                  to={`/repos/${detail.source_repo_id}/agent-activity?action=${encodeURIComponent(entry.action)}&resource_ref=${encodeURIComponent(entry.resource_ref)}`}
+                  className="text-primary hover:underline"
+                >
+                  {t("repo_spec_page.open_in_agent_activity")}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        ) : <p className="mt-2 text-muted-foreground">{t("repo_spec_page.no_agent_actions")}</p>}
       </div>
 
       {detail.proposal && (

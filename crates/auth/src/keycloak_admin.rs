@@ -143,6 +143,25 @@ impl KeycloakAdminClient {
         resp.json().await.map_err(|e| Error::Other(format!("keycloak list-users response was not valid JSON: {e}")))
     }
 
+    /// `GET /admin/realms/{realm}/users/{id}` -- resolve the stable `sub`
+    /// from a verified token to the human-readable Keycloak identity. This
+    /// is intentionally a separate exact lookup: Keycloak's `search` query
+    /// is fuzzy and does not promise that a UUID-like subject is searchable.
+    pub async fn get_user(&self, id: &str) -> Result<KeycloakUser> {
+        let token = self.token().await?;
+        let resp = self
+            .http
+            .get(format!("{}/admin/realms/{}/users/{}", self.base_url, self.realm, id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| Error::Other(format!("keycloak get-user request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(Error::Other(format!("keycloak get-user request returned {}: {}", resp.status(), resp.text().await.unwrap_or_default())));
+        }
+        resp.json().await.map_err(|e| Error::Other(format!("keycloak get-user response was not valid JSON: {e}")))
+    }
+
     /// `GET /admin/realms/{realm}/groups` — every top-level and nested
     /// group, flattened by Keycloak's own default `briefRepresentation`.
     pub async fn list_groups(&self) -> Result<Vec<KeycloakGroup>> {

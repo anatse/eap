@@ -168,6 +168,7 @@ pub struct SpecRequirementWithCapabilityResponse {
 
 #[derive(Debug, Serialize)]
 pub struct SpecChangeSummaryResponse {
+    pub source_repo_id: Uuid,
     pub slug: String,
     pub title: Option<String>,
     pub created_from_sha: String,
@@ -178,6 +179,7 @@ pub struct SpecChangeSummaryResponse {
 
 #[derive(Debug, Serialize)]
 pub struct SpecChangeResponse {
+    pub source_repo_id: Uuid,
     pub slug: String,
     pub title: Option<String>,
     pub proposal: Option<String>,
@@ -258,6 +260,7 @@ fn requirement_response(r: &spec::Requirement) -> SpecRequirementResponse {
 
 fn change_summary_response(c: spec::StoredChangeSummary) -> SpecChangeSummaryResponse {
     SpecChangeSummaryResponse {
+        source_repo_id: c.source_repo_id.as_uuid(),
         slug: c.slug,
         title: c.title,
         created_from_sha: c.created_from_sha,
@@ -278,6 +281,7 @@ fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotRespons
 fn change_response(c: spec::StoredChange, repository_changes: Vec<spec::StoredRepositoryChange>, snapshots: Vec<spec::StoredChangeSnapshot>) -> SpecChangeResponse {
     let scope = repository_changes.iter().map(|change| change.repo_id.as_uuid()).collect();
     SpecChangeResponse {
+        source_repo_id: c.source_repo_id.as_uuid(),
         slug: c.slug,
         title: c.title,
         proposal: c.proposal,

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, ChevronDown, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { listAgentActivity, type AgentActivityEntry } from "@/api";
+import { getCurrentUser, listAgentActivity, type AgentActivityEntry, type CurrentUser } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -23,13 +23,29 @@ export function AgentActivityPage() {
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
 
   const [entries, setEntries] = useState<AgentActivityEntry[] | null>(null);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const query = new URLSearchParams(location.search);
+  const focusAction = query.get("action");
+  const focusResourceRef = query.get("resource_ref");
+  const hasFocus = Boolean(focusAction && focusResourceRef);
 
   useEffect(() => {
     listAgentActivity(repoId)
       .then(setEntries)
       .catch((e: unknown) => setError(String(e)));
   }, [repoId]);
+
+  useEffect(() => {
+    // This is only used to put a friendly name on human activity rows. Agent
+    // rows use their token kind/model and never expose a UUID as the actor
+    // headline; the raw subject remains available in technical details.
+    getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
+  }, []);
+
+  const displayedEntries = entries && hasFocus
+    ? entries.filter((entry) => entry.action === focusAction && entry.resource_ref === focusResourceRef)
+    : entries;
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -75,29 +91,80 @@ export function AgentActivityPage() {
       )}
 
       {entries && (
-        <Card className="p-0">
+        <>
+          {hasFocus && (
+            <Alert className="mb-4">
+              <Bot />
+              <AlertTitle>{t("agent_activity_page.focused_activity")}</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center gap-2">
+                <span>{focusAction}</span>
+                <span className="font-mono">{focusResourceRef}</span>
+                <Link to={`/repos/${repoId}/agent-activity`} className="text-primary hover:underline">
+                  {t("agent_activity_page.show_all_activity")}
+                </Link>
+              </AlertDescription>
+            </Alert>
+          )}
+          <Card className="p-0">
           <ul className="divide-y">
-            {entries.map((entry, i) => (
-              <li key={i} className="flex items-start gap-3 px-4 py-3">
+            {displayedEntries?.map((entry, i) => (
+              <li id={`agent-activity-${i}`} key={`${entry.action}-${entry.resource_ref}-${entry.created_at}`} className={`flex items-start gap-3 px-4 py-4 ${hasFocus ? "bg-primary/5" : ""}`}>
                 <ActionIcon action={entry.action} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-mono text-sm">{entry.action}</span>
+                    <span className="font-medium">{actionTitle(t, entry.action)}</span>
                     <TokenKindBadge kind={entry.token_kind} />
+                    <span className="text-xs text-muted-foreground">{t("agent_activity_page.via_mcp")}</span>
                     <OutcomeBadge outcome={entry.outcome} />
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground" title={entry.resource_ref}>
-                    {entry.resource_ref}
+                  <p className="mt-2 flex items-center gap-1.5 text-sm font-medium">
+                    {entry.token_kind === "agent" ? <Bot className="size-3.5 text-muted-foreground" /> : <User className="size-3.5 text-muted-foreground" />}
+                    {actorLabel(t, entry, currentUser)}
                   </p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {entry.subject} · {new Date(entry.created_at).toLocaleString(i18n.language)}
+                  <p className="mt-1 text-sm text-muted-foreground">{actionDescription(t, entry.action)}</p>
+
+                  {entry.decision_body ? (
+                    <div className="mt-3 rounded-lg border bg-muted/20 p-3">
+                      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.decision_record")}</p>
+                      <p className="mt-1 font-medium">{entry.decision_title}</p>
+                      <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{entry.decision_body}</p>
+                      {entry.decision_commit_sha && (
+                        <Link
+                          to={`/repos/${repoId}/commits/${entry.decision_commit_sha}`}
+                          className="mt-2 inline-flex font-mono text-xs text-primary hover:underline"
+                        >
+                          {t("agent_activity_page.open_commit")} {entry.decision_commit_sha.slice(0, 12)}
+                        </Link>
+                      )}
+                    </div>
+                  ) : null}
+
+                  <details className="group mt-3 text-xs text-muted-foreground">
+                    <summary className="flex cursor-pointer list-none items-center gap-1 hover:text-foreground">
+                      <ChevronDown className="size-3 transition-transform group-open:rotate-180" />
+                      {t("agent_activity_page.technical_details")}
+                    </summary>
+                    <dl className="mt-2 grid gap-1 rounded-md bg-muted/40 p-2 sm:grid-cols-[auto_1fr] sm:gap-x-3">
+                      <dt>{t("agent_activity_page.action")}</dt>
+                      <dd className="font-mono">{entry.action}</dd>
+                      <dt>{t("agent_activity_page.subject")}</dt>
+                      <dd className="break-all font-mono">{entry.subject}</dd>
+                      <dt>{t("agent_activity_page.resource")}</dt>
+                      <dd className="break-all font-mono">{entry.resource_ref}</dd>
+                      {entry.model_id && <><dt>{t("agent_activity_page.model")}</dt><dd>{entry.model_id}</dd></>}
+                      {entry.session_id && <><dt>{t("agent_activity_page.session")}</dt><dd className="break-all font-mono">{entry.session_id}</dd></>}
+                    </dl>
+                  </details>
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {t("agent_activity_page.performed_at", { date: new Date(entry.created_at).toLocaleString(i18n.language) })}
                   </p>
                 </div>
               </li>
             ))}
-            {entries.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.no_activity_yet")}</li>}
+            {displayedEntries?.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{hasFocus ? t("agent_activity_page.focused_activity_not_found") : t("agent_activity_page.no_activity_yet")}</li>}
           </ul>
-        </Card>
+          </Card>
+        </>
       )}
     </div>
   );
@@ -117,11 +184,34 @@ function ActionIcon({ action }: { action: string }) {
   return <Bot className={className} />;
 }
 
+function actionTitle(t: (key: string, options?: Record<string, unknown>) => string, action: string) {
+  return t(`agent_activity_page.actions.${action}.title`, { defaultValue: action });
+}
+
+function actionDescription(t: (key: string, options?: Record<string, unknown>) => string, action: string) {
+  return t(`agent_activity_page.actions.${action}.description`, { defaultValue: t("agent_activity_page.generic_action") });
+}
+
+function actorLabel(
+  t: (key: string, options?: Record<string, unknown>) => string,
+  entry: AgentActivityEntry,
+  currentUser: CurrentUser | null,
+) {
+  if (entry.token_kind === "agent") {
+    return entry.model_id
+      ? t("agent_activity_page.agent_actor_with_model", { model: entry.model_id })
+      : t("agent_activity_page.agent_actor");
+  }
+  if (currentUser?.subject === entry.subject) return currentUser.display_name;
+  return t("agent_activity_page.human_actor");
+}
+
 function TokenKindBadge({ kind }: { kind: string }) {
+  const { t } = useTranslation();
   return (
     <Badge variant="outline" className="gap-1">
       {kind === "agent" ? <Bot className="size-3" /> : <User className="size-3" />}
-      {kind}
+      {kind === "agent" ? t("agent_activity_page.agent") : t("agent_activity_page.human")}
     </Badge>
   );
 }
@@ -135,12 +225,13 @@ function TokenKindBadge({ kind }: { kind: string }) {
 /// closed enum on this page's own end either), so an unrecognized
 /// future value still renders, just without a color opinion.
 function OutcomeBadge({ outcome }: { outcome?: string }) {
+  const { t } = useTranslation();
   if (!outcome) return null;
   if (outcome === "completed") {
     return (
       <Badge variant="outline" className="gap-1 text-green-700">
         <CheckCircle2 className="size-3" />
-        {outcome}
+        {t("agent_activity_page.outcomes.completed")}
       </Badge>
     );
   }
@@ -148,7 +239,7 @@ function OutcomeBadge({ outcome }: { outcome?: string }) {
     return (
       <Badge variant="outline" className="gap-1 text-amber-700">
         <Clock className="size-3" />
-        {outcome}
+        {t("agent_activity_page.outcomes.timed_out")}
       </Badge>
     );
   }
@@ -156,7 +247,7 @@ function OutcomeBadge({ outcome }: { outcome?: string }) {
     return (
       <Badge variant="outline" title={outcome} className="max-w-60 gap-1 text-ellipsis text-red-700">
         <XCircle className="size-3 shrink-0" />
-        <span className="truncate">{outcome}</span>
+        <span className="truncate">{outcome === "job failed" ? t("agent_activity_page.outcomes.job_failed") : outcome}</span>
       </Badge>
     );
   }

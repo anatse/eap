@@ -224,6 +224,10 @@ pub struct ParsedChangeInput {
 /// task 9b-4 is expected to flesh the read side out further).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChangeSummary {
+    /// Repository whose OpenSpec tree produced this change. For a System
+    /// change this is the SPEC repository, not necessarily an implementation
+    /// repository named in `scope.yaml`.
+    pub source_repo_id: RepoId,
     pub slug: String,
     pub title: Option<String>,
     pub created_from_sha: String,
@@ -235,6 +239,7 @@ pub struct StoredChangeSummary {
 /// One change, in full — [`SpecStore::get_change`]'s own return shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChange {
+    pub source_repo_id: RepoId,
     pub slug: String,
     pub title: Option<String>,
     pub proposal: Option<String>,
@@ -1033,9 +1038,9 @@ impl SpecStore {
     /// expected to add richer ordering/filtering). Delta/task counts come
     /// from one grouped query rather than N+1 round trips.
     pub async fn get_changes(&self, system_id: Uuid) -> Result<Vec<StoredChangeSummary>> {
-        type ChangeSummaryRow = (String, Option<String>, String, Option<DateTime<Utc>>, i64, i64);
+        type ChangeSummaryRow = (Uuid, String, Option<String>, String, Option<DateTime<Utc>>, i64, i64);
         let rows: Vec<ChangeSummaryRow> = sqlx::query_as(
-            "SELECT c.slug, c.title, c.created_from_sha, c.archived_at, \
+            "SELECT c.repo_id, c.slug, c.title, c.created_from_sha, c.archived_at, \
                     COUNT(DISTINCT d.id), COUNT(DISTINCT t.id) \
              FROM spec_change c \
              LEFT JOIN spec_change_delta d ON d.spec_change_id = c.id \
@@ -1051,7 +1056,8 @@ impl SpecStore {
 
         Ok(rows
             .into_iter()
-            .map(|(slug, title, created_from_sha, archived_at, delta_count, task_count)| StoredChangeSummary {
+            .map(|(source_repo_id, slug, title, created_from_sha, archived_at, delta_count, task_count)| StoredChangeSummary {
+                source_repo_id: RepoId::new(source_repo_id),
                 slug,
                 title,
                 created_from_sha,
@@ -1066,9 +1072,9 @@ impl SpecStore {
     /// date-prefixed basename** (`0067`'s own migration comment) — with
     /// its deltas and tasks in the source file's own order.
     pub async fn get_change(&self, system_id: Uuid, slug: &str) -> Result<Option<StoredChange>> {
-        type ChangeRow = (Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>);
-        let Some((id, title, proposal, created_from_sha, archived_at)) = sqlx::query_as::<_, ChangeRow>(
-            "SELECT id, title, proposal, created_from_sha, archived_at FROM spec_change WHERE system_id = $1 AND slug = $2",
+        type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>);
+        let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at)) = sqlx::query_as::<_, ChangeRow>(
+            "SELECT id, repo_id, title, proposal, created_from_sha, archived_at FROM spec_change WHERE system_id = $1 AND slug = $2",
         )
         .bind(system_id)
         .bind(slug)
@@ -1109,7 +1115,7 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to read spec_change_task: {e}")))?;
         let tasks = task_rows.into_iter().map(|(section, number, text, done, _position)| ChangeTask { section, number, text, done }).collect();
 
-        Ok(Some(StoredChange { slug: slug.to_string(), title, proposal, created_from_sha, archived_at, deltas, tasks }))
+        Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, deltas, tasks }))
     }
 }
 
