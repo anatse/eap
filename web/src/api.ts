@@ -1716,6 +1716,90 @@ export async function proposeSourceEdit(
   return (await res.json()) as ProposeArchitectureEditResult;
 }
 
+/// Task 9a-5/9a-7 (`apps/server/src/spec_api.rs`) -- the OpenSpec
+/// projection of a repository's `openspec/specs/` tree.
+///
+/// `FindingKind` values mirror `crates/spec::parser::FindingKind`'s own
+/// `#[serde(rename_all = "snake_case")]` wire form exactly (never
+/// retyped/duplicated beyond this literal union, per the "test/type
+/// exercises the artifact, not a copy" spirit -- there is nothing to
+/// desync here since this *is* the wire contract).
+export type SpecFindingKind = "missing_id" | "misplaced_id" | "malformed_id";
+
+export interface SpecFindingInfo {
+  kind: SpecFindingKind;
+  requirement: string | null;
+  detail: string;
+}
+
+export interface SpecCapabilitySummaryInfo {
+  key: string;
+  title: string | null;
+  purpose: string | null;
+  requirement_count: number;
+}
+
+/// `last_good_sha: null` means this repository has never had a
+/// successful import -- `capabilities`/`findings` are then necessarily
+/// empty (nothing ever parsed). `parse_error` set alongside a non-null
+/// `last_good_sha` is the "degrade but stay visible" case (`spec_api.rs`'s
+/// own module doc): the projection below is `last_good_sha`'s content,
+/// not `source_sha`'s -- the UI must show both shas, not just one, or a
+/// broken push looks like it did nothing.
+export interface SpecInfo {
+  source_sha: string;
+  last_good_sha: string | null;
+  parse_error: string | null;
+  scope: "SYSTEM" | "REPOSITORY";
+  system_id: string | null;
+  capabilities: SpecCapabilitySummaryInfo[];
+  findings: SpecFindingInfo[];
+}
+
+export interface SpecScenarioInfo {
+  name: string;
+  text: string;
+}
+
+/// `is_stable: false` means `id` is a provisional `PROV-<CAPABILITY>-<NAME>`
+/// key synthesized because nobody has allocated a real `REQ-...` id for
+/// this requirement yet (`POST /systems/{id}/spec/requirement-ids`) --
+/// never render it as though it were a stable id.
+export interface SpecRequirementInfo {
+  id: string;
+  is_stable: boolean;
+  name: string;
+  text: string;
+  scenarios: SpecScenarioInfo[];
+}
+
+export interface SpecCapabilityInfo {
+  key: string;
+  title: string | null;
+  purpose: string | null;
+  requirements: SpecRequirementInfo[];
+}
+
+/// A `NotFound` (with the backend's own real reason text) on a 404 --
+/// same "a repo that never declared this tree is a normal state, not an
+/// error" contract `getArchitecture`/`getTree`/`getBlob` already follow.
+export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/spec`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an openspec/specs/ tree" };
+  await expectOk(res, "GET spec");
+  return (await res.json()) as SpecInfo;
+}
+
+/// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list
+/// (with scenarios) for one capability, loaded lazily as each capability
+/// is expanded rather than all at once with `getSpec`.
+export async function getSpecCapability(repoId: string, key: string): Promise<SpecCapabilityInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "no such capability" };
+  await expectOk(res, "GET spec capability");
+  return (await res.json()) as SpecCapabilityInfo;
+}
+
 // ------------------------------------------------------------------
 // Backlog item 2: the "about this repository" sidebar.
 // ------------------------------------------------------------------

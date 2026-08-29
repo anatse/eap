@@ -1,0 +1,15 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (3b6e3981-c9cd-4ade-a36d-47feb7249ebf)
+PASS: repository created (80e698a3-1b02-453f-acc4-d369ad43d86d)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (b2d02138376aea7ac7527749fbea64b3f4493a30)
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: scoped agent PAT minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+FAIL: agent could not read the stable requirement ID

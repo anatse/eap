@@ -18,6 +18,14 @@ set -eu
 
 DEMO_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$DEMO_DIR/.." && pwd)"
+TLS_ENABLED="${APP_TLS_ENABLED:-true}"
+if [ "$TLS_ENABLED" = "true" ]; then
+  SERVER_SCHEME="https"
+  SERVER_CURL_ARGS="-k"
+else
+  SERVER_SCHEME="http"
+  SERVER_CURL_ARGS=""
+fi
 
 ENGINE="${CONTAINER_ENGINE:-podman}"
 if ! command -v "$ENGINE" >/dev/null 2>&1; then
@@ -154,7 +162,8 @@ cmd_up() {
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
       APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
       APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest}" \
-      APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-http://$LAN_ADDR:8080}" \
+      APP_TLS_ENABLED="$TLS_ENABLED" \
+      APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \
       "$ROOT_DIR/target/release/server" >"$DEMO_DIR/server.log" 2>&1 &
     echo $! >"$DEMO_DIR/server.pid"
     echo "server pid $(cat "$DEMO_DIR/server.pid"), logging to $DEMO_DIR/server.log"
@@ -165,7 +174,7 @@ cmd_up() {
   # this only needs to distinguish "listening" from "connection refused"
   # (curl exit 7), not check the response's status code.
   deadline=$(($(date +%s) + 60))
-  while ! curl -s -o /dev/null "http://127.0.0.1:8080/orgs" 2>/dev/null; do
+  while ! curl $SERVER_CURL_ARGS -s -o /dev/null "$SERVER_SCHEME://127.0.0.1:8080/orgs" 2>/dev/null; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "server never came up -- check $DEMO_DIR/server.log" >&2
       tail -n 60 "$DEMO_DIR/server.log" >&2 || true

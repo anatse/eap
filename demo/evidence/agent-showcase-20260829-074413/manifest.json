@@ -1,0 +1,18 @@
+{
+  "scenario": "agent-showcase",
+  "base_url": "https://127.0.0.1:8080",
+  "org_id": "7ff945bc-9c0a-4180-911e-127d8962edf3",
+  "repo_id": "53bc36b1-2053-48ff-8e3f-47fc38f37497",
+  "repo_address": "agent_showcase_17879786533780258/agent-showcase-17879786533780258",
+  "mr_id": "1f055dae-79e9-4d6b-912b-81576d5ee69f",
+  "proposed_sha": "451f90bb510e102f0afa38bf3bf18c1d2ea15356",
+  "source_branch": "agent/implement-expired-session-17879786533780258",
+  "agent_grant_id": "b611373a-c337-419b-811e-2cfa28065578",
+  "urls": {
+    "repo": "https://127.0.0.1:8080/repos/53bc36b1-2053-48ff-8e3f-47fc38f37497/tree",
+    "spec": "https://127.0.0.1:8080/repos/53bc36b1-2053-48ff-8e3f-47fc38f37497/spec",
+    "mr": "https://127.0.0.1:8080/repos/53bc36b1-2053-48ff-8e3f-47fc38f37497/merge-requests/1f055dae-79e9-4d6b-912b-81576d5ee69f",
+    "activity": "https://127.0.0.1:8080/repos/53bc36b1-2053-48ff-8e3f-47fc38f37497/agent-activity",
+    "grants": "https://127.0.0.1:8080/agent-grants"
+  }
+}

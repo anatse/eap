@@ -46,6 +46,8 @@ API/MCP-слой.
 11. [ИИ-агенты и MCP](11-mcp-and-agents.md) — Agent Gateway, полный список
     MCP-инструментов, принцип «propose, not merge», provenance, ограничения
     агентских токенов.
+    Демонстрационные use cases собраны в [сценариях агентной разработки](../AGENT_DEMO_SCENARIOS.md).
+    Презентация продукта: [Markdown-deck](../product-presentation.md).
 12. [Администрирование и наблюдаемость](12-admin-and-observability.md) —
     аудит-лог, кластер, распределённая трассировка, дашборды.
 

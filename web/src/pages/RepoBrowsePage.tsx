@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Network, RefreshCw, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
@@ -249,6 +249,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <Network className="size-3.5 text-muted-foreground" />
             {t("repo_nav.architecture")}
+          </Link>
+          <Link
+            to={`/repos/${repoId}/spec`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <ScrollText className="size-3.5 text-muted-foreground" />
+            {t("repo_nav.specifications")}
           </Link>
           <Link
             to={`/repos/${repoId}/mirrors`}

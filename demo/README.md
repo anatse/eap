@@ -22,8 +22,45 @@ level above `cargo test`.
 ./demo/scenario_ssh.sh      # P3-6: SSH git transport, driven by the real ssh/ssh-keygen CLI against the real SSH listener
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
+./demo/run-agent-demo.sh    # partner showcase: real MCP -> scoped grant -> OpenSpec -> proposal/MR -> k8s check -> screenshots
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
+
+## Agent-Ready partner showcase
+
+Product materials:
+
+- [`../agent-scebnario.md`](../agent-scebnario.md) — зафиксированный сценарий и результат последнего прогона;
+- [`../agent-scenario-errors.md`](../agent-scenario-errors.md) — ошибки, найденные во время реального прогона;
+- [`agent-product-presentation.html`](agent-product-presentation.html) — презентация для показа в браузере;
+- [`../docs/ru/product-presentation.md`](../docs/ru/product-presentation.md) — редактируемая Markdown-версия.
+
+`run-agent-demo.sh` is the reproducible evidence run for the strategic-partner
+demo. It creates an isolated organization and repository, pushes the tracked
+fixture from `demo/fixtures/agent-showcase/`, mints a repo/path/tool-scoped
+agent grant, then drives the real Streamable HTTP MCP endpoint. The agent reads
+the OpenSpec requirement, searches commits semantically, indexes Rust code,
+creates a two-file atomic proposal, validates the exact commit in a real
+Kubernetes Job, opens a draft MR, and records an agent review. The script then
+marks the MR ready as the operator boundary and waits for the automatic
+`.platform/verify.yaml` check. Finally it revokes the grant and proves the next
+MCP call is rejected.
+
+The run writes a token-free `manifest.json`, machine-readable MCP responses,
+`result.json`, `run.log`, and five PNG screenshots into a timestamped folder
+under `demo/evidence/`. The screenshots cover the OpenSpec projection, the
+successful `agent/validate` check, agent provenance, and the revoked grant.
+
+```sh
+./demo/run-demo.sh up
+./demo/run-agent-demo.sh
+```
+
+The default fixture is intentionally small and deterministic. The successful
+check proves the current implemented foundation: OpenSpec is imported and
+shown, while the implementation proposal is produced by the agent gateway.
+The platform does not yet claim a complete autonomous OpenSpec-to-code planner;
+that remains a separately tracked roadmap item.
 
 `run-demo.sh up` first checks whether an equivalent stack is already
 listening on the expected ports (5432/9092/8081/9000/8200 — the same ones

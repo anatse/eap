@@ -72,15 +72,54 @@
 //! correct behaviour here). A capability directory with no `spec.md`
 //! inside it is skipped too, not an error — an author may have created
 //! the directory before writing anything in it.
+//!
+//! # Task 9b-1b: `openspec/changes/<slug>/` projected in the same pass
+//!
+//! Reads `openspec/changes/` at the exact same tip `openspec/specs/` is
+//! read at — one `RepositoryUpdated` event, one git tree, both
+//! projections. **Only when the repo resolved to [`spec::SpecScope::System`]**
+//! (D6/D14, `0067`'s own migration comment): `spec_change.system_id` is
+//! `NOT NULL`, so a `SpecScope::Repository` repo — one that carries its
+//! own `openspec/` but belongs to no System — has nowhere to hang a
+//! change off of. That case is skipped silently by [`import`]; it is the
+//! ordinary case, not an error (decision #2 of this task's own brief).
+//!
+//! **Parse everything (specs *and* changes), then write — never
+//! partially.** [`parse_changes_tree`] parses every active
+//! (`openspec/changes/<slug>/`) and archived
+//! (`openspec/changes/archive/<YYYY-MM-DD>-<slug>/`) change directory
+//! fully before [`import`] writes anything at all: a single broken
+//! `proposal.md`/`tasks.md`/delta file records the import error
+//! ([`record_error`]) and leaves *both* the previous good spec
+//! projection and the previous good change projection completely
+//! untouched, even when the specs half of the very same push parsed
+//! cleanly. Only once both halves parse without error does [`import`]
+//! call [`spec::SpecStore::replace_specs`] and then
+//! [`spec::SpecStore::replace_changes`] — in that order, matching
+//! `0067`'s own migration comment: `spec_change.repo_id` is a foreign
+//! key into `spec_source (repo_id)`, so `spec_source` must exist
+//! (`replace_specs` upserts it unconditionally, even with zero
+//! capabilities, whenever `openspec/changes/` is present but
+//! `openspec/specs/` is not) before `replace_changes` is ever called.
+//!
+//! **An archived change's identity is its slug, never the directory
+//! basename** — [`parse_changes_tree`] calls
+//! [`spec::parse_archived_dir_name`] on every entry under
+//! `openspec/changes/archive/` and only that function's returned slug is
+//! ever used as identity; the date-prefixed directory name itself is
+//! discarded after being used to compute `archived_at` (see this
+//! module's own [`ChangesReadError`] and `crates/spec::change`'s own doc
+//! for why treating the basename as identity would be wrong).
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
+use chrono::{DateTime, Utc};
 use common::{Oid, RepoId};
 use git::GitBackend;
 use metadata::{SystemRepositoryRepository, SystemRepositoryRole};
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use spec::{Capability, SpecScope, SpecStore};
+use spec::{Capability, ParsedChangeInput, SpecScope, SpecStore};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -89,6 +128,8 @@ const SPEC_IMPORT_DLQ_TOPIC: &str = "spec-import.dlq";
 /// `openspec/specs/<capability>/spec.md` — 9a-2's own confirmed real
 /// shape (`@fission-ai/openspec@1.11.0`), not this module's own guess.
 const SPECS_DIR_PATH: &str = "openspec/specs";
+/// `openspec/changes/<slug>/` — same 9a-2 spike, task 9b-1b.
+const CHANGES_DIR_PATH: &str = "openspec/changes";
 
 #[derive(Clone)]
 pub struct SpecImportDeps {
@@ -174,51 +215,70 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a real oid: {}", event.new));
     };
 
-    let entries = match deps.git_backend.list_tree(repo_id, new_oid.clone(), SPECS_DIR_PATH).await {
+    let specs_entries = match deps.git_backend.list_tree(repo_id, new_oid.clone(), SPECS_DIR_PATH).await {
         Ok(entries) => entries,
         Err(e) => return HandlerOutcome::Retry(format!("failed to list {SPECS_DIR_PATH} for repo {repo_id}: {e}")),
     };
-    // This module's own documented boundary: no `openspec/specs/`
-    // directory at all is the ordinary "this repo doesn't carry specs"
-    // case, not a failure -- no row, no error, nothing written. This is
-    // deliberately unlike `architecture_import`'s handling of a removed
-    // `architecture.yaml` (which clears a *prior* projection): a repo
-    // that has never declared one has nothing to clear.
-    let Some(entries) = entries else {
-        return HandlerOutcome::Handled;
+    let changes_entries = match deps.git_backend.list_tree(repo_id, new_oid.clone(), CHANGES_DIR_PATH).await {
+        Ok(entries) => entries,
+        Err(e) => return HandlerOutcome::Retry(format!("failed to list {CHANGES_DIR_PATH} for repo {repo_id}: {e}")),
     };
+    // This module's own documented boundary: no `openspec/specs/` and no
+    // `openspec/changes/` at this tip at all is the ordinary "this repo
+    // doesn't carry an openspec tree" case, not a failure -- no row, no
+    // error, nothing written. This is deliberately unlike
+    // `architecture_import`'s handling of a removed `architecture.yaml`
+    // (which clears a *prior* projection): a repo that has never
+    // declared one has nothing to clear.
+    if specs_entries.is_none() && changes_entries.is_none() {
+        return HandlerOutcome::Handled;
+    }
 
     let (system_id, scope) = match spec_scope(deps, repo_id).await {
         Ok(v) => v,
         Err(e) => return HandlerOutcome::Retry(e),
     };
 
-    let mut capabilities: Vec<Capability> = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        if !entry.is_dir {
-            continue; // a stray file (or, per the 9a-2 spike, a submodule gitlink) directly under openspec/specs/
-        }
-        let spec_path = format!("{SPECS_DIR_PATH}/{}/spec.md", entry.name);
-        let blob = match deps.git_backend.read_blob_at_path(repo_id, new_oid.clone(), &spec_path).await {
-            Ok(blob) => blob,
-            Err(e) => return HandlerOutcome::Retry(format!("failed to read {spec_path:?} for repo {repo_id}: {e}")),
-        };
-        let Some(bytes) = blob else {
-            continue; // a capability directory with no spec.md yet -- not an error
-        };
-        let content = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) => return record_error(deps, repo_id, system_id, scope, &event.new, &format!("{spec_path:?} is not valid UTF-8: {e}")).await,
-        };
-        match spec::parse(&entry.name, &content) {
-            Ok(capability) => capabilities.push(capability),
-            // §9a-3's own "degrade, don't refuse": only genuine ambiguity
-            // of identity is a `ParseError` here (a malformed/missing/
-            // misplaced id is a `Finding`, still projected). A
-            // `ParseError` on push is recorded, never rejected, never
-            // treated as a reason to retry -- the parse itself will never
-            // succeed on the next attempt any more than this one.
-            Err(parse_err) => return record_error(deps, repo_id, system_id, scope, &event.new, &format!("capability {:?}: {parse_err}", entry.name)).await,
+    // Task 9b-1b, D6/D14: a change is inherently System-level, so it is
+    // only ever projected when this repo resolved to `SpecScope::System`
+    // -- see this module's own doc.
+    let project_changes = scope == SpecScope::System && changes_entries.is_some();
+    if specs_entries.is_none() && !project_changes {
+        // `openspec/changes/` exists but this repo isn't (or turned out
+        // not to be) a System's SPEC member -- nothing this push carries
+        // is ours to project.
+        return HandlerOutcome::Handled;
+    }
+
+    let mut capabilities: Vec<Capability> = Vec::new();
+    if let Some(entries) = &specs_entries {
+        capabilities.reserve(entries.len());
+        for entry in entries {
+            if !entry.is_dir {
+                continue; // a stray file (or, per the 9a-2 spike, a submodule gitlink) directly under openspec/specs/
+            }
+            let spec_path = format!("{SPECS_DIR_PATH}/{}/spec.md", entry.name);
+            let blob = match deps.git_backend.read_blob_at_path(repo_id, new_oid.clone(), &spec_path).await {
+                Ok(blob) => blob,
+                Err(e) => return HandlerOutcome::Retry(format!("failed to read {spec_path:?} for repo {repo_id}: {e}")),
+            };
+            let Some(bytes) = blob else {
+                continue; // a capability directory with no spec.md yet -- not an error
+            };
+            let content = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => return record_error(deps, repo_id, system_id, scope, &event.new, &format!("{spec_path:?} is not valid UTF-8: {e}")).await,
+            };
+            match spec::parse(&entry.name, &content) {
+                Ok(capability) => capabilities.push(capability),
+                // §9a-3's own "degrade, don't refuse": only genuine ambiguity
+                // of identity is a `ParseError` here (a malformed/missing/
+                // misplaced id is a `Finding`, still projected). A
+                // `ParseError` on push is recorded, never rejected, never
+                // treated as a reason to retry -- the parse itself will never
+                // succeed on the next attempt any more than this one.
+                Err(parse_err) => return record_error(deps, repo_id, system_id, scope, &event.new, &format!("capability {:?}: {parse_err}", entry.name)).await,
+            }
         }
     }
 
@@ -234,10 +294,200 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         return record_error(deps, repo_id, system_id, scope, &event.new, &format!("duplicate requirement id(s): {detail}")).await;
     }
 
-    match deps.store.replace_specs(repo_id, system_id, scope, &event.new, &capabilities).await {
-        Ok(()) => HandlerOutcome::Handled,
-        Err(e) => HandlerOutcome::Retry(format!("failed to store the spec projection for repo {repo_id}: {e}")),
+    // Parse every change fully before writing anything -- this module's
+    // own doc ("parse everything, then write"). A `ChangesReadError::
+    // ParseFailed` here records the same import error the capability
+    // loop above does and stops, leaving both the spec projection *and*
+    // the change projection exactly as they were -- `replace_specs`
+    // below has not run yet.
+    let parsed_changes: Vec<ParsedChangeInput> = if project_changes {
+        let entries = changes_entries.expect("project_changes is only true when changes_entries.is_some()");
+        match parse_changes_tree(deps, repo_id, &new_oid, entries, &event.new).await {
+            Ok(v) => v,
+            Err(ChangesReadError::Retry(e)) => return HandlerOutcome::Retry(e),
+            Err(ChangesReadError::ParseFailed(e)) => return record_error(deps, repo_id, system_id, scope, &event.new, &e).await,
+        }
+    } else {
+        Vec::new()
+    };
+
+    if let Err(e) = deps.store.replace_specs(repo_id, system_id, scope, &event.new, &capabilities).await {
+        return HandlerOutcome::Retry(format!("failed to store the spec projection for repo {repo_id}: {e}"));
     }
+
+    if project_changes {
+        // `system_id` is `Some` here by construction: `project_changes`
+        // is only true when `scope == SpecScope::System`, and
+        // `spec_scope` (this module) never returns that scope without a
+        // `system_id` alongside it (D14).
+        let Some(system_id) = system_id else {
+            return HandlerOutcome::Poison(format!("SpecScope::System resolved with no system_id for repo {repo_id} -- spec_scope's own invariant broke"));
+        };
+        if let Err(e) = deps.store.replace_changes(repo_id, system_id, &parsed_changes).await {
+            return HandlerOutcome::Retry(format!("failed to store the change projection for repo {repo_id}: {e}"));
+        }
+    }
+
+    HandlerOutcome::Handled
+}
+
+/// [`parse_changes_tree`]'s own failure shape — separates a transient
+/// git-read failure (worth a [`HandlerOutcome::Retry`]) from unparseable
+/// change content (worth [`record_error`], the same "parse everything,
+/// then write" discipline [`import`]'s own capability loop already
+/// follows).
+enum ChangesReadError {
+    Retry(String),
+    ParseFailed(String),
+}
+
+/// Reads and parses every `openspec/changes/<slug>/` (and its archived
+/// counterpart under `openspec/changes/archive/<YYYY-MM-DD>-<slug>/`) at
+/// `oid`, returning the complete set or the first failure encountered.
+/// **Nothing is written to [`spec::SpecStore`] from here** — [`import`]
+/// only calls [`spec::SpecStore::replace_changes`] once every change in
+/// the push parsed cleanly.
+async fn parse_changes_tree(
+    deps: &SpecImportDeps,
+    repo_id: RepoId,
+    oid: &Oid,
+    top_entries: Vec<git::TreeEntry>,
+    source_sha: &str,
+) -> Result<Vec<ParsedChangeInput>, ChangesReadError> {
+    // (slug, directory path, archived_at) -- the identity is always the
+    // slug (this module's own doc), never a directory basename.
+    let mut change_dirs: Vec<(String, String, Option<DateTime<Utc>>)> = Vec::new();
+
+    for entry in &top_entries {
+        if !entry.is_dir {
+            continue; // a stray file directly under openspec/changes/ -- same "skip, don't error" precedent as the specs half
+        }
+        if entry.name == "archive" {
+            let archive_path = format!("{CHANGES_DIR_PATH}/archive");
+            let archived_entries = deps
+                .git_backend
+                .list_tree(repo_id, oid.clone(), &archive_path)
+                .await
+                .map_err(|e| ChangesReadError::Retry(format!("failed to list {archive_path:?} for repo {repo_id}: {e}")))?
+                .unwrap_or_default();
+            for archived in archived_entries {
+                if !archived.is_dir {
+                    continue;
+                }
+                let Some((date, slug)) = spec::parse_archived_dir_name(&archived.name) else {
+                    continue; // not the tool's own <YYYY-MM-DD>-<slug> shape -- not a change directory
+                };
+                let archived_at = date.and_hms_opt(0, 0, 0).expect("midnight always exists").and_utc();
+                change_dirs.push((slug, format!("{archive_path}/{}", archived.name), Some(archived_at)));
+            }
+            continue;
+        }
+        if !spec::is_valid_slug(&entry.name) {
+            continue; // an unsafe/reserved directory name directly under openspec/changes/
+        }
+        change_dirs.push((entry.name.clone(), format!("{CHANGES_DIR_PATH}/{}", entry.name), None));
+    }
+
+    // A guard against a hand-crafted tree where an active and an
+    // archived directory resolve to the same slug -- `spec_change`'s own
+    // `UNIQUE (system_id, slug)` would reject the second `INSERT` anyway,
+    // but as a hard database error (a `Retry`), not the clean recorded
+    // `parse_error` every other identity ambiguity in this crate gets
+    // (D5's own `check_unique_ids` precedent for requirement ids).
+    let mut seen_slugs = std::collections::HashSet::with_capacity(change_dirs.len());
+    for (slug, _, _) in &change_dirs {
+        if !seen_slugs.insert(slug.clone()) {
+            return Err(ChangesReadError::ParseFailed(format!("duplicate change slug {slug:?} (an active and an archived directory both resolve to it)")));
+        }
+    }
+
+    let mut changes = Vec::with_capacity(change_dirs.len());
+    for (slug, dir_path, archived_at) in change_dirs {
+        changes.push(read_one_change(deps, repo_id, oid, &slug, &dir_path, archived_at, source_sha).await?);
+    }
+    Ok(changes)
+}
+
+/// `read_blob_at_path` plus the UTF-8 decode every text file in a change
+/// directory needs — `Ok(None)` when the file doesn't exist (normal: a
+/// change directory missing `proposal.md`/`tasks.md` is not an error,
+/// this module's own doc), [`ChangesReadError::ParseFailed`] when it
+/// exists but isn't valid UTF-8.
+async fn read_blob_text(deps: &SpecImportDeps, repo_id: RepoId, oid: &Oid, path: &str) -> Result<Option<String>, ChangesReadError> {
+    let bytes = deps
+        .git_backend
+        .read_blob_at_path(repo_id, oid.clone(), path)
+        .await
+        .map_err(|e| ChangesReadError::Retry(format!("failed to read {path:?} for repo {repo_id}: {e}")))?;
+    match bytes {
+        Some(b) => String::from_utf8(b).map(Some).map_err(|e| ChangesReadError::ParseFailed(format!("{path:?} is not valid UTF-8: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// One `openspec/changes/<slug>/` (or its archived counterpart at
+/// `dir_path`) — `proposal.md` and `tasks.md` are each optional (a
+/// change directory missing either is projected with what it does have,
+/// this module's own doc); every `specs/<capability>/spec.md` under it
+/// is a delta file, reusing [`spec::parse_delta_file`] exactly as
+/// `crates/spec::change`'s own doc describes.
+#[allow(clippy::too_many_arguments)] // 7 params, one below clippy's own default threshold; a params-struct here would just move the same count into a second type this function's own single caller would still have to fill in by hand.
+async fn read_one_change(
+    deps: &SpecImportDeps,
+    repo_id: RepoId,
+    oid: &Oid,
+    slug: &str,
+    dir_path: &str,
+    archived_at: Option<DateTime<Utc>>,
+    source_sha: &str,
+) -> Result<ParsedChangeInput, ChangesReadError> {
+    let proposal_path = format!("{dir_path}/proposal.md");
+    let proposal = match read_blob_text(deps, repo_id, oid, &proposal_path).await? {
+        Some(content) => Some(spec::parse_proposal(&content).map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {proposal_path:?}: {e}")))?),
+        None => None,
+    };
+
+    let tasks_path = format!("{dir_path}/tasks.md");
+    let tasks = match read_blob_text(deps, repo_id, oid, &tasks_path).await? {
+        Some(content) => spec::parse_tasks(&content).map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {tasks_path:?}: {e}")))?,
+        None => Vec::new(),
+    };
+
+    let specs_dir_path = format!("{dir_path}/specs");
+    let mut deltas = Vec::new();
+    let capability_entries = deps
+        .git_backend
+        .list_tree(repo_id, oid.clone(), &specs_dir_path)
+        .await
+        .map_err(|e| ChangesReadError::Retry(format!("failed to list {specs_dir_path:?} for repo {repo_id}: {e}")))?;
+    if let Some(capability_entries) = capability_entries {
+        for capability in capability_entries {
+            if !capability.is_dir {
+                continue;
+            }
+            let delta_path = format!("{specs_dir_path}/{}/spec.md", capability.name);
+            let Some(content) = read_blob_text(deps, repo_id, oid, &delta_path).await? else {
+                continue; // a capability directory with no spec.md yet -- not an error, same precedent as the specs half
+            };
+            // Findings (a misplaced/missing/malformed id inside a delta)
+            // are collected but not persisted here -- `spec_change_delta`
+            // has no column for them yet; see `crates/spec::change`'s own
+            // doc.
+            let (mut file_deltas, _findings) =
+                spec::parse_delta_file(&capability.name, &content).map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, delta {delta_path:?}: {e}")))?;
+            deltas.append(&mut file_deltas);
+        }
+    }
+
+    Ok(ParsedChangeInput {
+        slug: slug.to_string(),
+        title: proposal.as_ref().and_then(|p| p.title.clone()),
+        proposal: proposal.map(|p| p.raw),
+        created_from_sha: source_sha.to_string(),
+        archived_at,
+        deltas,
+        tasks,
+    })
 }
 
 /// **D14**: `SpecScope::System` (with that System's id) when `repo_id` is

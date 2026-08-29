@@ -1,0 +1,53 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (1b1c4a26-407b-4feb-9b04-8a3b7fe33ca4)
+PASS: repository created (ddf21bbc-b162-4956-abaf-71c9ee286b0f)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (1ed2f253b70234988b3930090a72911d06ec54a8)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: scoped agent PAT minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17879789463817243
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (f9021aec-fa10-4407-933a-9924f1869c27)
+PASS: operator marked the MR ready; automatic verification was triggered
+PASS: automatic .platform/verify.yaml check completed successfully
+PASS: get_diff exposes the two-file agent change
+PASS: agent review recorded with author_kind=agent
+PASS: list_agent_activity shows proposal, MR and review provenance
+== 8. Revoke the grant and prove the next MCP call is denied ==
+PASS: revoked agent PAT is rejected on the very next MCP call
+
+== summary: 23 passed, 0 failed ==
+evidence: /home/tolik/projects/MyPlatform/EnterpriseGitPlatform/demo/evidence/agent-showcase-20260829-074906
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.waitFor: Timeout 15000ms exceeded.
+Call log:
+[2m  - waiting for getByText('Expired sessions are rejected').first() to be visible[22m
+
+    at capture (/home/tolik/projects/MyPlatform/EnterpriseGitPlatform/demo/capture_agent_screenshots.mjs:33:76)
+    at async file:///home/tolik/projects/MyPlatform/EnterpriseGitPlatform/demo/capture_agent_screenshots.mjs:38:1 {
+  log: [
+    "  - waiting for getByText('Expired sessions are rejected').first() to be visible"
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.23.1

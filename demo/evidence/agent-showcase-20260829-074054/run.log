@@ -1,0 +1,4 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+FAIL: POST /orgs returned 400: org slug must be non-empty [A-Za-z0-9_] (ltree label charset, no '-'), got "agent-showcase-17879784543768216"

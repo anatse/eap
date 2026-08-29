@@ -51,4 +51,4 @@ pub use parser::{
     MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use render::render;
-pub use store::{SpecScope, SpecStore, StoredChange, StoredChangeSummary, StoredSpecs};
+pub use store::{ParsedChangeInput, SpecScope, SpecStore, StoredChange, StoredChangeSummary, StoredSpecs};

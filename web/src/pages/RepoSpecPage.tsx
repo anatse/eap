@@ -1,0 +1,359 @@
+import { useEffect, useState } from "react";
+import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, FileWarning, Layers, ListChecks, ScrollText } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Link, useLocation, useParams } from "react-router";
+import {
+  type SpecCapabilityInfo,
+  type SpecCapabilitySummaryInfo,
+  type SpecFindingInfo,
+  type SpecInfo,
+  type SpecRequirementInfo,
+  getSpec,
+  getSpecCapability,
+  isNotFound,
+} from "@/api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+
+/// Task 9a-8: the first (and, for a repo carrying no specs, only) view of
+/// the OpenSpec projection built by 9a's own import/store slices --
+/// `GET /repos/{id}/spec` and `GET /repos/{id}/spec/capabilities/{key}`
+/// (`apps/server/src/spec_api.rs`, read-only, unchanged here). Follows
+/// `RepoArchitecturePage`'s own shape (breadcrumb, `not-found` as an
+/// ordinary empty state, a health/parse-error banner ahead of the real
+/// content) rather than inventing a new one.
+export function RepoSpecPage() {
+  const { t } = useTranslation();
+  const { repoId = "" } = useParams<{ repoId: string }>();
+  const location = useLocation();
+  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+
+  const [spec, setSpec] = useState<SpecInfo | null | "not-found">(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSpec(null);
+    setError(null);
+    void (async () => {
+      try {
+        const result = await getSpec(repoId);
+        if (cancelled) return;
+        setSpec(isNotFound(result) ? "not-found" : result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId]);
+
+  return (
+    <div className="mx-auto max-w-4xl px-4 py-8">
+      <div className="mb-4">
+        <Breadcrumb className="min-w-0">
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to="/">{t("common.repositories")}</Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
+                  {repoName}
+                </Link>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>{t("repo_nav.specifications")}</BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mb-4">
+          <AlertCircle />
+          <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {spec === null && !error && (
+        <div className="flex flex-col gap-3">
+          <Skeleton className="h-24 w-full rounded-lg" />
+          <Skeleton className="h-40 w-full rounded-lg" />
+        </div>
+      )}
+
+      {spec === "not-found" && (
+        <Card className="flex flex-col items-center gap-2 px-4 py-12 text-center">
+          <ScrollText className="size-8 text-muted-foreground" />
+          <p className="text-sm font-medium">{t("repo_spec_page.no_specs_title")}</p>
+          <p className="max-w-sm text-sm text-muted-foreground">
+            {t("repo_spec_page.no_specs_desc_prefix")} <code className="font-mono">openspec/specs/</code> {t("repo_spec_page.no_specs_desc_suffix")}
+          </p>
+        </Card>
+      )}
+
+      {spec && spec !== "not-found" && <SpecProjection repoId={repoId} spec={spec} />}
+    </div>
+  );
+}
+
+function shortSha(sha: string): string {
+  return sha.slice(0, 10);
+}
+
+/// The health banner is the whole point of showing `parse_error` at all
+/// (task brief §2): a broken push records the error *and* keeps serving
+/// the last good projection, so both the failure and the fact that
+/// something older is still on screen must be visible together, not
+/// either alone.
+function HealthBanner({ spec }: { spec: SpecInfo }) {
+  const { t } = useTranslation();
+  const sourceIsGood = spec.parse_error === null;
+
+  return (
+    <div className="flex flex-col gap-3">
+      {spec.parse_error && (
+        <Alert variant="destructive">
+          <AlertTriangle />
+          <AlertTitle>{t("repo_spec_page.parse_error_title")}</AlertTitle>
+          <AlertDescription>
+            <p>
+              {spec.last_good_sha
+                ? t("repo_spec_page.parse_error_desc_with_last_good", { sha: shortSha(spec.last_good_sha) })
+                : t("repo_spec_page.parse_error_desc_never_parsed")}
+            </p>
+            <pre className="mt-1 overflow-x-auto rounded bg-destructive/10 p-2 text-xs">{spec.parse_error}</pre>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <Card className="p-4">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-muted-foreground">{t("repo_spec_page.source_sha")}</span>
+            <span className="font-mono" title={spec.source_sha}>
+              {shortSha(spec.source_sha)}
+            </span>
+            {!sourceIsGood && (
+              <Badge variant="destructive" className="text-[10px]">
+                {t("repo_spec_page.failed_to_parse")}
+              </Badge>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-muted-foreground">{t("repo_spec_page.last_good_sha")}</span>
+            {spec.last_good_sha ? (
+              <>
+                <span className="font-mono" title={spec.last_good_sha}>
+                  {shortSha(spec.last_good_sha)}
+                </span>
+                <Badge variant={sourceIsGood ? "outline" : "secondary"} className="text-[10px]">
+                  {sourceIsGood ? t("repo_spec_page.up_to_date") : t("repo_spec_page.currently_displayed")}
+                </Badge>
+              </>
+            ) : (
+              <span className="italic text-muted-foreground">{t("repo_spec_page.never_parsed")}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-muted-foreground">{t("repo_spec_page.scope")}</span>
+            <Badge variant="outline" className="text-[10px]">
+              {spec.scope === "SYSTEM" ? t("repo_spec_page.scope_system") : t("repo_spec_page.scope_repository")}
+            </Badge>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function FindingsSection({ findings }: { findings: SpecFindingInfo[] }) {
+  const { t } = useTranslation();
+  if (findings.length === 0) return null;
+
+  const kindLabel: Record<SpecFindingInfo["kind"], string> = {
+    missing_id: t("repo_spec_page.findings.kind_missing_id"),
+    misplaced_id: t("repo_spec_page.findings.kind_misplaced_id"),
+    malformed_id: t("repo_spec_page.findings.kind_malformed_id"),
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-1.5 text-sm font-medium">
+        <FileWarning className="size-4 text-muted-foreground" />
+        {t("repo_spec_page.findings.title", { count: findings.length })}
+      </div>
+      <Card className="p-4">
+        <ul className="flex flex-col gap-2">
+          {findings.map((finding, i) => (
+            <li key={i} className="flex flex-wrap items-start gap-1.5 border-b pb-2 text-xs last:border-b-0 last:pb-0">
+              <Badge variant="secondary" className="text-[10px]">
+                {kindLabel[finding.kind]}
+              </Badge>
+              {finding.requirement && <span className="font-mono text-muted-foreground">{finding.requirement}</span>}
+              <span>{finding.detail}</span>
+            </li>
+          ))}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
+function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
+  const { t } = useTranslation();
+
+  return (
+    <div className="flex flex-col gap-4">
+      <HealthBanner spec={spec} />
+
+      <FindingsSection findings={spec.findings} />
+
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center gap-1.5 text-sm font-medium">
+          <Layers className="size-4 text-muted-foreground" />
+          {t("repo_spec_page.capabilities")}
+        </div>
+        {spec.capabilities.length === 0 ? (
+          <Card className="px-4 py-12 text-center text-sm text-muted-foreground">
+            {spec.parse_error ? t("repo_spec_page.no_capabilities_ever_parsed") : t("repo_spec_page.no_capabilities_declared")}
+          </Card>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {spec.capabilities.map((capability) => (
+              <CapabilityCard key={capability.key} repoId={repoId} summary={capability} />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapabilitySummaryInfo }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const [detail, setDetail] = useState<SpecCapabilityInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!expanded || detail !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await getSpecCapability(repoId, summary.key);
+        if (cancelled) return;
+        if (isNotFound(result)) {
+          setError(result.reason);
+          return;
+        }
+        setDetail(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Deliberately keyed only by `expanded`/`repoId`/`summary.key`: `detail`
+    // and `error` are set *by* this effect, so including them would either
+    // do nothing (they're checked in the guard above) or, if the guard were
+    // dropped, would refetch forever the moment either one is set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, repoId, summary.key]);
+
+  return (
+    <Card className="p-4">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full flex-wrap items-center gap-2 text-left"
+      >
+        {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
+        <span className="font-mono text-xs text-muted-foreground" title={t("repo_spec_page.code")}>
+          {summary.key}
+        </span>
+        <span className="font-medium">{summary.title ?? summary.key}</span>
+        <Badge variant="outline" className="ml-auto text-[10px]">
+          {t("repo_spec_page.requirement_count", { count: summary.requirement_count })}
+        </Badge>
+      </button>
+      {summary.purpose && <p className="mt-2 text-xs text-muted-foreground">{summary.purpose}</p>}
+
+      {expanded && (
+        <div className="mt-3 flex flex-col gap-2 border-t pt-3">
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          {!error && detail === null && (
+            <div className="flex flex-col gap-2">
+              <Skeleton className="h-12 w-full rounded-lg" />
+              <Skeleton className="h-12 w-full rounded-lg" />
+            </div>
+          )}
+          {detail &&
+            (detail.requirements.length === 0 ? (
+              <p className="text-xs text-muted-foreground">{t("repo_spec_page.no_requirements_declared")}</p>
+            ) : (
+              detail.requirements.map((requirement) => <RequirementRow key={requirement.id} requirement={requirement} />)
+            ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/// `is_stable: false` means `requirement.id` is a synthesized
+/// `PROV-<CAPABILITY>-<NAME>` placeholder, not a real allocated id (task
+/// brief §3) -- rendered with a visibly distinct badge/border rather than
+/// as though it were an ordinary `REQ-...` id, so nobody mistakes a
+/// provisional key for a stable one worth referencing elsewhere.
+function RequirementRow({ requirement }: { requirement: SpecRequirementInfo }) {
+  const { t } = useTranslation();
+  return (
+    <div className={`rounded-lg border p-3 ${requirement.is_stable ? "" : "border-dashed border-amber-500/60 bg-amber-500/5"}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-mono text-xs" title={requirement.id}>
+          {requirement.id}
+        </span>
+        {!requirement.is_stable && (
+          <Badge variant="secondary" className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-400">
+            {t("repo_spec_page.provisional_id")}
+          </Badge>
+        )}
+        <span className="font-medium">{requirement.name}</span>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">{requirement.text}</p>
+
+      {requirement.scenarios.length > 0 && (
+        <div className="mt-2 flex flex-col gap-1.5 border-t pt-2">
+          <div className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground">
+            <ListChecks className="size-3" />
+            {t("repo_spec_page.scenarios", { count: requirement.scenarios.length })}
+          </div>
+          <ul className="flex flex-col gap-1.5">
+            {requirement.scenarios.map((scenario, i) => (
+              <li key={i} className="text-xs">
+                <span className="font-medium">{scenario.name}</span>
+                <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap rounded bg-muted/50 p-1.5 font-mono text-[11px]">{scenario.text}</pre>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,23 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (8949933d-ba4c-473e-9f43-26fd36d3bb9b)
+PASS: repository created (2cfc75d4-3b22-4ccb-9efd-4c10fb8d5ca2)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (4126f4471b20baff7aca0843fa11bb46a150f696)
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: scoped agent PAT minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17879785153771509
+FAIL: isolated validation failed: {"logs":"(failed to fetch logs: ApiError: container \"validate\" in pod \"agent-validate-daa9a313c411408492b27e0acde5a38e-986hc\" is waiting to start: ContainerCreating: BadRequest (Status { status: Some(Failure), code: 400, message: \"container \\\"validate\\\" in pod \\\"agent-validate-daa9a313c411408492b27e0acde5a38e-986hc\\\" is waiting to start: ContainerCreating\", metadata: Some(ListMeta { continue_: None, remaining_item_count: None, resource_version: None, self_link: None, shard_info: None }), reason: \"BadRequest\", details: None }))","outcome":"job failed","succeeded":false}

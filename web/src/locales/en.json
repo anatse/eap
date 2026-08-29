@@ -65,6 +65,7 @@
     "tasks": "Tasks",
     "merge_requests": "Merge requests",
     "architecture": "Architecture",
+    "specifications": "Specifications",
     "mirrors": "Mirrors",
     "webhooks": "Webhooks",
     "agent_activity": "Agent activity",
@@ -440,6 +441,40 @@
       "propose_changes": "Propose changes",
       "not_editable_here": "{{path}} is reported as binary or empty of readable content -- can't be edited here.",
       "default_title": "Update {{path}}"
+    }
+  },
+  "repo_spec_page": {
+    "no_specs_title": "No specifications declared",
+    "no_specs_desc_prefix": "This repository has no",
+    "no_specs_desc_suffix": "tree on its default branch yet.",
+    "parse_error_title": "The current spec failed to parse",
+    "parse_error_desc_with_last_good": "Showing the last successfully parsed projection instead (source {{sha}}). The latest push's own error:",
+    "parse_error_desc_never_parsed": "No projection has ever parsed successfully for this repository. The latest push's own error:",
+    "source_sha": "Source",
+    "last_good_sha": "Last good",
+    "failed_to_parse": "failed to parse",
+    "up_to_date": "up to date",
+    "currently_displayed": "currently displayed",
+    "never_parsed": "never parsed",
+    "scope": "Scope",
+    "scope_system": "System",
+    "scope_repository": "Repository",
+    "capabilities": "Capabilities",
+    "no_capabilities_declared": "No capabilities declared.",
+    "no_capabilities_ever_parsed": "No projection has ever parsed successfully for this repository.",
+    "no_requirements_declared": "No requirements declared for this capability.",
+    "code": "Code",
+    "requirement_count_one": "{{count}} requirement",
+    "requirement_count_other": "{{count}} requirements",
+    "provisional_id": "provisional -- no id allocated yet",
+    "scenarios_one": "{{count}} scenario",
+    "scenarios_other": "{{count}} scenarios",
+    "findings": {
+      "title_one": "{{count}} finding",
+      "title_other": "{{count}} findings",
+      "kind_missing_id": "missing id",
+      "kind_misplaced_id": "misplaced id",
+      "kind_malformed_id": "malformed id"
     }
   },
   "role_bindings_panel": {
