@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, FileWarning, Layers, ListChecks, ScrollText } from "lucide-react";
+import { AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
@@ -8,8 +8,12 @@ import {
   type SpecFindingInfo,
   type SpecInfo,
   type SpecRequirementInfo,
+  type SpecChangeInfo,
+  type SpecChangeSummaryInfo,
   getSpec,
+  getSpecChange,
   getSpecCapability,
+  getSpecChanges,
   isNotFound,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -220,6 +224,8 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
 
       <FindingsSection findings={spec.findings} />
 
+      <SpecChangeHistory systemId={spec.system_id} />
+
       <div className="flex flex-col gap-2">
         <div className="flex items-center gap-1.5 text-sm font-medium">
           <Layers className="size-4 text-muted-foreground" />
@@ -237,6 +243,164 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/// The first UI surface for the System-level change projection. A repository
+/// may show the current requirements while the history belongs to its System,
+/// so absence of `system_id` is an explicit repository-scoped state rather
+/// than a failed request.
+function SpecChangeHistory({ systemId }: { systemId: string | null }) {
+  const { t } = useTranslation();
+  const [changes, setChanges] = useState<SpecChangeSummaryInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!systemId) {
+      setChanges([]);
+      return;
+    }
+    let cancelled = false;
+    setChanges(null);
+    setError(null);
+    void (async () => {
+      try {
+        const result = await getSpecChanges(systemId);
+        if (!cancelled) setChanges(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [systemId]);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-1.5 text-sm font-medium">
+        <History className="size-4 text-muted-foreground" />
+        {t("repo_spec_page.change_history")}
+      </div>
+      {!systemId ? (
+        <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_system_history")}</Card>
+      ) : error ? (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : changes === null ? (
+        <Card className="flex flex-col gap-2 p-4">
+          <Skeleton className="h-6 w-2/3 rounded-lg" />
+          <Skeleton className="h-10 w-full rounded-lg" />
+        </Card>
+      ) : changes.length === 0 ? (
+        <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_changes")}</Card>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {changes.map((change) => <SpecChangeRow key={change.slug} systemId={systemId} change={change} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SpecChangeRow({ systemId, change }: { systemId: string; change: SpecChangeSummaryInfo }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const [detail, setDetail] = useState<SpecChangeInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!expanded || detail !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await getSpecChange(systemId, change.slug);
+        if (!cancelled) setDetail(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // `detail` and `error` are populated by this lazy-loading effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, systemId, change.slug]);
+
+  const statusLabel = change.archived_at ? t("repo_spec_page.archived") : t("repo_spec_page.active");
+
+  return (
+    <Card className="p-4">
+      <button type="button" onClick={() => setExpanded((value) => !value)} className="flex w-full flex-wrap items-center gap-2 text-left">
+        {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
+        <span className="font-mono text-xs text-muted-foreground">{change.slug}</span>
+        <span className="font-medium">{change.title ?? change.slug}</span>
+        <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
+        <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
+      </button>
+
+      {expanded && (
+        <div className="mt-3 flex flex-col gap-3 border-t pt-3">
+          {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+          {!error && detail === null && <Skeleton className="h-24 w-full rounded-lg" />}
+          {detail && <SpecChangeDetail detail={detail} />}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function SpecChangeDetail({ detail }: { detail: SpecChangeInfo }) {
+  const { t } = useTranslation();
+  const doneTasks = detail.tasks.filter((task) => task.done).length;
+  return (
+    <div className="flex flex-col gap-3 text-xs">
+      <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted-foreground">
+        <span>{t("repo_spec_page.created_from")}: <code className="font-mono">{detail.created_from_sha.slice(0, 10)}</code></span>
+        <span>{t("repo_spec_page.affected_repositories")}: {detail.scope.length}</span>
+        <span>{t("repo_spec_page.tasks_progress", { done: doneTasks, total: detail.tasks.length })}</span>
+      </div>
+
+      {detail.proposal && (
+        <div>
+          <div className="mb-1 font-medium">{t("repo_spec_page.proposal")}</div>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-muted/50 p-2 font-mono text-[11px]">{detail.proposal}</pre>
+        </div>
+      )}
+
+      {detail.deltas.length > 0 && (
+        <div>
+          <div className="mb-1 font-medium">{t("repo_spec_page.deltas")}</div>
+          <div className="flex flex-col gap-1.5">
+            {detail.deltas.map((delta, index) => (
+              <div key={`${delta.requirement_key}-${index}`} className="rounded border p-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
+                  <code className="font-mono text-[11px]">{delta.requirement_key}</code>
+                  <span className="font-medium">{delta.name}</span>
+                </div>
+                {delta.text && <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{delta.text}</p>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {detail.tasks.length > 0 && (
+        <div>
+          <div className="mb-1 font-medium">{t("repo_spec_page.implementation_tasks")}</div>
+          <ul className="flex flex-col gap-1">
+            {detail.tasks.map((task, index) => (
+              <li key={`${task.number ?? "task"}-${index}`} className="flex items-start gap-1.5">
+                {task.done ? <CheckCircle2 className="mt-0.5 size-3.5 text-emerald-600" /> : <GitCommit className="mt-0.5 size-3.5 text-muted-foreground" />}
+                <span className={task.done ? "text-muted-foreground line-through" : ""}>{task.number && `${task.number} `}{task.text}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

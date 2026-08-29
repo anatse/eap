@@ -1780,6 +1780,57 @@ export interface SpecCapabilityInfo {
   requirements: SpecRequirementInfo[];
 }
 
+/// System-level OpenSpec change projection (`GET /systems/{id}/spec/changes`).
+/// The repository specification page uses the `system_id` carried by its
+/// current projection to load this history without making the repository
+/// page pretend that a multi-repository change belongs to one repo only.
+export interface SpecChangeSummaryInfo {
+  slug: string;
+  title: string | null;
+  created_from_sha: string;
+  archived_at: string | null;
+  delta_count: number;
+  task_count: number;
+}
+
+export interface SpecChangeDeltaInfo {
+  capability_key: string;
+  requirement_key: string;
+  operation: "ADDED" | "MODIFIED" | "REMOVED" | string;
+  name: string;
+  text: string;
+}
+
+export interface SpecChangeTaskInfo {
+  section: string | null;
+  number: string | null;
+  text: string;
+  done: boolean;
+}
+
+export interface SpecRepositoryChangeInfo {
+  id: string;
+  spec_change_id: string;
+  repo_id: string;
+  status: string;
+}
+
+export interface SpecChangeSnapshotInfo {
+  spec_change_id: string;
+  repo_id: string;
+  base_sha: string;
+  taken_at: string;
+}
+
+export interface SpecChangeInfo extends SpecChangeSummaryInfo {
+  proposal: string | null;
+  deltas: SpecChangeDeltaInfo[];
+  tasks: SpecChangeTaskInfo[];
+  scope: string[];
+  repository_changes: SpecRepositoryChangeInfo[];
+  snapshots: SpecChangeSnapshotInfo[];
+}
+
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared this tree is a normal state, not an
 /// error" contract `getArchitecture`/`getTree`/`getBlob` already follow.
@@ -1798,6 +1849,22 @@ export async function getSpecCapability(repoId: string, key: string): Promise<Sp
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "no such capability" };
   await expectOk(res, "GET spec capability");
   return (await res.json()) as SpecCapabilityInfo;
+}
+
+/// `GET /systems/{id}/spec/changes` -- the history projection is owned by a
+/// System because one change can coordinate several implementation repos.
+export async function getSpecChanges(systemId: string): Promise<SpecChangeSummaryInfo[]> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes`);
+  await expectOk(res, "GET spec changes");
+  return (await res.json()) as SpecChangeSummaryInfo[];
+}
+
+/// `GET /systems/{id}/spec/changes/{slug}` -- load one change lazily so the
+/// history list stays small while expanded rows show the actual traceability.
+export async function getSpecChange(systemId: string, slug: string): Promise<SpecChangeInfo> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}`);
+  await expectOk(res, "GET spec change");
+  return (await res.json()) as SpecChangeInfo;
 }
 
 // ------------------------------------------------------------------
