@@ -29,7 +29,7 @@ MCP**. Anything else is a second OpenSpec CLI.
 | **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `DOING` |
 | **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `TESTED` |
 | — | **← payoff point: dogfood on this monorepo (N=1) →** | |
-| **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `TODO` (decompose when started) |
+| **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `DOING` |
 | — | **← dogfood on the real 16-repository system →** | |
 | **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TODO` (decompose when started) |
 | **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `TODO` (decompose when started) |
@@ -78,7 +78,15 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 |---|---|---|---|---|
 | **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `TESTED` |
 | **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `TESTED` |
-| **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `TODO` |
+| **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `TESTED` |
+
+## 9d — Multi-repository agent workspace
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9d-1** | Read-only workspace status over MCP: compare every readable implementation repository's live default-branch tip with the immutable change snapshot, retaining lifecycle state and ACL filtering | A real agent reads three repositories and gets `baseline_sha`, `current_sha`, branch and explicit `diverged`; a real post-snapshot change makes `diverged` true | Sonnet | `TESTED` |
+| **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `TODO` |
+| **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `TODO` |
 
 ---
 

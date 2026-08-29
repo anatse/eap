@@ -104,3 +104,17 @@ snapshot-а (SPEC плюс три implementation-репозитория).
 Итог прогона: **19 проверок пройдены, 0 ошибок**. Полные машинные результаты:
 [phase9-adoption-verified-5](demo/evidence/phase9-adoption-verified-5/).
 Ключевой артефакт: [агрегация задач через MCP](demo/evidence/phase9-adoption-verified-5/mcp-list-change-tasks.json).
+
+### 9d-1: живой статус workspace
+
+Добавлена MCP-возможность `get_workspace_status`. Она в момент вызова читает
+реальный default branch каждого implementation-репозитория и сравнивает его с
+immutable snapshot, а не с задержанным поисковым индексом. В ответе сохраняются
+статус `repository_change`, baseline SHA, текущий SHA и флаг `diverged`.
+
+Реальный прогон трёх pull-зеркал завершён с результатом **20 проверок из 20**:
+[phase9-workspace-status-verified-1](demo/evidence/phase9-workspace-status-verified-1/).
+Машинные ответы новой возможности:
+[mcp-get-workspace-status.json](demo/evidence/phase9-workspace-status-verified-1/mcp-get-workspace-status.json).
+[Проверка `diverged=true`](demo/evidence/phase9-workspace-status-verified-2/mcp-get-workspace-status-diverged.json).
+Итог расширенного прогона: **21 проверка из 21**.

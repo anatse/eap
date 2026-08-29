@@ -1285,7 +1285,35 @@ the old 40-second polling budget. The scenario now defaults to 120 attempts
 and allows an explicit `SPEC_PROJECTION_RETRIES` override. This is recorded as
 error 15 in `agent-scenario-errors.md`.
 
-9c-3 remains `TODO` in the phase table because its exit criterion explicitly
-requires the feature to ship through `specification → change → task → commit`.
-The specification, implementation and live evidence are present, but no
-commit was created. A commit requires explicit confirmation before execution.
+9c-3 is now `TESTED`: the specification, implementation and live evidence were
+committed as `9a93da6` (`feat: dogfood agent-native specification traceability`).
+The commit contains the `list_change_tasks` implementation, its OpenSpec
+change, the demo scenario and token-free evidence. The loop's main friction
+was asynchronous projection readiness after a cold index restart; it is
+recorded as error 15 in `agent-scenario-errors.md`.
+
+## 2026-08-29 — 9d-1 tested: live workspace status
+
+The first 9d slice is now implemented as the MCP tool
+`get_workspace_status`. It compares each readable implementation repository's
+live default-branch tip with the immutable `spec_change_snapshot`, while
+retaining the current `repository_change` lifecycle status. It reads Git at
+request time rather than using the asynchronous commit-search index, and
+omits repositories denied by the caller's repository ACL.
+
+The real Minikube-backed scenario passed **20/20 checks** in
+`demo/evidence/phase9-workspace-status-verified-1/`. The new check proved all
+three current mirror tips equal their four-snapshot baseline set; the same run
+also repeated adoption, idempotent REST retry, claim, reimport, completion and
+the independent mirror-tip oracle.
+
+The same scenario then created a real post-snapshot commit in one fixture
+upstream, advanced that mirror's default branch and proved
+`diverged=true` for exactly that repository. The final independent Git oracle
+confirmed the mirror and upstream tips match, so the temporary divergence did
+not leave the fixture inconsistent. This closes the full 9d-1 acceptance case.
+
+The 9d decomposition and remaining branch-creation boundary are recorded in
+`tasks/phase-9d-context.md`. 9d-2 and 9d-3 remain TODO because durable
+workspace identity, partial cross-repository mutation semantics and
+workspace-level diff have not been implemented yet.

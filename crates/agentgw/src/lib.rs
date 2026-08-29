@@ -1275,6 +1275,67 @@ pub struct ListChangeTasksOutput {
     pub repositories: Vec<ChangeRepositoryTasksOutput>,
 }
 
+/// Phase 9/9d-1: the live, read-only status of one repository participating
+/// in a System change. The baseline is the immutable snapshot; the current
+/// value is resolved from the repository's actual HEAD/default branch at the
+/// time of the MCP call.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct WorkspaceRepositoryStatusOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub repository_change_status: String,
+    pub default_branch: Option<String>,
+    pub baseline_sha: Option<String>,
+    pub current_sha: Option<String>,
+    pub diverged: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkspaceStatusParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetWorkspaceStatusOutput {
+    pub slug: String,
+    pub repositories: Vec<WorkspaceRepositoryStatusOutput>,
+}
+
+fn workspace_diverged(baseline: Option<&str>, current: Option<&str>) -> bool {
+    match (baseline, current) {
+        (Some(baseline), Some(current)) => baseline != current,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod workspace_status_tests {
+    use super::workspace_diverged;
+
+    #[test]
+    fn equal_live_tip_is_not_diverged() {
+        assert!(!workspace_diverged(Some("abc"), Some("abc")));
+    }
+
+    #[test]
+    fn changed_live_tip_is_diverged() {
+        assert!(workspace_diverged(Some("abc"), Some("def")));
+    }
+
+    #[test]
+    fn missing_live_tip_after_snapshot_is_diverged() {
+        assert!(workspace_diverged(Some("abc"), None));
+    }
+
+    #[test]
+    fn missing_snapshot_is_not_reported_as_divergence() {
+        assert!(!workspace_diverged(None, Some("abc")));
+        assert!(!workspace_diverged(None, None));
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetRepoTreeParams {
     pub repo_id: Uuid,
@@ -2508,6 +2569,67 @@ impl AgentGateway {
             });
         }
         Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
+    }
+
+    /// Phase 9/9d-1: reports whether each readable implementation repository
+    /// in a System change still points at its immutable snapshot baseline.
+    /// This deliberately performs live Git reads instead of trusting a
+    /// cached commit-index row: a workspace coordinator needs the current
+    /// branch tip, including changes that arrived after the snapshot.
+    #[tool(name = "get_workspace_status", description = "Compare readable repositories in a System change with their immutable snapshot baselines")]
+    async fn get_workspace_status(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceStatusParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceStatusOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_workspace_status").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let snapshots = self
+            .spec
+            .list_change_snapshots(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshot: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let default_branch = self
+                .git_backend
+                .resolve_head(repository_change.repo_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve repository default branch: {e}"), None))?;
+            let current_sha = if let Some(branch) = &default_branch {
+                let ref_name = format!("refs/heads/{branch}");
+                self.git_backend
+                    .list_refs(repository_change.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to list repository refs: {e}"), None))?
+                    .into_iter()
+                    .find(|reference| reference.name == ref_name)
+                    .map(|reference| reference.target.to_string())
+            } else {
+                None
+            };
+            let baseline_sha = baselines.get(&repository_change.repo_id.as_uuid()).cloned();
+            let diverged = workspace_diverged(baseline_sha.as_deref(), current_sha.as_deref());
+            repositories.push(WorkspaceRepositoryStatusOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_string(),
+                default_branch,
+                baseline_sha,
+                current_sha,
+                diverged,
+            });
+        }
+        Ok(Json(GetWorkspaceStatusOutput { slug: params.slug, repositories }))
     }
 
     /// Lists the entries at `path` in a repository at a given ref — the

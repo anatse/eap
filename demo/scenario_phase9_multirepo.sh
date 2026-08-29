@@ -64,6 +64,7 @@ REMOTE_1="${UPSTREAM_REMOTE_1:-}"
 REMOTE_2="${UPSTREAM_REMOTE_2:-}"
 REMOTE_3="${UPSTREAM_REMOTE_3:-}"
 if [ -z "$REMOTE_1$REMOTE_2$REMOTE_3" ]; then
+  FIXTURE_MODE=1
   UPSTREAM_ROOT="$WORKDIR/upstreams"
   mkdir -p "$UPSTREAM_ROOT"
   n=1
@@ -85,11 +86,13 @@ if [ -z "$REMOTE_1$REMOTE_2$REMOTE_3" ]; then
   done
   pass "three real local upstream histories prepared (fixture mode)"
 else
+  FIXTURE_MODE=0
   [ -n "$REMOTE_1" ] && [ -n "$REMOTE_2" ] && [ -n "$REMOTE_3" ] || fail "set all three UPSTREAM_REMOTE_1..3 or none"
   pass "three explicit external upstream URLs selected"
 fi
 
 IDS=""
+TARGET_MIRROR_DISK=""
 ROLES="IMPLEMENTATION INFRASTRUCTURE TEST"
 n=1
 while [ "$n" -le 3 ]; do
@@ -101,6 +104,7 @@ while [ "$n" -le 3 ]; do
   repo_id="$(jq -r '.id' "$WORKDIR/import-$n.json")"
   mirror_id="$(jq -r '.mirror_id' "$WORKDIR/import-$n.json")"
   disk_path="$(jq -r '.disk_path' "$WORKDIR/import-$n.json")"
+  if [ "$n" -eq 1 ]; then TARGET_MIRROR_DISK="$disk_path"; fi
   [ "$(jq -r '.updated_refs' "$WORKDIR/import-$n.json")" -ge 1 ] || fail "mirror #$n imported no refs"
   add_status="$(api_post "/orgs/$SYSTEM_ID/system-repositories" "$(jq -n --arg repo "$repo_id" --arg role "$role" '{repo_id:$repo,role:$role}')" "$WORKDIR/member-$n.json")"
   [ "$add_status" = 201 ] || fail "adding mirror #$n to System -> $add_status: $(cat "$WORKDIR/member-$n.json")"
@@ -198,7 +202,7 @@ cp "$CHANGE_JSON" "$ARTIFACT_DIR/change-before-check.json"
 pass "immutable snapshot captured for SPEC plus all three implementation repositories"
 
 echo "== Agent reads the same facts through MCP =="
-AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","list_spec_changes","get_spec_change","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
+AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","list_spec_changes","get_spec_change","get_workspace_status","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
 AGENT_PAT="$(echo "$AGENT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != null ] || fail "MCP agent PAT was not returned"
 echo "$AGENT_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/mcp-agent-grant.json"
@@ -226,6 +230,41 @@ echo "$CHANGES" >"$ARTIFACT_DIR/mcp-list-spec-changes.json"
 echo "$CHANGES" | jq -e '.result.structuredContent.changes[] | select(.slug == "coordinate-three-services")' >/dev/null || fail "MCP did not list the multi-repository change"
 pass "agent lists System-level changes through MCP"
 TARGET_REPO_ID="$(echo "$IDS" | awk '{print $1}')"
+WORKSPACE_STATUS="$(mcp_call get_workspace_status "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"coordinate-three-services"}')")" || fail "MCP get_workspace_status transport failed"
+echo "$WORKSPACE_STATUS" >"$ARTIFACT_DIR/mcp-get-workspace-status.json"
+echo "$WORKSPACE_STATUS" | jq -e '
+  (.result.structuredContent.repositories | length == 3)
+  and all(.result.structuredContent.repositories[];
+    (.baseline_sha | length == 40)
+    and (.current_sha | length == 40)
+    and (.baseline_sha == .current_sha)
+    and (.diverged == false)
+  )
+' >/dev/null || fail "MCP workspace status did not match the immutable baselines"
+pass "agent compares all three live repository tips with immutable baselines"
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  divergence_work="$WORKDIR/service-1"
+  printf 'post-snapshot divergence\n' >"$divergence_work/phase9-divergence.txt"
+  git -C "$divergence_work" add phase9-divergence.txt
+  git -C "$divergence_work" commit -q -m "test: advance one implementation mirror after snapshot"
+  git -C "$divergence_work" push -q "$UPSTREAM_ROOT/service-1.git" main
+  DIVERGENCE_SHA="$(git -C "$divergence_work" rev-parse HEAD)"
+  git --git-dir="$TARGET_MIRROR_DISK" fetch -q "$UPSTREAM_ROOT/service-1.git" main
+  git --git-dir="$TARGET_MIRROR_DISK" update-ref refs/heads/main "$DIVERGENCE_SHA"
+  WORKSPACE_DIVERGED="$(mcp_call get_workspace_status "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"coordinate-three-services"}')")" || fail "MCP get_workspace_status divergence transport failed"
+  echo "$WORKSPACE_DIVERGED" >"$ARTIFACT_DIR/mcp-get-workspace-status-diverged.json"
+  echo "$WORKSPACE_DIVERGED" | jq -e --arg repo "$TARGET_REPO_ID" --arg sha "$DIVERGENCE_SHA" '
+    any(.result.structuredContent.repositories[];
+      .repo_id == $repo
+      and .current_sha == $sha
+      and .diverged == true
+    )
+    and all(.result.structuredContent.repositories[];
+      .repo_id == $repo or .diverged == false
+    )
+  ' >/dev/null || fail "MCP did not detect a post-snapshot repository divergence"
+  pass "agent detects a real post-snapshot default-branch divergence"
+fi
 ADOPTION="$(mcp_call adopt_spec_change "$(jq -n --arg system "$SYSTEM_ID" --arg slug coordinate-three-services --arg repo "$TARGET_REPO_ID" '{system_id:$system,slug:$slug,repo_id:$repo}')")" || fail "MCP adopt_spec_change transport failed"
 echo "$ADOPTION" >"$ARTIFACT_DIR/mcp-adopt-spec-change.json"
 echo "$ADOPTION" | jq -e '.result.structuredContent.repository_change_status == "IN_PROGRESS" and (.result.structuredContent.tasks | length == 2) and all(.result.structuredContent.tasks[]; .spec_change_task_id != null and .repository_change_id != null)' >/dev/null || fail "MCP adoption did not create two linked tasks in IN_PROGRESS"
