@@ -105,6 +105,7 @@ while [ "$n" -le 3 ]; do
   mirror_id="$(jq -r '.mirror_id' "$WORKDIR/import-$n.json")"
   disk_path="$(jq -r '.disk_path' "$WORKDIR/import-$n.json")"
   if [ "$n" -eq 1 ]; then TARGET_MIRROR_DISK="$disk_path"; fi
+  if [ "$n" -eq 3 ]; then CONFLICT_MIRROR_DISK="$disk_path"; CONFLICT_REPO_ID="$repo_id"; fi
   [ "$(jq -r '.updated_refs' "$WORKDIR/import-$n.json")" -ge 1 ] || fail "mirror #$n imported no refs"
   add_status="$(api_post "/orgs/$SYSTEM_ID/system-repositories" "$(jq -n --arg repo "$repo_id" --arg role "$role" '{repo_id:$repo,role:$role}')" "$WORKDIR/member-$n.json")"
   [ "$add_status" = 201 ] || fail "adding mirror #$n to System -> $add_status: $(cat "$WORKDIR/member-$n.json")"
@@ -202,7 +203,7 @@ cp "$CHANGE_JSON" "$ARTIFACT_DIR/change-before-check.json"
 pass "immutable snapshot captured for SPEC plus all three implementation repositories"
 
 echo "== Agent reads the same facts through MCP =="
-AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","list_spec_changes","get_spec_change","get_workspace_status","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
+AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","list_spec_changes","get_spec_change","get_workspace_status","create_workspace","get_workspace","get_workspace_context","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
 AGENT_PAT="$(echo "$AGENT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != null ] || fail "MCP agent PAT was not returned"
 echo "$AGENT_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/mcp-agent-grant.json"
@@ -242,6 +243,77 @@ echo "$WORKSPACE_STATUS" | jq -e '
   )
 ' >/dev/null || fail "MCP workspace status did not match the immutable baselines"
 pass "agent compares all three live repository tips with immutable baselines"
+
+# 9d-2: create a real conflicting branch in the third fixture mirror. It
+# points at a post-snapshot commit, so the coordinator must report that one
+# repository as FAILED while creating the other two. Removing only the
+# conflicting fixture ref then lets the exact same workspace key resume.
+WORKSPACE_ARGS="$(jq -n --arg system "$SYSTEM_ID" --arg slug coordinate-three-services --arg key "phase9-workspace-$SUFFIX" '{system_id:$system,slug:$slug,workspace_key:$key,branch_prefix:"agent/phase9"}')"
+WORKSPACE_BRANCH="agent/phase9/coordinate-three-services/phase9-workspace-$SUFFIX"
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  conflict_work="$WORKDIR/service-3"
+  printf 'workspace branch conflict\n' >"$conflict_work/phase9-workspace-conflict.txt"
+  git -C "$conflict_work" add phase9-workspace-conflict.txt
+  git -C "$conflict_work" commit -q -m "test: create workspace branch conflict after snapshot"
+  CONFLICT_SHA="$(git -C "$conflict_work" rev-parse HEAD)"
+  git --git-dir="$CONFLICT_MIRROR_DISK" fetch -q "$conflict_work" main
+  git --git-dir="$CONFLICT_MIRROR_DISK" update-ref "refs/heads/$WORKSPACE_BRANCH" "$CONFLICT_SHA"
+  pass "one fixture repository contains a deliberate conflicting workspace branch"
+fi
+
+WORKSPACE_PARTIAL="$(mcp_call create_workspace "$WORKSPACE_ARGS")" || fail "MCP create_workspace partial transport failed"
+echo "$WORKSPACE_PARTIAL" >"$ARTIFACT_DIR/mcp-create-workspace-partial.json"
+WORKSPACE_ID="$(echo "$WORKSPACE_PARTIAL" | jq -r '.result.structuredContent.workspace_id')"
+[ -n "$WORKSPACE_ID" ] && [ "$WORKSPACE_ID" != null ] || fail "partial workspace did not return a durable identity"
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  echo "$WORKSPACE_PARTIAL" | jq -e '
+    .result.structuredContent.status == "PARTIAL"
+    and (.result.structuredContent.repositories | length == 3)
+    and ([.result.structuredContent.repositories[] | select(.status == "CREATED")] | length == 2)
+    and ([.result.structuredContent.repositories[] | select(.status == "FAILED")] | length == 1)
+  ' >/dev/null || fail "MCP workspace did not expose the deliberate partial branch creation"
+  pass "agent gets a durable workspace with visible partial branch creation"
+else
+  echo "$WORKSPACE_PARTIAL" | jq -e '.result.structuredContent.status == "READY" and (.result.structuredContent.repositories | length == 3) and all(.result.structuredContent.repositories[]; .status == "CREATED")' >/dev/null || fail "MCP workspace did not create all external branches"
+  pass "agent creates a durable workspace across three external repositories"
+fi
+
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  git --git-dir="$CONFLICT_MIRROR_DISK" update-ref -d "refs/heads/$WORKSPACE_BRANCH"
+fi
+WORKSPACE_READY="$(mcp_call create_workspace "$WORKSPACE_ARGS")" || fail "MCP create_workspace retry transport failed"
+echo "$WORKSPACE_READY" >"$ARTIFACT_DIR/mcp-create-workspace-ready.json"
+echo "$WORKSPACE_READY" | jq -e --arg workspace "$WORKSPACE_ID" '
+  .result.structuredContent.workspace_id == $workspace
+  and .result.structuredContent.status == "READY"
+  and (.result.structuredContent.repositories | length == 3)
+  and all(.result.structuredContent.repositories[]; .status == "CREATED")
+' >/dev/null || fail "MCP workspace retry did not converge to READY with the same identity"
+pass "repeating workspace creation is idempotent and resumes the failed repository"
+
+WORKSPACE_READ="$(mcp_call get_workspace "$(jq -n --arg workspace "$WORKSPACE_ID" '{workspace_id:$workspace}')")" || fail "MCP get_workspace transport failed"
+echo "$WORKSPACE_READ" >"$ARTIFACT_DIR/mcp-get-workspace.json"
+echo "$WORKSPACE_READ" | jq -e --arg workspace "$WORKSPACE_ID" '
+  .result.structuredContent.workspace_id == $workspace
+  and .result.structuredContent.status == "READY"
+  and ([.result.structuredContent.repositories[].branch_name] | unique | length == 1)
+' >/dev/null || fail "MCP workspace read-back did not retain one coordinated branch name"
+pass "agent reads the durable workspace and its coordinated branch identities"
+
+# 9d-3: make one real commit on the coordinated branch. The context tool must
+# return the changed file relative to the immutable baseline and route only
+# tasks linked to that repository_change to the agent.
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  WORKSPACE_WORK="$WORKDIR/workspace-service-1"
+  git clone -q "$TARGET_MIRROR_DISK" "$WORKSPACE_WORK"
+  git -C "$WORKSPACE_WORK" checkout -q "$WORKSPACE_BRANCH"
+  printf 'workspace implementation change\n' >"$WORKSPACE_WORK/workspace-change.txt"
+  git -C "$WORKSPACE_WORK" add workspace-change.txt
+  git -C "$WORKSPACE_WORK" -c user.email=phase9@example.com -c user.name='Phase 9 Fixture' commit -q -m "feat: implement coordinated workspace task"
+  git -C "$WORKSPACE_WORK" push -q origin "$WORKSPACE_BRANCH"
+  pass "one real implementation commit pushed to the coordinated workspace branch"
+fi
+
 if [ "$FIXTURE_MODE" -eq 1 ]; then
   divergence_work="$WORKDIR/service-1"
   printf 'post-snapshot divergence\n' >"$divergence_work/phase9-divergence.txt"
@@ -280,6 +352,35 @@ echo "$AGGREGATED" | jq -e --arg repo "$TARGET_REPO_ID" '
   )
 ' >/dev/null || fail "MCP did not aggregate adopted tasks by repository with traceability"
 pass "agent sees adopted tasks grouped by repository with traceability links"
+WORKSPACE_CONTEXT="$(mcp_call get_workspace_context "$(jq -n --arg workspace "$WORKSPACE_ID" '{workspace_id:$workspace}')")" || fail "MCP get_workspace_context transport failed"
+echo "$WORKSPACE_CONTEXT" >"$ARTIFACT_DIR/mcp-get-workspace-context.json"
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  echo "$WORKSPACE_CONTEXT" | jq -e --arg repo "$TARGET_REPO_ID" '
+    .result.structuredContent.status == "READY"
+    and (.result.structuredContent.repositories | length == 3)
+    and any(.result.structuredContent.repositories[];
+      .repo_id == $repo and (.tasks | length == 2) and (.files | length == 1)
+    )
+  ' >/dev/null || fail "MCP workspace context did not route the changed file and linked tasks"
+else
+  echo "$WORKSPACE_CONTEXT" | jq -e --arg repo "$TARGET_REPO_ID" '
+    .result.structuredContent.status == "READY"
+    and (.result.structuredContent.repositories | length == 3)
+    and any(.result.structuredContent.repositories[];
+      .repo_id == $repo and (.tasks | length == 2) and (.files | length == 0)
+    )
+  ' >/dev/null || fail "MCP workspace context did not route linked tasks"
+fi
+if [ "$FIXTURE_MODE" -eq 1 ]; then
+  echo "$WORKSPACE_CONTEXT" | jq -e --arg repo "$TARGET_REPO_ID" '
+    any(.result.structuredContent.repositories[];
+      .repo_id == $repo
+      and .files[0].path == "workspace-change.txt"
+      and .files[0].kind == "added"
+    )
+  ' >/dev/null || fail "MCP workspace context did not report the real changed file"
+fi
+pass "agent receives changed files and only the linked repository tasks"
 REST_ADOPTION_STATUS="$(api_post "/systems/$SYSTEM_ID/spec/changes/coordinate-three-services/repositories/$TARGET_REPO_ID/adopt" '{}' "$ARTIFACT_DIR/rest-adopt-spec-change.json")"
 [ "$REST_ADOPTION_STATUS" = 200 ] || fail "REST adoption retry -> $REST_ADOPTION_STATUS: $(cat "$ARTIFACT_DIR/rest-adopt-spec-change.json")"
 jq -e '.repository_change_status == "IN_PROGRESS" and (.tasks | length == 2)' "$ARTIFACT_DIR/rest-adopt-spec-change.json" >/dev/null || fail "REST adoption retry is not idempotent"

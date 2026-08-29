@@ -35,10 +35,67 @@ pull mirror, advances the mirror's default branch, and verifies through MCP
 that exactly that repository reports `diverged=true`. The final independent
 Git oracle confirms the mirror and upstream tips match again.
 
+## 9d-2 — durable coordinated branches (`TESTED`)
+
+9d-2 adds `agent_workspace` and `agent_workspace_repository`. The workspace
+identity is stable for `(system, spec change, workspace_key)`; branch contents
+are still real Git refs, while the database records each repository's branch,
+baseline SHA, and `PENDING`/`CREATED`/`FAILED` result. The overall workspace is
+`CREATING`, `READY`, `PARTIAL`, or `FAILED` and is recomputed from those
+per-repository facts.
+
+The MCP surface is:
+
+- `create_workspace({system_id, slug, workspace_key, branch_prefix?})` — creates
+  or resumes one branch per implementation repository from the immutable
+  snapshot baseline;
+- `get_workspace({workspace_id})` — reads the durable identity and branch
+  results without repeating mutations.
+
+Branch creation is independently attempted for every repository. A retry
+recognises a branch already at the exact baseline as success, treats a branch
+at a different tip as a visible failure, and does not manufacture an all-or-
+nothing success around independent Git refs. The branch name is stable as
+`{branch_prefix}/{change-slug}/{workspace-key}`; the UUID remains the durable
+workspace identity.
+
+### Real evidence
+
+`demo/scenario_phase9_multirepo.sh` now exercises the complete 9d-2 path on
+three real local upstream histories and three real pull mirrors:
+
+- first call encounters a deliberately conflicting branch in repository 3;
+  the MCP result is `PARTIAL` with two `CREATED` and one `FAILED` row;
+- the conflict ref is removed and the exact same request is repeated;
+  the workspace UUID is unchanged and the result converges to `READY` with
+  three `CREATED` rows;
+- `get_workspace` returns one coordinated branch name across all three repos;
+- the existing post-snapshot divergence check, adoption/reimport flow, and
+  independent Git mirror oracle still pass afterward.
+
+Evidence: `demo/evidence/phase9-workspace-creation-20260829-183359/`.
+The scenario completed **25 checks passed** against the release server backed
+by the live Minikube infrastructure.
+
 ## Remaining 9d boundary
 
-9d-2 still needs a durable workspace identity and coordinated branch creation.
-The implementation must make partial success observable: Git refs are
-mutations across independent repositories, so a database row alone cannot
-pretend that all branches were created. 9d-3 can then build workspace diff and
-task routing on those explicit branch identities.
+9d-3 is now `TESTED` through MCP `get_workspace_context`. It computes each
+readable repository's diff from immutable snapshot baseline to coordinated
+branch tip and returns only tasks linked to that repository's
+`repository_change_id`.
+
+The tool keeps `repo_id`, `repository_change_id`, and `branch_name` together
+in every repository group. This prevents an agent from receiving a
+repository-wide queue or a diff against the wrong baseline. The current
+branch tip is read from Git at request time; no asynchronous index is trusted
+for the changed-file result.
+
+The live proof is in
+`demo/evidence/phase9-workspace-context-20260829-184251/`. It creates a real
+commit on one coordinated branch and verifies a one-file diff plus two linked
+tasks, while the other two repositories remain in the response with empty
+diffs. The scenario completed **27 checks passed**.
+
+The remaining 9d work is the next operation that consumes this context, such
+as opening one Merge Request per repository and preserving workspace/task
+links through merge and verification.

@@ -85,8 +85,8 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
 | **9d-1** | Read-only workspace status over MCP: compare every readable implementation repository's live default-branch tip with the immutable change snapshot, retaining lifecycle state and ACL filtering | A real agent reads three repositories and gets `baseline_sha`, `current_sha`, branch and explicit `diverged`; a real post-snapshot change makes `diverged` true | Sonnet | `TESTED` |
-| **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `TODO` |
-| **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `TODO` |
+| **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `TESTED` |
+| **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `TESTED` |
 
 ---
 

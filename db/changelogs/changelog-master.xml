@@ -82,4 +82,5 @@
     <include file="0068-repository-change.sql" relativeToChangelogFile="true"/>
     <include file="0069-spec-change-snapshot.sql" relativeToChangelogFile="true"/>
     <include file="0070-agent-task-spec-links.sql" relativeToChangelogFile="true"/>
+    <include file="0071-agent-workspace.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

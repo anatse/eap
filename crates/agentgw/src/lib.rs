@@ -1302,6 +1302,78 @@ pub struct GetWorkspaceStatusOutput {
     pub repositories: Vec<WorkspaceRepositoryStatusOutput>,
 }
 
+/// Phase 9/9d-2: one durable branch identity in a coordinated workspace.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct WorkspaceBranchOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub branch_name: String,
+    pub baseline_sha: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateWorkspaceParams {
+    pub system_id: Uuid,
+    pub slug: String,
+    pub workspace_key: String,
+    #[serde(default)]
+    pub branch_prefix: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CreateWorkspaceOutput {
+    pub workspace_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    pub status: String,
+    pub repositories: Vec<WorkspaceBranchOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkspaceParams {
+    pub workspace_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetWorkspaceOutput {
+    pub workspace_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    pub workspace_key: String,
+    pub branch_prefix: String,
+    pub status: String,
+    pub repositories: Vec<WorkspaceBranchOutput>,
+}
+
+/// Phase 9/9d-3: changed files and tasks routed to each repository branch.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkspaceContextParams {
+    pub workspace_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct WorkspaceRepositoryContextOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub branch_name: String,
+    pub baseline_sha: Option<String>,
+    pub current_sha: Option<String>,
+    pub status: String,
+    pub files: Vec<FileChangeSummary>,
+    pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetWorkspaceContextOutput {
+    pub workspace_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    pub status: String,
+    pub repositories: Vec<WorkspaceRepositoryContextOutput>,
+}
+
 fn workspace_diverged(baseline: Option<&str>, current: Option<&str>) -> bool {
     match (baseline, current) {
         (Some(baseline), Some(current)) => baseline != current,
@@ -1310,9 +1382,36 @@ fn workspace_diverged(baseline: Option<&str>, current: Option<&str>) -> bool {
     }
 }
 
+fn validate_workspace_component(value: &str, field: &str) -> Result<(), McpError> {
+    if value.is_empty()
+        || value.len() > 64
+        || value == "."
+        || value == ".."
+        || !value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    {
+        return Err(McpError::invalid_request(format!("{field} must be 1–64 characters of ASCII letters, digits, '-', '_', or '.'"), None));
+    }
+    Ok(())
+}
+
+fn validate_workspace_branch_prefix(value: &str) -> Result<(), McpError> {
+    if value.is_empty()
+        || value.len() > 96
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("//")
+        || value.contains("..")
+        || value.split('/').any(|component| component.is_empty() || component == "." || component == "..")
+        || !value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/'))
+    {
+        return Err(McpError::invalid_request("branch_prefix must be a safe non-empty Git branch path", None));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod workspace_status_tests {
-    use super::workspace_diverged;
+    use super::{validate_workspace_branch_prefix, validate_workspace_component, workspace_diverged};
 
     #[test]
     fn equal_live_tip_is_not_diverged() {
@@ -1333,6 +1432,16 @@ mod workspace_status_tests {
     fn missing_snapshot_is_not_reported_as_divergence() {
         assert!(!workspace_diverged(None, Some("abc")));
         assert!(!workspace_diverged(None, None));
+    }
+
+    #[test]
+    fn workspace_identity_inputs_reject_path_traversal() {
+        assert!(validate_workspace_component("demo-1", "workspace_key").is_ok());
+        assert!(validate_workspace_component("demo/1", "workspace_key").is_err());
+        assert!(validate_workspace_component(".", "workspace_key").is_err());
+        assert!(validate_workspace_branch_prefix("agent/workspace").is_ok());
+        assert!(validate_workspace_branch_prefix("agent/../main").is_err());
+        assert!(validate_workspace_branch_prefix("agent/./main").is_err());
     }
 }
 
@@ -2630,6 +2739,165 @@ impl AgentGateway {
             });
         }
         Ok(Json(GetWorkspaceStatusOutput { slug: params.slug, repositories }))
+    }
+
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
+    async fn create_workspace(
+        &self,
+        Parameters(params): Parameters<CreateWorkspaceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<CreateWorkspaceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace").await?;
+        validate_workspace_component(&params.workspace_key, "workspace_key")?;
+        let branch_prefix = params.branch_prefix.unwrap_or_else(|| "agent/workspace".to_string());
+        validate_workspace_branch_prefix(&branch_prefix)?;
+        if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
+            return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
+        }
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
+        let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
+        if repository_changes.is_empty() {
+            return Err(McpError::invalid_request("this change has no implementation repositories in scope", None));
+        }
+        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        let workspace_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) \
+             VALUES ($1, $2, $3, $4, $5, 'CREATING', $6) \
+             ON CONFLICT (system_id, spec_change_id, workspace_key) DO UPDATE SET updated_at = now() RETURNING id",
+        ).bind(Uuid::new_v4()).bind(params.system_id).bind(spec_change_id).bind(&params.workspace_key).bind(&branch_prefix).bind(&claims.subject)
+            .fetch_one(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to create workspace identity: {e}"), None))?;
+        let stored_prefix: String = sqlx::query_scalar("SELECT branch_prefix FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace identity: {e}"), None))?;
+        if stored_prefix != branch_prefix {
+            return Err(McpError::invalid_request(format!("workspace_key {:?} already belongs to a workspace with branch_prefix {:?}", params.workspace_key, stored_prefix), None));
+        }
+        let branch_name = format!("{stored_prefix}/{}/{}", params.slug, params.workspace_key);
+        for repository_change in &repository_changes {
+            sqlx::query(
+                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status) \
+                 VALUES ($1, $2, $3, $4, $5, 'PENDING') \
+                 ON CONFLICT (workspace_id, repo_id) DO UPDATE SET baseline_sha = COALESCE(agent_workspace_repository.baseline_sha, EXCLUDED.baseline_sha), updated_at = now()",
+            ).bind(workspace_id).bind(repository_change.id).bind(repository_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()))
+                .execute(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to record workspace repository: {e}"), None))?;
+        }
+        for repository_change in &repository_changes {
+            let repo_id = repository_change.repo_id;
+            let baseline = baselines.get(&repo_id.as_uuid()).cloned();
+            if let Err(error) = self.create_or_resume_workspace_branch(&claims, workspace_id, repo_id, &branch_name, baseline.as_deref()).await {
+                self.record_workspace_branch_failure(workspace_id, repo_id, &error).await?;
+            }
+        }
+        let output = self.read_workspace_output(workspace_id).await?;
+        Ok(Json(CreateWorkspaceOutput { workspace_id: output.workspace_id, system_id: output.system_id, slug: output.slug, status: output.status, repositories: output.repositories }))
+    }
+
+    #[tool(name = "get_workspace", description = "Read a durable coordinated workspace and the branch result for each repository")]
+    async fn get_workspace(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace").await?;
+        Ok(Json(self.read_workspace_output_for_claims(&claims, params.workspace_id).await?))
+    }
+
+    #[tool(name = "get_workspace_context", description = "Return changed files and linked agent tasks for each readable repository in a coordinated workspace")]
+    async fn get_workspace_context(
+        &self,
+        Parameters(params): Parameters<GetWorkspaceContextParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkspaceContextOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace_context").await?;
+        let workspace = self.read_workspace_output_for_claims(&claims, params.workspace_id).await?;
+        let mut repositories = Vec::with_capacity(workspace.repositories.len());
+        for branch in workspace.repositories {
+            let repo_id = RepoId::new(branch.repo_id);
+            let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect workspace repository {repo_id}: {e}"), None))?;
+            let current_oid = refs.iter().find(|reference| reference.name == format!("refs/heads/{}", branch.branch_name)).map(|reference| reference.target.clone());
+            let files = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
+                (Some(baseline), Some(current)) if baseline != current.to_string() => {
+                    let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
+                    self.git_backend.diff_tree(repo_id, baseline_oid, current.clone()).await
+                        .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?.files.into_iter().map(FileChangeSummary::from).collect()
+                }
+                _ => Vec::new(),
+            };
+            let tasks = self.agent_tasks.list_for_repo(repo_id, None).await.map_err(Self::map_task_error)?.into_iter()
+                .filter(|task| task.repository_change_id == Some(branch.repository_change_id)).map(AgentTaskOutput::from).collect();
+            repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, tasks });
+        }
+        Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
+    }
+
+    async fn create_or_resume_workspace_branch(&self, claims: &Claims, workspace_id: Uuid, repo_id: RepoId, branch_name: &str, baseline_sha: Option<&str>) -> Result<(), McpError> {
+        self.authorize_tool(claims, repo_id, Action::Write, "create_workspace", None).await?;
+        let Some(baseline_sha) = baseline_sha else { return Err(McpError::invalid_request(format!("repository {repo_id} has no immutable snapshot baseline"), None)); };
+        let baseline = common::Oid::new(baseline_sha.to_string()).map_err(|_| McpError::invalid_request(format!("snapshot baseline for repository {repo_id} is not a valid oid"), None))?;
+        let ref_name = format!("refs/heads/{branch_name}");
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect repository {repo_id} refs: {e}"), None))?;
+        if let Some(existing) = refs.iter().find(|reference| reference.name == ref_name) {
+            if existing.target == baseline { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; return Ok(()); }
+            return Err(McpError::invalid_request(format!("branch {branch_name:?} already exists at a different commit in repository {repo_id}"), None));
+        }
+        let zero = common::Oid::new("0".repeat(40)).expect("zero oid is valid");
+        match self.git_backend.update_ref(repo_id, &ref_name, zero, baseline.clone()).await {
+            Ok(()) => { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; Ok(()) }
+            Err(error) => {
+                let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("branch creation failed and ref recheck failed: {e}"), None))?;
+                if refs.iter().any(|reference| reference.name == ref_name && reference.target == baseline) { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; Ok(()) }
+                else { Err(McpError::invalid_request(format!("failed to create workspace branch in repository {repo_id}: {error}"), None)) }
+            }
+        }
+    }
+
+    async fn mark_workspace_branch_created(&self, workspace_id: Uuid, repo_id: RepoId, baseline_sha: &str) -> Result<(), McpError> {
+        sqlx::query("UPDATE agent_workspace_repository SET status = 'CREATED', baseline_sha = $3, error = NULL, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2").bind(workspace_id).bind(repo_id.as_uuid()).bind(baseline_sha).execute(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to persist created workspace branch: {e}"), None))?;
+        Ok(())
+    }
+
+    async fn record_workspace_branch_failure(&self, workspace_id: Uuid, repo_id: RepoId, error: &McpError) -> Result<(), McpError> {
+        sqlx::query("UPDATE agent_workspace_repository SET status = 'FAILED', error = $3, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2").bind(workspace_id).bind(repo_id.as_uuid()).bind(error.to_string()).execute(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to persist workspace branch failure: {e}"), None))?;
+        Ok(())
+    }
+
+    async fn read_workspace_output(&self, workspace_id: Uuid) -> Result<GetWorkspaceOutput, McpError> {
+        type WorkspaceRow = (Uuid, Uuid, String, String, String, String);
+        let (id, system_id, slug, workspace_key, branch_prefix, _status): WorkspaceRow = sqlx::query_as("SELECT w.id, w.system_id, c.slug, w.workspace_key, w.branch_prefix, w.status FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id WHERE w.id = $1").bind(workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace: {e}"), None))?.ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", workspace_id), None))?;
+        type BranchRow = (Uuid, Uuid, String, Option<String>, String, Option<String>);
+        let rows: Vec<BranchRow> = sqlx::query_as("SELECT repo_id, repository_change_id, branch_name, baseline_sha, status, error FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id").bind(workspace_id).fetch_all(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace branches: {e}"), None))?;
+        let statuses: Vec<&str> = rows.iter().map(|row| row.4.as_str()).collect();
+        let status = if statuses.iter().all(|value| *value == "CREATED") { "READY" } else if statuses.iter().all(|value| *value == "PENDING") { "CREATING" } else if statuses.iter().all(|value| *value == "FAILED") { "FAILED" } else { "PARTIAL" };
+        sqlx::query("UPDATE agent_workspace SET status = $2, updated_at = now() WHERE id = $1").bind(workspace_id).bind(status).execute(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to update workspace status: {e}"), None))?;
+        Ok(GetWorkspaceOutput { workspace_id: id, system_id, slug, workspace_key, branch_prefix, status: status.to_string(), repositories: rows.into_iter().map(|(repo_id, repository_change_id, branch_name, baseline_sha, status, error)| WorkspaceBranchOutput { repo_id, repository_change_id, branch_name, baseline_sha, status, error }).collect() })
+    }
+
+    async fn read_workspace_output_for_claims(&self, claims: &Claims, workspace_id: Uuid) -> Result<GetWorkspaceOutput, McpError> {
+        let mut output = self.read_workspace_output(workspace_id).await?;
+        let mut readable = Vec::with_capacity(output.repositories.len());
+        for repository in output.repositories {
+            if self.authorizer.enforce(claims, Resource::Repository(RepoId::new(repository.repo_id)), Action::Read).await.is_ok() { readable.push(repository); }
+        }
+        output.repositories = readable;
+        Ok(output)
     }
 
     /// Lists the entries at `path` in a repository at a given ref — the

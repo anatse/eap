@@ -1313,7 +1313,27 @@ upstream, advanced that mirror's default branch and proved
 confirmed the mirror and upstream tips match, so the temporary divergence did
 not leave the fixture inconsistent. This closes the full 9d-1 acceptance case.
 
-The 9d decomposition and remaining branch-creation boundary are recorded in
-`tasks/phase-9d-context.md`. 9d-2 and 9d-3 remain TODO because durable
-workspace identity, partial cross-repository mutation semantics and
-workspace-level diff have not been implemented yet.
+The 9d decomposition and remaining workspace-diff boundary are recorded in
+`tasks/phase-9d-context.md`. 9d-2 and 9d-3 are now tested; the latter returns
+workspace diffs and routes tasks by their durable `repository_change_id` link.
+
+## 2026-08-29 — 9d-3 tested: workspace context is routed over real branches
+
+The next dogfood change is `openspec/changes/workspace-context-routing/`.
+It adds MCP `get_workspace_context({workspace_id})`. The tool first checks
+System read access, then filters each implementation repository by repository
+ACL. For every visible workspace branch it computes a real Git tree diff from
+the immutable `spec_change_snapshot.base_sha` to the branch tip and returns
+only `agent_task` rows whose `repository_change_id` is that repository's
+scoped change row.
+
+The live fixture scenario made a commit to the first coordinated branch,
+adopted the two OpenSpec tasks for that repository, and verified that the MCP
+response contained the one added file `workspace-change.txt` plus exactly
+those two linked tasks. The same run retained the partial-workspace retry,
+three-repository baseline checks, divergence detection, reimport preservation,
+and independent Git mirror oracle.
+
+Evidence: `demo/evidence/phase9-workspace-context-20260829-184251/`.
+The release server backed by the live Minikube infrastructure completed
+**27 checks passed**.
