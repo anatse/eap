@@ -78,7 +78,8 @@
     "lines": "{{count}} lines",
     "preview": "Preview",
     "source": "Source",
-    "blame": "Blame"
+    "blame": "Blame",
+    "submodule": "submodule"
   },
   "repo_branches_page": {
     "new_branch": "New branch",
@@ -383,6 +384,11 @@
     "generic_action": "The agent performed an action in the repository.",
     "decision_record": "Saved rationale",
     "open_commit": "Open linked commit",
+    "traceability": "Artifact traceability",
+    "open_artifact_commit": "Open commit",
+    "open_artifact_mr": "Open Merge Request",
+    "repository_change": "Repository change",
+    "agent_task": "Agent task",
     "technical_details": "Technical details",
     "action": "Tool",
     "subject": "Technical subject identifier",

@@ -31,8 +31,8 @@ MCP**. Anything else is a second OpenSpec CLI.
 | — | **← payoff point: dogfood on this monorepo (N=1) →** | |
 | **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `DOING` |
 | — | **← dogfood on the real 16-repository system →** | |
-| **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TODO` (decompose when started) |
-| **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `TODO` (decompose when started) |
+| **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TESTED` |
+| **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `DOING` |
 | **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (**requires 8h**) | `TODO` (decompose when started) |
 
 9d–9g stay undecomposed until work begins — the same "decompose an XL only when it starts"
@@ -55,7 +55,7 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 | **9a-0** | `organization.kind ∈ {ORGANIZATION, GROUP, SYSTEM}`; backfill `is_project = true → SYSTEM`; drop `is_project`. Thread through metadata/REST/OpenAPI and the web panel (`ProjectPanel.tsx` → kind selector). **Same commit updates `ARCHITECTURE.md` §4.15 and `DELIVERY_PLAN.md` Phase 9** so the compass never drifts (principle §6) | Existing project-marked orgs come back as `SYSTEM`; switching kind works in a real browser; OpenAPI contract test green | Sonnet | `DONE` |
 | **9a-1** | `system_repository (system_id, repo_id, role)` with `role` as `TEXT` + `CHECK` (**D13**); REST create/list/delete. **Enforce D18:** listing ACL-filters per repository; adding a repo requires `admin` **on that repository**, not on the System | A repo in a *different* org subtree joins a System and is listed; a caller without `admin` on it is refused with 403; a caller who cannot read it never sees it in the listing (negative test, not just the happy path) | Sonnet | `DONE` |
 | **9a-2** | **SPIKE (throwaway, principle §3).** Three unknowns: (a) the exact OpenSpec markdown shape as the real tool emits it; (b) that `<!-- id: REQ-... -->` survives vanilla OpenSpec tooling untouched (**D4**); (c) that `.gitmodules` reads cleanly through the existing `read_blob_at_path` (**D20**) | All three answered in writing in `phase-9-context.md`, each proven by running something, not by reading docs. Prototype code is deleted | **Opus** | `DONE` |
-| **9a-2d** | **Latent bug found by the 9a-2 spike.** `read_blob_at_path` on a submodule gitlink returns a hard `Err` (the object lives in another repo), and `browse.rs:185` turns that into a 500 — so clicking a submodule in the file browser is a server error today. Treat a gitlink as its own entry kind instead of a missing blob. **Blocks nothing in 9a; do it with 9d**, which is the first slice that actually reads submodule-based repositories | A repo with a real submodule browses without a 500, and the submodule renders as a submodule (pinned sha visible), pinned by a test | Sonnet | `TODO` |
+| **9a-2d** | **Latent bug found by the 9a-2 spike.** `read_blob_at_path` on a submodule gitlink returns a hard `Err` (the object lives in another repo), and `browse.rs:185` turns that into a 500 — so clicking a submodule in the file browser is a server error today. Treat a gitlink as its own entry kind instead of a missing blob. **Blocks nothing in 9a; do it with 9d**, which is the first slice that actually reads submodule-based repositories | A repo with a real submodule browses without a 500, and the submodule renders as a submodule (pinned sha visible), pinned by a test | Sonnet | `DONE` |
 | **9a-3** | New crate `crates/spec` + parser for `openspec/specs/<capability>/spec.md` → Capability / Requirement / Scenario with stable IDs. Missing ID → a **finding** (requirement still projected under a provisional key, so it is visible); duplicate ID within a System → **error** (**D5**) | Unit tests over real fixture files, round-trip; both error paths pinned by a test that fails if the check is removed | **Opus** | `DONE` |
 | **9a-4** | Schema + store: `spec_source` (PK `repo_id`, plus `system_id`, `scope ∈ {SYSTEM, REPOSITORY}`, `source_sha`, `last_good_sha`, `parse_error`), `spec_capability`, `spec_requirement`, `spec_scenario`. Pure projection — safe to rebuild wholesale (**contrast D19**) | Real Postgres; **a push of a broken spec file records the error and leaves the last good projection intact** — verified by breaking it, not assumed | Sonnet | `DONE` |
 | **9a-5** | Reimport trigger on push to the System's `role = SPEC` repository's default branch (reuse the architecture-import trigger shape) + REST read: capabilities, requirements, one requirement by ID | A real push to a real repository produces a real projection, read back over real HTTP | Sonnet | `DONE` |
@@ -87,6 +87,29 @@ relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
 | **9d-1** | Read-only workspace status over MCP: compare every readable implementation repository's live default-branch tip with the immutable change snapshot, retaining lifecycle state and ACL filtering | A real agent reads three repositories and gets `baseline_sha`, `current_sha`, branch and explicit `diverged`; a real post-snapshot change makes `diverged` true | Sonnet | `TESTED` |
 | **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `TESTED` |
 | **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `TESTED` |
+
+## 9e — Specification-to-artifact traceability
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9e-1** | Add explicit nullable `repository_change`, `agent_task`, commit and Merge Request references to agent provenance; validate the pair against the adopted task | Agent-created artifacts retain factual links; legacy rows remain readable without invented links | Sonnet | `TESTED` |
+| **9e-2** | Add MCP `get_change_trace` with requirement deltas, repository lifecycle rows, adopted tasks and artifact rows | One read reconstructs the full chain and independently filters unreadable repository groups | Opus | `TESTED` |
+| **9e-3** | Surface trace links in Agent Activity and verify the live flow | The live fixture creates a task, commit and MR through MCP, then reads all links back; evidence is stored under `demo/evidence/phase9e-live-20260829-4` | Sonnet | `TESTED` |
+
+## 9f — Coverage + structural drift
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9f-1** | Project the factual coverage chain `requirement delta → repository_change → adopted agent_task → commit/MR` into a normal `spec/traceability` check run. Keep requirement coverage explicitly change-level until the data model gains requirement-to-file/test links | A check run lists every delta and its scope/task/artifact coverage; no source-to-requirement relationship is invented | Sonnet | `DONE` |
+| **9f-2** | Detect structural drift from platform-owned facts: a completed repository change without a commit/MR artifact, and a recorded artifact commit that is not an ancestor of the checked commit | A real check run contains named findings for both cases; invalid/unresolvable git objects are findings, not silent green output | Opus | `DONE` |
+| **9f-3** | Trigger the check on a default-branch push or an open-MR branch and feed it through the existing Merge Gate check-run aggregation | A real push produces `spec/traceability` at that push SHA; the default posture is advisory (`success` with visible findings), preserving the existing safe non-blocking policy | Sonnet | `TESTED` |
+
+### 9f boundary
+
+This slice proves structural coverage of the chain the platform already owns. It does not
+claim that a particular source file or test implements a requirement: that relationship is
+not present in the current schema. Per-requirement code/test links, contract verification,
+and semantic AI review remain follow-up slices rather than hidden assumptions.
 
 ---
 

@@ -12,7 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// `README.MD`, ...), same tolerance a real filesystem's own case
 /// sensitivity (or lack of it) already forces GitHub to have.
 export function ReadmePreview({ repoId, path, refName, entries }: { repoId: string; path: string; refName: string; entries: TreeEntry[] }) {
-  const readmeName = entries.find((e) => !e.is_dir && /^readme\.md$/i.test(e.name))?.name;
+  const readmeName = entries.find((e) => !e.is_dir && !e.is_submodule && /^readme\.md$/i.test(e.name))?.name;
   const [blob, setBlob] = useState<BlobContent | "none" | null>(readmeName ? null : "none");
 
   useEffect(() => {

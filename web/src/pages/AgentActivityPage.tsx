@@ -139,6 +139,28 @@ export function AgentActivityPage() {
                     </div>
                   ) : null}
 
+                  {(entry.commit_sha || entry.merge_request_id || entry.repository_change_id || entry.agent_task_id) ? (
+                    <div className="mt-3 rounded-lg border border-primary/20 bg-primary/5 p-3">
+                      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.traceability")}</p>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                        {entry.commit_sha && (
+                          <Link to={`/repos/${repoId}/commits/${entry.commit_sha}`} className="font-mono text-primary hover:underline">
+                            {t("agent_activity_page.open_artifact_commit")} {entry.commit_sha.slice(0, 12)}
+                          </Link>
+                        )}
+                        {entry.merge_request_id && (
+                          <Link to={`/repos/${repoId}/merge-requests/${entry.merge_request_id}`} className="text-primary hover:underline">
+                            {t("agent_activity_page.open_artifact_mr")}
+                          </Link>
+                        )}
+                      </div>
+                      <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_1fr] sm:gap-x-3">
+                        {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><span className="break-all font-mono">{entry.repository_change_id}</span></>}
+                        {entry.agent_task_id && <><span>{t("agent_activity_page.agent_task")}</span><span className="break-all font-mono">{entry.agent_task_id}</span></>}
+                      </div>
+                    </div>
+                  ) : null}
+
                   <details className="group mt-3 text-xs text-muted-foreground">
                     <summary className="flex cursor-pointer list-none items-center gap-1 hover:text-foreground">
                       <ChevronDown className="size-3 transition-transform group-open:rotate-180" />

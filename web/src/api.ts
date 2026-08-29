@@ -21,6 +21,7 @@ export interface TreeEntry {
   name: string;
   oid: string;
   is_dir: boolean;
+  is_submodule: boolean;
 }
 
 export interface BlobContent {
@@ -430,6 +431,10 @@ export interface AgentActivityEntry {
   decision_mr_id?: string;
   model_id?: string;
   session_id?: string;
+  repository_change_id?: string;
+  agent_task_id?: string;
+  commit_sha?: string;
+  merge_request_id?: string;
 }
 
 /// UI-12: one registered outbound webhook (`GET/POST /repos/{id}/webhooks`,

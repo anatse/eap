@@ -51,6 +51,7 @@ pub struct TreeEntryResponse {
     pub name: String,
     pub oid: String,
     pub is_dir: bool,
+    pub is_submodule: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,6 +134,16 @@ async fn authorize_read(state: &AppState, headers: &HeaderMap, repo_id: RepoId) 
     .map(|_| ())
 }
 
+/// A gitlink has a commit oid but no blob content in the parent repository.
+/// Keep direct `/blob` requests honest as well: callers that have an old
+/// bookmark, or an agent that does not use the tree UI, receive a useful 404
+/// instead of the gix object-type error becoming a generic 500.
+async fn submodule_oid_at_path(git_backend: &dyn GitBackend, repo_id: RepoId, commit: Oid, path: &str) -> Option<Oid> {
+    let (parent, name) = path.rsplit_once('/').map_or(("", path), |(parent, name)| (parent, name));
+    let entries = git_backend.list_tree(repo_id, commit, parent).await.ok()??;
+    entries.into_iter().find(|entry| entry.name == name && entry.is_submodule).map(|entry| entry.oid)
+}
+
 pub async fn get_tree(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<RefPathQuery>) -> Response {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize_read(&state, &headers, repo_id).await {
@@ -145,7 +156,7 @@ pub async fn get_tree(State(state): State<AppState>, headers: HeaderMap, Path(id
     match state.git_backend.list_tree(repo_id, oid, &query.path).await {
         Ok(Some(entries)) => {
             let entries: Vec<TreeEntryResponse> =
-                entries.into_iter().map(|e| TreeEntryResponse { name: e.name, oid: e.oid.to_string(), is_dir: e.is_dir }).collect();
+                entries.into_iter().map(|e| TreeEntryResponse { name: e.name, oid: e.oid.to_string(), is_dir: e.is_dir, is_submodule: e.is_submodule }).collect();
             Json(entries).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "path not found, or not a directory").into_response(),
@@ -165,7 +176,7 @@ pub async fn get_blob(State(state): State<AppState>, headers: HeaderMap, Path(id
         Ok(oid) => oid,
         Err(response) => return response,
     };
-    match state.git_backend.read_blob_at_path(repo_id, oid, &query.path).await {
+    match state.git_backend.read_blob_at_path(repo_id, oid.clone(), &query.path).await {
         Ok(Some(bytes)) => {
             // Same heuristic `crates/git`'s own diff engine uses (a NUL
             // byte anywhere, OR a known binary/preview-only extension --
@@ -182,6 +193,9 @@ pub async fn get_blob(State(state): State<AppState>, headers: HeaderMap, Path(id
         }
         Ok(None) => (StatusCode::NOT_FOUND, "path not found").into_response(),
         Err(e) => {
+            if let Some(submodule_oid) = submodule_oid_at_path(state.git_backend.as_ref(), repo_id, oid, &query.path).await {
+                return (StatusCode::NOT_FOUND, format!("path is a submodule pinned at {submodule_oid}, not a file blob")).into_response();
+            }
             tracing::error!(error = %e, repo_id = %repo_id, path = %query.path, "read_blob_at_path failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to read blob").into_response()
         }
@@ -231,10 +245,13 @@ pub async fn get_blob_raw(State(state): State<AppState>, headers: HeaderMap, Pat
         Ok(oid) => oid,
         Err(response) => return response,
     };
-    match state.git_backend.read_blob_at_path(repo_id, oid, &query.path).await {
+    match state.git_backend.read_blob_at_path(repo_id, oid.clone(), &query.path).await {
         Ok(Some(bytes)) => ([(header::CONTENT_TYPE, content_type_for_path(&query.path))], bytes).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "path not found").into_response(),
         Err(e) => {
+            if let Some(submodule_oid) = submodule_oid_at_path(state.git_backend.as_ref(), repo_id, oid, &query.path).await {
+                return (StatusCode::NOT_FOUND, format!("path is a submodule pinned at {submodule_oid}, not a file blob")).into_response();
+            }
             tracing::error!(error = %e, repo_id = %repo_id, path = %query.path, "read_blob_at_path failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to read blob").into_response()
         }

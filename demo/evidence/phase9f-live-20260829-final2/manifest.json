@@ -1,0 +1,13 @@
+{
+  "scenario": "phase9f-traceability",
+  "status": "passed",
+  "system_id": "fefa1eaf-d702-4a9e-bfc0-0c69756ea9ef",
+  "implementation_repo_id": "fba3c9ae-0bcc-42fe-bdb2-8c1a981bf03f",
+  "branch": "agent/traceable-session-17880289721958627",
+  "artifact_sha": "91dd26519db7387fdaf18f27699139152edd1676",
+  "reachable_check_sha": "5743222f4b3b4312aecdb5605e46659234c4448a",
+  "drift_check_sha": "494a99476c31cf69fbeb18536c7544ead05c3016",
+  "check_context": "spec/traceability",
+  "merge_gate": "existing check-run aggregation",
+  "advisory_default": true
+}

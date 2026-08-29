@@ -865,6 +865,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
                 name: entry.filename().to_string(),
                 oid: Oid::new(entry.oid().to_string())?,
                 is_dir: entry.mode().is_tree(),
+                is_submodule: entry.mode().is_commit(),
             });
         }
         Ok(Some(entries))
@@ -3527,9 +3528,9 @@ mod tests {
         let (backend, id, c1) = ui1a_fixture_repo().await;
 
         let entries = backend.list_tree(id, c1, "").await.unwrap().expect("the root tree must resolve");
-        let mut names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        let mut names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.is_submodule)).collect();
         names.sort();
-        assert_eq!(names, vec![("README.md", false), ("src", true)], "root listing must be one level deep, not recursive");
+        assert_eq!(names, vec![("README.md", false, false), ("src", true, false)], "root listing must be one level deep, not recursive");
     }
 
     #[tokio::test]
@@ -3577,6 +3578,50 @@ mod tests {
 
         let result = backend.list_tree(id, c1, "README.md").await.unwrap();
         assert_eq!(result, None, "a file path is not a directory to list");
+    }
+
+    /// A real git submodule is a tree entry with mode `160000`: its oid is
+    /// the pinned commit in the nested repository, while the object is not
+    /// a blob and must never be sent through `read_blob_at_path`.
+    #[tokio::test]
+    async fn list_tree_preserves_a_real_submodule_as_a_pinned_gitlink() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let dependency = tempfile::tempdir().unwrap();
+        let d = dependency.path();
+        run_git(&["init", "--initial-branch=main"], d).await;
+        run_git(&["config", "user.email", "test@example.com"], d).await;
+        run_git(&["config", "user.name", "Test"], d).await;
+        std::fs::write(d.join("lib.txt"), b"dependency\n").unwrap();
+        run_git(&["add", "lib.txt"], d).await;
+        run_git(&["commit", "-m", "dependency"], d).await;
+        let pinned = rev_parse(d, "HEAD").await;
+
+        let parent = tempfile::tempdir().unwrap();
+        let p = parent.path();
+        run_git(&["init", "--initial-branch=main"], p).await;
+        run_git(&["config", "user.email", "test@example.com"], p).await;
+        run_git(&["config", "user.name", "Test"], p).await;
+        run_git(&["-c", "protocol.file.allow=always", "submodule", "add", d.to_str().unwrap(), "vendor/dependency"], p).await;
+        run_git(&["commit", "-am", "add dependency submodule"], p).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], p).await;
+        let parent_commit = Oid::new(rev_parse(p, "HEAD").await).unwrap();
+
+        let entries = backend.list_tree(id, parent_commit, "").await.unwrap().expect("the root tree must resolve");
+        let submodule = entries.iter().find(|entry| entry.name == "vendor").expect("vendor directory must be listed");
+        assert!(submodule.is_dir);
+
+        let entries = backend.list_tree(id, Oid::new(rev_parse(p, "HEAD").await).unwrap(), "vendor").await.unwrap().expect("vendor must resolve");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "dependency");
+        assert!(!entries[0].is_dir);
+        assert!(entries[0].is_submodule, "mode 160000 must survive the tree read");
+        assert_eq!(entries[0].oid.to_string(), pinned, "the UI needs the exact pinned commit sha");
     }
 
     // ------------------------------------------------------------------

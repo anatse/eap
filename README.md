@@ -158,6 +158,10 @@ Thirteen tools today, in seven groups:
   `list_agent_activity` reads it back, ACL-filtered. Outcome tracking
   (merged/reverted/closed) exists in the schema but isn't wired to
   anything yet.
+- **Specification traceability** (9E) — `get_change_trace` reconstructs a
+  System change from its requirement deltas through each readable repository,
+  adopted agent task, server-confirmed commit and Merge Request. Unlinked
+  historical activity stays visible without a guessed specification origin.
 - **Code intelligence** (7B) — `index_repository` runs a real
   `rust-analyzer scip` index over a real checkout of a repo (on-demand,
   not automatic per push) and stores it; `find_code_references` queries

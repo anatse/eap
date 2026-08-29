@@ -198,12 +198,19 @@ use uuid::Uuid;
 /// left `None` and stored as real, honest NULL when a caller doesn't
 /// send one, never fabricated. `session_id` is the one field that's
 /// *not* caller-asserted -- read server-side from the real transport
-/// header (see `AgentGateway::session_id_header`).
+/// header (see `AgentGateway::session_id_header`). The optional trace fields
+/// are caller-provided foreign keys to the adopted specification work; the
+/// produced commit/MR fields are written by the server after the artifact is
+/// actually created, never inferred from a branch name.
 #[derive(Debug, Default)]
 pub struct ProvenanceMeta {
     model_id: Option<String>,
     session_id: Option<String>,
     prompt_hash: Option<String>,
+    repository_change_id: Option<Uuid>,
+    agent_task_id: Option<Uuid>,
+    commit_sha: Option<String>,
+    merge_request_id: Option<Uuid>,
 }
 
 /// NF-20: the same deliberately-minimal glob
@@ -727,8 +734,8 @@ impl AgentGateway {
         };
         let outcome_at = outcome.map(|_| chrono::Utc::now());
         if let Err(e) = sqlx::query(
-            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(repo_id.as_uuid())
         .bind(subject)
@@ -740,6 +747,10 @@ impl AgentGateway {
         .bind(&meta.model_id)
         .bind(&meta.session_id)
         .bind(&meta.prompt_hash)
+        .bind(meta.repository_change_id)
+        .bind(meta.agent_task_id)
+        .bind(&meta.commit_sha)
+        .bind(meta.merge_request_id)
         .execute(&self.db_pool)
         .await
         {
@@ -752,6 +763,42 @@ impl AgentGateway {
         // `agent_provenance` write itself follows.
         if let Err(e) = self.mcp_audit.publish_tool_call(repo_id, subject, action, resource_ref, outcome).await {
             tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to publish the mcp-tool-call event");
+        }
+    }
+
+    /// Validates the optional specification origin supplied by a write tool.
+    /// Both ids are required together and must already be the adopted pair
+    /// for this repository; callers cannot attach an unrelated task merely
+    /// by knowing a UUID.
+    async fn validate_artifact_trace(&self, repo_id: RepoId, repository_change_id: Option<Uuid>, agent_task_id: Option<Uuid>) -> Result<(), McpError> {
+        match (repository_change_id, agent_task_id) {
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => Err(McpError::invalid_request(
+                "repository_change_id and agent_task_id must be supplied together",
+                None,
+            )),
+            (Some(repository_change_id), Some(agent_task_id)) => {
+                let change_repo: Option<Uuid> = sqlx::query_scalar("SELECT repo_id FROM repository_change WHERE id = $1")
+                    .bind(repository_change_id)
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to validate repository change: {e}"), None))?;
+                if change_repo != Some(repo_id.as_uuid()) {
+                    return Err(McpError::invalid_request("repository_change_id is not scoped to this repository", None));
+                }
+                let task = self
+                    .agent_tasks
+                    .get(agent_task_id)
+                    .await
+                    .map_err(|e| McpError::invalid_request(format!("agent_task_id is not a readable task: {e}"), None))?;
+                if task.repo_id != repo_id
+                    || task.repository_change_id != Some(repository_change_id)
+                    || task.spec_change_task_id.is_none()
+                {
+                    return Err(McpError::invalid_request("agent_task_id is not the adopted task for repository_change_id", None));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1278,6 +1325,46 @@ pub struct ListChangeTasksOutput {
     pub repositories: Vec<ChangeRepositoryTasksOutput>,
 }
 
+/// Phase 9e: one immutable, explicitly linked agent action that produced an
+/// artifact for a scoped repository change. Nullable artifact references are
+/// intentional: a decision or validation action may be traceable without
+/// producing a commit or MR.
+#[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct ChangeTraceArtifactOutput {
+    pub action: String,
+    pub resource_ref: String,
+    pub subject: String,
+    pub token_kind: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeTraceRepositoryOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub status: String,
+    pub tasks: Vec<AgentTaskOutput>,
+    pub artifacts: Vec<ChangeTraceArtifactOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetChangeTraceParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetChangeTraceOutput {
+    pub system_id: Uuid,
+    pub slug: String,
+    pub requirements: Vec<SpecChangeDeltaOutput>,
+    pub repositories: Vec<ChangeTraceRepositoryOutput>,
+}
+
 /// Phase 9/9d-1: the live, read-only status of one repository participating
 /// in a System change. The baseline is the immutable snapshot; the current
 /// value is resolved from the repository's actual HEAD/default branch at the
@@ -1672,6 +1759,12 @@ pub struct ProposeFileChangeParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+    /// Optional specification trace. When supplied, both ids must point to
+    /// the same adopted task in this repository.
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1706,6 +1799,12 @@ pub struct OpenMergeRequestParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+    /// Optional specification trace. When supplied, both ids must point to
+    /// the same adopted task in this repository.
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
     /// Stacked pull requests: when set, `target_branch` above is ignored
     /// and computed instead from the referenced merge request's own
     /// `source_branch` -- it must be `open` and, since this tool only
@@ -2053,9 +2152,15 @@ pub struct AgentActivityEntry {
     pub decision_commit_sha: Option<String>,
     pub decision_mr_id: Option<Uuid>,
     /// Attribution captured from the MCP request, when the caller supplied
-    /// it. This is deliberately optional for old provenance rows.
+    /// it. This is deliberately optional for old provenance rows. The trace
+    /// fields below are similarly nullable for legacy actions, but populated
+    /// with server-confirmed artifact references for the new linked flow.
     pub model_id: Option<String>,
     pub session_id: Option<String>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2607,6 +2712,82 @@ impl AgentGateway {
         }))
     }
 
+    /// Phase 9e: read the complete trace for a System-level change. The
+    /// System permission reveals the requirement deltas, while every
+    /// implementation repository is filtered independently before its tasks
+    /// or agent artifacts are loaded. This makes the trace useful to a
+    /// coordinator without turning a System membership into repository read
+    /// access.
+    #[tool(name = "get_change_trace", description = "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests")]
+    async fn get_change_trace(
+        &self,
+        Parameters(params): Parameters<GetChangeTraceParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetChangeTraceOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace").await?;
+
+        let change = self
+            .spec
+            .get_change(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+
+        let mut repositories = Vec::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let tasks = self
+                .agent_tasks
+                .list_for_repo(repository_change.repo_id, None)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to read agent tasks: {e}"), None))?
+                .into_iter()
+                .filter(|task| task.repository_change_id == Some(repository_change.id))
+                .map(AgentTaskOutput::from)
+                .collect();
+            let artifacts: Vec<ChangeTraceArtifactOutput> = sqlx::query_as(
+                "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, merge_request_id \
+                 FROM agent_provenance WHERE repository_change_id = $1 ORDER BY created_at",
+            )
+            .bind(repository_change.id)
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read agent trace artifacts: {e}"), None))?;
+            repositories.push(ChangeTraceRepositoryOutput {
+                repo_id: repository_change.repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                status: repository_change.status.as_str().to_string(),
+                tasks,
+                artifacts,
+            });
+        }
+
+        Ok(Json(GetChangeTraceOutput {
+            system_id: params.system_id,
+            slug: change.slug,
+            requirements: change
+                .deltas
+                .into_iter()
+                .map(|delta| SpecChangeDeltaOutput {
+                    capability_key: delta.capability_key,
+                    requirement_key: delta.requirement_key,
+                    operation: format!("{:?}", delta.operation).to_uppercase(),
+                    name: delta.name,
+                    text: delta.text,
+                })
+                .collect(),
+            repositories,
+        }))
+    }
+
     /// Phase 9/9c-2: materializes one System change's source tasks into the
     /// selected implementation repository's queue. Adoption is idempotent,
     /// keeps the source-task and repository-change foreign keys, and moves
@@ -3099,7 +3280,7 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
     }
 
@@ -3250,8 +3431,10 @@ impl AgentGateway {
             return Err(McpError::invalid_request("files must not be empty", None));
         }
         for file in &params.files {
-            self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
         }
+
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
         if params.new_branch.is_empty() {
             return Err(McpError::invalid_request("new_branch must not be empty", None));
@@ -3299,7 +3482,15 @@ impl AgentGateway {
             McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
         })?;
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            commit_sha: Some(commit.to_string()),
+            ..Default::default()
+        };
         self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
 
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
@@ -3326,6 +3517,8 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
+
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
@@ -3376,7 +3569,15 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            merge_request_id: Some(mr.id),
+            ..Default::default()
+        };
         self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None, &meta).await;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
@@ -3439,7 +3640,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "submit_review", &review.id.to_string(), None, &meta).await;
 
         Ok(Json(MrReviewDetail::from(review)))
@@ -3539,7 +3740,7 @@ impl AgentGateway {
             "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
                     d.title AS decision_title, d.body AS decision_body, \
                     d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
-                    p.model_id, p.session_id \
+                    p.model_id, p.session_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
              FROM agent_provenance p \
              LEFT JOIN decision_record d \
                ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
@@ -3850,7 +4051,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))

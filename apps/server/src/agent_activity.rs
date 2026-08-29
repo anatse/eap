@@ -49,7 +49,7 @@ pub async fn list_agent_activity(State(state): State<AppState>, headers: HeaderM
         "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
                 d.title AS decision_title, d.body AS decision_body, \
                 d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
-                p.model_id, p.session_id \
+                p.model_id, p.session_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
          FROM agent_provenance p \
          LEFT JOIN decision_record d \
            ON p.action = 'record_decision' AND d.id::text = p.resource_ref \

@@ -16,6 +16,8 @@ mod architecture_api;
 mod architecture_conformance;
 mod architecture_conformance_scheduler;
 mod architecture_conformance_trigger;
+mod spec_traceability;
+mod spec_traceability_trigger;
 mod architecture_dialect_adapter;
 mod architecture_edit;
 mod architecture_import;
@@ -741,6 +743,19 @@ async fn main() {
             metadata: state.metadata.clone(),
             architecture: state.architecture.clone(),
             code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        },
+        state.merge_requests.clone(),
+    );
+    // Phase 9f: structural specification coverage and traceability. This
+    // publishes a normal check run consumed by the existing Merge Gate; the
+    // check is advisory by default and keeps its factual findings visible.
+    spec_traceability_trigger::spawn_consumer(
+        &cfg.kafka_brokers,
+        state.db_pool.clone(),
+        spec_traceability::TraceabilityDeps {
+            db_pool: state.db_pool.clone(),
+            git_backend: state.git_backend.clone(),
             check_runs: state.check_runs.clone(),
         },
         state.merge_requests.clone(),
@@ -18180,6 +18195,20 @@ mod tests {
         // called it text -- the preview registry never saw it, and the
         // browser rendered raw PDF syntax as plain text.
         std::fs::write(work.path().join("notes.pdf"), b"%PDF-1.4\n1 0 obj<< >>endobj\n%%EOF\n").unwrap();
+
+        // A real submodule is stored in the parent tree as mode 160000,
+        // not as a blob. The browse route must expose it as a pinned
+        // submodule entry instead of sending it to the blob reader.
+        let dependency = tempfile::tempdir().unwrap();
+        let d = dependency.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], d).await;
+        run_git(&["config", "user.email", "test@example.com"], d).await;
+        run_git(&["config", "user.name", "Test"], d).await;
+        std::fs::write(dependency.path().join("lib.txt"), b"dependency\n").unwrap();
+        run_git(&["add", "lib.txt"], d).await;
+        run_git(&["commit", "-m", "dependency"], d).await;
+        let pinned_submodule_sha = rev_parse(dependency.path().to_str().unwrap(), "HEAD").await;
+        run_git(&["-c", "protocol.file.allow=always", "submodule", "add", d, "vendor/dependency"], w).await;
         run_git(&["add", "-A"], w).await;
         run_git(&["commit", "-m", "c1"], w).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
@@ -18193,6 +18222,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "body: {body}");
         let names: Vec<String> = body.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
         assert!(names.contains(&"README.md".to_string()) && names.contains(&"src".to_string()) && names.contains(&"logo.bin".to_string()), "got {names:?}");
+        let vendor = body.as_array().unwrap().iter().find(|e| e["name"] == "vendor").expect("the real submodule parent directory must be listed");
+        assert_eq!(vendor["is_dir"], true);
+        assert_eq!(vendor["is_submodule"], false);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree?ref=main&path=vendor")).await;
+        assert_eq!(status, StatusCode::OK, "a real submodule directory must browse without a 500: {body}");
+        let submodule = body.as_array().unwrap().iter().find(|e| e["name"] == "dependency").expect("the pinned submodule must be listed");
+        assert_eq!(submodule["is_dir"], false);
+        assert_eq!(submodule["is_submodule"], true);
+        assert_eq!(submodule["oid"], pinned_submodule_sha, "the API must expose the exact pinned submodule commit");
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/blob?ref=main&path=vendor/dependency")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a gitlink must not become a generic blob-read 500: {body}");
+        assert!(body.as_str().unwrap_or_default().contains("submodule pinned at"), "the direct blob response should explain the gitlink: {body}");
 
         // A nested directory, explicit ref=main.
         let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tree?ref=main&path=src")).await;

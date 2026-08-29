@@ -203,6 +203,10 @@ pub struct TreeEntry {
     pub name: String,
     pub oid: Oid,
     pub is_dir: bool,
+    /// Git mode `160000`: a pinned submodule commit, not a readable blob.
+    /// Keeping this distinct prevents browse callers from asking the blob
+    /// reader to decode a commit object as file content.
+    pub is_submodule: bool,
 }
 
 /// One line of a file at a given commit, as [`GitBackend::blame`] attributes

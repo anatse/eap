@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, File, Folder } from "lucide-react";
+import { ChevronDown, ChevronRight, File, Folder, GitBranch } from "lucide-react";
 import { Link } from "react-router";
+import { useTranslation } from "react-i18next";
 import { getTree, isNotFound, type TreeEntry } from "@/api";
 
 /// UI-1d: a persistent, lazily-expanded directory tree for the left-hand
@@ -144,6 +145,7 @@ function TreeLevel({
   activePath: string;
   activeIsDir: boolean;
 }) {
+  const { t } = useTranslation();
   const state = dirs.get(dirPath);
   if (!state) {
     return <div style={{ paddingLeft: `${depth * 0.9 + 0.5}rem` }} className="py-1 text-xs text-muted-foreground">Loading…</div>;
@@ -203,6 +205,21 @@ function TreeLevel({
                   activeIsDir={activeIsDir}
                 />
               )}
+            </div>
+          );
+        }
+
+        if (entry.is_submodule) {
+          return (
+            <div
+              key={entryPath}
+              style={{ paddingLeft: `${depth * 0.9 + 0.5}rem` }}
+              className={rowClass}
+              title={`${entryPath} · ${t("repo_browse_page.submodule")} · ${entry.oid}`}
+            >
+              <GitBranch className="size-3.5 shrink-0 text-blue-600" />
+              <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+              <span className="shrink-0 text-[10px] text-muted-foreground">{t("repo_browse_page.submodule")} · {entry.oid.slice(0, 8)}</span>
             </div>
           );
         }

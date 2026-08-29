@@ -1337,3 +1337,75 @@ and independent Git mirror oracle.
 Evidence: `demo/evidence/phase9-workspace-context-20260829-184251/`.
 The release server backed by the live Minikube infrastructure completed
 **27 checks passed**.
+
+## 2026-08-29 — 9a-2d closed: gitlinks are browseable submodules
+
+The latent browse defect from the 9a-2 spike is fixed. `TreeEntry` now
+preserves Git mode `160000` as `is_submodule`; the REST tree response carries
+that flag, and the repository tree UI renders the entry as a non-clickable
+submodule with its pinned commit SHA. A gitlink is therefore never sent to
+`read_blob_at_path` as if it were a file blob. README discovery also excludes
+submodule entries.
+
+The proof uses a real local Git submodule, not a hand-written tree fixture:
+`crates/git` creates a dependency repository, adds it with `git submodule add`,
+pushes the parent into a bare repository, and verifies the returned oid exactly
+matches the dependency's commit. The server integration test repeats the same
+shape through `GET /repos/{id}/tree?path=vendor` and checks `is_submodule=true`,
+`is_dir=false`, and the exact pinned SHA. A direct request for the gitlink
+through `/blob` now returns a clear 404 explaining that the path is a pinned
+submodule, rather than a 500. The focused backend test passed 1/1, and the
+focused server route test passed 1/1; `cargo check -p server`, the
+frontend production build, and `git diff --check` also passed.
+
+The remaining limitation is intentional: a submodule entry is shown as a
+pinned external repository reference. The current browse route does not yet
+follow that reference into the nested repository; doing so requires an ACL-
+aware cross-repository navigation contract and belongs with the multi-repo
+workspace work, not with the gitlink rendering fix.
+
+## 2026-08-29 — 9f-1/9f-2 implemented: structural traceability check
+
+The first 9f slice is now a real `spec/traceability` check run. It reads only
+facts already owned by the platform: `spec_change_delta`,
+`repository_change`, adopted `agent_task`, and agent provenance links to a
+commit or Merge Request. Its coverage output is intentionally change-level;
+the current schema has no honest mapping from an individual requirement
+delta to source files or tests, so the check does not manufacture one.
+
+Two structural findings are evaluated against the actual Git graph:
+
+- a repository change at `COMPLETED`, `VERIFIED`, or `MERGED` with no recorded
+  commit/MR artifact;
+- a recorded artifact commit that is invalid, unresolvable, or not an
+  ancestor of the checked commit.
+
+The check is published under `spec/traceability` and is consumed by the same
+check-run aggregation used by Merge Gate. It is advisory by default: the
+conclusion remains `success` while `details.findings` is visible. This is
+deliberate and matches the existing architecture-conformance safe default;
+an enforcement policy for this context is a separate follow-up.
+
+Implementation: `apps/server/src/spec_traceability.rs` and
+`apps/server/src/spec_traceability_trigger.rs`. The trigger follows the
+existing audience rule: default branch or open Merge Request, and no work for
+repositories without a `repository_change`.
+
+Validation: `cargo check -p server`, `git diff --check`, and the two focused
+unit tests pass. The live Minikube-backed scenario
+`demo/scenario_phase9f_traceability.sh` completed successfully on
+2026-08-29. It ran the real 9e agent flow (13 checks), pushed a follow-up
+commit and observed a clean `spec/traceability` check, then rewrote the open
+MR branch from `main` and observed a second check at the new SHA with the
+finding `artifact_commit_not_reachable`. The check remained `success` with
+`blocking: false`, and the existing Merge Gate consumed the same check-run
+row shape without a protocol change.
+
+Evidence is stored under
+`demo/evidence/phase9f-live-20260829-final2/`: JSON check responses,
+`manifest.json`, and browser captures
+`03-reachable-traceability-check.png`,
+`04-agent-artifact-traceability.png`, and
+`05-structural-drift-finding.png`. The last two screenshots were visually
+inspected; the first shows empty findings and the second shows the real
+non-ancestor finding.

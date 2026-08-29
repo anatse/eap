@@ -78,7 +78,8 @@
     "lines": "{{count}} строк",
     "preview": "Просмотр",
     "source": "Исходник",
-    "blame": "Blame"
+    "blame": "Blame",
+    "submodule": "подмодуль"
   },
   "repo_branches_page": {
     "new_branch": "Новая ветка",
@@ -383,6 +384,11 @@
     "generic_action": "Агент выполнил действие в репозитории.",
     "decision_record": "Сохранённое обоснование",
     "open_commit": "Открыть связанный коммит",
+    "traceability": "Трассировка результата",
+    "open_artifact_commit": "Открыть коммит",
+    "open_artifact_mr": "Открыть Merge Request",
+    "repository_change": "Изменение репозитория",
+    "agent_task": "Задача агента",
     "technical_details": "Технические детали",
     "action": "Инструмент",
     "subject": "Технический идентификатор субъекта",

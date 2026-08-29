@@ -23,6 +23,7 @@ level above `cargo test`.
 ./demo/scenario_jenkins.sh  # P2-11: the full Jenkins reference integration, against a real Jenkins instance
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-agent-demo.sh    # partner showcase: real MCP -> scoped grant -> OpenSpec -> proposal/MR -> k8s check -> screenshots
+./demo/scenario_phase9f_traceability.sh  # Phase 9f: clean traceability check + structural-drift finding + JSON/screenshots
 ./demo/scenario_phase9_multirepo.sh  # Phase 9/9b-5: three real pull mirrors -> one cross-repo OpenSpec change -> immutable snapshot
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
@@ -33,6 +34,7 @@ Product materials:
 
 - [`../agent-scebnario.md`](../agent-scebnario.md) — зафиксированный сценарий и результат последнего прогона;
 - [`../agent-scenario-errors.md`](../agent-scenario-errors.md) — ошибки, найденные во время реального прогона;
+- [`../tasks/phase-9f-errors.md`](../tasks/phase-9f-errors.md) — ошибки и ограничения структурной проверки traceability;
 - [`agent-product-presentation.html`](agent-product-presentation.html) — презентация для показа в браузере;
 - [`../docs/ru/product-presentation.md`](../docs/ru/product-presentation.md) — редактируемая Markdown-версия.
 
@@ -62,6 +64,13 @@ check proves the current implemented foundation: OpenSpec is imported and
 shown, while the implementation proposal is produced by the agent gateway.
 The platform does not yet claim a complete autonomous OpenSpec-to-code planner;
 that remains a separately tracked roadmap item.
+
+The Phase 9f scenario is separate from the larger showcase. It runs the real
+9e agent flow first, then pushes a normal follow-up commit and verifies a clean
+`spec/traceability` check. Finally it rewrites the open review branch from
+`main`; the old agent artifact is no longer an ancestor, and the new check
+records `artifact_commit_not_reachable`. JSON responses and screenshots are
+stored in the supplied `AGENT_ARTIFACT_DIR`.
 
 `run-demo.sh up` first checks whether an equivalent stack is already
 listening on the expected ports (5432/9092/8081/9000/8200 — the same ones
