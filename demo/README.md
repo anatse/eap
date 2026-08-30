@@ -77,7 +77,9 @@ blocking.
 
 The default fixture is intentionally small and deterministic. The successful
 check proves the current implemented foundation: OpenSpec is imported and
-shown, while the implementation proposal is produced by the agent gateway.
+shown, semantic retrieval can locate requirements, architecture boundaries,
+Merge Requests and ADR-like rationale, while the implementation proposal is
+produced by the agent gateway.
 The platform does not yet claim a complete autonomous OpenSpec-to-code planner;
 that remains a separately tracked roadmap item.
 

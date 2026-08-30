@@ -160,7 +160,7 @@ echo "== 3. Mint a scoped agent grant and establish MCP =="
 PAT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" \
   -H 'Content-Type: application/json' -d "$(jq -n \
     --arg repo "$REPO_ID" \
-    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*","architecture.yaml"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","semantic_search_files","semantic_search_merge_requests","semantic_search_specifications","semantic_search_architecture","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
+    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*","architecture.yaml"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","semantic_search_files","semantic_search_merge_requests","semantic_search_specifications","semantic_search_architecture","semantic_search_decisions","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
 PAT_ID="$(echo "$PAT_RESPONSE" | jq -r '.id')"
 AGENT_PAT="$(echo "$PAT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != "null" ] || fail "scoped PAT was not returned"
@@ -344,6 +344,28 @@ REVIEW="$(mcp_call submit_review "$(jq -n --arg repo "$REPO_ID" --arg mr "$MR_ID
 echo "$REVIEW" >"$ARTIFACT_DIR/16-agent-review.json"
 echo "$REVIEW" | jq -e '.state == "approved" and .author_kind == "agent"' >/dev/null || fail "agent review was not recorded as agent/approved"
 pass "agent review recorded with author_kind=agent"
+
+echo "== 7b. GPT-10e -- semantic_search_decisions finds the agent rationale and commit link =="
+DECISION="$(mcp_call record_decision "$(jq -n --arg id "$REPO_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" \
+  '{repo_id:$id,commit:$sha,mr_id:$mr,title:"Reject expired sessions at the gateway",body:"Use signed expiration claims at the gateway so every service rejects stale sessions consistently.",confidence:0.92,model_id:"specification-agent",prompt_hash:"demo-requirement-auth-001"}')")" || fail "record_decision failed"
+echo "$DECISION" >"$ARTIFACT_DIR/16a-agent-decision.json"
+DECISION_ID="$(echo "$DECISION" | jq -r '.id')"
+[ -n "$DECISION_ID" ] && [ "$DECISION_ID" != "null" ] || fail "record_decision returned no decision id: $DECISION"
+pass "agent recorded rationale linked to the implementation commit and MR"
+
+SEMANTIC_DECISIONS="{}"
+DECISION_FOUND=0
+i=0
+while [ "$i" -lt 8 ]; do
+  SEMANTIC_DECISIONS="$(mcp_call semantic_search_decisions "$(jq -n --arg id "$REPO_ID" '{repo_id:$id,query:"why should authentication sessions be rejected consistently at the gateway",limit:5}')" 2>/dev/null || echo '{}')"
+  if echo "$SEMANTIC_DECISIONS" | jq -e --arg decision "$DECISION_ID" '.hits[] | select(.decision_id == $decision)' >/dev/null 2>&1; then DECISION_FOUND=1; break; fi
+  i=$((i + 1))
+  [ "$i" -lt 8 ] && sleep 4
+done
+echo "$SEMANTIC_DECISIONS" >"$ARTIFACT_DIR/16b-semantic-decision-search.json"
+[ "$DECISION_FOUND" = "1" ] || fail "semantic decision index did not return the new rationale within 32 seconds: $SEMANTIC_DECISIONS"
+echo "$SEMANTIC_DECISIONS" | jq -e --arg decision "$DECISION_ID" --arg sha "$NEW_SHA" '.hits[] | select(.decision_id == $decision and .commit_sha == $sha and .author_kind == "agent")' >/dev/null || fail "semantic decision hit lost its commit link or author kind: $SEMANTIC_DECISIONS"
+pass "semantic_search_decisions returned the agent rationale with its commit link"
 
 ACTIVITY="$(mcp_call list_agent_activity "$(jq -n --arg id "$REPO_ID" '{repo_id:$id,limit:50}')")" || fail "list_agent_activity failed"
 echo "$ACTIVITY" >"$ARTIFACT_DIR/17-agent-activity.json"

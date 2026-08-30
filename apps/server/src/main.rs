@@ -73,6 +73,7 @@ mod semantic_file_indexer;
 mod semantic_mr_indexer;
 mod semantic_spec_indexer;
 mod semantic_architecture_indexer;
+mod semantic_decision_indexer;
 mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
@@ -900,6 +901,11 @@ async fn main() {
         );
         tokio::spawn(semantic_architecture_indexer::backfill_all_repositories(
             state.metadata.clone(),
+            state.db_pool.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        ));
+        tokio::spawn(semantic_decision_indexer::backfill_all(
             state.db_pool.clone(),
             state.embedder.clone(),
             state.vector_index.clone(),
@@ -16171,6 +16177,109 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "semantic architecture search against an unreadable repo must be rejected, got {denied}");
+    }
+
+    /// GPT-10e / OpenSpec `semantic-decision-search`: the rationale corpus
+    /// returns the decision's platform links and is not allowed to reveal a
+    /// decision from a repository outside the caller's grant.
+    #[tokio::test]
+    async fn mcp_semantic_search_decisions_returns_rationale_and_is_acl_gated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org_id, None, "MCP Semantic Decisions Org", common::OrgSlug::new(format!("mcp_semantic_decisions_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org_id, "mcp-semantic-decisions-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-semantic-decisions-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Semantic Decisions Other Org", common::OrgSlug::new(format!("mcp_semantic_decisions_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-semantic-decisions-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let decision_id = Uuid::new_v4();
+        let source_sha = "f".repeat(40);
+        let created_at = chrono::Utc::now();
+        sqlx::query("INSERT INTO decision_record (id, repo_id, title, body, author_subject, commit_sha, created_at, author_kind, confidence) VALUES ($1, $2, 'Keep sessions stateless', 'Use signed expiration claims at the gateway so every service rejects stale sessions consistently.', 'mcp-semantic-decisions-agent', $3, $4, 'agent', 0.92)")
+            .bind(decision_id)
+            .bind(repo_id.as_uuid())
+            .bind(&source_sha)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let messages = vec![
+            "query: why should authentication sessions be rejected consistently at the gateway".to_string(),
+            "passage: decision record Keep sessions stateless\nUse signed expiration claims at the gateway so every service rejects stale sessions consistently.".to_string(),
+        ];
+        let embeddings = state.embedder.embed(&messages).await.unwrap();
+        state
+            .vector_index
+            .upsert_decision_record_embedding(
+                decision_id,
+                repo_id,
+                "Keep sessions stateless",
+                "Use signed expiration claims at the gateway so every service rejects stale sessions consistently.",
+                Some(&source_sha),
+                None,
+                "agent",
+                created_at,
+                state.embedder.model_id(),
+                &embeddings[1],
+            )
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-decisions-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_decisions",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "why should authentication sessions be rejected consistently at the gateway" }),
+        )
+        .await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        assert_eq!(hits.first().and_then(|hit| hit["decision_id"].as_str()), Some(decision_id.to_string().as_str()), "the semantic rationale must be found, got {searched}");
+        assert_eq!(hits.first().and_then(|hit| hit["commit_sha"].as_str()).map(str::len), Some(40), "the decision's source commit must be retained, got {searched}");
+        assert_eq!(hits.first().and_then(|hit| hit["author_kind"].as_str()), Some("agent"), "the decision author kind must be retained, got {searched}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_decisions",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "query": "anything" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "semantic decision search against an unreadable repo must be rejected, got {denied}");
     }
 
     /// Phase 7, 7F (2026-08-16): `validate_proposed_change`, proven

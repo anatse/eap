@@ -198,7 +198,9 @@ Agent Gateway tools today, in seven groups:
   so a semantic match remains traceable to the specification.
   `semantic_search_architecture` finds the owning architecture boundary or
   component and returns its stable element ID, kind and architecture source
-  SHA. All five tools are single-repository and ACL-gated.
+  SHA. `semantic_search_decisions` finds ADR-like rationale and returns its
+  title, body, author kind and commit/MR links. All six tools are
+  single-repository and ACL-gated.
 - **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
   checks out a real ref inside a real, short-lived Kubernetes `Job`
   (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`

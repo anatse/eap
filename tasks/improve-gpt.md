@@ -134,13 +134,20 @@ agent showcase с артефактом `10b-semantic-mr-search.json`. ADR и Ope
 agent showcase 44/44; результат и screenshots находятся в
 `demo/evidence/agent-showcase-semantic-spec-20260830-rerun/`.
 
-`GPT-10d` реализуется в OpenSpec change
+`GPT-10d` реализован 30.08.2026 в OpenSpec change
 `openspec/changes/semantic-architecture-search/`: добавляется отдельный
 model-aware индекс элементов `architecture.yaml`, асинхронная индексация
 проекции и MCP `semantic_search_architecture`. Выдача сохраняет стабильный ID
 элемента, его тип и SHA архитектурной проекции; ACL проверяется до обращения к
 векторному индексу. Это связывает смысловой запрос агента с архитектурной
 границей, а не только с текстовым файлом.
+
+`GPT-10e` реализован 30.08.2026 в OpenSpec change
+`openspec/changes/semantic-decision-search/`: ADR-подобные `decision_record`
+стали отдельным семантическим источником. MCP
+`semantic_search_decisions` возвращает rationale, `author_kind` и ссылки на
+commit/MR; новая запись индексируется сразу, а старые решения восстанавливаются
+асинхронным backfill. Живой прогон расширенного showcase прошёл 47/47.
 
 1. GPT-01…GPT-07 — снять UX и operational blockers, обнаруженные на живом
    стенде.

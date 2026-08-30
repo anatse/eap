@@ -1,0 +1,9 @@
+{
+  "agent": "agent-two",
+  "model_id": "implementation-agent",
+  "start_ms": 1788116212200,
+  "end_ms": 1788116221748,
+  "source_branch": "agent/current-session-regression-1788116155588889",
+  "commit": "516a24fb657806dd974bbe23d97ebc5680164d94",
+  "mr_id": "ae407091-8c17-449f-b28f-cc0dbd87dda8"
+}

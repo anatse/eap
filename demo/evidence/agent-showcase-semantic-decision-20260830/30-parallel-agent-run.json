@@ -1,0 +1,19 @@
+{
+  "parallel": true,
+  "overlap": true,
+  "parent_mr_id": "81a8cac4-0581-4b15-848d-c177ab5ef300",
+  "agents": [
+    {
+      "name": "agent-two",
+      "mr_id": "ae407091-8c17-449f-b28f-cc0dbd87dda8",
+      "start_ms": 1788116212200,
+      "end_ms": 1788116221748
+    },
+    {
+      "name": "agent-three",
+      "mr_id": "66e19b5a-0468-4f3d-99d4-4e0ff774c05c",
+      "start_ms": 1788116212203,
+      "end_ms": 1788116227214
+    }
+  ]
+}

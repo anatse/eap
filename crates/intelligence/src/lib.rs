@@ -578,6 +578,20 @@ pub struct SemanticArchitectureElementHit {
     pub distance: f64,
 }
 
+/// One semantic hit over an ADR-like decision record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticDecisionRecordHit {
+    pub repo_id: RepoId,
+    pub decision_id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub commit_sha: Option<String>,
+    pub mr_id: Option<Uuid>,
+    pub author_kind: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub distance: f64,
+}
+
 /// Phase 7, 7C: `ARCHITECTURE.md`'s own "VectorIndex" trait naming,
 /// swappable the same way [`Embedder`] is -- though [`PgVectorIndex`]
 /// (real pgvector, reusing this platform's own Postgres, the phase's own
@@ -889,6 +903,82 @@ impl PgVectorIndex {
                 name,
                 kind,
                 source_sha,
+                distance,
+            })
+            .collect())
+    }
+
+    /// Stores an ADR-like decision record embedding. The source links remain
+    /// ordinary platform facts, so a semantic hit can be followed to the
+    /// exact commit or Merge Request that motivated the decision.
+    pub async fn upsert_decision_record_embedding(
+        &self,
+        decision_id: Uuid,
+        repo_id: RepoId,
+        title: &str,
+        body: &str,
+        commit_sha: Option<&str>,
+        mr_id: Option<Uuid>,
+        author_kind: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
+        let vector = pgvector::Vector::from(embedding.to_vec());
+        sqlx::query(
+            "INSERT INTO decision_record_embedding \
+             (decision_id, repo_id, title, body, commit_sha, mr_id, author_kind, created_at, model_id, embedding) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (decision_id, model_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, body = EXCLUDED.body, commit_sha = EXCLUDED.commit_sha, mr_id = EXCLUDED.mr_id, author_kind = EXCLUDED.author_kind, created_at = EXCLUDED.created_at, embedding = EXCLUDED.embedding",
+        )
+        .bind(decision_id)
+        .bind(repo_id.as_uuid())
+        .bind(title)
+        .bind(body)
+        .bind(commit_sha)
+        .bind(mr_id)
+        .bind(author_kind)
+        .bind(created_at)
+        .bind(model_id)
+        .bind(vector)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to store a decision record embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Finds ADR-like decisions by meaning in one repository.
+    pub async fn search_decision_records(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticDecisionRecordHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        let rows: Vec<(Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64)> = sqlx::query_as(
+            "SELECT decision_id, title, body, commit_sha, mr_id, author_kind, created_at, (embedding <=> $3) AS distance \
+             FROM decision_record_embedding WHERE repo_id = $1 AND model_id = $2 \
+             ORDER BY embedding <=> $3 LIMIT $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search decision record embeddings: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(decision_id, title, body, commit_sha, mr_id, author_kind, created_at, distance)| SemanticDecisionRecordHit {
+                repo_id,
+                decision_id,
+                title,
+                body,
+                commit_sha,
+                mr_id,
+                author_kind,
+                created_at,
                 distance,
             })
             .collect())

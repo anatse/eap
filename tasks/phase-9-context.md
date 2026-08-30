@@ -1614,3 +1614,22 @@ No new execution failure was found in this slice. The preflight reported one
 non-blocking warning because `APP_GIT_CLONE_BASE_URL` is configured on the
 running server rather than exported in the caller shell; Kubernetes validation
 still passed in the scenario.
+
+## 2026-08-30 — GPT-10e semantic decision-rationale search
+
+The next GPT-10 source is the platform-owned `decision_record`, used as an
+ADR-like rationale node in the existing commit → MR → review graph. OpenSpec
+change `semantic-decision-search` adds a separate model-aware vector corpus,
+an immediate best-effort embedding on `record_decision`, asynchronous startup
+backfill, and the ACL-gated MCP tool `semantic_search_decisions`. The result
+keeps the rationale title/body, `author_kind`, and commit/MR links; the
+decision row remains the source of truth if embedding is temporarily
+unavailable.
+
+Verification completed on the live Minikube-backed stand: Liquibase applied
+**99 changesets**, the server MCP test passed **1/1**, the indexer unit test
+passed **1/1**, and the expanded HTTPS agent showcase passed **47/47**. Its
+token-free rationale result is
+`demo/evidence/agent-showcase-semantic-decision-20260830/16b-semantic-decision-search.json`;
+the same run's browser captures are in that directory. The only preflight
+finding was the previously documented non-blocking clone-URL warning.

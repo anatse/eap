@@ -2005,6 +2005,35 @@ pub struct SemanticSearchArchitectureOutput {
     pub hits: Vec<SemanticArchitectureElementHitOutput>,
 }
 
+const SEMANTIC_SEARCH_DECISIONS_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchDecisionsParams {
+    pub repo_id: Uuid,
+    /// Natural-language description of the rationale or trade-off.
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticDecisionRecordHitOutput {
+    pub decision_id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub commit_sha: Option<String>,
+    pub mr_id: Option<Uuid>,
+    pub author_kind: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchDecisionsOutput {
+    pub hits: Vec<SemanticDecisionRecordHitOutput>,
+}
+
 const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
 const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
@@ -3809,6 +3838,57 @@ impl AgentGateway {
         }))
     }
 
+    /// GPT-10e / OpenSpec `semantic-decision-search`: find ADR-like rationale
+    /// by meaning and keep the platform link to its commit or MR. This is
+    /// deliberately repository-scoped so the ACL check remains the first
+    /// operation before embedding or vector access.
+    #[tool(
+        name = "semantic_search_decisions",
+        description = "Find ADR-like decision records by meaning, returning their commit or Merge Request links"
+    )]
+    async fn semantic_search_decisions(
+        &self,
+        Parameters(params): Parameters<SemanticSearchDecisionsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchDecisionsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_decisions", None).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_DECISIONS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT);
+        let query = format!("query: decision rationale {}", params.query);
+        let query_embedding = self
+            .embedder
+            .embed(&[query])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_decision_records(repo_id, self.embedder.model_id(), &query_embedding, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic decision search failed: {e}"), None))?;
+        Ok(Json(SemanticSearchDecisionsOutput {
+            hits: hits
+                .into_iter()
+                .map(|hit| SemanticDecisionRecordHitOutput {
+                    decision_id: hit.decision_id,
+                    title: hit.title,
+                    body: hit.body,
+                    commit_sha: hit.commit_sha,
+                    mr_id: hit.mr_id,
+                    author_kind: hit.author_kind,
+                    created_at: hit.created_at,
+                    distance: hit.distance,
+                })
+                .collect(),
+        }))
+    }
+
     /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace:
     /// "An agent gets a sandbox to validate a proposed change... before
     /// opening an MR, and it touches nothing shared"). A real,
@@ -4641,6 +4721,36 @@ impl AgentGateway {
             .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id, author_kind, params.confidence)
             .await
             .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
+
+        // The rationale row is the source of truth. Embedding is an auxiliary
+        // read model: a transient model/database failure must not turn a
+        // successfully recorded decision into a false negative; startup
+        // backfill will repair it.
+        let decision_passage = format!("passage: decision record {}\n{}", record.title, record.body);
+        match self.embedder.embed(&[decision_passage]).await {
+            Ok(mut embeddings) if !embeddings.is_empty() => {
+                if let Err(error) = self
+                    .vector_index
+                    .upsert_decision_record_embedding(
+                        record.id,
+                        repo_id,
+                        &record.title,
+                        &record.body,
+                        record.commit_sha.as_ref().map(|sha| sha.as_str()),
+                        record.mr_id,
+                        &record.author_kind,
+                        record.created_at,
+                        self.embedder.model_id(),
+                        &embeddings.remove(0),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic indexing failed");
+                }
+            }
+            Ok(_) => tracing::warn!(decision_id = %record.id, "decision recorded but embedder returned no vector"),
+            Err(error) => tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic embedding failed"),
+        }
 
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
