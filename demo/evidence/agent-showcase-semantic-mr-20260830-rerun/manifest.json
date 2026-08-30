@@ -1,0 +1,28 @@
+{
+  "scenario": "agent-showcase-parallel-stacked",
+  "base_url": "https://127.0.0.1:8080",
+  "org_id": "4664de70-8671-4bc0-a2d1-f18a132d3265",
+  "repo_id": "afd2af12-de46-432d-b9c2-7f801c2d6b33",
+  "repo_address": "agent_showcase_17880756862886178/agent-showcase-17880756862886178",
+  "mr_id": "e2a5f6d9-08cb-45e4-90e3-ac2d1d3da53a",
+  "child_mr_id": "88600b88-21b1-40e5-9c0d-6fe633e2a68f",
+  "third_agent_mr_id": "140c760e-0c3c-4a9c-81cf-4c1015332528",
+  "proposed_sha": "2954889207012ee7d5392c3c9be9111b6d52eeb1",
+  "child_sha": "f7c8d62c887576ac0ab4ab85fcf7ce66bbc36fa7",
+  "third_agent_sha": "5cac7f723a54893215add33f635665e86e84878d",
+  "source_branch": "agent/implement-expired-session-17880756862886178",
+  "child_source_branch": "agent/current-session-regression-17880756862886178",
+  "third_agent_source_branch": "agent/session-boundary-regression-17880756862886178",
+  "agent_grant_id": "e7c5dcb4-ab47-4fa1-9951-dc49deb18c0d",
+  "second_agent_grant_id": "c08b1e29-7f32-417e-a8a9-5a7be2fefc3e",
+  "third_agent_grant_id": "2cf46eae-8fac-46c9-bf3e-2cad3213056a",
+  "urls": {
+    "repo": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/tree",
+    "spec": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/spec",
+    "mr": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/merge-requests/e2a5f6d9-08cb-45e4-90e3-ac2d1d3da53a",
+    "child_mr": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/merge-requests/88600b88-21b1-40e5-9c0d-6fe633e2a68f",
+    "third_agent_mr": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/merge-requests/140c760e-0c3c-4a9c-81cf-4c1015332528",
+    "activity": "https://127.0.0.1:8080/repos/afd2af12-de46-432d-b9c2-7f801c2d6b33/agent-activity",
+    "grants": "https://127.0.0.1:8080/agent-grants"
+  }
+}

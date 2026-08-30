@@ -539,6 +539,19 @@ pub struct SemanticFileHit {
     pub distance: f64,
 }
 
+/// One semantic hit over Merge Request metadata. `source_sha` is the source
+/// branch tip captured when this row was indexed; it is optional because a
+/// branch can disappear while the MR record remains readable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticMergeRequestHit {
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub title: String,
+    pub description: String,
+    pub source_sha: Option<String>,
+    pub distance: f64,
+}
+
 /// Phase 7, 7C: `ARCHITECTURE.md`'s own "VectorIndex" trait naming,
 /// swappable the same way [`Embedder`] is -- though [`PgVectorIndex`]
 /// (real pgvector, reusing this platform's own Postgres, the phase's own
@@ -640,6 +653,74 @@ impl PgVectorIndex {
         .await
         .map_err(|e| Error::Other(format!("failed to search file embeddings: {e}")))?;
         Ok(rows.into_iter().map(|(path, blob_oid, distance)| SemanticFileHit { repo_id, path, blob_oid, distance }).collect())
+    }
+
+    /// Upserts the latest searchable representation of an MR. The model is
+    /// part of the identity so re-embedding during a model migration never
+    /// compares vectors from different spaces.
+    pub async fn upsert_merge_request_embedding(
+        &self,
+        mr_id: Uuid,
+        repo_id: RepoId,
+        title: &str,
+        description: &str,
+        source_sha: Option<&str>,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
+        let vector = pgvector::Vector::from(embedding.to_vec());
+        sqlx::query(
+            "INSERT INTO merge_request_embedding \
+             (mr_id, repo_id, title, description, source_sha, model_id, embedding) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (mr_id, model_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, description = EXCLUDED.description, source_sha = EXCLUDED.source_sha, embedding = EXCLUDED.embedding, created_at = now()",
+        )
+        .bind(mr_id)
+        .bind(repo_id.as_uuid())
+        .bind(title)
+        .bind(description)
+        .bind(source_sha)
+        .bind(model_id)
+        .bind(vector)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to store a Merge Request embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Semantic nearest-neighbor search over MR title and description,
+    /// scoped to one repository. Authorization belongs to the caller.
+    pub async fn search_merge_requests(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticMergeRequestHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        let rows: Vec<(Uuid, String, String, Option<String>, f64)> = sqlx::query_as(
+            "SELECT mr_id, title, description, source_sha, (embedding <=> $3) AS distance \
+             FROM merge_request_embedding WHERE repo_id = $1 AND model_id = $2 \
+             ORDER BY embedding <=> $3 LIMIT $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search Merge Request embeddings: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(mr_id, title, description, source_sha, distance)| SemanticMergeRequestHit {
+                repo_id,
+                mr_id,
+                title,
+                description,
+                source_sha,
+                distance,
+            })
+            .collect())
     }
 }
 

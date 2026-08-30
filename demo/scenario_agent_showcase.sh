@@ -160,7 +160,7 @@ echo "== 3. Mint a scoped agent grant and establish MCP =="
 PAT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" \
   -H 'Content-Type: application/json' -d "$(jq -n \
     --arg repo "$REPO_ID" \
-    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","semantic_search_files","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
+    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","semantic_search_files","semantic_search_merge_requests","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
 PAT_ID="$(echo "$PAT_RESPONSE" | jq -r '.id')"
 AGENT_PAT="$(echo "$PAT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != "null" ] || fail "scoped PAT was not returned"
@@ -272,6 +272,21 @@ echo "$MR" >"$ARTIFACT_DIR/13-open-mr.json"
 MR_ID="$(echo "$MR" | jq -r '.id')"
 echo "$MR" | jq -e '.is_draft == true' >/dev/null || fail "agent MR was not a draft"
 pass "open_merge_request created a draft MR ($MR_ID)"
+
+echo "== 7a. GPT-10b -- semantic_search_merge_requests finds review context and source revision =="
+SEMANTIC_MRS="{}"
+MR_FOUND=0
+i=0
+while [ "$i" -lt 8 ]; do
+  SEMANTIC_MRS="$(mcp_call semantic_search_merge_requests "$(jq -n --arg id "$REPO_ID" '{repo_id:$id,query:"a change that rejects expired authentication sessions",limit:5}')" 2>/dev/null || echo '{}')"
+  if echo "$SEMANTIC_MRS" | jq -e --arg mr "$MR_ID" '.hits[] | select(.mr_id == $mr)' >/dev/null 2>&1; then MR_FOUND=1; break; fi
+  i=$((i + 1))
+  [ "$i" -lt 8 ] && sleep 4
+done
+echo "$SEMANTIC_MRS" >"$ARTIFACT_DIR/10b-semantic-mr-search.json"
+[ "$MR_FOUND" = "1" ] || fail "semantic MR index did not return the newly opened MR within 32 seconds: $SEMANTIC_MRS"
+echo "$SEMANTIC_MRS" | jq -e --arg mr "$MR_ID" '.hits[] | select(.mr_id == $mr and (.source_sha | length == 40))' >/dev/null || fail "semantic MR hit has no indexed source SHA: $SEMANTIC_MRS"
+pass "semantic_search_merge_requests returned the MR by meaning with its source revision"
 
 curl -sf -X POST "$BASE/repos/$REPO_ID/merge-requests/$MR_ID/mark-ready" \
   -H "$AUTH" >/dev/null || fail "mark-ready failed"

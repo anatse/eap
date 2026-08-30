@@ -1538,3 +1538,32 @@ The semantic file change's own live acceptance is now met by that showcase; its 
 unchecked task is the broader GPT-10 follow-up for Merge Request, ADR and OpenSpec-document
 sources. The existing search freshness limitation remains explicit: code/commit/semantic
 indexers still do not expose one shared freshness endpoint.
+
+## 2026-08-30 — GPT-10b semantic Merge Request search
+
+Implemented the next bounded semantic source as OpenSpec change
+`openspec/changes/semantic-mr-search/`. Merge Request title and description are stored in a
+separate model-aware `merge_request_embedding` corpus, with `mr_id`, target repository,
+and the source branch tip captured at indexing time. `semantic_mr_indexer` consumes real
+`MergeRequestOpened`/`MergeRequestUpdated` events with the same retry/DLQ wrapper as the
+other asynchronous projections and backfills existing MRs without delaying startup.
+
+The agent-facing `semantic_search_merge_requests` MCP tool checks target-repository read
+authorization before embedding or querying, returns the MR review context and cosine
+distance, and preserves the indexed source SHA so the agent can inspect the exact revision.
+It is intentionally separate from file and commit vectors; ADR and OpenSpec-document
+sources remain follow-up changes because their identity and freshness semantics differ.
+
+Verification completed against the Minikube-backed infrastructure. Liquibase applied
+**96 changesets**; the focused server MCP test passed **1/1**; and the rebuilt HTTPS server
+ran the full agent showcase at **43/43**, including the new MR search, Kubernetes validation,
+two concurrent agents and stacked MRs. The new artifact
+`demo/evidence/agent-showcase-semantic-mr-20260830-rerun/10b-semantic-mr-search.json`
+returned the newly opened MR by a meaning-based query and preserved its 40-character source
+branch SHA. Browser screenshots from the same run are in that evidence directory.
+
+The first live attempt exposed a genuine integration gap: MCP `open_merge_request` inserted
+the MR and provenance but did not write the `merge-request-opened` outbox event, so the
+consumer correctly had nothing to index. The MCP path now writes the same best-effort
+outbox event as the REST path; the incident and correction are recorded in
+`tasks/semantic-mr-search-errors.md`.

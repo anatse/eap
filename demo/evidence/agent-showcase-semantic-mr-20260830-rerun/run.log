@@ -1,0 +1,68 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (4664de70-8671-4bc0-a2d1-f18a132d3265)
+PASS: repository created (afd2af12-de46-432d-b9c2-7f801c2d6b33)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (a62849e3248ebe018a1a6ff8464103772fbc8e25)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 5a. GPT-10a -- semantic_search_files returns a source path and blob identity ==
+PASS: semantic_search_files returned a real path with its indexed blob identity
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17880756862886178
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (e2a5f6d9-08cb-45e4-90e3-ac2d1d3da53a)
+== 7a. GPT-10b -- semantic_search_merge_requests finds review context and source revision ==
+PASS: semantic_search_merge_requests returned the MR by meaning with its source revision
+PASS: operator marked the MR ready; automatic verification was triggered
+PASS: automatic .platform/verify.yaml check completed successfully
+PASS: get_diff exposes the two-file agent change
+PASS: agent review recorded with author_kind=agent
+PASS: list_agent_activity shows proposal, MR and review provenance
+== 8. Agents 2 and 3 work in parallel on stacked MRs ==
+PASS: agents 2 and 3 received separate scoped grants
+PASS: agents 2 and 3 established separate MCP sessions
+PASS: agent 2 and agent 3 use different grant ids
+PASS: agent 2 and agent 3 use different MCP sessions
+PASS: agent 2 read the complete parent diff
+PASS: agent 3 read the complete parent diff
+PASS: parallel agents produced different commits
+PASS: parallel agents use different source branches
+PASS: agent 2 change passed its isolated validation
+PASS: agent 3 change passed its isolated validation
+PASS: agent 2 opened a draft stacked MR on the parent
+PASS: agent 3 opened a draft stacked MR on the parent
+PASS: agents 2 and 3 completed overlapping stacked-MR workflows
+== 9. Human merges the parent; platform retargets both children ==
+PASS: human merged the parent MR
+PASS: parent merge retargeted both open children from agent/implement-expired-session-17880756862886178 to main
+PASS: agent 2 child independently retargeted to main
+PASS: agent 3 child independently retargeted to main
+PASS: agent activity records specification-agent, implementation-agent and boundary-agent
+== 10. Revoke all grants and prove the next MCP calls are denied ==
+PASS: all three revoked agent PATs are denied on the next MCP call
+
+== summary: 43 passed, 0 failed ==
+evidence: demo/evidence/agent-showcase-semantic-mr-20260830-rerun
+captured 01-open-specification.png
+captured 02-merge-request-build.png
+captured 03-agent-activity.png
+captured 06-stacked-mr-agent-two.png
+captured 07-stacked-mr-agent-three.png
+captured 08-stacked-mr-parent-after-merge.png
+captured 04-agent-grant-active.png
+captured 05-agent-grant-revoked.png

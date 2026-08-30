@@ -181,7 +181,7 @@ Agent Gateway tools today, in seven groups:
   in one call. `record_decision` (`Action::Read`, the same standing
   `submit_review`/`open_merge_request` already have) attaches a "why" —
   a title/body — to a commit sha, an MR, or both.
-- **Semantic search** (7C/GPT-10a) — `semantic_search_commits` embeds a
+- **Semantic search** (7C/GPT-10a/10b) — `semantic_search_commits` embeds a
   natural-language query with a real local ONNX model (`fastembed`,
   `intfloat/multilingual-e5-small`, no external API key, no network call once
   cached) and finds real nearest neighbors over indexed commit messages
@@ -190,7 +190,10 @@ Agent Gateway tools today, in seven groups:
   the semantic counterpart to `search_commits`'s full-text search over
   the identical corpus. `semantic_search_files` extends the same model to
   current text files and returns the indexed blob SHA, so an agent can inspect
-  exactly the version it found. Both tools are single-repository and ACL-gated.
+  exactly the version it found. `semantic_search_merge_requests` searches
+  review context (title and description) and returns the indexed source SHA,
+  so an agent can find related work before proposing another change. All
+  three tools are single-repository and ACL-gated.
 - **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
   checks out a real ref inside a real, short-lived Kubernetes `Job`
   (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`

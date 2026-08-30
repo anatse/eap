@@ -86,4 +86,5 @@
     <include file="0072-spec-traceability-artifacts.sql" relativeToChangelogFile="true"/>
     <include file="0073-arch-element-stable-id.sql" relativeToChangelogFile="true"/>
     <include file="0074-semantic-file-embedding.sql" relativeToChangelogFile="true"/>
+    <include file="0075-semantic-merge-request-embedding.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

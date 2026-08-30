@@ -1924,6 +1924,32 @@ pub struct SemanticSearchFilesOutput {
     pub hits: Vec<SemanticFileHitOutput>,
 }
 
+const SEMANTIC_SEARCH_MRS_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_MRS_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchMergeRequestsParams {
+    pub repo_id: Uuid,
+    /// Natural-language description of the change or review context.
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticMergeRequestHitOutput {
+    pub mr_id: Uuid,
+    pub title: String,
+    pub description: String,
+    pub source_sha: Option<String>,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchMergeRequestsOutput {
+    pub hits: Vec<SemanticMergeRequestHitOutput>,
+}
+
 const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
 const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
@@ -3582,6 +3608,54 @@ impl AgentGateway {
         }))
     }
 
+    /// GPT-10b / OpenSpec `semantic-mr-search`: searches MR title and
+    /// description using the same local E5 model as file/commit retrieval.
+    /// The target repository ACL is checked before vector access, and the
+    /// source branch SHA is returned when it was available at indexing time.
+    #[tool(
+        name = "semantic_search_merge_requests",
+        description = "Find Merge Requests by meaning, not keywords, using ACL-filtered vector search"
+    )]
+    async fn semantic_search_merge_requests(
+        &self,
+        Parameters(params): Parameters<SemanticSearchMergeRequestsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchMergeRequestsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_merge_requests", None).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_MRS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_MRS_MAX_LIMIT);
+        let query = format!("query: {}", params.query);
+        let query_embedding = self
+            .embedder
+            .embed(&[query])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_merge_requests(repo_id, self.embedder.model_id(), &query_embedding, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic Merge Request search failed: {e}"), None))?;
+        Ok(Json(SemanticSearchMergeRequestsOutput {
+            hits: hits
+                .into_iter()
+                .map(|hit| SemanticMergeRequestHitOutput {
+                    mr_id: hit.mr_id,
+                    title: hit.title,
+                    description: hit.description,
+                    source_sha: hit.source_sha,
+                    distance: hit.distance,
+                })
+                .collect(),
+        }))
+    }
+
     /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace:
     /// "An agent gets a sandbox to validate a proposed change... before
     /// opening an MR, and it touches nothing shared"). A real,
@@ -3907,6 +3981,31 @@ impl AgentGateway {
             )
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
+
+        // The MCP path owns the metadata insert directly, so it must also
+        // publish the same outbox event as the REST route. Without this row
+        // the semantic-MR indexer (and any future notification consumer)
+        // would never learn about an MR opened by an agent. This is kept
+        // best-effort for the same reason as the REST publisher: the MR has
+        // already been created and an outbox failure must not make a caller
+        // retry an operation that could create a duplicate MR.
+        let opened_event = serde_json::json!({
+            "mr_id": mr.id.to_string(),
+            "target_repo_id": mr.target_repo_id.to_string(),
+            "target_branch": mr.target_branch,
+            "source_repo_id": mr.source_repo_id.to_string(),
+            "source_branch": mr.source_branch,
+        });
+        if let Err(e) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind("merge-request-opened")
+            .bind(mr.id.to_string())
+            .bind(opened_event)
+            .execute(&self.db_pool)
+            .await
+        {
+            tracing::error!(error = %e, mr_id = %mr.id, "agent opened merge request but failed to record its outbox event");
+        }
 
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),

@@ -70,6 +70,7 @@ mod search_api;
 mod search_indexer;
 mod semantic_indexer;
 mod semantic_file_indexer;
+mod semantic_mr_indexer;
 mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
@@ -863,6 +864,20 @@ async fn main() {
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         tokio::spawn(semantic_file_indexer::backfill_all_repositories(
             state.metadata.clone(),
+            state.git_backend.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        ));
+        semantic_mr_indexer::spawn_consumer(
+            &cfg.kafka_brokers,
+            state.git_backend.clone(),
+            state.merge_requests.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        );
+        tokio::spawn(semantic_mr_indexer::backfill_all_merge_requests(
+            state.metadata.clone(),
+            state.merge_requests.clone(),
             state.git_backend.clone(),
             state.embedder.clone(),
             state.vector_index.clone(),
@@ -15773,6 +15788,146 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "semantic file search against an unreadable repo must be rejected, got {denied}");
+    }
+
+    /// GPT-10b / OpenSpec `semantic-mr-search`: MR metadata is a separate
+    /// vector corpus from files and commits. The result keeps the source
+    /// revision captured for the MR, and the ACL gate runs before pgvector.
+    #[tokio::test]
+    async fn mcp_semantic_search_merge_requests_returns_matching_mr_and_is_acl_gated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org_id, None, "MCP Semantic MRs Org", common::OrgSlug::new(format!("mcp_semantic_mrs_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org_id, "mcp-semantic-mrs-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-semantic-mrs-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Semantic MRs Other Org", common::OrgSlug::new(format!("mcp_semantic_mrs_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-semantic-mrs-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let matching_mr_id = Uuid::new_v4();
+        let unrelated_mr_id = Uuid::new_v4();
+        state
+            .merge_requests
+            .create(
+                matching_mr_id,
+                repo_id,
+                "main",
+                repo_id,
+                "agent/session-expiry",
+                "Reject expired sessions",
+                "Reject authentication sessions after their expiration time while preserving current sessions.",
+                "mcp-semantic-mrs-agent",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .merge_requests
+            .create(
+                unrelated_mr_id,
+                repo_id,
+                "main",
+                repo_id,
+                "agent/billing",
+                "Improve invoice export",
+                "Add a downloadable PDF invoice for the monthly billing report.",
+                "mcp-semantic-mrs-agent",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let messages = vec![
+            "query: a change that rejects old login sessions after they expire".to_string(),
+            "passage: merge request Reject expired sessions\nReject authentication sessions after their expiration time while preserving current sessions.".to_string(),
+            "passage: merge request Improve invoice export\nAdd a downloadable PDF invoice for the monthly billing report.".to_string(),
+        ];
+        let embeddings = state.embedder.embed(&messages).await.unwrap();
+        let source_sha = "c".repeat(40);
+        state
+            .vector_index
+            .upsert_merge_request_embedding(
+                matching_mr_id,
+                repo_id,
+                "Reject expired sessions",
+                "Reject authentication sessions after their expiration time while preserving current sessions.",
+                Some(&source_sha),
+                state.embedder.model_id(),
+                &embeddings[1],
+            )
+            .await
+            .unwrap();
+        state
+            .vector_index
+            .upsert_merge_request_embedding(
+                unrelated_mr_id,
+                repo_id,
+                "Improve invoice export",
+                "Add a downloadable PDF invoice for the monthly billing report.",
+                None,
+                state.embedder.model_id(),
+                &embeddings[2],
+            )
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-mrs-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_merge_requests",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "a change that rejects old login sessions after they expire", "limit": 2 }),
+        )
+        .await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        assert_eq!(hits.len(), 2, "got {searched}");
+        assert_eq!(hits[0]["mr_id"], serde_json::json!(matching_mr_id), "the expiration MR must rank first by meaning, got {searched}");
+        assert_eq!(hits[0]["source_sha"], serde_json::json!(source_sha), "the result must retain the indexed source revision, got {searched}");
+        assert!(hits[0]["distance"].as_f64().unwrap() < hits[1]["distance"].as_f64().unwrap(), "MR distances must be ascending, got {searched}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_merge_requests",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "query": "anything" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "semantic MR search against an unreadable repo must be rejected, got {denied}");
     }
 
     /// Phase 7, 7F (2026-08-16): `validate_proposed_change`, proven

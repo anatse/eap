@@ -115,6 +115,16 @@ push/deletion индексатор, асинхронный backfill и MCP `sema
 для Merge Requests, ADR и OpenSpec-документов ещё не реализованы и вынесены в
 следующий OpenSpec change.
 
+`GPT-10b` реализован 30.08.2026 в OpenSpec change
+`openspec/changes/semantic-mr-search/`: добавлены отдельный
+`merge_request_embedding` с моделью и исходным SHA, re-index по событиям открытия/
+изменения MR, асинхронный backfill и ACL-gated MCP
+`semantic_search_merge_requests`. Проверка должна включать миграцию 96/96,
+серверный тест с поиском по смыслу и запретом чужого репозитория, а также live
+agent showcase с артефактом `10b-semantic-mr-search.json`. ADR и OpenSpec-
+документы остаются следующими отдельными источниками с собственными правилами
+идентичности и свежести.
+
 1. GPT-01…GPT-07 — снять UX и operational blockers, обнаруженные на живом
    стенде.
 2. GPT-08…GPT-13 — превратить текущую OpenSpec foundation и agent gateway в
