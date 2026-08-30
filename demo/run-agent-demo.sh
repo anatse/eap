@@ -13,10 +13,13 @@ ARTIFACT_DIR="${AGENT_ARTIFACT_DIR:-$DEMO_DIR/evidence/agent-showcase-$STAMP}"
 
 mkdir -p "$ARTIFACT_DIR"
 echo "Checking API: $BASE/healthz"
-if ! curl -ksf "$BASE/healthz" >/dev/null; then
-  echo "The demo API is not reachable. Start it with ./demo/run-demo.sh up" >&2
+if ! APP_BASE_URL="$BASE" AGENT_VALIDATION_IMAGE="${AGENT_VALIDATION_IMAGE:-docker.io/alpine/git:latest}" \
+  sh "$DEMO_DIR/preflight-agent-demo.sh" >"$ARTIFACT_DIR/preflight.log" 2>&1; then
+  cat "$ARTIFACT_DIR/preflight.log" >&2
+  echo "Agent demo preflight failed; fix the reported checks and run it again" >&2
   exit 1
 fi
+cat "$ARTIFACT_DIR/preflight.log"
 echo "Running the real MCP + git + Kubernetes scenario"
 if ! APP_BASE_URL="$BASE" AGENT_ARTIFACT_DIR="$ARTIFACT_DIR" \
   "$DEMO_DIR/scenario_agent_showcase.sh" >"$ARTIFACT_DIR/run.log" 2>&1; then

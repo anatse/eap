@@ -7,6 +7,76 @@
 предлагает изменение, проходит изолированную проверку, открывает Merge
 Request, оставляет provenance и может быть немедленно отключён оператором.
 
+## Исторический последовательный сценарий: несколько агентов и stacked MR
+
+30 августа 2026 года первоначальная версия сценария была расширена и реально выполнена на живом
+стенде через HTTP, Git Smart HTTP, два MCP Streamable HTTP-сеанса, Postgres,
+Keycloak и Kubernetes.
+
+**Итог: 33 проверки пройдены, 0 ошибок.** В этой версии второй агент работал
+после завершения первого; актуальная параллельная версия приведена ниже.
+
+1. Агент 1 получил отдельный scoped grant, прочитал OpenSpec-требование,
+   проиндексировал Rust-код, создал атомарное изменение и открыл родительский
+   draft MR.
+2. Человек перевёл родительский MR в ready; автоматическая проверка
+   `.platform/verify.yaml` завершилась успешно.
+3. Агент 2 получил отдельный scoped grant и отдельную MCP-сессию, прочитал
+   diff родительского MR и создал инкрементальный коммит поверх его ветки.
+4. Агент 2 прошёл изолированную Kubernetes-проверку и открыл дочерний draft
+   MR с `stacked_on_mr_id` родительского MR.
+5. До слияния цель дочернего MR была веткой родителя. После ручного слияния
+   родителя платформа автоматически изменила цель дочернего MR на `main`;
+   родитель получил `merged`, дочерний остался `open`.
+6. Журнал Agent Activity содержит действия обоих агентов с моделями
+   `specification-agent` и `implementation-agent`.
+7. Оба гранта отозваны; следующий MCP-вызов получил отказ авторизации.
+
+Машинное доказательство находится в стабильной папке
+[presentation-stacked-mr-20260830](demo/evidence/presentation-stacked-mr-20260830/):
+
+- [результат 33/33](demo/evidence/presentation-stacked-mr-20260830/result.json);
+- [manifest без токенов](demo/evidence/presentation-stacked-mr-20260830/manifest.json);
+- [дочерний stacked MR](demo/evidence/presentation-stacked-mr-20260830/01-stacked-mr-child.png);
+- [родительский MR со стеком после слияния](demo/evidence/presentation-stacked-mr-20260830/02-stacked-mr-parent-after-merge.png);
+- [состояние до слияния](demo/evidence/presentation-stacked-mr-20260830/03-before-parent-merge.json);
+- [состояние после слияния](demo/evidence/presentation-stacked-mr-20260830/05-after-parent-merge.json);
+- [активность двух агентов](demo/evidence/presentation-stacked-mr-20260830/06-two-agent-activity.json).
+
+## Расширенный параллельный прогон: три агента и два stacked MR
+
+30 августа 2026 года сценарий был повторно расширен и реально выполнен на
+живом стенде через HTTPS, Git Smart HTTP, три MCP-сеанса, Postgres, Keycloak и
+Kubernetes.
+
+**Итог: 41 проверка пройдена, 0 ошибок.**
+
+1. Агент 1 создал базовое изменение для `REQ-AUTH-001`, прошёл семантический
+   поиск, SCIP-индексацию, Kubernetes-проверку и открыл родительский MR.
+2. Агент 2 и агент 3 одновременно получили отдельные scoped grant и MCP-сеансы,
+   прочитали diff родителя и создали разные коммиты в разных ветках.
+3. Каждый дочерний коммит прошёл собственную проверку; из-за ограничения
+   продукта «одна Kubernetes-проверка на субъекта» сами проверки корректно
+   выстроились в очередь, пока поиск, предложения и открытие MR выполнялись
+   параллельно.
+4. Оба агента открыли draft stacked MR на одном родителе. Пересечение их окон
+   зафиксировано в `30-parallel-agent-run.json` как `overlap: true`.
+5. После ручного слияния родителя оба дочерних MR остались открытыми, сохранили
+   связь с родителем в статусе `merged` и автоматически получили цель `main`.
+6. Agent Activity различает `specification-agent`, `implementation-agent` и
+   `boundary-agent`; затем все три grant были отозваны, а следующие MCP-вызовы
+   получили отказ.
+
+Машинные и визуальные доказательства находятся в стабильной папке
+[presentation-parallel-stacked-mr-20260830](demo/evidence/presentation-parallel-stacked-mr-20260830/):
+
+- [результат 41/41](demo/evidence/presentation-parallel-stacked-mr-20260830/result.json);
+- [пересечение окон агентов](demo/evidence/presentation-parallel-stacked-mr-20260830/04-parallel-run.json);
+- [MR агента 2](demo/evidence/presentation-parallel-stacked-mr-20260830/01-agent-two.png);
+- [MR агента 3](demo/evidence/presentation-parallel-stacked-mr-20260830/02-agent-three.png);
+- [родительский MR с двумя дочерними после слияния](demo/evidence/presentation-parallel-stacked-mr-20260830/03-parent-after-merge.png);
+- [активность трёх агентов](demo/evidence/presentation-parallel-stacked-mr-20260830/10-three-agent-activity.json).
+
 ## Реальный результат
 
 Сценарий был выполнен 29 августа 2026 года на реальном demo-стенде через

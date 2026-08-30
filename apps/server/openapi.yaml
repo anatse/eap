@@ -57,6 +57,15 @@ paths:
             (a real, indexed server-side filter) instead of every
             repository on the platform — the "Project" view's own real
             use ("Наброски" idea #1).
+        - name: language
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >
+            Filters repositories by a recognized programming or document
+            language found in files on the repository's current default
+            branch. Unknown values are ignored for forward compatibility.
       responses:
         "200":
           description: The repositories this caller may read.
@@ -241,6 +250,71 @@ paths:
           description: No such repository.
         "409":
           description: This repository is a fork-network root with real, live forks.
+  /repos/{id}/impact:
+    get:
+      operationId: getRepositoryImpact
+      summary: Find factual architecture and submodule impact for a repository change (Phase 9g).
+      description: >
+        Requires read access to the target repository. Source repositories
+        are checked independently and unreadable sources are omitted. The
+        result uses explicit architecture stable IDs and exact canonical
+        `.gitmodules` URLs; it does not infer impact from names, imports or
+        embeddings. Repeat `path` to restrict architecture bindings by glob.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: ACL-filtered factual impact result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target_repo_id, target_repo, checked_paths, architecture, submodules, unresolved_submodules]
+                properties:
+                  target_repo_id:
+                    type: string
+                    format: uuid
+                  target_repo:
+                    type: string
+                  checked_paths:
+                    type: array
+                    items:
+                      type: string
+                  architecture:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ArchitectureImpact"
+                  submodules:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SubmoduleImpact"
+                  unresolved_submodules:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UnresolvedSubmoduleImpact"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but cannot read the target repository.
+        "404":
+          description: No such repository.
   /repos/{id}/fork:
     post:
       operationId: forkRepo
@@ -599,7 +673,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/CommitDiffResponse"
         "400":
-          description: sha is not a valid commit oid, or this is a root commit (no parent) -- diffing it is not yet supported.
+          description: sha is not a valid commit oid.
         "401":
           description: Missing or invalid credentials.
         "403":
@@ -2641,6 +2715,46 @@ paths:
           description: Authenticated, but lacks `read` on this model's project (or, for an org-less model, on the repository itself).
         "404":
           description: This repository has never declared an architecture.yaml.
+  /repos/{id}/impact:
+    get:
+      operationId: getRepositoryImpact
+      summary: Explain which architecture elements and repositories depend on this repository (Phase 9g).
+      description: >
+        Uses only factual evidence: explicit architecture.yaml bindings and
+        reverse submodule edges declared in .gitmodules. A source repository
+        the caller cannot read is omitted. Legacy architecture elements without
+        a stable_id are not guessed by display name.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: false
+          description: Optional changed path; may be repeated to narrow binding matches.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: ACL-filtered impact evidence.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the target repository.
   /repos/{id}/architecture/edits:
     post:
       operationId: proposeArchitectureEdit
@@ -2760,6 +2874,37 @@ paths:
           description: >
             Either `source_sha` no longer matches the default branch's
             current tip (reload and retry), or `branch` already exists.
+  /repos/{id}/spec/status:
+    get:
+      operationId: getSpecStatus
+      summary: OpenSpec projection processing status for this repository.
+      description: >
+        Reports whether the stored OpenSpec projection is empty, pending,
+        ready, or in an error state. This endpoint exists because the
+        projection is built asynchronously after a push: a 404 from
+        `GET /repos/{id}/spec` alone cannot distinguish a repository without
+        specs from a commit still waiting for import.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Current branch and projection processing state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecStatusResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the repository (or its System-scoped projection).
   /repos/{id}/spec:
     get:
       operationId: getSpec
@@ -5700,6 +5845,10 @@ components:
       type: object
       required: [name, kind, bindings]
       properties:
+        stable_id:
+          type: string
+          nullable: true
+          description: Author-controlled stable architecture element ID from architecture.yaml. Null means a legacy name-only element.
         name:
           type: string
         kind:
@@ -5712,6 +5861,79 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ArchitectureBinding"
+    ImpactArchitecture:
+      type: object
+      required: [architecture_repo_id, architecture_repo, element_id, element_name, evidence]
+      properties:
+        architecture_repo_id:
+          type: string
+          format: uuid
+        architecture_repo:
+          type: string
+        element_id:
+          type: string
+        element_name:
+          type: string
+        path_glob:
+          type: string
+          nullable: true
+        evidence:
+          type: string
+    ImpactSubmodule:
+      type: object
+      required: [dependent_repo_id, dependent_repo, submodule_path, declared_url, evidence]
+      properties:
+        dependent_repo_id:
+          type: string
+          format: uuid
+        dependent_repo:
+          type: string
+        submodule_path:
+          type: string
+        declared_url:
+          type: string
+        evidence:
+          type: string
+    UnresolvedSubmodule:
+      type: object
+      required: [dependent_repo_id, dependent_repo, submodule_path, declared_url, reason]
+      properties:
+        dependent_repo_id:
+          type: string
+          format: uuid
+        dependent_repo:
+          type: string
+        submodule_path:
+          type: string
+        declared_url:
+          type: string
+        reason:
+          type: string
+    ImpactResponse:
+      type: object
+      required: [target_repo_id, target_repo, checked_paths, architecture, submodules, unresolved_submodules]
+      properties:
+        target_repo_id:
+          type: string
+          format: uuid
+        target_repo:
+          type: string
+        checked_paths:
+          type: array
+          items:
+            type: string
+        architecture:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactArchitecture"
+        submodules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactSubmodule"
+        unresolved_submodules:
+          type: array
+          items:
+            $ref: "#/components/schemas/UnresolvedSubmodule"
     ArchitectureRelation:
       type: object
       required: [from, to]
@@ -5885,6 +6107,33 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SpecFinding"
+    SpecStatusResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [empty, pending, ready, error]
+          description: >
+            empty means no openspec/specs tree exists on the current default
+            branch; pending means the importer has not caught up; ready means
+            the projection source matches the current branch tip; error means
+            the latest import recorded a parse error.
+        current_sha:
+          type: string
+          nullable: true
+          description: Current default-branch tip, or null for an unborn/detached HEAD.
+        source_sha:
+          type: string
+          nullable: true
+          description: Most recent import attempt, when a projection exists.
+        last_good_sha:
+          type: string
+          nullable: true
+        parse_error:
+          type: string
+          nullable: true
+          description: Latest parser error, when status is error.
     SpecScenario:
       type: object
       required: [name, text]
@@ -6613,7 +6862,7 @@ components:
           description: The commit this diff is for.
         parent_oid:
           type: string
-          description: This commit's own first real parent -- what it was diffed against (matching `git show <sha>`'s own default for a merge commit).
+          description: This commit's own first real parent, or Git's canonical empty-tree oid for a root commit; this is what the diff was computed against.
         files:
           type: array
           items:
@@ -7146,3 +7395,51 @@ components:
           type: number
           format: float
           description: tantivy's own BM25 relevance score.
+    ArchitectureImpact:
+      type: object
+      required: [architecture_repo_id, architecture_repo, element_id, element_name, evidence]
+      properties:
+        architecture_repo_id:
+          type: string
+          format: uuid
+        architecture_repo:
+          type: string
+        element_id:
+          type: string
+        element_name:
+          type: string
+        path_glob:
+          type: string
+          nullable: true
+        evidence:
+          type: string
+    SubmoduleImpact:
+      type: object
+      required: [dependent_repo_id, dependent_repo, submodule_path, declared_url, evidence]
+      properties:
+        dependent_repo_id:
+          type: string
+          format: uuid
+        dependent_repo:
+          type: string
+        submodule_path:
+          type: string
+        declared_url:
+          type: string
+        evidence:
+          type: string
+    UnresolvedSubmoduleImpact:
+      type: object
+      required: [dependent_repo_id, dependent_repo, submodule_path, declared_url, reason]
+      properties:
+        dependent_repo_id:
+          type: string
+          format: uuid
+        dependent_repo:
+          type: string
+        submodule_path:
+          type: string
+        declared_url:
+          type: string
+        reason:
+          type: string

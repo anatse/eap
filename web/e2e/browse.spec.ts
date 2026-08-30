@@ -46,6 +46,10 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   const fixture = await seedBrowseFixture(accessToken!, org.id);
 
   await page.goto("/");
+  // The real stand now has hundreds of repositories and the list renders a
+  // bounded first page. Use the user's actual repository filter instead of
+  // assuming a freshly-created fixture falls into that first 50-row window.
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
@@ -57,6 +61,21 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(tree.getByRole("link", { name: "README.md" })).toBeVisible();
   await expect(tree.getByRole("link", { name: "src", exact: true })).toBeVisible();
   await expect(tree.getByRole("link", { name: "logo.png" })).toBeVisible();
+
+  // GPT-03: resize the real desktop splitter with a pointer, verify its
+  // accessible value changes, then reload and verify localStorage restores it.
+  const treeSplitter = page.getByRole("separator", { name: "Resize repository files pane" });
+  const widthBefore = Number(await treeSplitter.getAttribute("aria-valuenow"));
+  const splitterBox = await treeSplitter.boundingBox();
+  if (!splitterBox) throw new Error("repository tree splitter has no desktop bounding box");
+  await page.mouse.move(splitterBox.x + splitterBox.width / 2, splitterBox.y + 120);
+  await page.mouse.down();
+  await page.mouse.move(splitterBox.x + splitterBox.width / 2 + 64, splitterBox.y + 120);
+  await page.mouse.up();
+  const widthAfter = Number(await treeSplitter.getAttribute("aria-valuenow"));
+  expect(widthAfter).toBeGreaterThan(widthBefore);
+  await page.reload();
+  await expect(page.getByRole("separator", { name: "Resize repository files pane" })).toHaveAttribute("aria-valuenow", String(widthAfter));
 
   // User-reported, 2026-08-18: browsing a directory with nothing else
   // selected showed only the flat listing -- GitHub's own convention
@@ -116,6 +135,23 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(page.locator("td", { hasText: "1" })).toBeVisible();
   await expect(page.locator("pre.shiki")).toContainText("fn main()");
 
+  // GPT-01: relative Markdown links are real repository navigation, not
+  // browser-relative URLs that leave the app. Both file and directory links
+  // preserve the current branch and land on the matching blob/tree route.
+  // The default branch is represented by an absent `ref` query, just like
+  // the surrounding browse page, while an explicitly selected branch is
+  // carried through by the Markdown resolver.
+  await expect(page.getByRole("link", { name: "source file" })).toHaveAttribute("href", new RegExp(`/repos/${fixture.repoId}/blob/src/lib\\.rs$`));
+  await expect(page.getByRole("link", { name: "source directory" })).toHaveAttribute("href", new RegExp(`/repos/${fixture.repoId}/tree/src$`));
+  await page.getByRole("link", { name: "source file" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/src/lib\\.rs$`));
+  await tree.getByRole("link", { name: "README.md" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/README\\.md$`));
+  await page.getByRole("link", { name: "source directory" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree/src$`));
+  await tree.getByRole("link", { name: "README.md" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/blob/README\\.md$`));
+
   await page.getByRole("button", { name: "Source" }).click();
   await expect(page.getByText("```mermaid")).toBeVisible();
   await expect(page.locator("strong", { hasText: "bold" })).not.toBeVisible();
@@ -172,7 +208,8 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await expect(sheetFrame.getByText("UI20XLSXMARKER")).toBeVisible();
   await expect(sheetFrame.getByText("42", { exact: true })).toBeVisible();
 
-  await page.getByRole("link", { name: "Repositories" }).click();
+  await page.getByLabel("breadcrumb").getByRole("link", { name: "Repositories" }).click();
   await expect(page).toHaveURL("/");
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await expect(page.getByRole("link", { name: fixture.repoPath })).toBeVisible();
 });

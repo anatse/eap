@@ -58,6 +58,7 @@ pub struct BindingResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ElementResponse {
+    pub stable_id: Option<String>,
     pub name: String,
     pub kind: architecture::ElementKind,
     pub parent: Option<String>,
@@ -215,7 +216,7 @@ pub async fn get_architecture(State(state): State<AppState>, headers: HeaderMap,
                 bindings.push(BindingResponse { visible: false, repo: None, path_glob: None });
             }
         }
-        elements.push(ElementResponse { name: element.name.clone(), kind: element.kind, parent: element.parent.clone(), bindings });
+        elements.push(ElementResponse { stable_id: element.stable_id.clone(), name: element.name.clone(), kind: element.kind, parent: element.parent.clone(), bindings });
     }
     let relations = stored
         .model

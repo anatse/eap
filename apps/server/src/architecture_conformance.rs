@@ -582,6 +582,7 @@ mod tests {
         let (deps, repo_id, repo_path, bare_path, work) = setup().await;
         let old_model = architecture::Model {
             elements: vec![architecture::Element {
+                stable_id: None,
                 name: "Billing".to_string(),
                 kind: architecture::ElementKind::Component,
                 parent: None,

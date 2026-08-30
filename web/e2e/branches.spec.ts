@@ -42,6 +42,9 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
 
   // --- Branches page: only `main` exists yet, real default badge ---
   await page.goto("/");
+  // The live stand has more than one rendered page of repositories; use the
+  // same repository filter a user would use instead of relying on sort order.
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
   await page.getByRole("link", { name: "Branches" }).click();
@@ -53,7 +56,8 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   // --- Create a new branch from main through the real UI ---
   await page.getByRole("button", { name: "New branch" }).click();
   await page.getByPlaceholder("Branch name").fill("release");
-  await page.getByPlaceholder("From (branch, tag, or commit sha)").fill("main");
+  const sourceBranch = page.getByRole("dialog").getByRole("combobox", { name: "Source branch" });
+  await expect(sourceBranch).toHaveText("main");
   await page.getByRole("button", { name: "Create", exact: true }).click();
   const releaseRow = page.locator("li", { hasText: "release" });
   await expect(releaseRow).toBeVisible();
@@ -66,7 +70,9 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   // not `release`, in the real dropdown list ---
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
-  await page.locator('[data-slot="select-trigger"]').click();
+  // The app header has a language Select as well; open the repository ref
+  // switcher explicitly.
+  await page.getByRole("combobox").nth(1).click();
   const mainOption = page.locator('[data-slot="select-item"]', { hasText: "main" });
   await expect(mainOption.getByText("default", { exact: true })).toBeVisible();
   const releaseOption = page.locator('[data-slot="select-item"]', { hasText: "release" });

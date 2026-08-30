@@ -140,7 +140,7 @@ mod tests {
     use crate::{ElementKind, Relation};
 
     fn element(name: &str) -> crate::Element {
-        crate::Element { name: name.to_string(), kind: ElementKind::Container, parent: None, bindings: vec![] }
+        crate::Element { stable_id: None, name: name.to_string(), kind: ElementKind::Container, parent: None, bindings: vec![] }
     }
 
     fn model(elements: Vec<crate::Element>, relations: Vec<Relation>) -> Model {

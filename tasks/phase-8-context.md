@@ -2023,3 +2023,26 @@ gap in the actual `8g-1`/`8g-2`/`8g-3` code itself — every real problem this p
 carrying forward as a standing checklist for next time this session (or a future one) restarts
 `dogfood`'s server process: capture `/proc/<pid>/environ`'s `APP_*` vars *before* killing it, not
 after.
+
+## 2026-08-29 — 8h-1: stable external architecture-element IDs
+
+Phase 9g was blocked by a real identity gap, not merely a missing query: `arch_element.id`
+is an internal UUID and `UNIQUE (repo_id, name)` makes a display-name rename look like a
+new element. Added optional `id` to each `architecture.yaml` element and carried it as
+`Element::stable_id`. IDs accept a portable namespaced form such as `ARCH-BILLING`, reject
+path-like/whitespace values, and are unique within one model. The field is optional so old
+models remain importable; only explicitly identified elements are eligible for future
+OpenSpec joins.
+
+`0073-arch-element-stable-id.sql` adds nullable `arch_element.stable_id` with a partial
+unique index. `ArchitectureStore::replace_model` finds an identified element by that key
+before updating its name, while the legacy name path is unchanged. A real Postgres test
+proved the internal row UUID remains identical across `Billing API` → `Payments API`.
+The read API/OpenAPI now returns `stable_id`; the dogfood `architecture.yaml` declares IDs
+for its current elements. Parser (30 tests), store (13 tests), and server compilation passed.
+
+This completes the narrow 8h prerequisite for 9g. Relation `from`/`to` remains
+name-based for backwards compatibility and is explicitly left as separate future work;
+the next impact-analysis slice must not pretend names are stable IDs. Before live restart,
+apply migration 0073 and preserve the server's existing APP_* environment, then verify a
+fresh architecture import so the API can prove the external IDs are present.

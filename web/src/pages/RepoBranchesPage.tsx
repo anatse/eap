@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 
 /// UI-15: branch management (`GET/POST/DELETE /repos/{id}/branches`,
@@ -186,7 +187,7 @@ export function RepoBranchesPage() {
         </Card>
       )}
 
-      <CreateBranchDialog repoId={repoId} defaultFrom={defaultBranchName ? shortName(defaultBranchName) : ""} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+      <CreateBranchDialog repoId={repoId} branches={branches ?? []} defaultFrom={defaultBranchName ? shortName(defaultBranchName) : ""} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
     </div>
   );
 }
@@ -197,12 +198,14 @@ function shortName(fullRefName: string): string {
 
 function CreateBranchDialog({
   repoId,
+  branches,
   defaultFrom,
   open,
   onOpenChange,
   onCreated,
 }: {
   repoId: string;
+  branches: BranchInfo[];
   defaultFrom: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -213,10 +216,12 @@ function CreateBranchDialog({
   const [from, setFrom] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const sourceBranches = branches.filter((branch) => branch.name.startsWith("refs/heads/")).map((branch) => shortName(branch.name));
+  const firstSourceBranch = sourceBranches[0] ?? "";
 
   useEffect(() => {
-    if (open) setFrom(defaultFrom);
-  }, [open, defaultFrom]);
+    if (open) setFrom(defaultFrom || firstSourceBranch);
+  }, [open, defaultFrom, firstSourceBranch]);
 
   async function submit() {
     setSubmitting(true);
@@ -241,7 +246,20 @@ function CreateBranchDialog({
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <Input placeholder={t("repo_branches_page.create_dialog.name_placeholder")} value={name} onChange={(e) => setName(e.target.value)} />
-          <Input placeholder={t("repo_branches_page.create_dialog.from_placeholder")} value={from} onChange={(e) => setFrom(e.target.value)} />
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium">{t("repo_branches_page.create_dialog.from_label")}</span>
+            <Select value={from || undefined} onValueChange={setFrom} disabled={sourceBranches.length === 0}>
+              <SelectTrigger aria-label={t("repo_branches_page.create_dialog.from_label")}>
+                <SelectValue placeholder={t("repo_branches_page.create_dialog.from_placeholder")} />
+              </SelectTrigger>
+              <SelectContent>
+                {sourceBranches.map((branch) => (
+                  <SelectItem key={branch} value={branch}>{branch}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">{t("repo_branches_page.create_dialog.from_description")}</p>
+          </div>
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>

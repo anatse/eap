@@ -15,11 +15,10 @@
 //! own `.parents`, the same lookup UI-4h's `resolve_mr_diff_tips` uses to
 //! pin a merged MR's frozen diff) — matching `git show <sha>`'s own real
 //! default for a merge commit (diff against the first parent, not every
-//! parent). A root commit (no parents at all) is a real, named, deliberate
-//! gap: diffing "everything" against an empty tree needs either a real
-//! empty-tree object this specific repository may never have stored, or a
-//! from-scratch recursive tree walk neither `diff_tree` nor this route
-//! attempts yet — a clear `400`, not a silently wrong diff.
+//! parent). A root commit (no parents at all) is diffed against Git's
+//! canonical empty tree object (`4b825dc...`), so the first commit is a
+//! normal, useful diff showing every tracked file as added rather than an
+//! unexplained error.
 
 use crate::authn;
 use crate::browse::resolve_ref;
@@ -259,6 +258,9 @@ pub async fn get_blame(State(state): State<AppState>, headers: HeaderMap, Path(i
 #[derive(Debug, Serialize)]
 pub struct CommitDiffResponse {
     pub oid: String,
+    /// The first real parent, or Git's canonical empty-tree oid for a root
+    /// commit (which has no parent). This keeps root diffs in the same stable
+    /// response shape as ordinary commit diffs.
     pub parent_oid: String,
     pub files: Vec<FileChangeResponse>,
     /// "Наброски" idea #3 (`tasks/impr_and_errors.md`, user-reported gap):
@@ -298,9 +300,11 @@ pub async fn get_commit_diff(State(state): State<AppState>, headers: HeaderMap, 
             return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load commit").into_response();
         }
     };
-    let Some(parent_oid) = commit.parents.first().cloned() else {
-        return (StatusCode::BAD_REQUEST, "this is a root commit (no parent) — diffing it is not yet supported").into_response();
-    };
+    let parent_oid = commit
+        .parents
+        .first()
+        .cloned()
+        .unwrap_or_else(|| Oid::new(git::EMPTY_TREE_OID.to_string()).expect("canonical empty tree oid is valid"));
     let commit_response = CommitInfoResponse::from(commit);
 
     match state.git_backend.diff_tree(repo_id, parent_oid.clone(), sha_oid.clone()).await {

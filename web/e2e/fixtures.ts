@@ -213,6 +213,8 @@ export async function seedBrowseFixture(accessToken: string, orgId: string): Pro
         "",
         "Some **bold** text.",
         "",
+        "Links: [source file](src/lib.rs) and [source directory](src/).",
+        "",
         "| Name | Value |",
         "| --- | --- |",
         "| foo | 1 |",
@@ -350,8 +352,8 @@ export async function seedHistoryFixture(accessToken: string, orgId: string): Pr
 /// real Owner of it), then hands that user's own token from
 /// `sessionStorage` in here -- never a service-account shortcut into an
 /// org a real UI session wouldn't itself have standing on.
-export async function seedRepoInOrg(accessToken: string, orgId: string): Promise<{ repoId: string; repoPath: string }> {
-  const repoPath = `e2e-org-repo-${Date.now()}`;
+export async function seedRepoInOrg(accessToken: string, orgId: string, pathPrefix = "e2e-org-repo"): Promise<{ repoId: string; repoPath: string }> {
+  const repoPath = `${pathPrefix}-${Date.now()}`;
   const res = await fetch(`${API_BASE}/repos`, {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },

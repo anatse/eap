@@ -1,0 +1,34 @@
+{
+  "system_id": "7652b6df-e44a-4547-8c46-25f79f5fa78b",
+  "spec_repo_id": "9aebc315-a3fd-4217-a163-dfe91fd447c0",
+  "spec_commit": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+  "implementation_repo_count": 3,
+  "snapshot_count": 4,
+  "snapshots": [
+    {
+      "spec_change_id": "f757e2ad-5a67-4755-97f9-cb9694ee0af9",
+      "repo_id": "7c9884ef-16b0-4616-bb90-135f7841f0ef",
+      "base_sha": "588d0455ce39e3c0725cb222cce3f9a34a9399ed",
+      "taken_at": "2026-08-30T06:03:04.890634Z"
+    },
+    {
+      "spec_change_id": "f757e2ad-5a67-4755-97f9-cb9694ee0af9",
+      "repo_id": "9aebc315-a3fd-4217-a163-dfe91fd447c0",
+      "base_sha": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+      "taken_at": "2026-08-30T06:03:04.890634Z"
+    },
+    {
+      "spec_change_id": "f757e2ad-5a67-4755-97f9-cb9694ee0af9",
+      "repo_id": "9f972638-cd39-4397-b796-7a5b8b17d8d4",
+      "base_sha": "c5c9a95ead5887b358c44fb63e7b29ea77f6aedd",
+      "taken_at": "2026-08-30T06:03:04.890634Z"
+    },
+    {
+      "spec_change_id": "f757e2ad-5a67-4755-97f9-cb9694ee0af9",
+      "repo_id": "b39485c0-8685-47ae-a5f0-c01c89afba27",
+      "base_sha": "0a1b9e463302d8b9bc47df8b330b25fe55ba7a12",
+      "taken_at": "2026-08-30T06:03:04.890634Z"
+    }
+  ],
+  "fixture_mode": true
+}

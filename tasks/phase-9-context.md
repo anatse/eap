@@ -1409,3 +1409,97 @@ Evidence is stored under
 `05-structural-drift-finding.png`. The last two screenshots were visually
 inspected; the first shows empty findings and the second shows the real
 non-ancestor finding.
+
+## 2026-08-29 — 9g-0/9g-1: factual dependency edges
+
+Started 9g only after decomposing its first real boundary. The dependency edge is a
+`Submodule { path, url }` read from `.gitmodules`; URL-to-platform-repository resolution
+belongs to the server because it needs repository metadata and authorization. The parser
+does not infer edges from source imports, embeddings, package names, or the architecture
+diagram. It accepts Git's INI-like section shape, comments, unknown keys such as `branch`,
+and whitespace; it rejects incomplete sections, duplicate checkout paths, lines over 8 KiB,
+and more than 256 submodules.
+
+Implemented as `crates/git/src/submodules.rs` with two focused tests. The next slice is
+the actual join: resolve a raw URL without treating a basename as proof, join only explicit
+architecture `stable_id` values to bindings, and ACL-filter every affected repository.
+
+## 2026-08-29 — 9g-2 live REST boundary
+
+Rebuilt the release server with the new `GET /repos/{id}/impact` route and restarted it
+with the captured Minikube-backed environment. An authenticated browser session called the
+real endpoint for dogfood repository `8099b55b-9f5d-4c55-ae57-0f109ca80a3c` and received
+HTTP 200 with `target_repo: enterprise-git-platform`, empty architecture/submodule lists,
+and no errors. Empty results are correct for this pre-8h dogfood revision: its current
+architecture projection has no explicit stable IDs and its default branch has no
+`.gitmodules`; the route did not guess from names. OpenAPI completeness and the generic
+unauthenticated-route sweep also passed.
+
+At that point the REST surface was intentionally ahead of MCP. The follow-up implementation
+below resolves that boundary by sharing the repository/ACL orchestration rather than copying
+it into `agentgw`.
+
+## 2026-08-30 — 9g-2/9g-3 shared impact service and live MCP dogfood
+
+Implemented `agentgw::ImpactAnalysis` as the single service used by both
+`GET /repos/{id}/impact` and the typed MCP tool `get_impact`. It performs the target read
+check, independently filters every source repository by read access, resolves only exact
+canonical `.gitmodules` URLs, and joins only architecture elements with explicit stable IDs.
+No basename, import, embedding, or display-name inference was added. The REST wrapper now
+contains only authentication, service construction and error mapping; MCP uses one shared
+service instance in `AgentGateway`.
+
+The real release server was rebuilt and restarted with the Minikube-backed environment. The
+updated `demo/scenario_phase9_multirepo.sh` created three real local upstream histories,
+imported them as three pull mirrors, added a real `.gitmodules` commit to mirror #2 pointing
+at mirror #1, and projected one OpenSpec change across the same three repositories. The
+scenario then called REST as the owner and MCP as a full-access agent; the normalized JSON
+payloads were byte-for-byte equal. A second MCP PAT scoped to the target (and SPEC) repository
+returned an empty `submodules` list, proving the dependent repository was hidden by its ACL.
+
+Final live result on 2026-08-30: **32 checks passed, 0 failed**. Evidence is stored under
+`demo/evidence/phase9g-live-20260830-083904/`, including `rest-impact.json`,
+`mcp-get-impact.json`, `mcp-get-impact-limited.json`, `dependent-gitmodules`, and the
+multi-repository OpenSpec/MCP artifacts. The fixture identifiers are System
+`7acc20c3-179d-4ab9-98b4-d9df13744dba`, target repository
+`fa5fadbe-d7d4-444b-b7f9-e2e28dd30905`, and dependent repository
+`cbc4c958-c6ba-4826-badb-7d19c8202766`. The live architecture source is
+`34d3a738-d332-49f8-b5f7-181ff15afaf4`, with stable element
+`ARCH-SHARED-RELEASE`; its published commit is recorded in
+`architecture-fixture.json`.
+
+Focused validation also passed: three new `agentgw` impact helper tests, `cargo check -p
+agentgw -p server`, and the release build. A full repository-wide `cargo fmt --check` remains
+red because of pre-existing formatting drift in unrelated files; no broad reformat was applied.
+
+## 2026-08-29 — 8h live verification boundary
+
+Migration `0073` was applied to the live Minikube-backed Postgres database and the release
+server was rebuilt/restarted with the captured TLS/repository-root environment. Health and
+the authenticated architecture endpoint both returned successfully. The dogfood repository
+still reports `stable_id: null` for its current elements because its default branch points
+at the pre-8h commit; the new root `architecture.yaml` is intentionally uncommitted and no
+dogfood history was changed without a separate commit approval. The implementation is
+therefore proven in real Postgres/REST tests, while the final live non-null check remains
+the next approved dogfood commit's verification step.
+
+## 2026-08-30 — asynchronous OpenSpec status UX
+
+The first live dogfood passes exposed a presentation problem rather than a parsing problem:
+`GET /repos/{id}/spec` legitimately returns 404 until the Kafka-driven importer consumes a
+new push, so the UI could not distinguish "no OpenSpec tree" from "projection still pending".
+
+Added `GET /repos/{id}/spec/status`, which compares the current default-branch SHA with the
+stored projection and, when no projection exists yet, checks only whether `openspec/specs/`
+is present. It returns `empty`, `pending`, `ready`, or `error`. The repository specification
+page now polls a pending state for up to 30 seconds and keeps the empty state honest.
+
+Verification was real, against the rebuilt HTTPS server: immediately after a real SPEC-repo
+push the endpoint returned `pending` with the old `source_sha`; the next poll returned
+`ready` with `current_sha == source_sha` equal to the newly pushed SHA. The updated
+`demo/scenario_phase9_multirepo.sh` includes this assertion and passed **33/33**. Evidence:
+`demo/evidence/phase9-multirepo-20260830-090302/spec-status.json`.
+
+The same error still exists as a narrower search concern: code/commit/semantic indexers do
+not yet expose one shared freshness endpoint. Demo polling remains the honest mitigation;
+no search readiness is claimed by the OpenSpec status route.

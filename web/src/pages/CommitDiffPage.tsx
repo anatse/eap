@@ -135,6 +135,12 @@ export function CommitDiffPage() {
 
       {diff && <RationalePanel repoId={repoId} sha={diff.oid} />}
 
+      {diff && (
+        <Alert className="mb-4">
+          <AlertDescription>{t("commit_diff_page.comments_only_in_mr")}</AlertDescription>
+        </Alert>
+      )}
+
       {diff && <DiffView diff={diff} repoId={repoId} sha={diff.oid} checkRuns={checkRuns} />}
     </div>
   );

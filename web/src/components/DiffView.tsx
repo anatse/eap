@@ -42,9 +42,10 @@ interface DiffAnnotation {
 /// UI-2d), there is no range to aggregate over, so this falls back to
 /// `listComments(repoId, sha)` -- exactly right there, since a single
 /// historical commit's own comments really are anchored at that one sha
-/// and nowhere else. New comments always POST against `sha` -- the one
-/// real, current tip (or the one real historical commit) a comment can
-/// anchor to.
+/// and nowhere else. New comments are enabled only when an `mrId` is
+/// present: review discussion belongs to a Merge Request, while a
+/// standalone commit page remains a read-only historical view. Existing
+/// comments are still rendered in either view.
 export function DiffView({
   diff,
   repoId,
@@ -61,6 +62,7 @@ export function DiffView({
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
+  const allowComments = Boolean(mrId);
 
   useEffect(() => {
     let cancelled = false;
@@ -130,6 +132,7 @@ export function DiffView({
           file={selectedFile}
           commentsFor={commentsFor}
           annotationsFor={annotationsFor}
+          allowComments={allowComments}
           activeComposeLine={activeCompose?.filePath === selectedFile.path ? activeCompose.line : null}
           onToggleCompose={(line) => toggleCompose(selectedFile.path, line)}
           onSubmitComment={(line, body) => submitComment(selectedFile.path, line, body)}
@@ -143,12 +146,13 @@ interface FileDiffCardProps {
   file: FileChange;
   commentsFor: (filePath: string, line: number) => CommitComment[];
   annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
+  allowComments: boolean;
   activeComposeLine: number | null;
   onToggleCompose: (line: number) => void;
   onSubmitComment: (line: number, body: string) => Promise<void>;
 }
 
-function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
+function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: FileDiffCardProps) {
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
@@ -174,6 +178,7 @@ function FileDiffCard({ file, commentsFor, annotationsFor, activeComposeLine, on
             file={file}
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
+            allowComments={allowComments}
             activeComposeLine={activeComposeLine}
             onToggleCompose={onToggleCompose}
             onSubmitComment={onSubmitComment}
@@ -189,7 +194,7 @@ interface HighlightedHunk {
   newLines: string[];
 }
 
-function HunkTable({ file, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
+function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
   const [highlighted, setHighlighted] = useState<HighlightedHunk[] | null>(null);
 
   useEffect(() => {
@@ -220,6 +225,7 @@ function HunkTable({ file, commentsFor, annotationsFor, activeComposeLine, onTog
             filePath={file.path}
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
+            allowComments={allowComments}
             activeComposeLine={activeComposeLine}
             onToggleCompose={onToggleCompose}
             onSubmitComment={onSubmitComment}
@@ -236,12 +242,13 @@ interface HunkRowsProps {
   filePath: string;
   commentsFor: (filePath: string, line: number) => CommitComment[];
   annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
+  allowComments: boolean;
   activeComposeLine: number | null;
   onToggleCompose: (line: number) => void;
   onSubmitComment: (line: number, body: string) => Promise<void>;
 }
 
-function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
+function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
   let oldIdx = 0;
@@ -287,7 +294,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, ac
           <Fragment key={lineIndex}>
             <tr className={`${rowClass} group`}>
               <td className="w-6 shrink-0 select-none px-1 text-center align-top">
-                {anchorLine !== null && (
+                {allowComments && anchorLine !== null && (
                   <button
                     type="button"
                     onClick={() => onToggleCompose(anchorLine)}

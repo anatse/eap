@@ -137,7 +137,7 @@ mod tests {
     use crate::{Binding, Element, ElementKind, Relation};
 
     fn element(name: &str, kind: ElementKind) -> Element {
-        Element { name: name.to_string(), kind, parent: None, bindings: vec![] }
+        Element { stable_id: None, name: name.to_string(), kind, parent: None, bindings: vec![] }
     }
 
     fn model(elements: Vec<Element>, relations: Vec<Relation>) -> Model {

@@ -17,6 +17,7 @@ mod git_binary;
 pub mod glob;
 pub mod smart_http;
 pub mod ssh_transport;
+pub mod submodules;
 
 pub use git_binary::{GitBinaryBackend, has_binary_extension, EMPTY_TREE_OID};
 

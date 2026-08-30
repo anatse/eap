@@ -46,7 +46,10 @@ await page.getByText("Expired sessions are rejected", { exact: true }).waitFor({
 await page.screenshot({ path: resolve(artifactDir, "01-open-specification.png"), fullPage: true });
 console.log("captured 01-open-specification.png");
 await capture("02-merge-request-build.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.mr_id}?tab=builds`, "agent/validate");
-await capture("03-agent-activity.png", `/repos/${manifest.repo_id}/agent-activity`, "propose_file_change");
+await capture("03-agent-activity.png", `/repos/${manifest.repo_id}/agent-activity`, "via MCP");
+await capture("06-stacked-mr-agent-two.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.child_mr_id}`, "Add current-session regression");
+await capture("07-stacked-mr-agent-three.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.third_agent_mr_id}`, "Add session boundary regression");
+await capture("08-stacked-mr-parent-after-merge.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.mr_id}`, "Reject expired sessions");
 
 // The MCP PAT belongs to the service-account identity used by the black-box
 // client, while this browser is the real `demo` user. Mint a separate,

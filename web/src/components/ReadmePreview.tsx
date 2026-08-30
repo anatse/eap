@@ -11,7 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// neither, just the flat listing. Case-insensitive match (`Readme.md`,
 /// `README.MD`, ...), same tolerance a real filesystem's own case
 /// sensitivity (or lack of it) already forces GitHub to have.
-export function ReadmePreview({ repoId, path, refName, entries }: { repoId: string; path: string; refName: string; entries: TreeEntry[] }) {
+export function ReadmePreview({ repoId, repoPath, path, refName, entries }: { repoId: string; repoPath: string; path: string; refName: string; entries: TreeEntry[] }) {
   const readmeName = entries.find((e) => !e.is_dir && !e.is_submodule && /^readme\.md$/i.test(e.name))?.name;
   const [blob, setBlob] = useState<BlobContent | "none" | null>(readmeName ? null : "none");
 
@@ -48,7 +48,7 @@ export function ReadmePreview({ repoId, path, refName, entries }: { repoId: stri
   return (
     <Card className="mt-4 overflow-hidden p-0">
       <div className="border-b bg-muted/30 px-4 py-2 text-sm font-medium">{readmeName}</div>
-      <Markdown className="p-4">{blob.content}</Markdown>
+      <Markdown className="p-4" repoId={repoId} repoPath={repoPath} basePath={path} refName={refName}>{blob.content}</Markdown>
     </Card>
   );
 }

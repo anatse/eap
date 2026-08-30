@@ -16,6 +16,14 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 type SortKey = "path" | "org" | "updated_at";
 type SortDir = "asc" | "desc";
 
+// Keep this list aligned with the server's small file-extension classifier.
+// The API remains the source of truth; these labels only make the filter
+// discoverable instead of requiring a user to guess a supported value.
+const LANGUAGES = [
+  "Rust", "TypeScript", "JavaScript", "Python", "Go", "Java", "Kotlin", "C", "C++", "Ruby",
+  "PHP", "Shell", "CSS", "HTML", "SQL", "YAML", "Markdown", "JSON", "TOML", "Dockerfile",
+] as const;
+
 export function RepoListPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -51,6 +59,7 @@ export function RepoListPage() {
   // windows the *rendering* only, never the sort/filter itself.
   const PAGE_SIZE = 50;
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [languageFilter, setLanguageFilter] = useState("");
 
   function orgPath(repo: RepoSummary): string | undefined {
     return repo.org_id ? orgsById.get(repo.org_id)?.path : undefined;
@@ -90,7 +99,7 @@ export function RepoListPage() {
   // page.
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [filter, sortKey, sortDir]);
+  }, [filter, languageFilter, sortKey, sortDir]);
 
   const pagedRepos = useMemo(() => visibleRepos.slice(0, visibleCount), [visibleRepos, visibleCount]);
 
@@ -123,14 +132,14 @@ export function RepoListPage() {
     );
   }
 
-  async function load() {
+  async function load(nextLanguage = languageFilter) {
     setLoading(true);
     setError(null);
     try {
       // Parallel, independent fetches -- the org list is purely a
       // display lookup for the repo table, not a dependency the repo
       // fetch itself needs to wait on.
-      const [reposResult, orgsResult] = await Promise.all([listRepos(), listOrgs({ action: "read", flat: true })]);
+      const [reposResult, orgsResult] = await Promise.all([listRepos(undefined, nextLanguage || undefined), listOrgs({ action: "read", flat: true })]);
       setRepos(reposResult);
       setOrgsById(new Map(orgsResult.map((o) => [o.id, o])));
     } catch (e) {
@@ -146,6 +155,12 @@ export function RepoListPage() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  function changeLanguage(nextLanguage: string) {
+    const next = nextLanguage === "all" ? "" : nextLanguage;
+    setLanguageFilter(next);
+    void load(next);
+  }
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
@@ -185,17 +200,32 @@ export function RepoListPage() {
 
       {repos && (
         <>
-          {repos.length > 8 && (
-            <div className="relative mb-3">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder={t("repo_list_page.find_placeholder", { count: repos.length })}
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                className="pl-8"
-              />
-            </div>
-          )}
+          <div className="mb-3 flex flex-col gap-2 sm:flex-row">
+            {repos.length > 8 && (
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  placeholder={t("repo_list_page.find_placeholder", { count: repos.length })}
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  className="pl-8"
+                />
+              </div>
+            )}
+            <Select value={languageFilter || "all"} onValueChange={changeLanguage}>
+              <SelectTrigger className="w-full sm:w-52" aria-label={t("repo_list_page.language_filter")}>
+                <SelectValue placeholder={t("repo_list_page.all_languages")} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("repo_list_page.all_languages")}</SelectItem>
+                {LANGUAGES.map((language) => (
+                  <SelectItem key={language} value={language}>
+                    {language}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
           <Card className="p-0">
             <Table>
               <TableHeader>

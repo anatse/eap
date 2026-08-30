@@ -1,4 +1,5 @@
-//! `GET /repos/{id}/spec`, `GET /repos/{id}/spec/capabilities/{key}`,
+//! `GET /repos/{id}/spec`, `GET /repos/{id}/spec/status`,
+//! `GET /repos/{id}/spec/capabilities/{key}`,
 //! `GET /repos/{id}/spec/requirements/{requirement_key}` (task 9a-5,
 //! `ARCHITECTURE.md` §4.15). Reads the stored projection
 //! (`spec::SpecStore::get_specs`, not a fresh git parse — the whole
@@ -131,6 +132,39 @@ pub struct SpecResponse {
     pub system_id: Option<Uuid>,
     pub capabilities: Vec<SpecCapabilitySummaryResponse>,
     pub findings: Vec<SpecFindingResponse>,
+}
+
+/// The lightweight state probe used by the repository UI after a push. The
+/// projection itself is deliberately read-only and asynchronous, so a 404
+/// from `GET /spec` is not enough to tell "there are no specs" from "the
+/// importer has not consumed the new commit yet".
+#[derive(Debug, Serialize)]
+pub struct SpecStatusResponse {
+    /// `empty`, `pending`, `ready`, or `error`.
+    pub status: &'static str,
+    pub current_sha: Option<String>,
+    pub source_sha: Option<String>,
+    pub last_good_sha: Option<String>,
+    pub parse_error: Option<String>,
+}
+
+fn projection_status(
+    has_spec_tree: bool,
+    current_sha: Option<&str>,
+    source_sha: Option<&str>,
+    parse_error: Option<&str>,
+) -> &'static str {
+    if let Some(error) = parse_error {
+        if !error.is_empty() {
+            return "error";
+        }
+    }
+    match (current_sha, source_sha) {
+        (Some(current), Some(source)) if current == source => "ready",
+        (Some(_), Some(_)) => "pending",
+        (Some(_), None) if has_spec_tree => "pending",
+        _ => "empty",
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +395,88 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         system_id: stored.system_id,
         capabilities,
         findings,
+    })
+    .into_response()
+}
+
+/// `GET /repos/{id}/spec/status` — distinguishes an actually empty
+/// repository from a commit whose OpenSpec projection is still being built.
+/// This endpoint may inspect only the tiny `openspec/specs/` path while the
+/// full projection remains owned by the asynchronous importer; normal
+/// `GET /spec` therefore stays a pure stored-projection read.
+pub async fn get_spec_status(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let stored = match state.spec.get_specs(repo_id).await {
+        Ok(stored) => stored,
+        Err(e) => return error_response(e),
+    };
+
+    // A SYSTEM-scoped projection is visible through the System ACL, just as
+    // the full projection is. With no projection yet there is no alternate
+    // scope to authorize, so the repository itself is the only honest check.
+    if let Some(stored) = stored.as_ref() {
+        if let Err(response) = authorize(&state, &claims, repo_id, stored).await {
+            return response;
+        }
+    } else if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+
+    let current_sha = match state.git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
+            Ok(sha) => Some(sha.to_string()),
+            Err(e) => return error_response(e),
+        },
+        Ok(None) => None,
+        Err(e) => return error_response(e),
+    };
+
+    // If there is no stored projection, look only for the expected directory
+    // to avoid reporting "pending" forever for an ordinary repository.
+    let has_spec_tree = if stored.is_none() {
+        match current_sha.as_deref() {
+            Some(sha) => {
+                let commit = match common::Oid::new(sha.to_string()) {
+                    Ok(commit) => commit,
+                    Err(e) => return error_response(e),
+                };
+                let openspec = match state.git_backend.list_tree(repo_id, commit.clone(), "").await {
+                    Ok(Some(entries)) => entries.into_iter().find(|entry| entry.name == "openspec" && entry.is_dir).map(|entry| entry.oid),
+                    Ok(None) => None,
+                    Err(e) => return error_response(e),
+                };
+                match openspec {
+                    Some(_) => match state.git_backend.list_tree(repo_id, commit, "openspec").await {
+                        Ok(Some(entries)) => entries.into_iter().any(|entry| entry.name == "specs" && entry.is_dir),
+                        Ok(None) => false,
+                        Err(e) => return error_response(e),
+                    },
+                    None => false,
+                }
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let status = projection_status(
+        has_spec_tree,
+        current_sha.as_deref(),
+        stored.as_ref().map(|value| value.source_sha.as_str()),
+        stored.as_ref().and_then(|value| value.parse_error.as_deref()),
+    );
+    Json(SpecStatusResponse {
+        status,
+        current_sha,
+        source_sha: stored.as_ref().map(|value| value.source_sha.clone()),
+        last_good_sha: stored.as_ref().and_then(|value| value.last_good_sha.clone()),
+        parse_error: stored.and_then(|value| value.parse_error),
     })
     .into_response()
 }
@@ -677,5 +793,20 @@ pub async fn allocate_requirement_ids(
     match state.spec.allocate_requirement_ids(system_id.as_uuid(), &query.prefix, count).await {
         Ok(ids) => Json(AllocateRequirementIdsResponse { ids }).into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::projection_status;
+
+    #[test]
+    fn spec_projection_status_does_not_confuse_empty_with_pending() {
+        assert_eq!(projection_status(false, Some("head"), None, None), "empty");
+        assert_eq!(projection_status(true, Some("head"), None, None), "pending");
+        assert_eq!(projection_status(true, Some("head"), Some("old"), None), "pending");
+        assert_eq!(projection_status(true, Some("head"), Some("head"), None), "ready");
+        assert_eq!(projection_status(true, Some("head"), Some("head"), Some("duplicate id")), "error");
+        assert_eq!(projection_status(false, None, None, None), "empty");
     }
 }

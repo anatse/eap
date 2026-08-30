@@ -192,7 +192,7 @@ mod tests {
     const REPO: &str = "billing-api";
 
     fn element(name: &str, glob: &str) -> Element {
-        Element { name: name.to_string(), kind: ElementKind::Component, parent: None, bindings: vec![Binding { repo: REPO.to_string(), path_glob: Some(glob.to_string()) }] }
+        Element { stable_id: None, name: name.to_string(), kind: ElementKind::Component, parent: None, bindings: vec![Binding { repo: REPO.to_string(), path_glob: Some(glob.to_string()) }] }
     }
 
     fn model(elements: Vec<Element>, relations: Vec<crate::Relation>) -> Model {

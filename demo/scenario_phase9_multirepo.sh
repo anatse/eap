@@ -93,6 +93,7 @@ fi
 
 IDS=""
 TARGET_MIRROR_DISK=""
+DEPENDENT_MIRROR_DISK=""
 ROLES="IMPLEMENTATION INFRASTRUCTURE TEST"
 n=1
 while [ "$n" -le 3 ]; do
@@ -105,7 +106,8 @@ while [ "$n" -le 3 ]; do
   mirror_id="$(jq -r '.mirror_id' "$WORKDIR/import-$n.json")"
   disk_path="$(jq -r '.disk_path' "$WORKDIR/import-$n.json")"
   if [ "$n" -eq 1 ]; then TARGET_MIRROR_DISK="$disk_path"; fi
-  if [ "$n" -eq 3 ]; then CONFLICT_MIRROR_DISK="$disk_path"; CONFLICT_REPO_ID="$repo_id"; fi
+  if [ "$n" -eq 2 ]; then DEPENDENT_MIRROR_DISK="$disk_path"; fi
+  if [ "$n" -eq 3 ]; then CONFLICT_MIRROR_DISK="$disk_path"; ARCH_MIRROR_DISK="$disk_path"; CONFLICT_REPO_ID="$repo_id"; fi
   [ "$(jq -r '.updated_refs' "$WORKDIR/import-$n.json")" -ge 1 ] || fail "mirror #$n imported no refs"
   add_status="$(api_post "/orgs/$SYSTEM_ID/system-repositories" "$(jq -n --arg repo "$repo_id" --arg role "$role" '{repo_id:$repo,role:$role}')" "$WORKDIR/member-$n.json")"
   [ "$add_status" = 201 ] || fail "adding mirror #$n to System -> $add_status: $(cat "$WORKDIR/member-$n.json")"
@@ -115,6 +117,69 @@ while [ "$n" -le 3 ]; do
   pass "pull mirror #$n imported with real history ($repo_id)"
   n=$((n + 1))
 done
+
+TARGET_REPO_ID="$(echo "$IDS" | awk '{print $1}')"
+DEPENDENT_REPO_ID="$(echo "$IDS" | awk '{print $2}')"
+
+# Add one factual dependency to the second real mirror. The impact analyzer
+# must resolve this exact repository URL, while a later scoped agent must not
+# see the edge when it lacks read access to the dependent repository.
+DEPENDENT_WORK="$WORKDIR/dependent-work"
+git clone -q "$DEPENDENT_MIRROR_DISK" "$DEPENDENT_WORK"
+git -C "$DEPENDENT_WORK" config user.email "phase9@example.com"
+git -C "$DEPENDENT_WORK" config user.name "Phase 9 Fixture"
+cat >"$DEPENDENT_WORK/.gitmodules" <<EOF
+[submodule "target-service"]
+    path = vendor/target-service
+    url = phase9-mirror-1-$SUFFIX.git
+EOF
+git -C "$DEPENDENT_WORK" add .gitmodules
+git -C "$DEPENDENT_WORK" commit -q -m "test: declare target service dependency"
+DEPENDENCY_SHA="$(git -C "$DEPENDENT_WORK" rev-parse HEAD)"
+git -C "$DEPENDENT_WORK" push -q origin main
+cp "$DEPENDENT_WORK/.gitmodules" "$ARTIFACT_DIR/dependent-gitmodules"
+jq -n --arg dependent "$DEPENDENT_REPO_ID" --arg target "$TARGET_REPO_ID" --arg sha "$DEPENDENCY_SHA" --arg url "phase9-mirror-1-$SUFFIX.git" \
+  '{dependent_repo_id:$dependent,target_repo_id:$target,commit_sha:$sha,declared_url:$url}' \
+  >"$ARTIFACT_DIR/impact-fixture.json"
+pass "second mirror contains a real .gitmodules edge to the first mirror ($DEPENDENCY_SHA)"
+
+# Publish one explicit architecture stable-id binding through the real Git
+# HTTP path. This keeps the live proof symmetric: impact must report both the
+# ordinary dependency edge and the architecture-owned binding.
+ARCH_WORK="$WORKDIR/architecture-work"
+git clone -q "$ARCH_MIRROR_DISK" "$ARCH_WORK"
+git -C "$ARCH_WORK" config user.email "phase9@example.com"
+git -C "$ARCH_WORK" config user.name "Phase 9 Fixture"
+cat >"$ARCH_WORK/architecture.yaml" <<EOF
+elements:
+  - id: ARCH-SHARED-RELEASE
+    name: Shared release contract
+    kind: component
+    bindings:
+      - repo: phase9-mirror-1-$SUFFIX
+        path_glob: contract.txt
+EOF
+git -C "$ARCH_WORK" add architecture.yaml
+git -C "$ARCH_WORK" commit -q -m "arch: bind shared release contract"
+ARCH_SHA="$(git -C "$ARCH_WORK" rev-parse HEAD)"
+ARCH_URL="$BASE/$ORG_PATH/phase9-mirror-3-$SUFFIX.git"
+GIT_SSL_NO_VERIFY=true git -C "$ARCH_WORK" -c "http.extraHeader=$AUTH" push -q "$ARCH_URL" main
+ARCH_JSON="$ARTIFACT_DIR/architecture.json"
+i=0
+while [ "$i" -lt "${ARCH_PROJECTION_RETRIES:-120}" ]; do
+  status="$(curl -sS -o "$ARCH_JSON" -w '%{http_code}' "$BASE/repos/$(echo "$IDS" | awk '{print $3}')/architecture" -H "$AUTH" 2>/dev/null || true)"
+  if [ "$status" = 200 ] && jq -e '.elements | any(.[]; .stable_id == "ARCH-SHARED-RELEASE")' "$ARCH_JSON" >/dev/null 2>&1; then break; fi
+  i=$((i + 1)); sleep 1
+done
+[ "$i" -lt "${ARCH_PROJECTION_RETRIES:-120}" ] || fail "the architecture stable-id projection did not appear: $(cat "$ARCH_JSON" 2>/dev/null || true)"
+jq -e --arg target "phase9-mirror-1-$SUFFIX" '
+  .elements | any(.[]; (.stable_id == "ARCH-SHARED-RELEASE"
+    and (.bindings | any(.[]; .repo == $target and .path_glob == "contract.txt"))))
+' "$ARCH_JSON" >/dev/null || fail "architecture projection lost the explicit target binding"
+cp "$ARCH_WORK/architecture.yaml" "$ARTIFACT_DIR/architecture.yaml"
+jq -n --arg repo "$(echo "$IDS" | awk '{print $3}')" --arg sha "$ARCH_SHA" --arg element ARCH-SHARED-RELEASE \
+  '{architecture_repo_id:$repo,commit_sha:$sha,element_id:$element}' >"$ARTIFACT_DIR/architecture-fixture.json"
+pass "third mirror published a real architecture stable-id binding ($ARCH_SHA)"
 
 SPEC_STATUS="$(api_post /repos "$(jq -n --arg path "phase9-spec-$SUFFIX" --arg org "$SYSTEM_ID" '{path:$path,org_id:$org}')" "$WORKDIR/spec-repo.json")"
 [ "$SPEC_STATUS" = 201 ] || fail "creating SPEC repository -> $SPEC_STATUS: $(cat "$WORKDIR/spec-repo.json")"
@@ -182,6 +247,28 @@ SPEC_URL="$BASE/$ORG_PATH/phase9-spec-$SUFFIX.git"
 GIT_SSL_NO_VERIFY=true git -C "$SPEC_WORK" -c "http.extraHeader=$AUTH" push -q "$SPEC_URL" main
 pass "OpenSpec change pushed to the real SPEC repository ($SPEC_SHA)"
 
+# The projection is asynchronous. Probe its explicit status immediately and
+# then wait for the importer, so a successful push is never reported as an
+# empty specification merely because Kafka has not delivered the event yet.
+SPEC_STATUS_INITIAL="$(curl -sS "$BASE/repos/$SPEC_ID/spec/status" -H "$AUTH")"
+jq -e '.status == "pending" or .status == "ready"' <<EOF >/dev/null
+$SPEC_STATUS_INITIAL
+EOF
+SPEC_STATUS_FINAL="$SPEC_STATUS_INITIAL"
+i=0
+while [ "$i" -lt "${SPEC_PROJECTION_RETRIES:-120}" ]; do
+  if [ "$(printf '%s\n' "$SPEC_STATUS_FINAL" | jq -r '.status')" = "ready" ]; then break; fi
+  i=$((i + 1)); sleep 1
+  SPEC_STATUS_FINAL="$(curl -sS "$BASE/repos/$SPEC_ID/spec/status" -H "$AUTH")"
+done
+[ "$(printf '%s\n' "$SPEC_STATUS_FINAL" | jq -r '.status')" = "ready" ] || fail "the OpenSpec projection status did not become ready: $SPEC_STATUS_FINAL"
+jq -e --arg sha "$SPEC_SHA" '.current_sha == $sha and .source_sha == $sha and .parse_error == null' <<EOF >/dev/null
+$SPEC_STATUS_FINAL
+EOF
+jq -n --argjson initial "$SPEC_STATUS_INITIAL" --argjson final "$SPEC_STATUS_FINAL" \
+  '{initial:$initial,final:$final}' >"$ARTIFACT_DIR/spec-status.json"
+pass "OpenSpec status distinguishes asynchronous pending from ready projection"
+
 CHANGE_JSON="$ARTIFACT_DIR/change.json"
 i=0
 while [ "$i" -lt "${SPEC_PROJECTION_RETRIES:-120}" ]; do
@@ -203,7 +290,17 @@ cp "$CHANGE_JSON" "$ARTIFACT_DIR/change-before-check.json"
 pass "immutable snapshot captured for SPEC plus all three implementation repositories"
 
 echo "== Agent reads the same facts through MCP =="
-AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","list_spec_changes","get_spec_change","get_workspace_status","create_workspace","get_workspace","get_workspace_context","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
+REST_IMPACT_STATUS="$(curl -sS -o "$ARTIFACT_DIR/rest-impact.json" -w '%{http_code}' "$BASE/repos/$TARGET_REPO_ID/impact" -H "$AUTH")"
+[ "$REST_IMPACT_STATUS" = 200 ] || fail "REST impact analysis -> $REST_IMPACT_STATUS: $(cat "$ARTIFACT_DIR/rest-impact.json")"
+jq -e --arg target "$TARGET_REPO_ID" --arg dependent "$DEPENDENT_REPO_ID" '
+  .target_repo_id == $target and (.submodules | length == 1)
+  and .submodules[0].dependent_repo_id == $dependent
+  and (.architecture | length == 1)
+  and .architecture[0].element_id == "ARCH-SHARED-RELEASE"
+' "$ARTIFACT_DIR/rest-impact.json" >/dev/null || fail "REST impact analysis did not resolve the real .gitmodules edge"
+pass "REST impact analysis resolves the real dependency"
+
+AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","get_impact","list_spec_changes","get_spec_change","get_workspace_status","create_workspace","get_workspace","get_workspace_context","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
 AGENT_PAT="$(echo "$AGENT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != null ] || fail "MCP agent PAT was not returned"
 echo "$AGENT_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/mcp-agent-grant.json"
@@ -218,6 +315,23 @@ mcp_call() {
     -H 'Accept: application/json, text/event-stream' -H "mcp-session-id: $MCP_SESSION" \
     -H "Authorization: Bearer $AGENT_PAT" -d "$body" | grep '^data: ' | tail -1 | sed 's/^data: //'
 }
+MCP_IMPACT="$(mcp_call get_impact "$(jq -n --arg repo "$TARGET_REPO_ID" '{repo_id:$repo}')")" || fail "MCP get_impact transport failed"
+echo "$MCP_IMPACT" >"$ARTIFACT_DIR/mcp-get-impact.json"
+jq -S '.result.structuredContent' "$ARTIFACT_DIR/mcp-get-impact.json" >"$WORKDIR/mcp-impact-normalized.json"
+jq -S . "$ARTIFACT_DIR/rest-impact.json" >"$WORKDIR/rest-impact-normalized.json"
+diff -u "$WORKDIR/rest-impact-normalized.json" "$WORKDIR/mcp-impact-normalized.json" >/dev/null || fail "REST and MCP impact results differ"
+pass "MCP get_impact returns the same factual result as REST"
+
+LIMITED_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n --arg target "$TARGET_REPO_ID" --arg spec "$SPEC_ID" '{name:"phase9-impact-limited-agent",kind:"agent",repo_ids:[$target,$spec],tool_allowlist:["get_impact"]}')")" || fail "could not mint the limited MCP agent PAT"
+LIMITED_PAT="$(echo "$LIMITED_RESPONSE" | jq -r '.token')"
+[ -n "$LIMITED_PAT" ] && [ "$LIMITED_PAT" != null ] || fail "limited MCP agent PAT was not returned"
+LIMITED_INIT_HEADERS="$(curl -sf -D - -o /dev/null -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"phase9-impact-limited-agent","version":"1"}}}')" || fail "limited MCP initialize failed"
+LIMITED_SESSION="$(echo "$LIMITED_INIT_HEADERS" | grep -i '^mcp-session-id:' | tr -d '\r' | awk '{print $2}')"
+[ -n "$LIMITED_SESSION" ] || fail "limited MCP session id was not returned"
+LIMITED_IMPACT="$(body="$(jq -n --arg repo "$TARGET_REPO_ID" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"get_impact",arguments:{repo_id:$repo}}}')"; curl -sf -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H "mcp-session-id: $LIMITED_SESSION" -H "Authorization: Bearer $LIMITED_PAT" -d "$body" | grep '^data: ' | tail -1 | sed 's/^data: //')" || fail "limited MCP get_impact transport failed"
+echo "$LIMITED_IMPACT" >"$ARTIFACT_DIR/mcp-get-impact-limited.json"
+echo "$LIMITED_IMPACT" | jq -e '.result.structuredContent.submodules == [] and .result.structuredContent.architecture == []' >/dev/null || fail "MCP impact leaked data from unreadable repositories"
+pass "MCP impact enforces per-source repository ACLs"
 CAPABILITIES="$(mcp_call list_capabilities "$(jq -n --arg repo "$SPEC_ID" '{repo_id:$repo}')")" || fail "MCP list_capabilities transport failed"
 echo "$CAPABILITIES" >"$ARTIFACT_DIR/mcp-list-capabilities.json"
 echo "$CAPABILITIES" | jq -e '.result.structuredContent.capabilities | length == 1' >/dev/null || fail "MCP did not return the projected capability"
@@ -230,7 +344,6 @@ CHANGES="$(mcp_call list_spec_changes "$(jq -n --arg system "$SYSTEM_ID" '{syste
 echo "$CHANGES" >"$ARTIFACT_DIR/mcp-list-spec-changes.json"
 echo "$CHANGES" | jq -e '.result.structuredContent.changes[] | select(.slug == "coordinate-three-services")' >/dev/null || fail "MCP did not list the multi-repository change"
 pass "agent lists System-level changes through MCP"
-TARGET_REPO_ID="$(echo "$IDS" | awk '{print $1}')"
 WORKSPACE_STATUS="$(mcp_call get_workspace_status "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"coordinate-three-services"}')")" || fail "MCP get_workspace_status transport failed"
 echo "$WORKSPACE_STATUS" >"$ARTIFACT_DIR/mcp-get-workspace-status.json"
 echo "$WORKSPACE_STATUS" | jq -e '
@@ -428,10 +541,16 @@ if [ -n "${UPSTREAM_ROOT:-}" ]; then
     disk_path="$(jq -r '.disk_path' "$WORKDIR/import-$n.json")"
     upstream_sha="$(git --git-dir="$remote_path" rev-parse refs/heads/main)"
     mirror_sha="$(git --git-dir="$disk_path" rev-parse refs/heads/main)"
-    [ "$upstream_sha" = "$mirror_sha" ] || fail "mirror #$n tip differs from upstream"
+    if [ "$n" -eq 2 ]; then
+      [ "$mirror_sha" = "$DEPENDENCY_SHA" ] || fail "mirror #2 tip does not contain the dependency commit"
+    elif [ "$n" -eq 3 ]; then
+      [ "$mirror_sha" = "$ARCH_SHA" ] || fail "mirror #3 tip does not contain the architecture commit"
+    else
+      [ "$upstream_sha" = "$mirror_sha" ] || fail "mirror #$n tip differs from upstream"
+    fi
     n=$((n + 1))
   done
-  pass "independent Git oracle confirms all three pull mirrors match upstream tips"
+  pass "independent Git oracle confirms the target baseline and two intentional fixture commits"
 fi
 
 jq -n --arg system "$SYSTEM_ID" --arg spec "$SPEC_ID" --arg spec_sha "$SPEC_SHA" \

@@ -135,13 +135,13 @@
 //! same standing `index_repository` already has for deriving a report
 //! from existing content.
 //!
-//! **Scope, named honestly.** Fourteen tools total
+//! **Scope, named honestly.** The gateway exposes typed tools for
 //! (`list_repositories`, `get_repo_tree`, `get_file_content`,
 //! `search_commits`, `propose_file_change`, `open_merge_request`,
 //! `list_agent_activity`, `index_repository`, `find_code_references`,
 //! `explain_commit`, `record_decision`, `semantic_search_commits`,
 //! `validate_proposed_change`, `resolve_task_references`,
-//! `find_task_references`) — enough to
+//! `find_task_references`, `get_impact`) — enough to
 //! browse, search (both keyword and semantic), propose a real change,
 //! see what agents have done, query real code intelligence, see (or add
 //! to) a commit's own rationale, validate a proposed change in a real
@@ -168,7 +168,7 @@
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
-use common::{OrgId, RepoId};
+use common::{OrgId, RepoId, RepoPath};
 use git::GitBackend;
 use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
@@ -190,6 +190,209 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Phase 9g: the shared impact-analysis service used by both REST and MCP.
+/// It deliberately lives next to the agent gateway's typed surface so the
+/// two callers cannot grow different URL resolution or ACL behavior.
+#[derive(Clone)]
+pub struct ImpactAnalysis {
+    authorizer: Arc<dyn Authorizer>,
+    metadata: Arc<dyn MetadataRepository>,
+    architecture: Arc<architecture::ArchitectureStore>,
+    git_backend: Arc<dyn GitBackend>,
+}
+
+impl ImpactAnalysis {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        metadata: Arc<dyn MetadataRepository>,
+        architecture: Arc<architecture::ArchitectureStore>,
+        git_backend: Arc<dyn GitBackend>,
+    ) -> Self {
+        Self { authorizer, metadata, architecture, git_backend }
+    }
+
+    /// Computes factual impact for one target repository. Architecture edges
+    /// require an explicit stable id; dependency edges require an exact
+    /// canonical repository path from `.gitmodules`. Every readable source
+    /// repository is authorized independently.
+    pub async fn analyze(&self, claims: &Claims, repo_id: RepoId, paths: &[String]) -> common::Result<ImpactAnalysisOutput> {
+        if self.authorizer.enforce(claims, Resource::Repository(repo_id), Action::Read).await.is_err() {
+            return Err(common::Error::Forbidden("impact target is not readable".to_string()));
+        }
+        let target = self.metadata.get_repository(repo_id).await?;
+        let target_path = target.path.to_string();
+        let repo_ids = self.metadata.list_all_repository_ids().await?;
+
+        let mut architecture_impacts = Vec::new();
+        for architecture_repo_id in self.architecture.list_repos_with_model().await? {
+            if self.authorizer.enforce(claims, Resource::Repository(architecture_repo_id), Action::Read).await.is_err() {
+                continue;
+            }
+            let Some(stored) = self.architecture.get_model(architecture_repo_id).await? else { continue };
+            let Ok(architecture_repo) = self.metadata.get_repository(architecture_repo_id).await else { continue };
+            for element in &stored.model.elements {
+                let Some(element_id) = element.stable_id.as_deref() else { continue };
+                for binding in &element.bindings {
+                    let Ok(binding_path) = RepoPath::new(&binding.repo) else { continue };
+                    let Ok(bound_repo_id) = self.metadata.resolve_path(binding_path, stored.org_id).await else { continue };
+                    if bound_repo_id != repo_id || !impact_binding_matches_paths(binding.path_glob.as_deref(), paths) { continue; }
+                    architecture_impacts.push(ArchitectureImpactOutput {
+                        architecture_repo_id: architecture_repo_id.as_uuid(),
+                        architecture_repo: architecture_repo.path.to_string(),
+                        element_id: element_id.to_string(),
+                        element_name: element.name.clone(),
+                        path_glob: binding.path_glob.clone(),
+                        evidence: "architecture.yaml stable id + arch_binding".to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut submodules = Vec::new();
+        let mut unresolved_submodules = Vec::new();
+        for dependent_repo_id in repo_ids {
+            if dependent_repo_id == repo_id || self.authorizer.enforce(claims, Resource::Repository(dependent_repo_id), Action::Read).await.is_err() { continue; }
+            let Ok(dependent_repo) = self.metadata.get_repository(dependent_repo_id).await else { continue };
+            let Some(head) = self.git_backend.resolve_head(dependent_repo_id).await? else { continue };
+            let refs = self.git_backend.list_refs(dependent_repo_id).await?;
+            let Some(head_oid) = refs.iter().find(|r| r.name == format!("refs/heads/{head}")).map(|r| r.target.clone()) else { continue };
+            let Ok(Some(bytes)) = self.git_backend.read_blob_at_path(dependent_repo_id, head_oid, ".gitmodules").await else { continue };
+            let Ok(content) = String::from_utf8(bytes) else { continue };
+            let entries = match git::submodules::parse(&content) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    unresolved_submodules.push(UnresolvedSubmoduleOutput {
+                        dependent_repo_id: dependent_repo_id.as_uuid(),
+                        dependent_repo: dependent_repo.path.to_string(),
+                        submodule_path: ".gitmodules".to_string(),
+                        declared_url: String::new(),
+                        reason: format!("invalid .gitmodules: {error}"),
+                    });
+                    continue;
+                }
+            };
+            for entry in entries {
+                match impact_resolve_repo_url(&dependent_repo.path.to_string(), &entry.url) {
+                    Some(path) if path == target_path => submodules.push(SubmoduleImpactOutput {
+                        dependent_repo_id: dependent_repo_id.as_uuid(),
+                        dependent_repo: dependent_repo.path.to_string(),
+                        submodule_path: entry.path,
+                        declared_url: entry.url,
+                        evidence: ".gitmodules declared submodule edge".to_string(),
+                    }),
+                    Some(_) => {}
+                    None => unresolved_submodules.push(UnresolvedSubmoduleOutput {
+                        dependent_repo_id: dependent_repo_id.as_uuid(),
+                        dependent_repo: dependent_repo.path.to_string(),
+                        submodule_path: entry.path,
+                        declared_url: entry.url,
+                        reason: "URL cannot be resolved to a canonical platform repository path".to_string(),
+                    }),
+                }
+            }
+        }
+
+        Ok(ImpactAnalysisOutput {
+            target_repo_id: repo_id.as_uuid(),
+            target_repo: target_path,
+            checked_paths: paths.to_vec(),
+            architecture: architecture_impacts,
+            submodules,
+            unresolved_submodules,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ArchitectureImpactOutput {
+    pub architecture_repo_id: Uuid,
+    pub architecture_repo: String,
+    pub element_id: String,
+    pub element_name: String,
+    pub path_glob: Option<String>,
+    pub evidence: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SubmoduleImpactOutput {
+    pub dependent_repo_id: Uuid,
+    pub dependent_repo: String,
+    pub submodule_path: String,
+    pub declared_url: String,
+    pub evidence: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct UnresolvedSubmoduleOutput {
+    pub dependent_repo_id: Uuid,
+    pub dependent_repo: String,
+    pub submodule_path: String,
+    pub declared_url: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ImpactAnalysisOutput {
+    pub target_repo_id: Uuid,
+    pub target_repo: String,
+    pub checked_paths: Vec<String>,
+    pub architecture: Vec<ArchitectureImpactOutput>,
+    pub submodules: Vec<SubmoduleImpactOutput>,
+    pub unresolved_submodules: Vec<UnresolvedSubmoduleOutput>,
+}
+
+fn impact_binding_matches_paths(glob: Option<&str>, paths: &[String]) -> bool {
+    paths.is_empty() || paths.iter().any(|path| glob.map(|pattern| git::glob::glob_covers_path(pattern, path)).unwrap_or(true))
+}
+
+fn impact_resolve_repo_url(source_repo: &str, raw_url: &str) -> Option<String> {
+    let url = raw_url.trim().trim_matches('<').trim_matches('>');
+    if url.is_empty() { return None; }
+    let url = url.split(['#', '?']).next().unwrap_or(url);
+    let relative = url.starts_with('.') || !url.contains("://") && !url.contains(':') && !url.starts_with('/');
+    let path = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/').map(|(_, path)| path).unwrap_or("")
+    } else if let Some((_, path)) = url.split_once(':') { path } else { url };
+    let base = if relative { source_repo.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("") } else { "" };
+    impact_canonical_path(if base.is_empty() { path.to_string() } else { format!("{base}/{path}") })
+}
+
+fn impact_canonical_path(path: String) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in path.trim_start_matches('/').split('/') {
+        match part { "" | "." => {}, ".." => { parts.pop()?; }, value => parts.push(value.strip_suffix(".git").unwrap_or(value)) }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+#[cfg(test)]
+mod impact_analysis_tests {
+    use super::{impact_binding_matches_paths, impact_canonical_path, impact_resolve_repo_url};
+
+    #[test]
+    fn resolves_absolute_and_scp_repository_urls_to_canonical_paths() {
+        assert_eq!(impact_resolve_repo_url("team/app", "https://git.example/team/lib.git"), Some("team/lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "git@git.example:team/lib.git"), Some("team/lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "../shared/lib.git"), Some("shared/lib".to_string()));
+    }
+
+    #[test]
+    fn keeps_repository_namespace_and_rejects_empty_urls() {
+        assert_eq!(impact_resolve_repo_url("team/app", "https://git.example/lib.git"), Some("lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "../other.git"), Some("other".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", ""), None);
+        assert_eq!(impact_canonical_path("../../".to_string()), None);
+    }
+
+    #[test]
+    fn path_filter_requires_a_matching_architecture_binding() {
+        assert!(impact_binding_matches_paths(Some("src/**"), &["src/lib.rs".to_string()]));
+        assert!(!impact_binding_matches_paths(Some("src/**"), &["tests/lib.rs".to_string()]));
+        assert!(impact_binding_matches_paths(None, &["anywhere.txt".to_string()]));
+        assert!(impact_binding_matches_paths(Some("src/**"), &[]));
+    }
+}
 
 /// NF-4 (`tasks/new_features_plan.md`): the three attribution fields
 /// `ARCHITECTURE.md` §4.13 names for `agent_provenance` --
@@ -213,17 +416,32 @@ pub struct ProvenanceMeta {
     merge_request_id: Option<Uuid>,
 }
 
-/// NF-20: the same deliberately-minimal glob
-/// `metadata::BranchProtection::matches` already established for branch
-/// patterns — exact match, or a single trailing `*` as a prefix
-/// wildcard. Not a general glob engine (no `**`, no mid-string `*`) —
-/// this codebase's own existing precedent, kept consistent rather than
-/// pulling in a new dependency for a richer one this task's DoD doesn't
-/// ask for.
+/// NF-20: use the repository's existing Git-style glob implementation for
+/// agent path scopes. This keeps scoped PATs consistent with architecture
+/// bindings and CODEOWNERS: `**`, directory patterns and extension patterns
+/// work without inventing a second, subtly different matcher. The empty
+/// pattern remains a special root-path scope used by the demo grants.
 fn path_glob_matches(path: &str, glob: &str) -> bool {
-    match glob.strip_suffix('*') {
-        Some(prefix) => path.starts_with(prefix),
-        None => path == glob,
+    glob.is_empty() && path.is_empty() || !glob.is_empty() && git::glob::glob_covers_path(glob, path)
+}
+
+#[cfg(test)]
+mod path_glob_scope_tests {
+    use super::path_glob_matches;
+
+    #[test]
+    fn supports_repository_style_recursive_and_extension_globs() {
+        assert!(path_glob_matches("src/lib.rs", "src/**"));
+        assert!(path_glob_matches("src/deep/lib.rs", "src/**"));
+        assert!(path_glob_matches("src/lib.rs", "*.rs"));
+        assert!(!path_glob_matches("src/lib.py", "*.rs"));
+    }
+
+    #[test]
+    fn keeps_the_empty_root_scope_and_rejects_unrelated_paths() {
+        assert!(path_glob_matches("", ""));
+        assert!(!path_glob_matches("README.md", ""));
+        assert!(!path_glob_matches("tests/lib.rs", "src/**"));
     }
 }
 
@@ -259,17 +477,31 @@ impl TokenBucket {
     /// token if available. `&mut self` behind the caller's own mutex —
     /// see `AgentGateway::rate_limits`'s doc for why a plain
     /// `std::sync::Mutex` is the right tool here, not an async one.
-    fn try_consume(&mut self) -> bool {
+    fn try_consume(&mut self) -> Result<(), u64> {
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.tokens = (self.tokens + elapsed * MCP_RATE_LIMIT_REFILL_PER_SEC).min(MCP_RATE_LIMIT_BURST);
         self.last_refill = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
-            true
+            Ok(())
         } else {
-            false
+            let seconds = ((1.0 - self.tokens) / MCP_RATE_LIMIT_REFILL_PER_SEC).ceil().max(1.0) as u64;
+            Err(seconds)
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::TokenBucket;
+
+    #[test]
+    fn exhausted_bucket_reports_a_retry_delay() {
+        let mut bucket = TokenBucket::full();
+        bucket.tokens = 0.0;
+        let retry_after = bucket.try_consume().expect_err("an empty bucket must refuse immediately");
+        assert!(retry_after >= 49, "one token should take roughly 50 seconds to refill, got {retry_after}");
     }
 }
 
@@ -286,6 +518,8 @@ pub struct AgentGateway {
     /// source of truth; MCP reads this projection just like the REST routes
     /// do, so an agent never has to scrape markdown or rebuild scope.
     spec: Arc<spec::SpecStore>,
+    /// Phase 9g: shared REST/MCP impact-analysis orchestration.
+    impact_analysis: Arc<ImpactAnalysis>,
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
@@ -364,6 +598,7 @@ impl AgentGateway {
         authorizer: Arc<dyn Authorizer>,
         metadata: Arc<dyn MetadataRepository>,
         spec: Arc<spec::SpecStore>,
+        impact_analysis: Arc<ImpactAnalysis>,
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
@@ -389,6 +624,7 @@ impl AgentGateway {
             authorizer,
             metadata,
             spec,
+            impact_analysis,
             git_backend,
             search_index,
             merge_requests,
@@ -666,8 +902,14 @@ impl AgentGateway {
         // NF-21: per-subject rate limit, checked (and consumed) only
         // once identity is real -- rate-limiting an unauthenticated
         // caller by IP/token isn't this task's DoD ("per-subject").
-        if !self.check_rate_limit(&subject) {
-            return Err(McpError::invalid_request("rate limit exceeded for this subject; slow down", None));
+        if let Err(retry_after_seconds) = self.check_rate_limit(&subject) {
+            return Err(McpError::invalid_request(
+                format!("rate limit exceeded for this subject; retry after approximately {retry_after_seconds} seconds"),
+                Some(serde_json::json!({
+                    "scope": "subject",
+                    "retry_after_seconds": retry_after_seconds,
+                })),
+            ));
         }
 
         Ok((Claims::from_subject_scoped(subject, scope), kind))
@@ -679,7 +921,7 @@ impl AgentGateway {
     /// ops on an in-memory map, never an `.await` point, so there's
     /// nothing async about it (same reasoning `validation_in_flight`'s
     /// own mutex already uses).
-    fn check_rate_limit(&self, subject: &str) -> bool {
+    fn check_rate_limit(&self, subject: &str) -> Result<(), u64> {
         let mut limits = self.rate_limits.lock().expect("rate_limits mutex poisoned");
         limits.entry(subject.to_string()).or_insert_with(TokenBucket::full).try_consume()
     }
@@ -1390,6 +1632,14 @@ pub struct GetWorkspaceStatusParams {
 pub struct GetWorkspaceStatusOutput {
     pub slug: String,
     pub repositories: Vec<WorkspaceRepositoryStatusOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetImpactParams {
+    pub repo_id: Uuid,
+    /// Optional changed paths. Empty means all declared impact edges.
+    #[serde(default)]
+    pub path: Vec<String>,
 }
 
 /// Phase 9/9d-2: one durable branch identity in a coordinated workspace.
@@ -2609,6 +2859,28 @@ impl AgentGateway {
                 capability_key: capability_key.to_string(),
             },
         }))
+    }
+
+    /// Phase 9g-3: return the same factual impact result exposed by REST.
+    /// The shared service applies repository ACLs independently and never
+    /// guesses from names, embeddings, or source imports.
+    #[tool(name = "get_impact", description = "Find architecture and submodule repositories affected by a repository change")]
+    async fn get_impact(
+        &self,
+        Parameters(params): Parameters<GetImpactParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ImpactAnalysisOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "get_impact")?;
+        let result = self
+            .impact_analysis
+            .analyze(&claims, RepoId::new(params.repo_id), &params.path)
+            .await
+            .map_err(|error| match error {
+                common::Error::Forbidden(_) => McpError::invalid_request("impact target is not readable", None),
+                other => McpError::internal_error(format!("impact analysis failed: {other}"), None),
+            })?;
+        Ok(Json(result))
     }
 
     /// Phase 9/9c-1: list System-level changes from the SPEC projection.

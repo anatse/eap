@@ -41,11 +41,18 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   const fixture = await seedHistoryFixture(accessToken!, org.id);
 
   await page.goto("/");
+  // The real stand renders a bounded first page once it has hundreds of
+  // repositories; locate this fresh fixture through the same user-facing
+  // filter instead of assuming alphabetical position.
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
   // --- Ref switcher: real branches and tags, real navigation ---
-  await page.locator('[data-slot="select-trigger"]').click();
+  // The app header has its own language combobox; target the repository's
+  // second combobox explicitly so the test opens the ref switcher.
+  const refSwitcher = page.getByRole("combobox").nth(1);
+  await refSwitcher.click();
   const options = page.locator('[data-slot="select-item"]');
   await expect(options).toHaveCount(3);
   const optionTexts = await options.allTextContents();
@@ -57,7 +64,7 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
 
   // Switch back to main via the switcher (not a direct URL edit) before
   // moving on to history/blame, which both assume main's own commits.
-  await page.locator('[data-slot="select-trigger"]').click();
+  await refSwitcher.click();
   await page.getByRole("option", { name: "main", exact: true }).click();
   await expect(page).toHaveURL(/ref=main/);
 
@@ -79,10 +86,24 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   // fix restoring "click the message" after an intermediate version
   // only left the sha badge clickable), so the row has two real links;
   // click the message specifically, by its own accessible name.
-  // Carol's commit, not Alice's -- Alice's is the repo's own root commit
-  // (no parent), which the endpoint correctly rejects with a 400 rather
-  // than a silently wrong diff (see `history.rs`'s own `get_commit_diff`
-  // doc); Carol's has a real parent (Bob's) to diff against.
+  // Root commits are first-class diffs too: Alice's first commit is diffed
+  // against Git's canonical empty tree and shows her file as added.
+  await page.getByRole("link", { name: "Alice adds a line" }).click();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits/[0-9a-f]{40}$`));
+  await expect(page.getByText("blame.txt", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("added", { exact: true })).toBeVisible();
+  await expect(page.getByText("line by Alice", { exact: false }).first()).toBeVisible();
+  await expect(page.getByTitle("Add comment")).toHaveCount(0);
+  await expect(page.getByText("Inline comments are available in Merge Requests.")).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits(\\?|$)`));
+  // Returning from the root diff mounts a fresh history page, so restore
+  // the second page before selecting Carol's older commit.
+  await page.getByRole("button", { name: "Load more" }).click();
+  await expect(page.getByText("Alice adds a line")).toBeVisible();
+
+  // Carol's commit has a real parent (Bob's) to diff against, and is used
+  // below for the check-run annotation assertions.
   await page.getByRole("link", { name: "Carol adds a line" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/commits/[0-9a-f]{40}$`));
   await expect(page.getByText(fixture.blameFile, { exact: false }).first()).toBeVisible();

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+architecture = { workspace = true }
 auth = { workspace = true }
 # NF-23: decodes `propose_file_change`'s own `content_base64` field (a
 # `content: String` alone is UTF-8-only, no way to propose a binary file

@@ -322,7 +322,7 @@ mod tests {
         let store = ArchitectureStore::new(pool);
         let org_id = Uuid::new_v4();
         let model = Model {
-            elements: vec![Element { name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![] }],
+            elements: vec![Element { stable_id: None, name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![] }],
             relations: vec![],
             environments: vec![],
         };

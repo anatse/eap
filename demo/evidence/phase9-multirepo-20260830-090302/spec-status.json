@@ -1,0 +1,16 @@
+{
+  "initial": {
+    "status": "pending",
+    "current_sha": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+    "source_sha": null,
+    "last_good_sha": null,
+    "parse_error": null
+  },
+  "final": {
+    "status": "ready",
+    "current_sha": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+    "source_sha": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+    "last_good_sha": "c18e76bf12b34132ffb6cfc26ab42f97d85d05d5",
+    "parse_error": null
+  }
+}

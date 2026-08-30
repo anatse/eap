@@ -153,9 +153,11 @@ impl ArchitectureStore {
         // elements that no longer exist in the new model are deleted;
         // everything else keeps its id across a reimport.
         let new_names: Vec<&str> = model.elements.iter().map(|e| e.name.as_str()).collect();
-        sqlx::query("DELETE FROM arch_element WHERE repo_id = $1 AND NOT (name = ANY($2))")
+        let new_stable_ids: Vec<&str> = model.elements.iter().filter_map(|e| e.stable_id.as_deref()).collect();
+        sqlx::query("DELETE FROM arch_element WHERE repo_id = $1 AND NOT (name = ANY($2) OR COALESCE(stable_id = ANY($3), false))")
             .bind(repo_id.as_uuid())
             .bind(&new_names as &[&str])
+            .bind(&new_stable_ids as &[&str])
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to clear elements no longer in the model: {e}")))?;
@@ -170,19 +172,57 @@ impl ArchitectureStore {
         let mut name_to_id: HashMap<&str, Uuid> = HashMap::new();
         for element in &model.elements {
             let parent_id = element.parent.as_deref().and_then(|p| name_to_id.get(p).copied());
-            let id: Uuid = sqlx::query_scalar(
-                "INSERT INTO arch_element (id, repo_id, name, kind, parent_id) VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (repo_id, name) DO UPDATE SET kind = EXCLUDED.kind, parent_id = EXCLUDED.parent_id \
-                 RETURNING id",
-            )
-            .bind(Uuid::new_v4())
-            .bind(repo_id.as_uuid())
-            .bind(&element.name)
-            .bind(element.kind.as_db_str())
-            .bind(parent_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Error::Other(format!("failed to upsert element {}: {e}", element.name)))?;
+            // An explicit stable ID is the rename-safe lookup key. The
+            // legacy branch retains the old `(repo_id, name)` behavior for
+            // models that have not opted into 8h yet.
+            let id: Uuid = if let Some(stable_id) = element.stable_id.as_deref() {
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM arch_element WHERE repo_id = $1 AND stable_id = $2")
+                    .bind(repo_id.as_uuid())
+                    .bind(stable_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to find stable architecture element {}: {e}", stable_id)))?
+                {
+                    sqlx::query("UPDATE arch_element SET name = $1, kind = $2, parent_id = $3 WHERE id = $4")
+                        .bind(&element.name)
+                        .bind(element.kind.as_db_str())
+                        .bind(parent_id)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Error::Other(format!("failed to update element {}: {e}", element.name)))?;
+                    id
+                } else {
+                    sqlx::query_scalar(
+                        "INSERT INTO arch_element (id, repo_id, name, kind, parent_id, stable_id) VALUES ($1, $2, $3, $4, $5, $6) \
+                         ON CONFLICT (repo_id, name) DO UPDATE SET kind = EXCLUDED.kind, parent_id = EXCLUDED.parent_id, stable_id = EXCLUDED.stable_id \
+                         RETURNING id",
+                    )
+                    .bind(Uuid::new_v4())
+                    .bind(repo_id.as_uuid())
+                    .bind(&element.name)
+                    .bind(element.kind.as_db_str())
+                    .bind(parent_id)
+                    .bind(stable_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to insert element {}: {e}", element.name)))?
+                }
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO arch_element (id, repo_id, name, kind, parent_id) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (repo_id, name) DO UPDATE SET kind = EXCLUDED.kind, parent_id = EXCLUDED.parent_id \
+                     RETURNING id",
+                )
+                .bind(Uuid::new_v4())
+                .bind(repo_id.as_uuid())
+                .bind(&element.name)
+                .bind(element.kind.as_db_str())
+                .bind(parent_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to upsert element {}: {e}", element.name)))?
+            };
             name_to_id.insert(&element.name, id);
 
             // Bindings have no external FK depending on their own id, so
@@ -243,8 +283,8 @@ impl ArchitectureStore {
             return Ok(None);
         };
 
-        let element_rows: Vec<(Uuid, String, String, Option<Uuid>)> =
-            sqlx::query_as("SELECT id, name, kind, parent_id FROM arch_element WHERE repo_id = $1 ORDER BY name")
+        let element_rows: Vec<(Uuid, String, String, Option<Uuid>, Option<String>)> =
+            sqlx::query_as("SELECT id, name, kind, parent_id, stable_id FROM arch_element WHERE repo_id = $1 ORDER BY name")
                 .bind(repo_id.as_uuid())
                 .fetch_all(&self.db_pool)
                 .await
@@ -267,7 +307,8 @@ impl ArchitectureStore {
 
         let elements = element_rows
             .into_iter()
-            .map(|(id, name, kind, parent_id)| Element {
+            .map(|(id, name, kind, parent_id, stable_id)| Element {
+                stable_id,
                 parent: parent_id.and_then(|p| id_to_name.get(&p).cloned()),
                 kind: ElementKind::from_db_str(&kind),
                 bindings: bindings_by_element.remove(&id).unwrap_or_default(),
@@ -393,8 +434,8 @@ mod tests {
         let org_id = Uuid::new_v4();
         let model = Model {
             elements: vec![
-                Element { name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![Binding { repo: "billing-api".to_string(), path_glob: Some("src/charge/**".to_string()) }] },
-                Element { name: "ChargeHandler".to_string(), kind: ElementKind::Component, parent: Some("Billing".to_string()), bindings: vec![] },
+                Element { stable_id: None, name: "Billing".to_string(), kind: ElementKind::Container, parent: None, bindings: vec![Binding { repo: "billing-api".to_string(), path_glob: Some("src/charge/**".to_string()) }] },
+                Element { stable_id: None, name: "ChargeHandler".to_string(), kind: ElementKind::Component, parent: Some("Billing".to_string()), bindings: vec![] },
             ],
             relations: vec![Relation {
                 from: "Billing".to_string(),
@@ -417,6 +458,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_explicit_stable_id_preserves_the_internal_element_row_across_a_rename() {
+        let (store, repo_id) = store_with_repo().await;
+        let first = Model {
+            elements: vec![Element {
+                stable_id: Some("ARCH-BILLING".to_string()),
+                name: "Billing API".to_string(),
+                kind: ElementKind::Container,
+                parent: None,
+                bindings: vec![],
+            }],
+            relations: vec![],
+            environments: vec![],
+        };
+        store.replace_model(repo_id, None, "sha1", &first).await.unwrap();
+        let first_row: Uuid = sqlx::query_scalar("SELECT id FROM arch_element WHERE repo_id = $1 AND stable_id = $2")
+            .bind(repo_id.as_uuid())
+            .bind("ARCH-BILLING")
+            .fetch_one(&store.db_pool)
+            .await
+            .unwrap();
+
+        let renamed = Model {
+            elements: vec![Element { name: "Payments API".to_string(), ..first.elements[0].clone() }],
+            ..first
+        };
+        store.replace_model(repo_id, None, "sha2", &renamed).await.unwrap();
+        let stored = store.get_model(repo_id).await.unwrap().unwrap();
+        let second_row: Uuid = sqlx::query_scalar("SELECT id FROM arch_element WHERE repo_id = $1 AND stable_id = $2")
+            .bind(repo_id.as_uuid())
+            .bind("ARCH-BILLING")
+            .fetch_one(&store.db_pool)
+            .await
+            .unwrap();
+
+        assert_eq!(first_row, second_row, "stable IDs must preserve the row identity across a display-name rename");
+        assert_eq!(stored.model.elements[0].name, "Payments API");
+        assert_eq!(stored.model.elements[0].stable_id.as_deref(), Some("ARCH-BILLING"));
+    }
+
+    #[tokio::test]
     async fn get_model_on_a_first_ever_failed_import_reports_no_elements_but_a_real_row() {
         let (store, repo_id) = store_with_repo().await;
         store.record_import_error(repo_id, None, "bad-sha", "syntax error").await.unwrap();
@@ -429,4 +510,3 @@ mod tests {
         assert!(stored.model.relations.is_empty());
     }
 }
-

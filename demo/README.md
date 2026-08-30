@@ -24,7 +24,7 @@ level above `cargo test`.
 ./demo/scenario_argocd.sh   # P2-12: the ArgoCD reference integration, against a real reference double (no k8s cluster in this sandbox)
 ./demo/run-agent-demo.sh    # partner showcase: real MCP -> scoped grant -> OpenSpec -> proposal/MR -> k8s check -> screenshots
 ./demo/scenario_phase9f_traceability.sh  # Phase 9f: clean traceability check + structural-drift finding + JSON/screenshots
-./demo/scenario_phase9_multirepo.sh  # Phase 9/9b-5: three real pull mirrors -> one cross-repo OpenSpec change -> immutable snapshot
+./demo/scenario_phase9_multirepo.sh  # Phase 9/9b-5/9g: three pull mirrors -> OpenSpec -> REST/MCP impact + ACL proof
 ./demo/run-demo.sh down     # stop the server (tears down infra too, unless reused)
 ```
 
@@ -38,26 +38,42 @@ Product materials:
 - [`agent-product-presentation.html`](agent-product-presentation.html) — презентация для показа в браузере;
 - [`../docs/ru/product-presentation.md`](../docs/ru/product-presentation.md) — редактируемая Markdown-версия.
 
-`run-agent-demo.sh` is the reproducible evidence run for the strategic-partner
-demo. It creates an isolated organization and repository, pushes the tracked
-fixture from `demo/fixtures/agent-showcase/`, mints a repo/path/tool-scoped
-agent grant, then drives the real Streamable HTTP MCP endpoint. The agent reads
-the OpenSpec requirement, searches commits semantically, indexes Rust code,
-creates a two-file atomic proposal, validates the exact commit in a real
-Kubernetes Job, opens a draft MR, and records an agent review. The script then
-marks the MR ready as the operator boundary and waits for the automatic
-`.platform/verify.yaml` check. Finally it revokes the grant and proves the next
-MCP call is rejected.
+`run-agent-demo.sh` is the reproducible evidence run for the agent-ready demo.
+It creates an isolated organization and repository, pushes the tracked fixture
+from `demo/fixtures/agent-showcase/`, mints three repo/path/tool-scoped agent
+grants, then drives the real Streamable HTTP MCP endpoint. Agent 1 reads the
+OpenSpec requirement, searches commits semantically, indexes Rust code, creates
+a two-file atomic proposal, validates the exact commit in a real Kubernetes Job,
+opens a draft parent MR, and records an agent review. Agents 2 and 3 get their
+own grants and MCP sessions, read Agent 1's diff, and work **in parallel**:
+each creates an incremental commit on a separate branch, validates it, and opens
+its own draft **stacked MR** on the same parent. The operator then merges the
+parent MR; the script verifies that both open child MRs are automatically
+retargeted from the parent branch to `main`. Finally all three grants are
+revoked and the next MCP call from each agent is rejected.
 
 The run writes a token-free `manifest.json`, machine-readable MCP responses,
-`result.json`, `run.log`, and five PNG screenshots into a timestamped folder
-under `demo/evidence/`. The screenshots cover the OpenSpec projection, the
-successful `agent/validate` check, agent provenance, and the revoked grant.
+`result.json`, `run.log`, and eight PNG screenshots into a timestamped folder
+under `demo/evidence/`. Three of the screenshots are dedicated to the parallel
+stack: one for Agent 2, one for Agent 3, and one for the parent after merge with
+both children. `agent-two-before-parent-merge.json`,
+`agent-three-before-parent-merge.json`, `32-agent-two-after-parent-merge.json`
+and `33-agent-three-after-parent-merge.json` are the machine-readable before/after
+proof of the two target-branch transitions. `30-parallel-agent-run.json` records
+the overlapping execution windows.
 
 ```sh
 ./demo/run-demo.sh up
 ./demo/run-agent-demo.sh
 ```
+
+`run-agent-demo.sh` starts with `preflight-agent-demo.sh` and saves its
+result as `preflight.log` in the evidence directory. The preflight checks the
+API URL/health, required CLI tools, Liquibase changelog, validation image
+allowlist, clone URL, and (when available) a Ready Kubernetes node plus a
+running CNI pod. Kubernetes is a warning when the showcase is allowed to
+skip validation; set `AGENT_REQUIRE_KUBERNETES=true` to make that check
+blocking.
 
 The default fixture is intentionally small and deterministic. The successful
 check proves the current implemented foundation: OpenSpec is imported and

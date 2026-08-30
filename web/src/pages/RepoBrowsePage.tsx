@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
@@ -31,6 +31,21 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+const TREE_PANE_WIDTH_KEY = "repo-browse-tree-pane-width";
+const DEFAULT_TREE_PANE_WIDTH = 224;
+const MIN_TREE_PANE_WIDTH = 176;
+const MAX_TREE_PANE_WIDTH = 420;
+
+function storedTreePaneWidth(): number {
+  if (typeof window === "undefined") return DEFAULT_TREE_PANE_WIDTH;
+  try {
+    const value = Number(window.localStorage.getItem(TREE_PANE_WIDTH_KEY));
+    return Number.isFinite(value) ? Math.min(MAX_TREE_PANE_WIDTH, Math.max(MIN_TREE_PANE_WIDTH, value)) : DEFAULT_TREE_PANE_WIDTH;
+  } catch {
+    return DEFAULT_TREE_PANE_WIDTH;
+  }
+}
+
 /// Builds `/repos/<id>/tree/<segments up to and including index i>` --
 /// every breadcrumb entry except the last (the current file/directory)
 /// always points to a *tree* listing, never a blob, even when the whole
@@ -55,6 +70,39 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const segments = path ? path.split("/") : [];
   const currentRef = searchParams.get("ref") ?? "";
   const refQuery = currentRef ? `?ref=${encodeURIComponent(currentRef)}` : "";
+  const browseLayoutRef = useRef<HTMLDivElement>(null);
+  const [treePaneWidth, setTreePaneWidth] = useState(storedTreePaneWidth);
+  const [resizingTreePane, setResizingTreePane] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TREE_PANE_WIDTH_KEY, String(treePaneWidth));
+    } catch {
+      // Persistence is a convenience; browsing must work in privacy-restricted browsers too.
+    }
+  }, [treePaneWidth]);
+
+  useEffect(() => {
+    if (!resizingTreePane) return;
+    function onPointerMove(event: PointerEvent) {
+      const bounds = browseLayoutRef.current?.getBoundingClientRect();
+      if (!bounds) return;
+      setTreePaneWidth(Math.min(MAX_TREE_PANE_WIDTH, Math.max(MIN_TREE_PANE_WIDTH, event.clientX - bounds.left)));
+    }
+    function onPointerUp() {
+      setResizingTreePane(false);
+    }
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [resizingTreePane]);
+
+  function resizeTreePaneBy(delta: number) {
+    setTreePaneWidth((width) => Math.min(MAX_TREE_PANE_WIDTH, Math.max(MIN_TREE_PANE_WIDTH, width + delta)));
+  }
 
   const [entries, setEntries] = useState<TreeEntry[] | null>(null);
   const [blob, setBlob] = useState<BlobContent | null>(null);
@@ -318,7 +366,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       )}
 
       {!(notFoundReason && isEmptyRepoAtRoot) && !error && (
-        <div className="flex gap-4">
+        <div ref={browseLayoutRef} className="flex gap-4">
           {/* UI-1d: a persistent tree pane, the same split-layout shape
               DiffView (UI-4e) already established for the MR Diff tab --
               browsing into a file no longer replaces the directory
@@ -330,8 +378,43 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
               `overflow-y-auto` set but no height constraint to ever
               actually overflow *within*, so scrolling the page just
               carried both panes together as one long column. */}
-          <div className="sticky top-4 hidden max-h-[calc(100vh-2rem)] w-56 shrink-0 self-start overflow-y-auto border-r pr-2 sm:block">
+          <div className="sticky top-4 hidden max-h-[calc(100vh-2rem)] shrink-0 self-start overflow-y-auto sm:block" style={{ width: treePaneWidth }}>
             <RepoTree repoId={repoId} refName={currentRef} repoName={repoName} refQuery={refQuery} activePath={path} activeIsDir={mode === "tree"} />
+          </div>
+
+          {/* GPT-03: a real desktop splitter between the repository tree and
+              content. It is pointer- and keyboard-accessible, while staying
+              hidden with the tree on mobile where the split layout is absent. */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("repo_browse_page.resize_tree")}
+            aria-valuemin={MIN_TREE_PANE_WIDTH}
+            aria-valuemax={MAX_TREE_PANE_WIDTH}
+            aria-valuenow={Math.round(treePaneWidth)}
+            tabIndex={0}
+            className="-mx-2 hidden w-4 shrink-0 touch-none cursor-col-resize items-stretch justify-center sm:flex"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              setResizingTreePane(true);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                resizeTreePaneBy(-16);
+              } else if (event.key === "ArrowRight") {
+                event.preventDefault();
+                resizeTreePaneBy(16);
+              } else if (event.key === "Home") {
+                event.preventDefault();
+                setTreePaneWidth(MIN_TREE_PANE_WIDTH);
+              } else if (event.key === "End") {
+                event.preventDefault();
+                setTreePaneWidth(MAX_TREE_PANE_WIDTH);
+              }
+            }}
+          >
+            <span className={`my-1 w-px rounded-full ${resizingTreePane ? "bg-foreground" : "bg-border"}`} />
           </div>
 
           <div className="min-w-0 flex-1">
@@ -350,7 +433,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                 now shows only the current directory's own README (or the
                 honest "no README" notice), matching GitHub's own newer
                 split-pane browse view. */}
-            {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} path={path} refName={currentRef} entries={entries} />}
+            {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} repoPath={repoName} path={path} refName={currentRef} entries={entries} />}
 
             {!loading && mode === "blob" && blob && (
               <>
@@ -398,7 +481,15 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                       </div>
                       <Card className="overflow-hidden p-0">
                         {isMarkdown && !showSource ? (
-                          <Markdown className="p-4">{blob.content ?? ""}</Markdown>
+                          <Markdown
+                            className="p-4"
+                            repoId={repoId}
+                            repoPath={repoName}
+                            basePath={path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""}
+                            refName={currentRef}
+                          >
+                            {blob.content ?? ""}
+                          </Markdown>
                         ) : highlighted === null ? (
                           <div className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_browse_page.loading_preview")}</div>
                         ) : (

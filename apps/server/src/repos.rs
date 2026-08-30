@@ -33,7 +33,9 @@
 //! shape `create_repo` already has for the non-fork case.
 
 use crate::authn;
+use crate::merge_requests::resolve_branch_tip;
 use crate::mirror_scheduler;
+use crate::repo_stats::{is_supported_language, language_for_path};
 use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
@@ -744,6 +746,25 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
 pub struct ListReposQuery {
     #[serde(default)]
     pub org_id: Option<Uuid>,
+    /// Optional language filter. The value is matched against the files on
+    /// each repository's current default branch. Unknown values are ignored
+    /// so a newly added language classifier cannot make the whole repository
+    /// list disappear for an older client.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// The language filter is intentionally derived from the real default-branch
+/// tree, not from the repository name, description, or a client-supplied
+/// label. This is the same live file walk used by the repository stats page;
+/// an empty repository simply cannot match a language.
+async fn repository_contains_language(state: &AppState, repo_id: RepoId, requested: &str) -> Result<bool, Error> {
+    let Some(branch) = state.git_backend.resolve_head(repo_id).await? else {
+        return Ok(false);
+    };
+    let tip = resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await?;
+    let files = state.git_backend.list_files_with_sizes(repo_id, tip).await?;
+    Ok(files.iter().any(|(path, _)| language_for_path(path).is_some_and(|language| language.eq_ignore_ascii_case(requested))))
 }
 
 pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListReposQuery>) -> impl IntoResponse {
@@ -761,13 +782,32 @@ pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query
         Err(e) => return error_response(e),
     };
 
+    // Keep the filter tolerant of clients sending a language this server
+    // does not classify yet. Such a value means "no language filter", not
+    // "hide every repository"; the UI only offers this known list, while
+    // this compatibility behavior protects older/newer clients.
+    let requested_language = query
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|language| is_supported_language(language));
+
     let mut repos = Vec::with_capacity(ids.len());
     for id in ids {
         if state.authorizer.enforce(&claims, Resource::Repository(id), Action::Read).await.is_err() {
             continue;
         }
         match state.metadata.get_repository(id).await {
-            Ok(repository) => repos.push(RepoResponse::from(repository)),
+            Ok(repository) => {
+                if let Some(language) = requested_language {
+                    match repository_contains_language(&state, id, language).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => return error_response(e),
+                    }
+                }
+                repos.push(RepoResponse::from(repository));
+            }
             // A repo listed a moment ago and deleted since is a real,
             // ordinary race under concurrent writers -- skip it, don't
             // fail the whole listing over one now-gone row.

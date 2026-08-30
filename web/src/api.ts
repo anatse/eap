@@ -513,8 +513,12 @@ async function expectOk(res: Response, what: string): Promise<Response> {
 /// `orgId`: a real, indexed server-side filter (`?org_id=`) — omit to
 /// list every repository the caller may read, same as before this
 /// parameter existed.
-export async function listRepos(orgId?: string): Promise<RepoSummary[]> {
-  const path = orgId ? `/repos?org_id=${encodeURIComponent(orgId)}` : "/repos";
+export async function listRepos(orgId?: string, language?: string): Promise<RepoSummary[]> {
+  const params = new URLSearchParams();
+  if (orgId) params.set("org_id", orgId);
+  if (language) params.set("language", language);
+  const query = params.toString();
+  const path = query ? `/repos?${query}` : "/repos";
   const res = await expectOk(await apiFetch(path), "GET /repos");
   return (await res.json()) as RepoSummary[];
 }
@@ -1614,6 +1618,7 @@ export interface ArchitectureBindingInfo {
 }
 
 export interface ArchitectureElementInfo {
+  stable_id: string | null;
   name: string;
   kind: "system" | "container" | "component" | "external_system";
   parent: string | null;
@@ -1767,6 +1772,14 @@ export interface SpecInfo {
   findings: SpecFindingInfo[];
 }
 
+export interface SpecStatusInfo {
+  status: "empty" | "pending" | "ready" | "error";
+  current_sha: string | null;
+  source_sha: string | null;
+  last_good_sha: string | null;
+  parse_error: string | null;
+}
+
 export interface SpecScenarioInfo {
   name: string;
   text: string;
@@ -1851,6 +1864,12 @@ export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an openspec/specs/ tree" };
   await expectOk(res, "GET spec");
   return (await res.json()) as SpecInfo;
+}
+
+export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {
+  const res = await apiFetch(`/repos/${repoId}/spec/status`);
+  await expectOk(res, "GET spec status");
+  return (await res.json()) as SpecStatusInfo;
 }
 
 /// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list

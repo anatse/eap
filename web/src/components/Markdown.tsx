@@ -1,13 +1,23 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { isValidElement } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Link } from "react-router";
 import { highlightCode } from "@/highlight";
 import { MermaidDiagram } from "@/components/MermaidDiagram";
+import { resolveMarkdownRepoHref } from "@/lib/markdownLinks";
 
 function codeText(children: ReactNode): string {
   const raw = Array.isArray(children) ? children.join("") : children;
   return String(raw ?? "").replace(/\n$/, "");
+}
+
+function MarkdownAnchor({ href, children, repoId, basePath, refName, repoPath, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & { repoId?: string; basePath?: string; refName?: string; repoPath?: string }) {
+  const markdownContext = repoId ? resolveMarkdownRepoHref(href ?? "", repoId, basePath ?? "", refName ?? "") : null;
+  if (markdownContext) {
+    return <Link to={markdownContext} state={repoPath ? { repoPath } : undefined}>{children}</Link>;
+  }
+  return <a href={href} {...props}>{children}</a>;
 }
 
 /// Real shiki syntax highlighting for a fenced code block (the same
@@ -87,12 +97,12 @@ function PreRenderer({ children }: { children?: ReactNode }) {
 /// markdown preview toggle), where a ```mermaid fenced block renders as
 /// a real diagram and any other fenced block gets real syntax
 /// highlighting (`PreRenderer` above) rather than a plain code block.
-export function Markdown({ children, className }: { children: string; className?: string }) {
+export function Markdown({ children, className, repoId, basePath = "", refName = "", repoPath }: { children: string; className?: string; repoId?: string; basePath?: string; refName?: string; repoPath?: string }) {
   return (
     <div
       className={`leading-relaxed [&_a]:underline [&_a]:underline-offset-2 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_li]:my-0.5 [&_p]:my-1.5 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 first:[&_p]:mt-0 last:[&_p]:mb-0 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_table]:text-sm [&_thead]:border-b [&_th]:h-9 [&_th]:px-2.5 [&_th]:text-left [&_th]:font-medium [&_tbody_tr]:border-b [&_td]:px-2.5 [&_td]:py-1.5 [&_pre_code]:rounded-none [&_pre_code]:bg-transparent [&_pre_code]:p-0 ${className ?? ""}`}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: PreRenderer }}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: PreRenderer, a: (props) => <MarkdownAnchor {...props} repoId={repoId} basePath={basePath} refName={refName} repoPath={repoPath} /> }}>
         {children}
       </ReactMarkdown>
     </div>

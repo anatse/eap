@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, ScrollText } from "lucide-react";
+import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
@@ -12,6 +12,7 @@ import {
   type SpecChangeSummaryInfo,
   type AgentActivityEntry,
   getSpec,
+  getSpecStatus,
   getSpecChange,
   getSpecCapability,
   getSpecChanges,
@@ -37,7 +38,7 @@ export function RepoSpecPage() {
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
 
-  const [spec, setSpec] = useState<SpecInfo | null | "not-found">(null);
+  const [spec, setSpec] = useState<SpecInfo | null | "not-found" | "pending">(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -48,7 +49,33 @@ export function RepoSpecPage() {
       try {
         const result = await getSpec(repoId);
         if (cancelled) return;
-        setSpec(isNotFound(result) ? "not-found" : result);
+        if (!isNotFound(result)) {
+          setSpec(result);
+          return;
+        }
+
+        // A push and the OpenSpec importer are intentionally decoupled. A
+        // missing projection is therefore followed by a status probe, then
+        // briefly polled so the page does not make a successful push look
+        // like an empty repository.
+        let status = await getSpecStatus(repoId);
+        if (cancelled) return;
+        if (status.status !== "pending") {
+          setSpec("not-found");
+          return;
+        }
+        setSpec("pending");
+        for (let attempt = 0; attempt < 30 && status.status === "pending"; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          if (cancelled) return;
+          status = await getSpecStatus(repoId);
+          if (cancelled) return;
+          if (status.status === "ready" || status.status === "error") {
+            const refreshed = await getSpec(repoId);
+            if (!cancelled && !isNotFound(refreshed)) setSpec(refreshed);
+            return;
+          }
+        }
       } catch (e) {
         if (!cancelled) setError(String(e));
       }
@@ -109,7 +136,15 @@ export function RepoSpecPage() {
         </Card>
       )}
 
-      {spec && spec !== "not-found" && <SpecProjection repoId={repoId} spec={spec} />}
+      {spec === "pending" && (
+        <Card className="flex flex-col items-center gap-2 px-4 py-12 text-center">
+          <LoaderCircle className="size-8 animate-spin text-muted-foreground" />
+          <p className="text-sm font-medium">{t("repo_spec_page.projection_pending_title")}</p>
+          <p className="max-w-sm text-sm text-muted-foreground">{t("repo_spec_page.projection_pending_desc")}</p>
+        </Card>
+      )}
+
+      {spec && spec !== "not-found" && spec !== "pending" && <SpecProjection repoId={repoId} spec={spec} />}
     </div>
   );
 }

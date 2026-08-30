@@ -1213,6 +1213,13 @@ flowchart LR
 
 **Findings are reported, never enforced by conviction.** Default `conclusion = neutral` on the `architecture/conformance` check run — visible, non-blocking — with an explicit opt-in for a repository to make it gate the Merge Gate. A repository with no SCIP index reports "not checked," never a false "clean."
 
+**Architecture elements have an optional external identity.** A model may declare an
+author-controlled `id` (for example `ARCH-BILLING`) beside an element's display `name`.
+The projection preserves that identity when the name changes, and exposes it through the
+read API. Older name-only models remain compatible; cross-domain links such as OpenSpec
+capabilities and impact analysis must use an explicit stable ID, never a database UUID or a
+display name.
+
 **Full design, all 20 accepted decisions, and the security requirements this section is bound by:** `tasks/architecture-model-plan.md` (§8 decisions, §10 security requirements) — companion reviews in `tasks/architecture-model-feasibility-review.md`, `tasks/architecture-model-test-plan.md`, `tasks/architecture-model-security-review.md`. Task tracking in `tasks/phase-8-architecture-model.md` / `tasks/phase-8-context.md` per this project's own `IMPLEMENTATION_PRINCIPLES.md` §5.
 
 ---

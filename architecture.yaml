@@ -22,32 +22,42 @@
 # left for the user to decide on rather than fixed here).
 elements:
   - name: EnterpriseGitPlatform
+    id: ARCH-PLATFORM
     kind: system
     children:
       - name: server
+        id: ARCH-SERVER
         kind: container
         bindings:
           - repo: "enterprise-git-platform"
             path_glob: "apps/server/**"
       - name: web
+        id: ARCH-WEB
         kind: container
         bindings:
           - repo: "enterprise-git-platform"
             path_glob: "web/**"
 
   - name: Postgres
+    id: ARCH-POSTGRES
     kind: external_system
   - name: PgBouncer
+    id: ARCH-PGBOUNCER
     kind: external_system
   - name: Redpanda
+    id: ARCH-REDPANDA
     kind: external_system
   - name: Keycloak
+    id: ARCH-KEYCLOAK
     kind: external_system
   - name: MinIO
+    id: ARCH-MINIO
     kind: external_system
   - name: Vault
+    id: ARCH-VAULT
     kind: external_system
   - name: OpenObserve
+    id: ARCH-OPENOBSERVE
     kind: external_system
 
 relations:

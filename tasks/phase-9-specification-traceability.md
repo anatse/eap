@@ -33,18 +33,26 @@ MCP**. Anything else is a second OpenSpec CLI.
 | — | **← dogfood on the real 16-repository system →** | |
 | **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TESTED` |
 | **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `DOING` |
-| **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (**requires 8h**) | `TODO` (decompose when started) |
+| **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (8h external IDs available) | `TESTED` |
 
 9d–9g stay undecomposed until work begins — the same "decompose an XL only when it starts"
 convention Phases 7 and 8 already use, and here it is load-bearing: **9d/9e are deliberately
 designed only after the real 16-repository system has been driven through 9a–9c**, so their
 shape comes from experience rather than speculation.
 
-**Known debt this phase depends on but does not fix — 8h:** Phase 8's model is name-based
-(`arch_element` is `UNIQUE (repo_id, name)` with a per-import UUID; `arch_relation` stores
-`from_name`/`to_name` as strings, not FKs), so renaming an element silently orphans its
-relations. 9g needs stable architecture-element IDs; 9a–9f do not. Tracked in
-`tasks/phase-8-architecture-model.md`.
+**8h prerequisite status:** explicit external architecture IDs are now available. Legacy
+relations remain name-based for compatibility; 9g's first join uses only elements with an
+explicit `stable_id` and must not silently fall back to display names. A future relation
+identity slice can make `from`/`to` rename-safe as a separate migration.
+
+## 9g — Impact analysis
+
+| # | Task | DoD | Model | Status |
+|---|---|---|---|---|
+| **9g-0** | Decompose the impact query and lock the factual edge shape | A change to a shared repository has an explainable source: explicit architecture binding or an ordinary `.gitmodules` edge; no semantic/import heuristic is used | Opus | `DONE` |
+| **9g-1** | Parse `.gitmodules` into bounded dependency edges | Real Git INI shape, comments and extra keys accepted; incomplete sections, duplicate checkout paths, oversized lines and excessive submodule count are rejected; parser is I/O-free | Sonnet | `DONE` |
+| **9g-2** | Resolve raw submodule URLs to platform repositories and join explicit architecture stable IDs to bindings | ACL-filtered impact result lists affected repositories, paths, architecture elements and evidence; unresolved/legacy names are reported as gaps, never guessed | Opus | `TESTED` |
+| **9g-3** | Expose the result through REST and MCP and dogfood it on a multi-repository fixture | Same result over both agent and human surfaces; negative ACL test; one real shared-library change demonstrates the affected-repository list | Sonnet | `TESTED` |
 
 ---
 

@@ -69,7 +69,15 @@ async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId) -> Result<
 /// plus the handful most repositories on any such platform will have.
 /// `None` for an unrecognized extension leaves that file out of the
 /// language breakdown entirely — it still counts toward `size_bytes`.
-fn language_for_path(path: &str) -> Option<&'static str> {
+pub(crate) const SUPPORTED_LANGUAGES: &[&str] = &[
+    "Rust", "TypeScript", "JavaScript", "Python", "Go", "Java", "Kotlin", "C", "C++", "Ruby", "PHP", "Shell", "CSS", "HTML", "SQL", "YAML", "Markdown", "JSON", "TOML", "Dockerfile",
+];
+
+pub(crate) fn is_supported_language(language: &str) -> bool {
+    SUPPORTED_LANGUAGES.iter().any(|supported| supported.eq_ignore_ascii_case(language.trim()))
+}
+
+pub(crate) fn language_for_path(path: &str) -> Option<&'static str> {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     if file_name.eq_ignore_ascii_case("dockerfile") {
         return Some("Dockerfile");

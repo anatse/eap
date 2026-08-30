@@ -21,6 +21,7 @@ mod spec_traceability_trigger;
 mod architecture_dialect_adapter;
 mod architecture_edit;
 mod architecture_import;
+mod impact_analysis;
 mod audit;
 mod authn;
 mod backup;
@@ -880,6 +881,7 @@ async fn main() {
             state.authorizer.clone(),
             state.metadata.clone(),
             state.spec.clone(),
+            Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
             state.git_backend.clone(),
             state.search_index.clone(),
             state.merge_requests.clone(),
@@ -1093,12 +1095,17 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/permissions", get(repo_role_bindings::list_permissions))
         // Phase 8, 8a-7: the stored architecture.yaml projection, three-tier read.
         .route("/repos/{id}/architecture", get(architecture_api::get_architecture))
+        // Phase 9g: factual architecture-binding and .gitmodules impact read.
+        .route("/repos/{id}/impact", get(impact_analysis::get_impact))
         // Phase 8, 8b: web-editor write path, proposing a new architecture.yaml through a real MR.
         .route("/repos/{id}/architecture/edits", post(architecture_edit::propose_architecture_edit))
         // Real user feedback: environments[].sources[] editable from within the architecture page too.
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
         .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // Phase 9 UX: expose whether the asynchronous projection is still
+        // catching up with the repository's default branch.
+        .route("/repos/{id}/spec/status", get(spec_api::get_spec_status))
         // One capability, with its requirements and their scenarios in position order.
         .route("/repos/{id}/spec/capabilities/{key}", get(spec_api::get_spec_capability))
         // One requirement by its stable or provisional id, with its owning capability.
@@ -1209,6 +1216,7 @@ fn build_app(state: AppState) -> Router {
                 state.authorizer.clone(),
                 state.metadata.clone(),
                 state.spec.clone(),
+                Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
                 state.git_backend.clone(),
                 state.search_index.clone(),
                 state.merge_requests.clone(),
@@ -1570,6 +1578,7 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/repos/{id}/role-bindings/{binding_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/permissions", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/architecture", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/impact", body: None },
         RouteSpec {
             method: "POST",
             path: "/repos/{id}/architecture/edits",
@@ -1581,6 +1590,7 @@ mod tests {
             body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/spec/status", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes", body: None },
@@ -1930,6 +1940,7 @@ mod tests {
 
         let model = architecture::Model {
             elements: vec![architecture::Element {
+                stable_id: Some("ARCH-BILLING".to_string()),
                 name: "Billing".to_string(),
                 kind: architecture::ElementKind::Container,
                 parent: None,
@@ -1956,6 +1967,7 @@ mod tests {
 
         let elements = body["elements"].as_array().unwrap();
         assert_eq!(elements.len(), 1, "shape is visible with project read alone -- S-26");
+        assert_eq!(elements[0]["stable_id"], "ARCH-BILLING", "the REST projection must expose the external join key");
         assert_eq!(elements[0]["name"], "Billing");
         let bindings = elements[0]["bindings"].as_array().unwrap();
         assert_eq!(bindings.len(), 2, "both bindings still appear as rows -- an element's own binding count is not itself hidden");
@@ -1989,7 +2001,7 @@ mod tests {
         let alice = authenticated_as(&state.db_pool, "alice").await;
 
         let model = architecture::Model {
-            elements: vec![architecture::Element { name: "Billing".to_string(), kind: architecture::ElementKind::Container, parent: None, bindings: vec![] }],
+            elements: vec![architecture::Element { stable_id: None, name: "Billing".to_string(), kind: architecture::ElementKind::Container, parent: None, bindings: vec![] }],
             relations: vec![],
             environments: vec![],
         };
@@ -16836,6 +16848,8 @@ mod tests {
         let denied = mcp_call_tool(&app, &session_id, Some(&alice), "list_repositories", serde_json::json!({})).await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "the 31st rapid call must be denied, got {denied}");
+        assert_eq!(denied["error"]["data"]["scope"], "subject", "rate-limit errors must identify their scope, got {denied}");
+        assert!(denied["error"]["data"]["retry_after_seconds"].as_u64().unwrap_or(0) > 0, "rate-limit errors must tell the agent when to retry, got {denied}");
 
         // A different subject has its own, untouched bucket.
         let session_id = mcp_initialize(&app).await;
@@ -17214,6 +17228,7 @@ mod tests {
                 state.authorizer.clone(),
                 state.metadata.clone(),
                 state.spec.clone(),
+                Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
                 git_backend.clone(),
                 state.search_index.clone(),
                 merge_requests.clone(),
@@ -17337,6 +17352,7 @@ mod tests {
                 state.authorizer.clone(),
                 state.metadata.clone(),
                 state.spec.clone(),
+                Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
                 git_backend.clone(),
                 state.search_index.clone(),
                 merge_requests.clone(),
@@ -18486,10 +18502,14 @@ mod tests {
             "the diff response must carry the commit's own full message, not just its subject: {diff}"
         );
 
-        // A root commit has no parent -- a real, named limitation, not a
-        // silently wrong diff.
+        // A root commit is diffed against Git's canonical empty tree, so its
+        // first tracked file is a normal added-file change.
         let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commits/{root_sha}/diff")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["parent_oid"], git::EMPTY_TREE_OID);
+        assert_eq!(body["files"].as_array().unwrap().len(), 1);
+        assert_eq!(body["files"][0]["path"], "f.txt");
+        assert_eq!(body["files"][0]["kind"], "added");
 
         // Unauthenticated -> 401.
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/commits/{second_sha}/diff")).await;

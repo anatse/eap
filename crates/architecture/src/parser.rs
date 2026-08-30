@@ -28,6 +28,13 @@
 //! need to search over regardless.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::LazyLock;
+
+/// Stable architecture identifiers are written into `architecture.yaml` and
+/// joined by Phase 9, so they must not depend on a database UUID or display
+/// name. Colons support namespaced IDs (`platform:billing`); path separators
+/// and whitespace are deliberately excluded.
+static ELEMENT_ID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[A-Za-z][A-Za-z0-9._:-]{0,127}$").expect("static regex"));
 
 // ---------------------------------------------------------------------
 // Resource limits (plan §10.7 / §10.9) — deliberately far tighter than
@@ -144,6 +151,11 @@ struct RawSource {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawElement {
+    /// Optional for backwards compatibility. Legacy elements remain
+    /// importable but are not joinable by a stable external identity until
+    /// an ID is added.
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     kind: ElementKind,
     #[serde(default)]
@@ -236,6 +248,9 @@ pub struct EnvironmentSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
+    /// Author-controlled identity used for links from OpenSpec and future
+    /// impact analysis. `None` means this is a legacy name-only element.
+    pub stable_id: Option<String>,
     pub name: String,
     pub kind: ElementKind,
     pub parent: Option<String>,
@@ -288,6 +303,12 @@ pub enum ParseError {
 
     #[error("two elements share the name {name:?} — names must be unique across the whole model")]
     DuplicateElementName { name: String },
+
+    #[error("element {name:?} has invalid stable id {id:?} — use 1-128 chars: letters, digits, '.', '_', ':', '-' (starting with a letter)")]
+    InvalidElementId { name: String, id: String },
+
+    #[error("two elements share the stable id {id:?} — stable IDs must be unique across the whole model")]
+    DuplicateElementId { id: String },
 
     #[error("relation {from:?} -> {to:?} references unknown element {unknown:?}")]
     UnknownElementInRelation { from: String, to: String, unknown: String },
@@ -364,6 +385,7 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
     }
 
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     for element in &elements {
         if !seen_names.insert(element.name.as_str()) {
             return Err(ParseError::DuplicateElementName { name: element.name.clone() });
@@ -377,6 +399,14 @@ fn validate(raw: RawFile) -> Result<Model, ParseError> {
         }
         if element.kind == ElementKind::ExternalSystem && !element.bindings.is_empty() {
             return Err(ParseError::ExternalSystemWithBinding { name: element.name.clone() });
+        }
+        if let Some(id) = element.stable_id.as_deref() {
+            if !ELEMENT_ID.is_match(id) {
+                return Err(ParseError::InvalidElementId { name: element.name.clone(), id: id.to_string() });
+            }
+            if !seen_ids.insert(id) {
+                return Err(ParseError::DuplicateElementId { id: id.to_string() });
+            }
         }
     }
 
@@ -455,7 +485,7 @@ fn flatten_elements(raw: Vec<RawElement>, parent: Option<&str>, out: &mut Vec<El
     for e in raw {
         let bindings = e.bindings.into_iter().map(|b| Binding { repo: b.repo, path_glob: b.path_glob }).collect();
         let name = e.name.clone();
-        out.push(Element { name: e.name, kind: e.kind, parent: parent.map(str::to_string), bindings });
+        out.push(Element { stable_id: e.id, name: e.name, kind: e.kind, parent: parent.map(str::to_string), bindings });
         flatten_elements(e.children, Some(&name), out)?;
     }
     Ok(())
@@ -502,6 +532,29 @@ relations:
             model.relations,
             vec![Relation { from: "Billing".to_string(), to: "Ledger".to_string(), kind: Some("calls".to_string()), protocol: None, port: None, data: None }]
         );
+    }
+
+    #[test]
+    fn an_element_can_carry_a_rename_safe_stable_id() {
+        let yaml = "elements:\n  - id: ARCH-BILLING\n    name: Billing API\n    kind: container\n";
+        let model = parse(yaml).unwrap();
+        assert_eq!(model.elements[0].stable_id.as_deref(), Some("ARCH-BILLING"));
+        assert_eq!(model.elements[0].name, "Billing API");
+    }
+
+    #[test]
+    fn stable_element_ids_must_be_unique_and_well_formed() {
+        let duplicate = "elements:\n  - {id: ARCH-BILLING, name: Billing, kind: container}\n  - {id: ARCH-BILLING, name: Ledger, kind: container}\n";
+        assert!(matches!(parse(duplicate), Err(ParseError::DuplicateElementId { id }) if id == "ARCH-BILLING"));
+
+        let invalid = "elements:\n  - {id: ../billing, name: Billing, kind: container}\n";
+        assert!(matches!(parse(invalid), Err(ParseError::InvalidElementId { id, .. }) if id == "../billing"));
+    }
+
+    #[test]
+    fn legacy_elements_without_stable_ids_remain_compatible() {
+        let model = parse("elements:\n  - {name: Billing, kind: container}\n").unwrap();
+        assert_eq!(model.elements[0].stable_id, None);
     }
 
     /// Real user feedback on the live architecture UI: a relation needs

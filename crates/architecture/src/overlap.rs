@@ -49,6 +49,7 @@ mod tests {
 
     fn element(name: &str, repo: &str, path_glob: Option<&str>) -> Element {
         Element {
+            stable_id: None,
             name: name.to_string(),
             kind: ElementKind::Component,
             parent: None,

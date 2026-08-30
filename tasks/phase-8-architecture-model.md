@@ -208,6 +208,16 @@ both remaining gaps together before any code (`EnterPlanMode`), per explicit use
 This closes the real user report in full — all three points from the 2026-08-26 feedback
 addressed and live-verified, not just unit-tested.
 
+### 8h — stable external element identity
+
+| ID | Task | Status | DoD |
+|---|---|---|---|
+| 8h-1 | Add optional author-controlled `id` to `architecture.yaml`, validate uniqueness/shape, persist it separately from the internal UUID, preserve the row across display-name renames, expose it in REST/OpenAPI, and migrate the dogfood model | **DONE** | Legacy name-only files still parse; duplicate and path-like IDs are rejected; real Postgres reimport keeps the same `arch_element.id` after rename; API contract carries `stable_id`. |
+
+8h intentionally establishes the join key needed by Phase 9g without forcing a breaking
+rewrite of existing relation syntax. Relations and any future cross-domain link must not
+silently substitute the display name when `stable_id` is absent.
+
 ---
 
 **Ordering:** 8a first — the model and diagram are the only slice with standalone value and no

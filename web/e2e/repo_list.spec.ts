@@ -50,18 +50,37 @@ test("the repo list shows each repo's real organization and sorts by real last-u
 
   // --- Two real repos, one per org -- the "which org owns this repo"
   // question the Organization column exists to answer. ---
-  const { repoId: repoAId, repoPath: repoAPath } = await seedRepoInOrg(accessToken!, orgA.id);
-  const { repoPath: repoBPath } = await seedRepoInOrg(accessToken!, orgB.id);
+  const fixturePrefix = `e2e-language-${suffix}`;
+  const { repoId: repoAId, repoPath: repoAPath } = await seedRepoInOrg(accessToken!, orgA.id, fixturePrefix);
+  const { repoPath: repoBPath } = await seedRepoInOrg(accessToken!, orgB.id, fixturePrefix);
 
   // --- A real push into repo A only, over the real HTTP transport (not
   // `disk_path` -- never reaches the REF read-model this column's own
   // real signal, `ref.updated_at`, is computed from). Repo B stays
   // untouched, so it must sort as *older* activity than A even though
   // both repos were created moments apart. ---
-  await pushOverHttp(accessToken!, repoAId, repoAPath, orgA.id, "f.txt", "real activity\n", "a real push to mark this repo as recently active");
+  await pushOverHttp(accessToken!, repoAId, repoAPath, orgA.id, "main.rs", "fn main() {}\n", "a real Rust push to mark this repo as recently active");
+
+  // Prove the API contract independently of the table: Rust is selected by
+  // a real file in A's default-branch tree, while an unknown classifier
+  // value is compatibility-neutral and does not hide either repository.
+  const rustRes = await fetch(`${API_BASE}/repos?language=Rust`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  expect(rustRes.ok).toBe(true);
+  const rustRepos = (await rustRes.json()) as { path: string }[];
+  expect(rustRepos.some((repo) => repo.path === repoAPath)).toBe(true);
+  expect(rustRepos.some((repo) => repo.path === repoBPath)).toBe(false);
+  const unknownRes = await fetch(`${API_BASE}/repos?language=UnknownLanguage`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  expect(unknownRes.ok).toBe(true);
+  const unknownRepos = (await unknownRes.json()) as { path: string }[];
+  expect(unknownRepos.some((repo) => repo.path === repoAPath)).toBe(true);
+  expect(unknownRepos.some((repo) => repo.path === repoBPath)).toBe(true);
 
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
+  // The list is paged after the stand grows beyond one page. Use the same
+  // real user-facing search to reveal this test's two uniquely-prefixed
+  // repositories before asserting their rows and sort order.
+  await page.getByPlaceholder(/Find a repository/).fill(fixturePrefix);
 
   // Real org paths are visible, not just the two repos existing in one
   // undifferentiated list.
@@ -88,4 +107,19 @@ test("the repo list shows each repo's real organization and sorts by real last-u
   // touched since creation) now sorts above A.
   await page.getByRole("button", { name: "Last updated" }).click();
   expect(await indexOf(repoBPath)).toBeLessThan(await indexOf(repoAPath));
+
+  // --- GPT-06: language filtering is a real server-side tree query. The
+  // selected repo has a real Rust file on its default branch; the sibling
+  // repo is still empty and must disappear from the filtered result. ---
+  const languageFilter = page.getByRole("combobox", { name: "Filter by language" });
+  await languageFilter.click();
+  await page.getByRole("option", { name: "Rust", exact: true }).click();
+  await expect(repoARow).toBeVisible();
+  await expect(repoBRow).not.toBeVisible();
+
+  // Returning to the neutral option restores the complete real list. This
+  // also exercises the filter's explicit "no filter" request path. ---
+  await languageFilter.click();
+  await page.getByRole("option", { name: "All languages", exact: true }).click();
+  await expect(repoBRow).toBeVisible();
 });
