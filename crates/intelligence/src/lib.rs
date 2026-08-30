@@ -552,6 +552,20 @@ pub struct SemanticMergeRequestHit {
     pub distance: f64,
 }
 
+/// One semantic hit over an adopted OpenSpec requirement. The source SHA is
+/// the spec projection revision from which this requirement was indexed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticSpecRequirementHit {
+    pub repo_id: RepoId,
+    pub requirement_id: Uuid,
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub name: String,
+    pub text: String,
+    pub source_sha: String,
+    pub distance: f64,
+}
+
 /// Phase 7, 7C: `ARCHITECTURE.md`'s own "VectorIndex" trait naming,
 /// swappable the same way [`Embedder`] is -- though [`PgVectorIndex`]
 /// (real pgvector, reusing this platform's own Postgres, the phase's own
@@ -717,6 +731,81 @@ impl PgVectorIndex {
                 mr_id,
                 title,
                 description,
+                source_sha,
+                distance,
+            })
+            .collect())
+    }
+
+    /// Stores the current projection of one OpenSpec requirement. The
+    /// requirement row is content-addressed by the spec importer, while the
+    /// model remains part of the vector identity for safe re-embedding.
+    pub async fn upsert_spec_requirement_embedding(
+        &self,
+        requirement_id: Uuid,
+        repo_id: RepoId,
+        capability_key: &str,
+        requirement_key: &str,
+        name: &str,
+        text: &str,
+        source_sha: &str,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
+        let vector = pgvector::Vector::from(embedding.to_vec());
+        sqlx::query(
+            "INSERT INTO spec_requirement_embedding \
+             (requirement_id, repo_id, capability_key, requirement_key, name, text, source_sha, model_id, embedding) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (requirement_id, model_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, capability_key = EXCLUDED.capability_key, requirement_key = EXCLUDED.requirement_key, name = EXCLUDED.name, text = EXCLUDED.text, source_sha = EXCLUDED.source_sha, embedding = EXCLUDED.embedding, created_at = now()",
+        )
+        .bind(requirement_id)
+        .bind(repo_id.as_uuid())
+        .bind(capability_key)
+        .bind(requirement_key)
+        .bind(name)
+        .bind(text)
+        .bind(source_sha)
+        .bind(model_id)
+        .bind(vector)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to store an OpenSpec requirement embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Finds OpenSpec requirements by meaning in one repository. ACL
+    /// filtering is intentionally performed by the MCP caller.
+    pub async fn search_spec_requirements(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticSpecRequirementHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        let rows: Vec<(Uuid, String, String, String, String, String, f64)> = sqlx::query_as(
+            "SELECT requirement_id, capability_key, requirement_key, name, text, source_sha, \
+                    (embedding <=> $3) AS distance \
+             FROM spec_requirement_embedding WHERE repo_id = $1 AND model_id = $2 \
+             ORDER BY embedding <=> $3 LIMIT $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search OpenSpec requirement embeddings: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(requirement_id, capability_key, requirement_key, name, text, source_sha, distance)| SemanticSpecRequirementHit {
+                repo_id,
+                requirement_id,
+                capability_key,
+                requirement_key,
+                name,
+                text,
                 source_sha,
                 distance,
             })

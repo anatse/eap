@@ -1567,3 +1567,24 @@ the MR and provenance but did not write the `merge-request-opened` outbox event,
 consumer correctly had nothing to index. The MCP path now writes the same best-effort
 outbox event as the REST path; the incident and correction are recorded in
 `tasks/semantic-mr-search-errors.md`.
+
+## 2026-08-30 — GPT-10c semantic OpenSpec requirement search
+
+Implemented `openspec/changes/semantic-specification-search/`. The platform now indexes
+the current OpenSpec requirement projection as a distinct semantic corpus, retaining the
+capability key, stable requirement key and projection SHA. The consumer uses the real
+Git tree to ignore non-default-branch updates and repositories without OpenSpec, then
+waits for `spec_source.source_sha` to reach the event's pushed SHA before indexing. This
+closes the race where a repository update can reach consumers before the OpenSpec importer.
+
+MCP `semantic_search_specifications` authorizes the repository before vector access and
+returns requirement context, cosine distance and the source SHA. The feature is deliberately
+not folded into file search: OpenSpec requirement rows are replaced by the importer and
+their stable IDs/source freshness have different semantics.
+
+Verification completed on the Minikube-backed stand. Liquibase applied **97 changesets**;
+the server MCP test and semantic-spec indexer test passed **1/1** each; the full real HTTPS
+agent showcase passed **44/44**. The token-free result is in
+`demo/evidence/agent-showcase-semantic-spec-20260830-rerun/`, including
+`06a-semantic-specification-search.json` and browser screenshots. The execution race and
+its correction are recorded in `tasks/semantic-specification-search-errors.md`.

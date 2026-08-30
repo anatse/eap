@@ -1950,6 +1950,34 @@ pub struct SemanticSearchMergeRequestsOutput {
     pub hits: Vec<SemanticMergeRequestHitOutput>,
 }
 
+const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchSpecificationsParams {
+    pub repo_id: Uuid,
+    /// Natural-language description of the behavior or requirement.
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSpecificationHitOutput {
+    pub requirement_id: Uuid,
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub name: String,
+    pub text: String,
+    pub source_sha: String,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchSpecificationsOutput {
+    pub hits: Vec<SemanticSpecificationHitOutput>,
+}
+
 const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
 const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
@@ -3649,6 +3677,56 @@ impl AgentGateway {
                     mr_id: hit.mr_id,
                     title: hit.title,
                     description: hit.description,
+                    source_sha: hit.source_sha,
+                    distance: hit.distance,
+                })
+                .collect(),
+        }))
+    }
+
+    /// GPT-10c / OpenSpec `semantic-specification-search`: find projected
+    /// requirements by meaning and return their stable requirement key plus
+    /// the source SHA of the spec projection. Authorization is checked before
+    /// the vector store just like the file and MR tools.
+    #[tool(
+        name = "semantic_search_specifications",
+        description = "Find OpenSpec requirements by meaning, returning stable keys and the indexed source revision"
+    )]
+    async fn semantic_search_specifications(
+        &self,
+        Parameters(params): Parameters<SemanticSearchSpecificationsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchSpecificationsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_specifications", None).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_SPECS_MAX_LIMIT);
+        let query = format!("query: {}", params.query);
+        let query_embedding = self
+            .embedder
+            .embed(&[query])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_spec_requirements(repo_id, self.embedder.model_id(), &query_embedding, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic OpenSpec search failed: {e}"), None))?;
+        Ok(Json(SemanticSearchSpecificationsOutput {
+            hits: hits
+                .into_iter()
+                .map(|hit| SemanticSpecificationHitOutput {
+                    requirement_id: hit.requirement_id,
+                    capability_key: hit.capability_key,
+                    requirement_key: hit.requirement_key,
+                    name: hit.name,
+                    text: hit.text,
                     source_sha: hit.source_sha,
                     distance: hit.distance,
                 })

@@ -192,8 +192,11 @@ Agent Gateway tools today, in seven groups:
   current text files and returns the indexed blob SHA, so an agent can inspect
   exactly the version it found. `semantic_search_merge_requests` searches
   review context (title and description) and returns the indexed source SHA,
-  so an agent can find related work before proposing another change. All
-  three tools are single-repository and ACL-gated.
+  so an agent can find related work before proposing another change.
+  `semantic_search_specifications` searches the projected OpenSpec
+  requirements and returns their stable requirement key and projection SHA,
+  so a semantic match remains traceable to the specification. All four tools
+  are single-repository and ACL-gated.
 - **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
   checks out a real ref inside a real, short-lived Kubernetes `Job`
   (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`

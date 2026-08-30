@@ -125,6 +125,15 @@ agent showcase с артефактом `10b-semantic-mr-search.json`. ADR и Ope
 документы остаются следующими отдельными источниками с собственными правилами
 идентичности и свежести.
 
+`GPT-10c` реализован 30.08.2026 в OpenSpec change
+`openspec/changes/semantic-specification-search/`: добавлены отдельный
+`spec_requirement_embedding`, consumer, который дожидается проекции именно
+пушнутого SHA, асинхронный backfill и MCP
+`semantic_search_specifications` с ACL-проверкой до векторного запроса.
+Проверка: Liquibase 97/97, server MCP test 1/1, indexer test 1/1 и live
+agent showcase 44/44; результат и screenshots находятся в
+`demo/evidence/agent-showcase-semantic-spec-20260830-rerun/`.
+
 1. GPT-01…GPT-07 — снять UX и operational blockers, обнаруженные на живом
    стенде.
 2. GPT-08…GPT-13 — превратить текущую OpenSpec foundation и agent gateway в

@@ -1,0 +1,70 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (64b9e52c-53f6-47b1-b2fc-f431dcb79548)
+PASS: repository created (d0968039-8614-4483-a004-b45ae28ab94a)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (3deff969137581d0581f3a45e23fa28d6b43fb7a)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+== 4a. GPT-10c -- semantic_search_specifications finds the requirement and source SHA ==
+PASS: semantic_search_specifications returned REQ-AUTH-001 with its projection SHA
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 5a. GPT-10a -- semantic_search_files returns a source path and blob identity ==
+PASS: semantic_search_files returned a real path with its indexed blob identity
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17880768872959980
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (4d469b10-71e5-4ef0-b7d9-ab063a775d41)
+== 7a. GPT-10b -- semantic_search_merge_requests finds review context and source revision ==
+PASS: semantic_search_merge_requests returned the MR by meaning with its source revision
+PASS: operator marked the MR ready; automatic verification was triggered
+PASS: automatic .platform/verify.yaml check completed successfully
+PASS: get_diff exposes the two-file agent change
+PASS: agent review recorded with author_kind=agent
+PASS: list_agent_activity shows proposal, MR and review provenance
+== 8. Agents 2 and 3 work in parallel on stacked MRs ==
+PASS: agents 2 and 3 received separate scoped grants
+PASS: agents 2 and 3 established separate MCP sessions
+PASS: agent 2 and agent 3 use different grant ids
+PASS: agent 2 and agent 3 use different MCP sessions
+PASS: agent 2 read the complete parent diff
+PASS: agent 3 read the complete parent diff
+PASS: parallel agents produced different commits
+PASS: parallel agents use different source branches
+PASS: agent 2 change passed its isolated validation
+PASS: agent 3 change passed its isolated validation
+PASS: agent 2 opened a draft stacked MR on the parent
+PASS: agent 3 opened a draft stacked MR on the parent
+PASS: agents 2 and 3 completed overlapping stacked-MR workflows
+== 9. Human merges the parent; platform retargets both children ==
+PASS: human merged the parent MR
+PASS: parent merge retargeted both open children from agent/implement-expired-session-17880768872959980 to main
+PASS: agent 2 child independently retargeted to main
+PASS: agent 3 child independently retargeted to main
+PASS: agent activity records specification-agent, implementation-agent and boundary-agent
+== 10. Revoke all grants and prove the next MCP calls are denied ==
+PASS: all three revoked agent PATs are denied on the next MCP call
+
+== summary: 44 passed, 0 failed ==
+evidence: demo/evidence/agent-showcase-semantic-spec-20260830-rerun
+captured 01-open-specification.png
+captured 02-merge-request-build.png
+captured 03-agent-activity.png
+captured 06-stacked-mr-agent-two.png
+captured 07-stacked-mr-agent-three.png
+captured 08-stacked-mr-parent-after-merge.png
+captured 04-agent-grant-active.png
+captured 05-agent-grant-revoked.png
