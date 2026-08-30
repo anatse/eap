@@ -45,6 +45,7 @@ await page.getByText("Session Authentication", { exact: true }).first().click();
 await page.getByText("Expired sessions are rejected", { exact: true }).waitFor({ state: "visible", timeout: 15_000 });
 await page.screenshot({ path: resolve(artifactDir, "01-open-specification.png"), fullPage: true });
 console.log("captured 01-open-specification.png");
+await capture("09-architecture-model.png", `/repos/${manifest.repo_id}/architecture`, "Session Authentication");
 await capture("02-merge-request-build.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.mr_id}?tab=builds`, "agent/validate");
 await capture("03-agent-activity.png", `/repos/${manifest.repo_id}/agent-activity`, "via MCP");
 await capture("06-stacked-mr-agent-two.png", `/repos/${manifest.repo_id}/merge-requests/${manifest.child_mr_id}`, "Add current-session regression");

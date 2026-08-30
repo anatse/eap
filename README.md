@@ -195,8 +195,10 @@ Agent Gateway tools today, in seven groups:
   so an agent can find related work before proposing another change.
   `semantic_search_specifications` searches the projected OpenSpec
   requirements and returns their stable requirement key and projection SHA,
-  so a semantic match remains traceable to the specification. All four tools
-  are single-repository and ACL-gated.
+  so a semantic match remains traceable to the specification.
+  `semantic_search_architecture` finds the owning architecture boundary or
+  component and returns its stable element ID, kind and architecture source
+  SHA. All five tools are single-repository and ACL-gated.
 - **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
   checks out a real ref inside a real, short-lived Kubernetes `Job`
   (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`

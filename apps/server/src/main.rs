@@ -72,6 +72,7 @@ mod semantic_indexer;
 mod semantic_file_indexer;
 mod semantic_mr_indexer;
 mod semantic_spec_indexer;
+mod semantic_architecture_indexer;
 mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
@@ -885,6 +886,19 @@ async fn main() {
         ));
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         tokio::spawn(semantic_spec_indexer::backfill_all_repositories(
+            state.metadata.clone(),
+            state.db_pool.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        ));
+        semantic_architecture_indexer::spawn_consumer(
+            &cfg.kafka_brokers,
+            state.db_pool.clone(),
+            state.git_backend.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        );
+        tokio::spawn(semantic_architecture_indexer::backfill_all_repositories(
             state.metadata.clone(),
             state.db_pool.clone(),
             state.embedder.clone(),
@@ -16050,6 +16064,113 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "semantic specification search against an unreadable repo must be rejected, got {denied}");
+    }
+
+    /// GPT-10d / OpenSpec `semantic-architecture-search`: architecture
+    /// elements are a distinct corpus, and the stable model identity/source
+    /// revision survive the MCP round trip without becoming an ACL bypass.
+    #[tokio::test]
+    async fn mcp_semantic_search_architecture_returns_element_and_is_acl_gated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org_id, None, "MCP Semantic Architecture Org", common::OrgSlug::new(format!("mcp_semantic_arch_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org_id, "mcp-semantic-architecture-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-semantic-architecture-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Semantic Architecture Other Org", common::OrgSlug::new(format!("mcp_semantic_arch_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-semantic-architecture-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let source_sha = "e".repeat(40);
+        let element_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO arch_source (repo_id, org_id, source_sha, last_good_sha) VALUES ($1, $2, $3, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(readable_org_id.as_uuid())
+            .bind(&source_sha)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO arch_element (id, repo_id, name, kind, stable_id) VALUES ($1, $2, 'Session Authentication', 'container', 'ARCH-SESSION-AUTH')")
+            .bind(element_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let messages = vec![
+            "query: a component responsible for authenticating sessions and handling expiration".to_string(),
+            "passage: architecture element ARCH-SESSION-AUTH Session Authentication container".to_string(),
+            "passage: architecture element ARCH-BILLING Invoice Export component".to_string(),
+        ];
+        let embeddings = state.embedder.embed(&messages).await.unwrap();
+        state
+            .vector_index
+            .upsert_architecture_element_embedding(
+                element_id,
+                repo_id,
+                Some("ARCH-SESSION-AUTH"),
+                "Session Authentication",
+                "container",
+                &source_sha,
+                state.embedder.model_id(),
+                &embeddings[1],
+            )
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-architecture-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_architecture",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "a component responsible for authenticating sessions and handling expiration" }),
+        )
+        .await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        assert_eq!(hits.first().and_then(|hit| hit["stable_id"].as_str()), Some("ARCH-SESSION-AUTH"), "the semantic architecture element must be found, got {searched}");
+        assert_eq!(hits.first().and_then(|hit| hit["kind"].as_str()), Some("container"), "the architecture kind must be retained, got {searched}");
+        assert_eq!(hits.first().and_then(|hit| hit["source_sha"].as_str()).map(str::len), Some(40), "the hit must retain its architecture source SHA, got {searched}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_architecture",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "query": "anything" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "semantic architecture search against an unreadable repo must be rejected, got {denied}");
     }
 
     /// Phase 7, 7F (2026-08-16): `validate_proposed_change`, proven

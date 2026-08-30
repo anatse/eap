@@ -88,4 +88,5 @@
     <include file="0074-semantic-file-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0075-semantic-merge-request-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0076-semantic-spec-requirement-embedding.sql" relativeToChangelogFile="true"/>
+    <include file="0077-semantic-architecture-element-embedding.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

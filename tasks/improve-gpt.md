@@ -134,6 +134,14 @@ agent showcase с артефактом `10b-semantic-mr-search.json`. ADR и Ope
 agent showcase 44/44; результат и screenshots находятся в
 `demo/evidence/agent-showcase-semantic-spec-20260830-rerun/`.
 
+`GPT-10d` реализуется в OpenSpec change
+`openspec/changes/semantic-architecture-search/`: добавляется отдельный
+model-aware индекс элементов `architecture.yaml`, асинхронная индексация
+проекции и MCP `semantic_search_architecture`. Выдача сохраняет стабильный ID
+элемента, его тип и SHA архитектурной проекции; ACL проверяется до обращения к
+векторному индексу. Это связывает смысловой запрос агента с архитектурной
+границей, а не только с текстовым файлом.
+
 1. GPT-01…GPT-07 — снять UX и operational blockers, обнаруженные на живом
    стенде.
 2. GPT-08…GPT-13 — превратить текущую OpenSpec foundation и agent gateway в

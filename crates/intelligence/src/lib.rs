@@ -566,6 +566,18 @@ pub struct SemanticSpecRequirementHit {
     pub distance: f64,
 }
 
+/// One semantic hit over an architecture model element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticArchitectureElementHit {
+    pub repo_id: RepoId,
+    pub element_id: Uuid,
+    pub stable_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub source_sha: String,
+    pub distance: f64,
+}
+
 /// Phase 7, 7C: `ARCHITECTURE.md`'s own "VectorIndex" trait naming,
 /// swappable the same way [`Embedder`] is -- though [`PgVectorIndex`]
 /// (real pgvector, reusing this platform's own Postgres, the phase's own
@@ -806,6 +818,76 @@ impl PgVectorIndex {
                 requirement_key,
                 name,
                 text,
+                source_sha,
+                distance,
+            })
+            .collect())
+    }
+
+    /// Stores the current architecture element projection. The internal
+    /// element row id is stable across reimports when architecture.yaml
+    /// carries a stable_id, and the model stays part of the vector identity.
+    pub async fn upsert_architecture_element_embedding(
+        &self,
+        element_id: Uuid,
+        repo_id: RepoId,
+        stable_id: Option<&str>,
+        name: &str,
+        kind: &str,
+        source_sha: &str,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
+        let vector = pgvector::Vector::from(embedding.to_vec());
+        sqlx::query(
+            "INSERT INTO architecture_element_embedding \
+             (element_id, repo_id, stable_id, name, kind, source_sha, model_id, embedding) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (element_id, model_id) DO UPDATE SET repo_id = EXCLUDED.repo_id, stable_id = EXCLUDED.stable_id, name = EXCLUDED.name, kind = EXCLUDED.kind, source_sha = EXCLUDED.source_sha, embedding = EXCLUDED.embedding, created_at = now()",
+        )
+        .bind(element_id)
+        .bind(repo_id.as_uuid())
+        .bind(stable_id)
+        .bind(name)
+        .bind(kind)
+        .bind(source_sha)
+        .bind(model_id)
+        .bind(vector)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to store an architecture element embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Finds architecture model elements by meaning in one repository.
+    pub async fn search_architecture_elements(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticArchitectureElementHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        let rows: Vec<(Uuid, Option<String>, String, String, String, f64)> = sqlx::query_as(
+            "SELECT element_id, stable_id, name, kind, source_sha, (embedding <=> $3) AS distance \
+             FROM architecture_element_embedding WHERE repo_id = $1 AND model_id = $2 \
+             ORDER BY embedding <=> $3 LIMIT $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search architecture element embeddings: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(element_id, stable_id, name, kind, source_sha, distance)| SemanticArchitectureElementHit {
+                repo_id,
+                element_id,
+                stable_id,
+                name,
+                kind,
                 source_sha,
                 distance,
             })

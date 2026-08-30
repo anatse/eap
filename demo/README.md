@@ -53,7 +53,7 @@ retargeted from the parent branch to `main`. Finally all three grants are
 revoked and the next MCP call from each agent is rejected.
 
 The run writes a token-free `manifest.json`, machine-readable MCP responses,
-`result.json`, `run.log`, and eight PNG screenshots into a timestamped folder
+`result.json`, `run.log`, and nine PNG screenshots into a timestamped folder
 under `demo/evidence/`. Three of the screenshots are dedicated to the parallel
 stack: one for Agent 2, one for Agent 3, and one for the parent after merge with
 both children. `agent-two-before-parent-merge.json`,

@@ -1,0 +1,9 @@
+{
+  "agent": "agent-three",
+  "model_id": "boundary-agent",
+  "start_ms": 1788115515129,
+  "end_ms": 1788115532477,
+  "source_branch": "agent/session-boundary-regression-1788115451545888",
+  "commit": "e78fd5b609239ec79060a9f1f9d9ba9027860e4c",
+  "mr_id": "d8602711-c90d-4778-b89d-326c8130f8bf"
+}

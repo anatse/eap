@@ -1978,6 +1978,33 @@ pub struct SemanticSearchSpecificationsOutput {
     pub hits: Vec<SemanticSpecificationHitOutput>,
 }
 
+const SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_ARCH_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchArchitectureParams {
+    pub repo_id: Uuid,
+    /// Natural-language description of an architecture element or boundary.
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticArchitectureElementHitOutput {
+    pub element_id: Uuid,
+    pub stable_id: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub source_sha: String,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchArchitectureOutput {
+    pub hits: Vec<SemanticArchitectureElementHitOutput>,
+}
+
 const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
 const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
@@ -3727,6 +3754,54 @@ impl AgentGateway {
                     requirement_key: hit.requirement_key,
                     name: hit.name,
                     text: hit.text,
+                    source_sha: hit.source_sha,
+                    distance: hit.distance,
+                })
+                .collect(),
+        }))
+    }
+
+    /// GPT-10d / OpenSpec `semantic-architecture-search`: find architecture
+    /// model elements by meaning while retaining the author-controlled stable
+    /// id and the revision of the architecture projection.
+    #[tool(
+        name = "semantic_search_architecture",
+        description = "Find architecture model elements by meaning, returning stable IDs and the indexed source revision"
+    )]
+    async fn semantic_search_architecture(
+        &self,
+        Parameters(params): Parameters<SemanticSearchArchitectureParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchArchitectureOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_architecture", None).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_ARCH_MAX_LIMIT);
+        let query = format!("query: {}", params.query);
+        let query_embedding = self
+            .embedder
+            .embed(&[query])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_architecture_elements(repo_id, self.embedder.model_id(), &query_embedding, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic architecture search failed: {e}"), None))?;
+        Ok(Json(SemanticSearchArchitectureOutput {
+            hits: hits
+                .into_iter()
+                .map(|hit| SemanticArchitectureElementHitOutput {
+                    element_id: hit.element_id,
+                    stable_id: hit.stable_id,
+                    name: hit.name,
+                    kind: hit.kind,
                     source_sha: hit.source_sha,
                     distance: hit.distance,
                 })

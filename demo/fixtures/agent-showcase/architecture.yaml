@@ -1,0 +1,7 @@
+elements:
+  - id: ARCH-SESSION-AUTH
+    name: Session Authentication
+    kind: container
+    bindings:
+      - repo: agent-showcase
+        path_glob: src/auth/**

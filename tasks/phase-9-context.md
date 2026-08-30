@@ -1588,3 +1588,29 @@ agent showcase passed **44/44**. The token-free result is in
 `demo/evidence/agent-showcase-semantic-spec-20260830-rerun/`, including
 `06a-semantic-specification-search.json` and browser screenshots. The execution race and
 its correction are recorded in `tasks/semantic-specification-search-errors.md`.
+
+## 2026-08-30 — GPT-10d semantic architecture-element search
+
+The next bounded source is the projected architecture model. It is intentionally
+separate from files and OpenSpec requirements: an architecture element has an
+author-controlled stable ID, a C4 kind and a projection source SHA, while the
+database UUID is only the internal row identity. The new
+`semantic-architecture-search` change adds a model-aware vector table,
+default-branch update indexing with projection-freshness waiting, asynchronous
+backfill and the ACL-gated MCP tool `semantic_search_architecture`.
+
+The showcase fixture now declares `ARCH-SESSION-AUTH` in `architecture.yaml` and
+asserts that a natural-language query returns that stable ID plus the exact
+40-character source SHA. The real Minikube-backed run passed **45/45** after
+Liquibase applied **98 changesets**. The token-free artifact is
+`demo/evidence/agent-showcase-semantic-architecture-20260830/06b-semantic-architecture-search.json`;
+it returned `Session Authentication`, kind `container`, stable ID
+`ARCH-SESSION-AUTH` and source SHA
+`0b07cdeb4733745ca26e76cb98f5e7434f9d21b7`. Browser evidence from the same
+repository/MR run includes `09-architecture-model.png` and the existing
+parallel-agent/stacked-MR screenshots.
+
+No new execution failure was found in this slice. The preflight reported one
+non-blocking warning because `APP_GIT_CLONE_BASE_URL` is configured on the
+running server rather than exported in the caller shell; Kubernetes validation
+still passed in the scenario.
