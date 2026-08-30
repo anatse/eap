@@ -1,0 +1,6 @@
+{
+  "scenario": "agent-showcase-parallel-stacked",
+  "status": "passed",
+  "passed": 42,
+  "failed": 0
+}

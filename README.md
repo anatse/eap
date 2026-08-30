@@ -22,7 +22,10 @@ make that work.
 
 ## Current status
 
-**Phases 0 through 4 are done**, and Phase 7 is under way. In order:
+**Phases 0 through 4 are done.** Phase 7's agent substrate and the bounded
+Phase 9 specification-traceability slices are implemented and verified on the
+live Minikube-backed stand; follow-up work remains explicitly listed in
+`tasks/improve-gpt.md`.
 
 - **Phase 0** — the walking spine: `git clone`/`git push` over Smart HTTP, Keycloak JWT auth, a Postgres-backed repo-creation API, push events on Redpanda.
 - **Phase 1** — enterprise core: hierarchical orgs + casbin RBAC/ABAC, PAT/SSH auth, branch protection, forks, pluggable `BlobStore`/`SecretStore`, webhooks with HMAC signing and a bounded-retry DLQ, full audit trail.
@@ -30,6 +33,7 @@ make that work.
 - **Phase 3** — scale-out: multi-node ref-CAS load testing, `BlobStore` swappability proven, shared-FS validation, commit search (tantivy), pull mirrors, cluster membership, distributed tracing to OpenObserve.
 - **Phase 4** — advanced enterprise: a real `wasmtime` WASM plugin host wired into webhook payload transforms, partial clone/promisor remote, Kata Containers `runtimeClass` readiness (design artifacts in [`k8s/`](k8s/); cluster validation explicitly deferred — no k8s tooling in this sandbox).
 - **Phase 7** (done) — code intelligence & agent substrate: an MCP server ([`crates/agentgw`](crates/agentgw)) exposing thirteen typed tools — repo browse/search (keyword and semantic), propose-a-change + open-MR (structurally propose-not-merge), an agent-activity ledger, a real `rust-analyzer`/SCIP code-intelligence graph, a rationale graph answering "why does this commit look like this", a real local-ONNX semantic index over commit messages (all in [`crates/intelligence`](crates/intelligence)), and a real ephemeral Kubernetes sandbox that checks out and validates a proposed change before an MR opens — over the exact same casbin ACLs the REST API enforces. See "Trying out the Agent Gateway (MCP)" below.
+- **Phase 9** (bounded slices 9a–9g done) — OpenSpec is projected into stable requirements and System-level changes; changes can span repositories with immutable baselines, coordinated agent workspaces, task adoption, traceability to commits/MRs, advisory drift checks, and ACL-aware impact analysis. The live multi-agent evidence is kept under [`demo/evidence/`](demo/evidence/).
 
 The **web UI** (React + Tailwind + shadcn/ui) covers login, repo browse with syntax highlighting, commit history/blame, the org/admin console, full MR review (diff, inline comments, approvals), check-run status, code search, mirror/cluster dashboards, SSH key management, and repo forking — driven end-to-end against the real backend, never a mock (`web/e2e/`).
 
@@ -137,7 +141,7 @@ curl -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
 ```
 
-Thirteen tools today, in seven groups:
+Agent Gateway tools today, in seven groups:
 
 - **Browse & search** (`Action::Read`) — `list_repositories`, `get_repo_tree`,
   `get_file_content`, `search_commits` (full-text over commit
@@ -177,15 +181,16 @@ Thirteen tools today, in seven groups:
   in one call. `record_decision` (`Action::Read`, the same standing
   `submit_review`/`open_merge_request` already have) attaches a "why" —
   a title/body — to a commit sha, an MR, or both.
-- **Semantic search** (7C) — `semantic_search_commits` embeds a
+- **Semantic search** (7C/GPT-10a) — `semantic_search_commits` embeds a
   natural-language query with a real local ONNX model (`fastembed`,
-  `BAAI/bge-small-en-v1.5`, no external API key, no network call once
+  `intfloat/multilingual-e5-small`, no external API key, no network call once
   cached) and finds real nearest neighbors over indexed commit messages
   via pgvector — matches by meaning ("a user cannot sign into their
   account" finds a commit about expired session tokens), not keywords,
   the semantic counterpart to `search_commits`'s full-text search over
-  the identical corpus. Single-repo only, unlike `search_commits`'s
-  optional cross-repo scope — a real, deliberate limit, not an oversight.
+  the identical corpus. `semantic_search_files` extends the same model to
+  current text files and returns the indexed blob SHA, so an agent can inspect
+  exactly the version it found. Both tools are single-repository and ACL-gated.
 - **Ephemeral validation sandbox** (7F) — `validate_proposed_change`
   checks out a real ref inside a real, short-lived Kubernetes `Job`
   (Kata-isolated when the deployment has `APP_KATA_RUNTIME_CLASS`

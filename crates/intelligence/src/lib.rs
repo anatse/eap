@@ -528,6 +528,17 @@ pub struct SemanticHit {
     pub distance: f64,
 }
 
+/// One semantic hit over a repository file. The blob oid is returned with
+/// the path so an agent can fetch the exact indexed version instead of
+/// silently reading a newer branch tip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticFileHit {
+    pub repo_id: RepoId,
+    pub path: String,
+    pub blob_oid: String,
+    pub distance: f64,
+}
+
 /// Phase 7, 7C: `ARCHITECTURE.md`'s own "VectorIndex" trait naming,
 /// swappable the same way [`Embedder`] is -- though [`PgVectorIndex`]
 /// (real pgvector, reusing this platform's own Postgres, the phase's own
@@ -563,6 +574,72 @@ pub struct PgVectorIndex {
 impl PgVectorIndex {
     pub fn new(db_pool: PgPool) -> Self {
         Self { db_pool }
+    }
+
+    /// Stores the embedding for the current content of one path. Replaying
+    /// a push is safe: `(repo, path, model)` is the file-content identity,
+    /// while `blob_oid` tells readers which exact content was embedded.
+    pub async fn upsert_file_embedding(&self, repo_id: RepoId, path: &str, blob_oid: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
+        let vector = pgvector::Vector::from(embedding.to_vec());
+        sqlx::query(
+            "INSERT INTO file_embedding (repo_id, path, blob_oid, model_id, embedding) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (repo_id, path, model_id) DO UPDATE SET blob_oid = EXCLUDED.blob_oid, embedding = EXCLUDED.embedding, created_at = now()",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(path)
+        .bind(blob_oid)
+        .bind(model_id)
+        .bind(vector)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to store a file embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Removes all model versions of a path after a Git deletion.
+    pub async fn delete_file_embedding(&self, repo_id: RepoId, path: &str) -> Result<()> {
+        sqlx::query("DELETE FROM file_embedding WHERE repo_id = $1 AND path = $2")
+            .bind(repo_id.as_uuid())
+            .bind(path)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete a file embedding: {e}")))?;
+        Ok(())
+    }
+
+    /// Repository deletion cleanup, mirroring `CommitSearchIndex::delete_repo`.
+    pub async fn delete_file_embeddings_for_repo(&self, repo_id: RepoId) -> Result<()> {
+        sqlx::query("DELETE FROM file_embedding WHERE repo_id = $1")
+            .bind(repo_id.as_uuid())
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to delete file embeddings for repository: {e}")))?;
+        Ok(())
+    }
+
+    /// Finds current-file embeddings by cosine distance. ACL filtering is
+    /// intentionally left to the MCP/API caller, exactly as for commit
+    /// semantic search; this store has no authorization context.
+    pub async fn search_files(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticFileHit>> {
+        let vector = pgvector::Vector::from(query_embedding.to_vec());
+        let rows: Vec<(String, String, f64)> = sqlx::query_as(
+            "SELECT path, blob_oid, (embedding <=> $3) AS distance FROM file_embedding \
+             WHERE repo_id = $1 AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(vector)
+        .bind(limit)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to search file embeddings: {e}")))?;
+        Ok(rows.into_iter().map(|(path, blob_oid, distance)| SemanticFileHit { repo_id, path, blob_oid, distance }).collect())
     }
 }
 

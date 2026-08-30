@@ -1,0 +1,1 @@
+{"source_sha":"8b511069c26e4af12fc4dc29310df4a930af9310","last_good_sha":"8b511069c26e4af12fc4dc29310df4a930af9310","parse_error":null,"scope":"REPOSITORY","system_id":null,"capabilities":[{"key":"session-authentication","title":"Session Authentication","purpose":"Reject expired sessions consistently at the platform boundary.","requirement_count":1}],"findings":[]}

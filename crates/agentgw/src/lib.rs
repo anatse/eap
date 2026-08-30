@@ -1898,6 +1898,32 @@ pub struct SemanticSearchCommitsOutput {
     pub hits: Vec<SemanticCommitHit>,
 }
 
+const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
+const SEMANTIC_SEARCH_FILES_MAX_LIMIT: i64 = 50;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SemanticSearchFilesParams {
+    pub repo_id: Uuid,
+    /// A natural-language description of the file or behavior the agent is
+    /// looking for. This is embedded as an E5 query and compared with the
+    /// indexed file passages, not matched by literal keywords.
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticFileHitOutput {
+    pub path: String,
+    pub blob_oid: String,
+    pub distance: f64,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SemanticSearchFilesOutput {
+    pub hits: Vec<SemanticFileHitOutput>,
+}
+
 const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
 const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
@@ -3513,6 +3539,47 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
 
         Ok(Json(SemanticSearchCommitsOutput { hits: hits.into_iter().map(|h| SemanticCommitHit { sha: h.sha, distance: h.distance }).collect() }))
+    }
+
+    /// GPT-10a / OpenSpec `semantic-file-search`: find files by meaning,
+    /// not by literal text. The returned blob oid is the version that was
+    /// embedded; the caller can use `get_file_content` with that revision
+    /// to inspect the exact passage. Repository authorization happens
+    /// before embedding and querying, so the vector store cannot become an
+    /// ACL bypass.
+    #[tool(
+        name = "semantic_search_files",
+        description = "Find repository files by meaning, not keywords, using ACL-filtered vector search"
+    )]
+    async fn semantic_search_files(
+        &self,
+        Parameters(params): Parameters<SemanticSearchFilesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<SemanticSearchFilesOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_files", None).await?;
+        if params.query.trim().is_empty() {
+            return Err(McpError::invalid_request("query must not be empty", None));
+        }
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_FILES_MAX_LIMIT);
+        let query = format!("query: {}", params.query);
+        let query_embedding = self
+            .embedder
+            .embed(&[query])
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
+        let hits = self
+            .vector_index
+            .search_files(repo_id, self.embedder.model_id(), &query_embedding, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("semantic file search failed: {e}"), None))?;
+        Ok(Json(SemanticSearchFilesOutput {
+            hits: hits.into_iter().map(|hit| SemanticFileHitOutput { path: hit.path, blob_oid: hit.blob_oid, distance: hit.distance }).collect(),
+        }))
     }
 
     /// Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace:

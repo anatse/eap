@@ -1,0 +1,240 @@
+//! Semantic file-content indexer (GPT-10a / OpenSpec `semantic-file-search`).
+//!
+//! This is the vector counterpart of `code_search_indexer`: it consumes the
+//! same repository update event and indexes the net text-file state at the
+//! pushed tip. The vector row records the blob oid, so an agent can retrieve
+//! exactly the content it searched rather than confusing a current file with
+//! an older embedding. Binary, generated, vendored and oversized files are
+//! excluded with the same safety boundary as full-text code search.
+
+use crate::dlq::{run_with_dlq, HandlerOutcome};
+use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
+use common::{Oid, RepoId};
+use git::{ChangeKind, GitBackend};
+use intelligence::{Embedder, PgVectorIndex};
+use metadata::MetadataRepository;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const MAX_RETRIES: u32 = 5;
+const DLQ_TOPIC: &str = "semantic-file-indexer.dlq";
+const GROUP_ID: &str = "semantic-file-indexer";
+const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+const VENDORED_SEGMENTS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", ".git"];
+
+fn excluded(path: &str, size: usize) -> bool {
+    size > MAX_FILE_BYTES || git::has_binary_extension(path) || path.split('/').any(|part| VENDORED_SEGMENTS.contains(&part))
+}
+
+fn embedding_text(path: &str, content: &str) -> String {
+    // E5 models distinguish query/passages by prefix. Keeping the path in
+    // the passage improves retrieval for agents asking about a named file.
+    format!("passage: file {path}\n{content}")
+}
+
+pub fn spawn_consumer(
+    brokers: &str,
+    git_backend: Arc<dyn GitBackend>,
+    embedder: Arc<dyn Embedder>,
+    vector_index: Arc<PgVectorIndex>,
+) -> tokio::task::JoinHandle<()> {
+    let consumer: StreamConsumer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set("group.id", GROUP_ID)
+        .set("auto.offset.reset", "latest")
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap_or_else(|e| panic!("failed to create the semantic-file-indexer consumer: {e}"));
+    consumer
+        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::REPOSITORY_DELETED_TOPIC])
+        .expect("failed to subscribe to repository update/deletion topics");
+
+    let brokers = brokers.to_string();
+    tokio::spawn(async move {
+        run_with_dlq(consumer, &brokers, DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
+            let git_backend = git_backend.clone();
+            let embedder = embedder.clone();
+            let vector_index = vector_index.clone();
+            async move {
+                if topic == events::REPOSITORY_DELETED_TOPIC {
+                    delete(vector_index.as_ref(), &payload).await
+                } else {
+                    index(git_backend.as_ref(), embedder.as_ref(), vector_index.as_ref(), &payload).await
+                }
+            }
+        })
+        .await;
+    })
+}
+
+fn parse_repo(value: &str) -> std::result::Result<RepoId, HandlerOutcome> {
+    Uuid::parse_str(value)
+        .map(RepoId::new)
+        .map_err(|e| HandlerOutcome::Poison(format!("repository id is not a UUID: {e}")))
+}
+
+fn is_deletion(oid: &str) -> bool {
+    oid.chars().all(|c| c == '0')
+}
+
+async fn delete(vector_index: &PgVectorIndex, payload: &[u8]) -> HandlerOutcome {
+    let event: RepositoryDeleted = match serde_json::from_slice(payload) {
+        Ok(event) => event,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryDeleted payload: {e}")),
+    };
+    let repo_id = match parse_repo(&event.repo) {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    match vector_index.delete_file_embeddings_for_repo(repo_id).await {
+        Ok(()) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to delete semantic file embeddings for {repo_id}: {e}")),
+    }
+}
+
+async fn flush(
+    repo_id: RepoId,
+    embedder: &dyn Embedder,
+    vector_index: &PgVectorIndex,
+    batch: &mut Vec<(String, String, String)>,
+) -> common::Result<usize> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let texts: Vec<String> = batch.iter().map(|(path, _, content)| embedding_text(path, content)).collect();
+    let embeddings = embedder.embed(&texts).await?;
+    if embeddings.len() != batch.len() {
+        return Err(common::Error::Other(format!("embedder returned {} vectors for {} files", embeddings.len(), batch.len())));
+    }
+    for ((path, blob_oid, _), embedding) in batch.iter().zip(embeddings.iter()) {
+        vector_index.upsert_file_embedding(repo_id, path, blob_oid, embedder.model_id(), embedding).await?;
+    }
+    let count = batch.len();
+    batch.clear();
+    Ok(count)
+}
+
+pub(crate) async fn index(
+    git_backend: &dyn GitBackend,
+    embedder: &dyn Embedder,
+    vector_index: &PgVectorIndex,
+    payload: &[u8],
+) -> HandlerOutcome {
+    let event: RepositoryUpdated = match serde_json::from_slice(payload) {
+        Ok(event) => event,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
+    };
+    if is_deletion(&event.new) {
+        return HandlerOutcome::Handled;
+    }
+    let repo_id = match parse_repo(&event.repo) {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    let Ok(new_oid) = Oid::new(event.new.clone()) else {
+        return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a real oid: {}", event.new));
+    };
+    let old_oid = if is_deletion(&event.old) {
+        match Oid::new(git::EMPTY_TREE_OID.to_string()) {
+            Ok(oid) => oid,
+            Err(e) => return HandlerOutcome::Poison(format!("EMPTY_TREE_OID is invalid: {e}")),
+        }
+    } else {
+        match Oid::new(event.old.clone()) {
+            Ok(oid) => oid,
+            Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
+        }
+    };
+    let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone()).await {
+        Ok(diff) => diff,
+        Err(e) => return HandlerOutcome::Retry(format!("diff_tree failed for {repo_id}: {e}")),
+    };
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    for change in diff.files {
+        if let ChangeKind::Renamed { from, .. } = &change.kind {
+            if let Err(e) = vector_index.delete_file_embedding(repo_id, from).await {
+                return HandlerOutcome::Retry(format!("failed to remove renamed file embedding: {e}"));
+            }
+        }
+        if matches!(change.kind, ChangeKind::Deleted) {
+            if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {
+                return HandlerOutcome::Retry(format!("failed to remove deleted file embedding: {e}"));
+            }
+            continue;
+        }
+        let bytes = match git_backend.read_blob_at_path(repo_id, new_oid.clone(), &change.path).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(e) => return HandlerOutcome::Retry(format!("failed to read {}: {e}", change.path)),
+        };
+        if excluded(&change.path, bytes.len()) {
+            if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {
+                return HandlerOutcome::Retry(format!("failed to remove excluded file embedding: {e}"));
+            }
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {
+                return HandlerOutcome::Retry(format!("failed to remove binary file embedding: {e}"));
+            }
+            continue;
+        };
+        batch_bytes += content.len();
+        batch.push((change.path, change.new_oid.map(|oid| oid.to_string()).unwrap_or_default(), content));
+        if batch_bytes >= MAX_BATCH_BYTES {
+            if let Err(e) = flush(repo_id, embedder, vector_index, &mut batch).await {
+                return HandlerOutcome::Retry(format!("failed to index semantic files: {e}"));
+            }
+            batch_bytes = 0;
+        }
+    }
+    match flush(repo_id, embedder, vector_index, &mut batch).await {
+        Ok(_) => HandlerOutcome::Handled,
+        Err(e) => HandlerOutcome::Retry(format!("failed to index semantic files: {e}")),
+    }
+}
+
+/// Replays each repository's current default branch through the same event
+/// handler used for pushes. It is deliberately spawned by `main`; semantic
+/// search may be incomplete during recovery, but startup stays available.
+pub async fn backfill_all_repositories(
+    metadata: Arc<dyn MetadataRepository>,
+    git_backend: Arc<dyn GitBackend>,
+    embedder: Arc<dyn Embedder>,
+    vector_index: Arc<PgVectorIndex>,
+) -> usize {
+    let Ok(repo_ids) = metadata.list_all_repository_ids().await else { return 0 };
+    let mut total = 0;
+    for repo_id in repo_ids {
+        let Ok(Some(branch)) = git_backend.resolve_head(repo_id).await else { continue };
+        let Ok(refs) = git_backend.list_refs(repo_id).await else { continue };
+        let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.to_string()) else { continue };
+        let event = RepositoryUpdated { repo: repo_id.to_string(), r#ref: format!("refs/heads/{branch}"), old: "0".repeat(40), new: tip };
+        if matches!(index(git_backend.as_ref(), embedder.as_ref(), vector_index.as_ref(), &serde_json::to_vec(&event).unwrap()).await, HandlerOutcome::Handled) {
+            total += 1;
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_binary_generated_vendored_and_oversized_files() {
+        assert!(excluded("target/debug/app", 1));
+        assert!(excluded("src/logo.png", 1));
+        assert!(excluded("vendor/lib.rs", 1));
+        assert!(excluded("src/lib.rs", MAX_FILE_BYTES + 1));
+        assert!(!excluded("src/lib.rs", 100));
+    }
+
+    #[test]
+    fn passage_contains_path_and_e5_prefix() {
+        assert_eq!(embedding_text("src/auth.rs", "fn login() {}"), "passage: file src/auth.rs\nfn login() {}");
+    }
+}

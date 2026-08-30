@@ -25,15 +25,15 @@ MCP**. Anything else is a second OpenSpec CLI.
 
 | Slice | Scope | State |
 |---|---|---|
-| **9a** | System + specs foundation — `organization.kind`, `system_repository`, stable `REQ`/`CAP` identity, spec projection | `TODO` |
-| **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `DOING` |
-| **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `TESTED` |
+| **9a** | System + specs foundation — `organization.kind`, `system_repository`, stable `REQ`/`CAP` identity, spec projection | `DONE` |
+| **9b** | System-level changes — `spec_change` ⟂ N × `repository_change`, declared scope, baseline snapshot | `DONE` |
+| **9c** | Agent-native SDD — MCP read tools, adopt change tasks into `agent_task` | `DONE` |
 | — | **← payoff point: dogfood on this monorepo (N=1) →** | |
-| **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `DOING` |
+| **9d** | Multi-repo agent workspace — coordinated branches, workspace status/diff, task routing | `DONE` |
 | — | **← dogfood on the real 16-repository system →** | |
-| **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `TESTED` |
-| **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `DOING` |
-| **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (8h external IDs available) | `TESTED` |
+| **9e** | Traceability — requirement → repository_change → agent_task → commit/MR | `DONE` |
+| **9f** | Coverage + structural drift as a check run through the existing Merge Gate | `DONE` |
+| **9g** | Impact analysis — `arch_binding` join + `.gitmodules` graph (8h external IDs available) | `DONE` |
 
 9d–9g stay undecomposed until work begins — the same "decompose an XL only when it starts"
 convention Phases 7 and 8 already use, and here it is load-bearing: **9d/9e are deliberately
@@ -51,8 +51,8 @@ identity slice can make `from`/`to` rename-safe as a separate migration.
 |---|---|---|---|---|
 | **9g-0** | Decompose the impact query and lock the factual edge shape | A change to a shared repository has an explainable source: explicit architecture binding or an ordinary `.gitmodules` edge; no semantic/import heuristic is used | Opus | `DONE` |
 | **9g-1** | Parse `.gitmodules` into bounded dependency edges | Real Git INI shape, comments and extra keys accepted; incomplete sections, duplicate checkout paths, oversized lines and excessive submodule count are rejected; parser is I/O-free | Sonnet | `DONE` |
-| **9g-2** | Resolve raw submodule URLs to platform repositories and join explicit architecture stable IDs to bindings | ACL-filtered impact result lists affected repositories, paths, architecture elements and evidence; unresolved/legacy names are reported as gaps, never guessed | Opus | `TESTED` |
-| **9g-3** | Expose the result through REST and MCP and dogfood it on a multi-repository fixture | Same result over both agent and human surfaces; negative ACL test; one real shared-library change demonstrates the affected-repository list | Sonnet | `TESTED` |
+| **9g-2** | Resolve raw submodule URLs to platform repositories and join explicit architecture stable IDs to bindings | ACL-filtered impact result lists affected repositories, paths, architecture elements and evidence; unresolved/legacy names are reported as gaps, never guessed | Opus | `DONE` |
+| **9g-3** | Expose the result through REST and MCP and dogfood it on a multi-repository fixture | Same result over both agent and human surfaces; negative ACL test; one real shared-library change demonstrates the affected-repository list | Sonnet | `DONE` |
 
 ---
 
@@ -74,35 +74,35 @@ identity slice can make `from`/`to` rename-safe as a separate migration.
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
 | **9b-1a** | Schema + parser + store for `openspec/changes/<slug>/`: `spec_change` (system-scoped, `created_from_sha`), `spec_change_delta` (`requirement_id`, `ADDED`/`MODIFIED`/`REMOVED`), `spec_change_task`. **No `parent_change_id` (D17)** | Parser tests over the real OpenSpec CLI's own output; a delta referencing a not-yet-existing requirement (`ADDED`) is valid, not an error | Sonnet | `DONE` |
-| **9b-1b** | Wire change projection into the existing `spec_import.rs` push trigger (parse everything, then write — a broken change file leaves the last good projection intact) + minimal REST read so the slice is verifiable end to end | **A real push of a real `openspec/changes/<slug>/` tree projects, read back over real HTTP**; an archived change projects under its slug with `archived_at` set | Sonnet | `TESTED` |
-| **9b-2** | `repository_change`: scope declared in `openspec/changes/<slug>/scope.yaml`, lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` (**D15**). **Reconciling upsert on `(spec_change_id, repo_id)` — never wholesale replace (D19)** | A change declaring 3 repositories shows 3 `PLANNED` rows before any agent starts. **Then: advance one to `IN_PROGRESS`, push an unrelated edit to the spec repo, and prove the status survived** — this is the test that fails if D19 is violated | Sonnet | `TESTED` |
-| **9b-3** | `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)` — immutable baseline covering the `SPEC` repo and implementation repos uniformly (**D16**) | Taking a snapshot pins every scoped repository's real current sha; a later push to any of them does not alter the recorded snapshot | Sonnet | `TESTED` |
-| **9b-4** | REST read: changes, one change with its deltas, tasks, scope and snapshot | Real HTTP against a real projected change | Sonnet | `TESTED` |
-| **9b-5** | **Falsification of `N = 1`.** Import 2–3 repositories from the real 16-repository system as pull mirrors; declare a `spec_change` spanning them; drive it through scope + snapshot | A change genuinely spanning three real repositories with real history projects correctly. **Any place that silently assumed a single repository is found here, not in 9d** | Sonnet | `TESTED` |
+| **9b-1b** | Wire change projection into the existing `spec_import.rs` push trigger (parse everything, then write — a broken change file leaves the last good projection intact) + minimal REST read so the slice is verifiable end to end | **A real push of a real `openspec/changes/<slug>/` tree projects, read back over real HTTP**; an archived change projects under its slug with `archived_at` set | Sonnet | `DONE` |
+| **9b-2** | `repository_change`: scope declared in `openspec/changes/<slug>/scope.yaml`, lifecycle `PLANNED → READY → IN_PROGRESS → COMPLETED → VERIFIED → MERGED` (**D15**). **Reconciling upsert on `(spec_change_id, repo_id)` — never wholesale replace (D19)** | A change declaring 3 repositories shows 3 `PLANNED` rows before any agent starts. **Then: advance one to `IN_PROGRESS`, push an unrelated edit to the spec repo, and prove the status survived** — this is the test that fails if D19 is violated | Sonnet | `DONE` |
+| **9b-3** | `spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at)` — immutable baseline covering the `SPEC` repo and implementation repos uniformly (**D16**) | Taking a snapshot pins every scoped repository's real current sha; a later push to any of them does not alter the recorded snapshot | Sonnet | `DONE` |
+| **9b-4** | REST read: changes, one change with its deltas, tasks, scope and snapshot | Real HTTP against a real projected change | Sonnet | `DONE` |
+| **9b-5** | **Falsification of `N = 1`.** Import 2–3 repositories from the real 16-repository system as pull mirrors; declare a `spec_change` spanning them; drive it through scope + snapshot | A change genuinely spanning three real repositories with real history projects correctly. **Any place that silently assumed a single repository is found here, not in 9d** | Sonnet | `DONE` |
 
 ## 9c — Agent-native SDD
 
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
-| **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `TESTED` |
-| **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `TESTED` |
-| **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `TESTED` |
+| **9c-1** | MCP read tools: `list_capabilities`, `get_requirement`, `list_spec_changes`, `get_spec_change` (including scope and snapshot) | A real agent PAT reads a real change over the real `/mcp` route | Sonnet | `DONE` |
+| **9c-2** | **Adoption:** `agent_task` gains a nullable link to `spec_change_task` + `repository_change`; MCP/REST action adopts a change's tasks into the repo-scoped queue and moves that `repository_change` to `IN_PROGRESS` | An agent adopts, claims, completes — links intact end to end. A reimport during the process does not disturb the queue (**D19** again, from the other side) | Sonnet | `DONE` |
+| **9c-3** | **Dogfood.** Write a real `openspec/` for this repository (specs for one existing capability + one real change), then **build the next platform feature through the loop** rather than through `tasks/*.md` | The feature ships having gone spec → change → task → commit, and the loop's real friction is written up in `phase-9-context.md` — that write-up is what shapes 9d/9e | Sonnet | `DONE` |
 
 ## 9d — Multi-repository agent workspace
 
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
-| **9d-1** | Read-only workspace status over MCP: compare every readable implementation repository's live default-branch tip with the immutable change snapshot, retaining lifecycle state and ACL filtering | A real agent reads three repositories and gets `baseline_sha`, `current_sha`, branch and explicit `diverged`; a real post-snapshot change makes `diverged` true | Sonnet | `TESTED` |
-| **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `TESTED` |
-| **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `TESTED` |
+| **9d-1** | Read-only workspace status over MCP: compare every readable implementation repository's live default-branch tip with the immutable change snapshot, retaining lifecycle state and ACL filtering | A real agent reads three repositories and gets `baseline_sha`, `current_sha`, branch and explicit `diverged`; a real post-snapshot change makes `diverged` true | Sonnet | `DONE` |
+| **9d-2** | Coordinated branch creation for a System change, with one branch per scoped repository and durable workspace identity | A real agent creates a workspace across three repositories; repeated request is idempotent and partial failure is visible, not silently reported as success | Sonnet | `DONE` |
+| **9d-3** | Workspace-level diff and task routing over the coordinated branches | A real agent receives only changed files and tasks from readable repositories, with repository and source-task links preserved | Sonnet | `DONE` |
 
 ## 9e — Specification-to-artifact traceability
 
 | # | Task | DoD | Model | Status |
 |---|---|---|---|---|
-| **9e-1** | Add explicit nullable `repository_change`, `agent_task`, commit and Merge Request references to agent provenance; validate the pair against the adopted task | Agent-created artifacts retain factual links; legacy rows remain readable without invented links | Sonnet | `TESTED` |
-| **9e-2** | Add MCP `get_change_trace` with requirement deltas, repository lifecycle rows, adopted tasks and artifact rows | One read reconstructs the full chain and independently filters unreadable repository groups | Opus | `TESTED` |
-| **9e-3** | Surface trace links in Agent Activity and verify the live flow | The live fixture creates a task, commit and MR through MCP, then reads all links back; evidence is stored under `demo/evidence/phase9e-live-20260829-4` | Sonnet | `TESTED` |
+| **9e-1** | Add explicit nullable `repository_change`, `agent_task`, commit and Merge Request references to agent provenance; validate the pair against the adopted task | Agent-created artifacts retain factual links; legacy rows remain readable without invented links | Sonnet | `DONE` |
+| **9e-2** | Add MCP `get_change_trace` with requirement deltas, repository lifecycle rows, adopted tasks and artifact rows | One read reconstructs the full chain and independently filters unreadable repository groups | Opus | `DONE` |
+| **9e-3** | Surface trace links in Agent Activity and verify the live flow | The live fixture creates a task, commit and MR through MCP, then reads all links back; evidence is stored under `demo/evidence/phase9e-live-20260829-4` | Sonnet | `DONE` |
 
 ## 9f — Coverage + structural drift
 
@@ -110,7 +110,7 @@ identity slice can make `from`/`to` rename-safe as a separate migration.
 |---|---|---|---|---|
 | **9f-1** | Project the factual coverage chain `requirement delta → repository_change → adopted agent_task → commit/MR` into a normal `spec/traceability` check run. Keep requirement coverage explicitly change-level until the data model gains requirement-to-file/test links | A check run lists every delta and its scope/task/artifact coverage; no source-to-requirement relationship is invented | Sonnet | `DONE` |
 | **9f-2** | Detect structural drift from platform-owned facts: a completed repository change without a commit/MR artifact, and a recorded artifact commit that is not an ancestor of the checked commit | A real check run contains named findings for both cases; invalid/unresolvable git objects are findings, not silent green output | Opus | `DONE` |
-| **9f-3** | Trigger the check on a default-branch push or an open-MR branch and feed it through the existing Merge Gate check-run aggregation | A real push produces `spec/traceability` at that push SHA; the default posture is advisory (`success` with visible findings), preserving the existing safe non-blocking policy | Sonnet | `TESTED` |
+| **9f-3** | Trigger the check on a default-branch push or an open-MR branch and feed it through the existing Merge Gate check-run aggregation | A real push produces `spec/traceability` at that push SHA; the default posture is advisory (`success` with visible findings), preserving the existing safe non-blocking policy | Sonnet | `DONE` |
 
 ### 9f boundary
 

@@ -1503,3 +1503,38 @@ push the endpoint returned `pending` with the old `source_sha`; the next poll re
 The same error still exists as a narrower search concern: code/commit/semantic indexers do
 not yet expose one shared freshness endpoint. Demo polling remains the honest mitigation;
 no search readiness is claimed by the OpenSpec status route.
+
+## 2026-08-30 — Phase 9 closure and GPT-10a semantic file search
+
+Commit `ad558bf` (`feat: complete agent showcase and OpenSpec traceability slices`) is now
+present on `master`. The task table was reconciled from `TESTED`/`DOING` to `DONE` only for
+9a–9g rows whose live evidence already existed; the historical notes above retain the earlier
+"not committed" wording as an audit trail.
+
+The next OpenSpec change is `openspec/changes/semantic-file-search/`. It deliberately starts
+with one bounded source type: current text files. Merge Requests, ADRs and OpenSpec documents
+remain separate follow-ups because their source identity and freshness rules differ.
+
+Implementation:
+
+- migration `0074-semantic-file-embedding.sql` adds model-aware `file_embedding` rows keyed by
+  repository, path and model, with the exact indexed `blob_oid`;
+- `semantic_file_indexer` consumes repository update/deletion events, removes stale paths,
+  embeds changed text files in bounded batches and backfills default branches asynchronously;
+- MCP `semantic_search_files` checks repository read access before embedding/querying and
+  returns path, blob oid and cosine distance.
+
+Verification:
+
+- Liquibase applied **95 changesets** to the Minikube-backed PostgreSQL instance;
+- server MCP integration test passed **1/1**, indexer unit tests **2/2**, and
+  `cargo check -p intelligence -p agentgw -p server --tests` passed;
+- the real HTTPS agent showcase passed **42/42**, including push → semantic file embedding →
+  MCP retrieval, exact blob identity, Kubernetes validation, two parallel agents and stacked
+  Merge Requests. Token-free evidence and screenshots are in
+  `demo/evidence/agent-showcase-semantic-20260830/`.
+
+The semantic file change's own live acceptance is now met by that showcase; its remaining
+unchecked task is the broader GPT-10 follow-up for Merge Request, ADR and OpenSpec-document
+sources. The existing search freshness limitation remains explicit: code/commit/semantic
+indexers still do not expose one shared freshness endpoint.

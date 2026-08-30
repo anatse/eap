@@ -160,7 +160,7 @@ echo "== 3. Mint a scoped agent grant and establish MCP =="
 PAT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" \
   -H 'Content-Type: application/json' -d "$(jq -n \
     --arg repo "$REPO_ID" \
-    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
+    '{name:"agent-showcase-one-run",kind:"agent",repo_ids:[$repo],path_globs:["","openspec/*","src/*","tests/*"],tool_allowlist:["list_repositories","get_repo_tree","get_file_content","search_commits","semantic_search_commits","semantic_search_files","validate_proposed_change","propose_file_change","open_merge_request","get_merge_request","list_mr_reviews","submit_review","get_diff","list_agent_activity","index_repository","find_code_references","explain_commit","record_decision"]}')")" || fail "POST /pats failed"
 PAT_ID="$(echo "$PAT_RESPONSE" | jq -r '.id')"
 AGENT_PAT="$(echo "$PAT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != "null" ] || fail "scoped PAT was not returned"
@@ -231,6 +231,21 @@ done
 echo "$SEMANTIC" >"$ARTIFACT_DIR/10-semantic-search.json"
 [ "$FOUND" = "1" ] || fail "semantic vector index did not return a hit within 60 seconds: $SEMANTIC"
 pass "semantic_search_commits returned a real pgvector nearest-neighbor hit"
+
+echo "== 5a. GPT-10a -- semantic_search_files returns a source path and blob identity =="
+SEMANTIC_FILES="{}"
+FILE_FOUND=0
+i=0
+while [ "$i" -lt 8 ]; do
+  SEMANTIC_FILES="$(mcp_call semantic_search_files "$(jq -n --arg id "$REPO_ID" '{repo_id:$id,query:"a source file that rejects sessions after expiration",limit:5}')" 2>/dev/null || echo '{}')"
+  if echo "$SEMANTIC_FILES" | jq -e '.hits | length >= 1' >/dev/null 2>&1; then FILE_FOUND=1; break; fi
+  i=$((i + 1))
+  [ "$i" -lt 8 ] && sleep 4
+done
+echo "$SEMANTIC_FILES" >"$ARTIFACT_DIR/10a-semantic-file-search.json"
+[ "$FILE_FOUND" = "1" ] || fail "semantic file index did not return a hit within 32 seconds: $SEMANTIC_FILES"
+echo "$SEMANTIC_FILES" | jq -e '.hits[0].path and (.hits[0].blob_oid | length == 40)' >/dev/null || fail "semantic file hit has no inspectable path/blob identity: $SEMANTIC_FILES"
+pass "semantic_search_files returned a real path with its indexed blob identity"
 
 echo "== 6. Agent proposes a multi-file change and validates it in isolation =="
 BRANCH="agent/implement-expired-session-$SUFFIX"

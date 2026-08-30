@@ -102,6 +102,19 @@ validation может быть пропущена, а `AGENT_REQUIRE_KUBERNETES=
 ошибкой. На текущем Minikube-стенде preflight прошёл: 10 проверок, 0
 предупреждений, 0 ошибок. Скрипты дополнительно прошли `sh -n`.
 
+Сводка по следующим срезам: `GPT-08` и `GPT-09` закрыты реализацией Phase 9b/9c;
+`GPT-14` и `GPT-15` — Phase 9d–9g; `GPT-16` — stacked Merge Requests. Их живые
+прогоны и артефакты зафиксированы в `tasks/phase-9-context.md` и `demo/evidence/`,
+а коммитный срез закрыт коммитом `ad558bf`.
+
+`GPT-10a` реализован 30.08.2026 как первый под-срез GPT-10: семантический поиск
+текущих текстовых файлов. Добавлены model-aware `file_embedding` с `blob_oid`,
+push/deletion индексатор, асинхронный backfill и MCP `semantic_search_files` с
+проверкой ACL до обращения к векторному индексу. Проверка: Liquibase 95/95,
+серверный тест 1/1, индексатор 2/2, live agent showcase 42/42. Источники GPT-10
+для Merge Requests, ADR и OpenSpec-документов ещё не реализованы и вынесены в
+следующий OpenSpec change.
+
 1. GPT-01…GPT-07 — снять UX и operational blockers, обнаруженные на живом
    стенде.
 2. GPT-08…GPT-13 — превратить текущую OpenSpec foundation и agent gateway в

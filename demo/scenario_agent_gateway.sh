@@ -12,7 +12,7 @@
 # search_commits (P3-5 keyword), propose_file_change -> open_merge_request
 # (7A's write path), explain_commit/record_decision (7D), index_repository
 # + find_code_references (7B, real rust-analyzer), semantic_search_commits
-# (7C, real pgvector nearest-neighbor), list_agent_activity (7E), and --
+# and semantic_search_files (7C, real pgvector nearest-neighbor), list_agent_activity (7E), and --
 # the piece the user specifically flagged, the actual CI/CD-shaped one --
 # validate_proposed_change (7F): a real, isolated Kubernetes Job that
 # clones the exact proposed commit and runs a real command in it.
@@ -204,6 +204,15 @@ while [ "$i" -lt 10 ]; do
   sleep 3
 done
 [ "$FOUND" = "1" ] && ok "semantic_search_commits found a real nearest-neighbor match (embedding pipeline caught up after $((i * 3)) s)" || bad "semantic_search_commits never returned a hit within the deadline"
+
+echo "== 8a. GPT-10a -- semantic_search_files (real file-content vector search) =="
+# The file-content consumer is independent from the commit consumer. Give it
+# a short window after the commit embedding was found; the result is still a
+# real MCP response, not a direct database read.
+sleep 3
+SEMANTIC_FILES="$(mcp_call semantic_search_files "$(jq -n --arg id "$REPO_ID" '{repo_id:$id, query:"a small source file containing an addition helper", limit:5}')" 2>/dev/null || echo '{}')"
+echo "$SEMANTIC_FILES" | jq -e '.hits | length >= 1' >/dev/null 2>&1 \
+  && ok "semantic_search_files found a real indexed source file" || bad "semantic_search_files returned no indexed file: $SEMANTIC_FILES"
 
 echo "== 9. 7F -- validate_proposed_change (a real, isolated Kubernetes Job) =="
 if kubectl get nodes >/dev/null 2>&1; then

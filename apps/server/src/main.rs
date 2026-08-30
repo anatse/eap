@@ -69,6 +69,7 @@ mod code_search_indexer;
 mod search_api;
 mod search_indexer;
 mod semantic_indexer;
+mod semantic_file_indexer;
 mod verify_trigger;
 mod secrets_audit;
 mod server_tls;
@@ -859,6 +860,13 @@ async fn main() {
     // still works if any exists, but nothing new gets embedded.
     if cfg.intelligence_enabled {
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
+        semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
+        tokio::spawn(semantic_file_indexer::backfill_all_repositories(
+            state.metadata.clone(),
+            state.git_backend.clone(),
+            state.embedder.clone(),
+            state.vector_index.clone(),
+        ));
     } else {
         tracing::info!("intelligence layer disabled (APP_INTELLIGENCE_ENABLED=false): semantic_indexer consumer not started, embedding model will not load");
     }
@@ -15686,6 +15694,85 @@ mod tests {
         .await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "semantic search against a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// GPT-10a / OpenSpec `semantic-file-search`: file passages are real
+    /// embeddings, and the result carries the exact blob oid that was
+    /// embedded. The second repository proves the MCP authorization gate is
+    /// applied before the vector store can be queried.
+    #[tokio::test]
+    async fn mcp_semantic_search_files_returns_the_meaningful_path_and_is_acl_gated() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let readable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(readable_org_id, None, "MCP Semantic Files Org", common::OrgSlug::new(format!("mcp_semantic_files_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, readable_org_id, "mcp-semantic-files-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-semantic-files-{}", Uuid::new_v4().simple())).unwrap(), Some(readable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Semantic Files Other Org", common::OrgSlug::new(format!("mcp_semantic_files_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-semantic-files-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let passages = vec![
+            "passage: file src/session.rs\nReject a stale authentication session while allowing a current session to continue.".to_string(),
+            "passage: file src/billing.rs\nRender a monthly invoice as a downloadable PDF document.".to_string(),
+        ];
+        let query = "query: deny sign in with an old session but allow the current one".to_string();
+        let embeddings = state.embedder.embed(&[query, passages[0].clone(), passages[1].clone()]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/session.rs", "a".repeat(40).as_str(), state.embedder.model_id(), &embeddings[1]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/billing.rs", "b".repeat(40).as_str(), state.embedder.model_id(), &embeddings[2]).await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-files-agent", "test agent token", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+        let searched = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_files",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": "deny sign in with an old session but allow the current one" }),
+        )
+        .await;
+        let hits = searched["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("expected a hits array, got {searched}"));
+        assert_eq!(hits.first().and_then(|hit| hit["path"].as_str()), Some("src/session.rs"), "meaningful file must rank first, got {searched}");
+        assert_eq!(hits.first().and_then(|hit| hit["blob_oid"].as_str()).map(str::len), Some(40), "result must retain the indexed blob identity, got {searched}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "semantic_search_files",
+            serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "query": "anything" }),
+        )
+        .await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "semantic file search against an unreadable repo must be rejected, got {denied}");
     }
 
     /// Phase 7, 7F (2026-08-16): `validate_proposed_change`, proven
