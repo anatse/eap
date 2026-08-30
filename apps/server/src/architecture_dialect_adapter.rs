@@ -72,7 +72,7 @@ mod tests {
         let via_adapter = decode_with_wasm_adapter(&host, REAL_ADAPTER_WASM, "web/.env.development", DocumentFormat::Properties, &content).unwrap();
 
         assert_eq!(via_adapter.structure, native.structure, "the adapter and the built-in decoder must agree on a real customer file, not just a synthetic one");
-        assert!(via_adapter.structure["VITE_API_BASE_URL"].is_string(), "sanity: the real file's own known key must actually be present: {:?}", via_adapter.structure);
+        assert!(via_adapter.structure["VITE_KEYCLOAK_CLIENT_ID"].is_string(), "sanity: the real file's own known key must actually be present: {:?}", via_adapter.structure);
     }
 
     #[test]

@@ -39,6 +39,22 @@ summary из-за зависших фоновых consumer-проверок и �
 test tests::mcp_write_tools_record_caller_supplied_model_id_and_prompt_hash_and_the_real_session_id ... ok
 ```
 
+## Повторная проверка 2026-08-30
+
+Четыре ранее зафиксированных случая проверены адресно после обновления
+окружения и кода:
+
+- `architecture_dialect_adapter::tests::a_real_wasm_adapter_and_the_builtin_properties_dialect_agree_on_a_real_env_file` — исправлена устаревшая проверка ключа fixture: в реальном `web/.env.development` используется `VITE_KEYCLOAK_CLIENT_ID`; тест прошёл;
+- `audit::tests::every_domain_event_topic_produces_an_audit_row` — прошёл;
+- `tests::admin_journey_provision_org_onboard_protect_fork_and_audit` — прошёл;
+- `tests::webhook_delivery_dead_letters_after_exhausting_retries_when_receiver_always_fails` — прошёл.
+
+Повторный полный запуск с `--test-threads=4` дал положительные результаты по
+видимым проверкам, но не завершился итоговым summary: остановился на
+долгом ресурсоёмком тестовом процессе без нового падения. Поэтому это не
+считается доказательством полного зелёного набора; адресные результаты выше
+считаются подтверждёнными.
+
 ## Итог
 
 Исправленный live-сценарий `demo/scenario_phase9e_traceability.sh` прошёл
