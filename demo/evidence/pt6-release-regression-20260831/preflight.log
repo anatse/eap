@@ -1,0 +1,12 @@
+== agent demo preflight ==
+PASS: API URL has a supported HTTP scheme: https://127.0.0.1:8080
+PASS: curl is installed
+PASS: git is installed
+PASS: jq is installed
+PASS: API health endpoint is reachable
+PASS: Liquibase schema is present (112 applied changesets)
+PASS: validation image is present in the configured allowlist: docker.io/alpine/git:latest
+PASS: agent validation clone URL has a supported HTTP scheme: https://192.168.1.89:8080
+PASS: Kubernetes has 1 Ready node(s)
+PASS: a CNI pod is Running
+== preflight summary: 10 passed, 0 warning(s), 0 failed ==

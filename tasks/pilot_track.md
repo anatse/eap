@@ -822,3 +822,16 @@ Live-результат: **34/34 проверок** в
 пропустил sweep в backoff. После отключения backfill RSS процесса стабилизировался
 примерно на **119 МБ**. Машиночитаемая фиксация —
 `demo/evidence/pt6-mirror-backoff-live-20260831/result.json`.
+
+**2026-08-31 — release regression и operational preflight.**
+После миграции и release-сборки полный `demo/scenario_phase9e_traceability.sh`
+повторно прошёл **34/34** на live Minikube-backed стенде: traceability,
+immutable/stale Context Pack, CAS, policy tampering, feedback loop и revoke
+во время активного Run сохранили прежнее поведение. Preflight для партнёрского
+демо прошёл **10/10, 0 warnings, 0 failures**; Kubernetes и CNI проверены
+фактически, а не по конфигурационному флагу. Артефакты:
+`demo/evidence/pt6-release-regression-20260831/`.
+
+Это закрывает регрессионную часть release gate, но не переводит go/no-go в
+`ready`: стандартный Git контрольный прогон, внешний реальный harness и
+длительный soak/backup-recovery прогон всё ещё не представлены.
