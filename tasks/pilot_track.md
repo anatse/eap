@@ -506,3 +506,16 @@ MCP-прогоном `demo/evidence/phase9e-feedback-verified-6`: 17 прове�
 финальную трассировку OpenSpec → task → Agent Run → commit → MR. Подпункт 4.5
 (отдельный correction commit и successful recheck после feedback) остаётся
 следующей задачей.
+
+**2026-08-31 — закрыт подпункт PT-5/4.5 (полный correction loop).** В live
+сценарий добавлены immutable snapshot, durable workspace, исходный commit,
+feedback, возобновление запуска, correction commit через
+`commit_workspace_changes` с `expected_old_sha`, успешный повторный check на
+новом SHA и чтение результата через `get_merge_request_feedback`.
+
+Подтверждено прогоном `demo/evidence/phase9e-correction-loop-verified-2`:
+**22/22 проверок**, включая OpenSpec snapshot, Agent Run/Context Pack,
+`waiting_feedback`, два связанных commit-а, MR, successful recheck и
+финальную Agent Activity/ACL-трассировку. Пункт 4.5 закрыт; PT-5 в целом
+остаётся `IN PROGRESS`, поскольку дальнейшие pilot gates (policy, external
+harness и scorecard) ещё не выполнены.

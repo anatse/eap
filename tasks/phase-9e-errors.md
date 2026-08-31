@@ -83,3 +83,9 @@ test tests::mcp_write_tools_record_caller_supplied_model_id_and_prompt_hash_and_
 результатом **17/17**. Артефакты: `demo/evidence/phase9e-feedback-verified-6/`.
 Проверены две durable-записи (`check-run-completed` и `review-submitted`),
 переход `waiting_feedback`, resume, Agent Activity и ACL-фильтрация.
+
+При переходе к полному correction loop первый расширенный прогон остановился
+на корректной ошибке `repository ... has no immutable snapshot baseline`.
+Сценарий не создавал snapshot до workspace. Добавлен явный POST snapshot
+перед созданием workspace; после этого повторный прогон завершился **22/22**.
+Его артефакты находятся в `demo/evidence/phase9e-correction-loop-verified-2/`.

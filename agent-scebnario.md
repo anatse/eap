@@ -209,6 +209,22 @@ feedback. Агент через MCP прочитал OpenSpec-требовани
 [две записи feedback](demo/evidence/phase9e-feedback-verified-6/07c-agent-run-feedback.json),
 [состояние `waiting_feedback`](demo/evidence/phase9e-feedback-verified-6/07d-agent-run-waiting-feedback.json).
 
-Это подтверждает маршрутизацию feedback к Agent Run. Отдельный correction
-commit и успешный повторный check после возобновления остаются следующим
-шагом PT-5/4.5.
+Это подтверждает маршрутизацию feedback к Agent Run. Полный correction commit
+и успешный повторный check после возобновления дополнительно подтверждены в
+расширенном прогоне ниже.
+
+## Phase 9e: полный correction loop
+
+В расширенной версии агент сначала зафиксировал исходный commit в durable
+workspace, после feedback возобновил тот же Agent Run и создал второй commit
+через `commit_workspace_changes` с `expected_old_sha`. Затем через MCP был
+опубликован успешный повторный check на новом SHA, а
+`get_merge_request_feedback` показал этот SHA как текущий source tip и
+успешный результат проверки.
+
+**Итог: 22 проверки пройдены, 0 ошибок.** Машинные доказательства:
+[результат](demo/evidence/phase9e-correction-loop-verified-2/result.json),
+[manifest](demo/evidence/phase9e-correction-loop-verified-2/manifest.json),
+[correction commit](demo/evidence/phase9e-correction-loop-verified-2/07f-correction-commit.json),
+[successful recheck](demo/evidence/phase9e-correction-loop-verified-2/07g-successful-recheck.json),
+[MR feedback после recheck](demo/evidence/phase9e-correction-loop-verified-2/07h-feedback-after-recheck.json).

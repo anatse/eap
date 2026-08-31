@@ -187,11 +187,16 @@ REPOSITORY_CHANGE_ID="$(jq -r '.repository_changes[0].id' "$CHANGE_FILE")"
 echo "$CHANGE_FILE" >"$ARTIFACT_DIR/01-change.json"
 pass "OpenSpec projection created repository_change $REPOSITORY_CHANGE_ID"
 
+SNAPSHOT_STATUS="$(api_post "/systems/$SYSTEM_ID/spec/changes/traceable-session/snapshot" '{}' "$ARTIFACT_DIR/01-snapshots.json")"
+[ "$SNAPSHOT_STATUS" = 200 ] || fail "creating immutable change snapshot returned $SNAPSHOT_STATUS: $(cat "$ARTIFACT_DIR/01-snapshots.json")"
+jq -e 'length == 2 and all(.[]; .base_sha | length == 40)' "$ARTIFACT_DIR/01-snapshots.json" >/dev/null || fail "snapshot did not contain SPEC and implementation baselines"
+pass "immutable snapshot captured for the SPEC and implementation repositories"
+
 # System-level adoption is intentionally a System write, not a repository
 # write. A repository-scoped grant cannot authorize it even when it contains
 # both member repositories; mint this demo grant under the owner identity so
 # the real System ACL is evaluated for the whole chain.
-PAT_RESPONSE="$(api_post /pats "$(jq -n '{name:"phase9e-traceability-agent",kind:"agent",tool_allowlist:["get_requirement","get_spec_change","get_change_trace","adopt_spec_change","create_agent_run","create_context_pack","get_context_pack","get_agent_run","transition_agent_run","propose_file_change","open_merge_request","list_agent_activity","post_check_run","submit_review"]}')" "$WORKDIR/pat.json")"
+PAT_RESPONSE="$(api_post /pats "$(jq -n '{name:"phase9e-traceability-agent",kind:"agent",tool_allowlist:["get_requirement","get_spec_change","get_change_trace","adopt_spec_change","create_agent_run","create_context_pack","get_context_pack","get_agent_run","transition_agent_run","create_workspace","get_workspace","commit_workspace_changes","open_merge_request","get_merge_request_feedback","list_agent_activity","post_check_run","submit_review"]}')" "$WORKDIR/pat.json")"
 [ "$PAT_RESPONSE" = 201 ] || fail "creating agent PAT returned $PAT_RESPONSE: $(cat "$WORKDIR/pat.json")"
 PAT_ID="$(jq -r '.id' "$WORKDIR/pat.json")"
 AGENT_PAT="$(jq -r '.token' "$WORKDIR/pat.json")"
@@ -219,7 +224,7 @@ pass "agent adopted the repository change as task $AGENT_TASK_ID"
 SPEC_CHANGE_ID="$(jq -r '.repository_changes[0].spec_change_id' "$CHANGE_FILE")"
 RUN="$(mcp_call create_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg spec_change "$SPEC_CHANGE_ID" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
   '{repo_id:$repo,harness:"traceability-agent",provider:"codex",model_id:"codex-pilot",spec_change_id:$spec_change,repository_change_id:$rc,agent_task_id:$task}')")" || fail "create_agent_run transport failed"
-echo "$RUN" >"$ARTIFACT_DIR/05-agent-run-created.json"
+echo "$RUN" | jq 'del(.result.content) | del(.result.structuredContent.grant_token)' >"$ARTIFACT_DIR/05-agent-run-created.json"
 AGENT_RUN_ID="$(echo "$RUN" | jq -r '.result.structuredContent.id')"
 AGENT_RUN_PAT="$(echo "$RUN" | jq -r '.result.structuredContent.grant_token')"
 [ -n "$AGENT_RUN_ID" ] && [ "$AGENT_RUN_ID" != null ] && [ -n "$AGENT_RUN_PAT" ] && [ "$AGENT_RUN_PAT" != null ] || fail "Agent Run did not return an id and child grant: $RUN"
@@ -244,13 +249,24 @@ echo "$TRACE_BEFORE" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT
 pass "get_change_trace returns requirement, repository change and adopted task"
 AGENT_PAT="$AGENT_RUN_PAT"
 
-BRANCH="agent/traceable-session-$SUFFIX"
-PROPOSAL="$(mcp_call propose_file_change "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" \
-  '{repo_id:$repo,agent_run_id:$run,new_branch:$branch,base_ref:"main",files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at > now }\n"}],message:"feat: enforce expired session requirement (REQ-TRACE-SESSION-001)",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001",repository_change_id:$rc,agent_task_id:$task}')")" || fail "propose_file_change transport failed"
-echo "$PROPOSAL" >"$ARTIFACT_DIR/06-proposal.json"
+WORKSPACE_ARGS="$(jq -n --arg system "$SYSTEM_ID" --arg key "phase9e-$SUFFIX" '{system_id:$system,slug:"traceable-session",workspace_key:$key,branch_prefix:"agent/phase9e"}')"
+AGENT_PAT="$SYSTEM_AGENT_PAT"
+WORKSPACE="$(mcp_call create_workspace "$WORKSPACE_ARGS")" || fail "create_workspace transport failed"
+echo "$WORKSPACE" >"$ARTIFACT_DIR/06-workspace-created.json"
+WORKSPACE_ID="$(echo "$WORKSPACE" | jq -r '.result.structuredContent.workspace_id')"
+BRANCH="$(echo "$WORKSPACE" | jq -r '.result.structuredContent.repositories[0].branch_name')"
+BASELINE_SHA="$(echo "$WORKSPACE" | jq -r '.result.structuredContent.repositories[0].baseline_sha')"
+echo "$WORKSPACE" | jq -e '.result.structuredContent.status == "READY" and (.result.structuredContent.repositories | length == 1) and .result.structuredContent.repositories[0].status == "CREATED"' >/dev/null || fail "workspace was not ready for the Agent Run"
+[ -n "$WORKSPACE_ID" ] && [ "$WORKSPACE_ID" != null ] && [ -n "$BRANCH" ] && [ "$BRANCH" != null ] && [ -n "$BASELINE_SHA" ] && [ "$BASELINE_SHA" != null ] || fail "workspace did not return branch and baseline: $WORKSPACE"
+pass "agent created workspace $WORKSPACE_ID with branch $BRANCH"
+
+AGENT_PAT="$AGENT_RUN_PAT"
+PROPOSAL="$(mcp_call commit_workspace_changes "$(jq -n --arg repo "$IMPL_ID" --arg workspace "$WORKSPACE_ID" --arg run "$AGENT_RUN_ID" --arg expected "$BASELINE_SHA" \
+  '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at >= now }\n"}],message:"feat: enforce expired session requirement (REQ-TRACE-SESSION-001)",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001"}')")" || fail "initial workspace commit transport failed"
+echo "$PROPOSAL" >"$ARTIFACT_DIR/06-initial-commit.json"
 NEW_SHA="$(echo "$PROPOSAL" | jq -r '.result.structuredContent.commit')"
-[ -n "$NEW_SHA" ] && [ "$NEW_SHA" != null ] || fail "proposal returned no commit: $PROPOSAL"
-pass "agent created commit $NEW_SHA with trace IDs"
+[ -n "$NEW_SHA" ] && [ "$NEW_SHA" != null ] || fail "initial workspace commit returned no commit: $PROPOSAL"
+pass "agent created initial workspace commit $NEW_SHA with trace IDs"
 
 MR="$(mcp_call open_merge_request "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" \
   '{repo_id:$repo,agent_run_id:$run,source_branch:$branch,target_branch:"main",title:"Enforce expired sessions — REQ-TRACE-SESSION-001",description:"Agent implementation is linked to the OpenSpec change and adopted task.",repository_change_id:$rc,agent_task_id:$task}')")" || fail "open_merge_request transport failed"
@@ -295,17 +311,36 @@ echo "$RESUMED" >"$ARTIFACT_DIR/07e-agent-run-resumed.json"
 echo "$RESUMED" | jq -e '.result.structuredContent.status == "running"' >/dev/null || fail "Agent Run did not resume after feedback"
 pass "Agent Run resumed after feedback for correction work"
 
+CORRECTION="$(mcp_call commit_workspace_changes "$(jq -n --arg repo "$IMPL_ID" --arg workspace "$WORKSPACE_ID" --arg run "$AGENT_RUN_ID" --arg expected "$NEW_SHA" \
+  '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at > now }\n"}],message:"fix: cover expired session boundary after review feedback",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001-correction"}')")" || fail "correction workspace commit transport failed"
+echo "$CORRECTION" >"$ARTIFACT_DIR/07f-correction-commit.json"
+CORRECTION_SHA="$(echo "$CORRECTION" | jq -r '.result.structuredContent.commit')"
+[ -n "$CORRECTION_SHA" ] && [ "$CORRECTION_SHA" != null ] || fail "correction workspace commit returned no commit: $CORRECTION"
+echo "$CORRECTION" | jq -e --arg workspace "$WORKSPACE_ID" --arg previous "$NEW_SHA" '.result.structuredContent.workspace_id == $workspace and .result.structuredContent.previous_commit == $previous' >/dev/null || fail "correction commit did not use the expected previous tip"
+pass "agent created correction commit $CORRECTION_SHA with workspace CAS"
+
+RECHECK="$(mcp_call post_check_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" --arg mr "$MR_ID" --arg sha "$CORRECTION_SHA" '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,sha:$sha,context:"agent/spec-contract",status:"completed",conclusion:"success",details_json:{requirement:"REQ-TRACE-SESSION-001",finding:"expired and active session cases are covered"}}')")" || fail "successful recheck transport failed"
+echo "$RECHECK" >"$ARTIFACT_DIR/07g-successful-recheck.json"
+echo "$RECHECK" | jq -e --arg sha "$CORRECTION_SHA" '.result.structuredContent.sha == $sha and .result.structuredContent.status == "completed" and .result.structuredContent.conclusion == "success"' >/dev/null || fail "successful recheck did not report success"
+pass "successful recheck passed on correction commit $CORRECTION_SHA"
+
+FEEDBACK_AFTER="$(mcp_call get_merge_request_feedback "$(jq -n --arg repo "$IMPL_ID" --arg mr "$MR_ID" '{repo_id:$repo,mr_id:$mr}')")" || fail "reading feedback after correction failed"
+echo "$FEEDBACK_AFTER" >"$ARTIFACT_DIR/07h-feedback-after-recheck.json"
+echo "$FEEDBACK_AFTER" | jq -e --arg sha "$CORRECTION_SHA" '.result.structuredContent.source_tip == $sha and any(.result.structuredContent.checks[]; .sha == $sha and .conclusion == "success")' >/dev/null || fail "MR feedback did not expose the successful correction check"
+pass "MR feedback exposes the successful recheck at the new source tip"
+
 AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_AFTER="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace after artifacts failed"
 echo "$TRACE_AFTER" >"$ARTIFACT_DIR/08-trace-after-artifacts.json"
-echo "$TRACE_AFTER" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" '
+echo "$TRACE_AFTER" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg correction "$CORRECTION_SHA" --arg mr "$MR_ID" '
   (.result.structuredContent.requirements | any(.[]; .requirement_key == "REQ-TRACE-SESSION-002"))
   and (.result.structuredContent.repositories | length == 1)
   and (.result.structuredContent.repositories[0].tasks | any(.[]; .id == $task))
-  and ([.result.structuredContent.repositories[0].artifacts[] | select(.action == "propose_file_change" and .commit_sha == $sha and .repository_change_id == $rc and .agent_task_id == $task)] | length == 1)
+  and ([.result.structuredContent.repositories[0].artifacts[] | select(.action == "commit_workspace_changes" and .commit_sha == $sha and .repository_change_id == $rc and .agent_task_id == $task)] | length == 1)
+  and ([.result.structuredContent.repositories[0].artifacts[] | select(.action == "commit_workspace_changes" and .commit_sha == $correction and .repository_change_id == $rc and .agent_task_id == $task)] | length == 1)
   and ([.result.structuredContent.repositories[0].artifacts[] | select(.action == "open_merge_request" and .merge_request_id == $mr and .repository_change_id == $rc and .agent_task_id == $task)] | length == 1)
 ' >/dev/null || fail "trace does not contain factual commit and MR links"
-pass "get_change_trace reconstructs requirement → task → commit → Merge Request"
+pass "get_change_trace reconstructs requirement → task → both commits → Merge Request"
 AGENT_PAT="$AGENT_RUN_PAT"
 
 # Negative ACL proof: temporarily deny the current subject direct repository
@@ -329,11 +364,12 @@ AGENT_PAT="$AGENT_RUN_PAT"
 
 ACTIVITY="$(mcp_call list_agent_activity "$(jq -n --arg repo "$IMPL_ID" '{repo_id:$repo,limit:20}')")" || fail "list_agent_activity transport failed"
 echo "$ACTIVITY" >"$ARTIFACT_DIR/09-agent-activity.json"
-echo "$ACTIVITY" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" '
-  any(.result.structuredContent.entries[]; .action == "propose_file_change" and .commit_sha == $sha and .repository_change_id == $rc and .agent_task_id == $task)
+echo "$ACTIVITY" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg correction "$CORRECTION_SHA" --arg mr "$MR_ID" '
+  any(.result.structuredContent.entries[]; .action == "commit_workspace_changes" and .commit_sha == $sha and .repository_change_id == $rc and .agent_task_id == $task)
+  and any(.result.structuredContent.entries[]; .action == "commit_workspace_changes" and .commit_sha == $correction and .repository_change_id == $rc and .agent_task_id == $task)
   and any(.result.structuredContent.entries[]; .action == "open_merge_request" and .merge_request_id == $mr and .repository_change_id == $rc and .agent_task_id == $task)
-' >/dev/null || fail "agent activity did not expose artifact links"
-pass "Agent Activity exposes the same commit/MR/task links"
+' >/dev/null || fail "agent activity did not expose both commit and MR links"
+pass "Agent Activity exposes both commit links and the MR/task links"
 
 FINISHED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" --arg mr "$MR_ID" '{repo_id:$repo,run_id:$run,status:"completed",summary:("OpenSpec task implemented in Merge Request "+$mr),outcome:"completed"}')")" || fail "finishing Agent Run failed"
 echo "$FINISHED" >"$ARTIFACT_DIR/10-agent-run-completed.json"
@@ -341,8 +377,8 @@ echo "$FINISHED" | jq -e '.result.structuredContent.status == "completed"' >/dev
 pass "Agent Run completed and retains the OpenSpec/commit/MR trace"
 
 jq -n --arg base "$BASE" --arg system "$SYSTEM_ID" --arg impl "$IMPL_ID" --arg spec "$SPEC_ID" \
-  --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" \
-  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,agent_run_id:$run,commit_sha:$sha,merge_request_id:$mr,urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr),run:($base+"/repos/"+$impl+"/agent-runs/"+$run),feedback:($base+"/repos/"+$impl+"/agent-runs/"+$run+"/feedback")}}' \
+  --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" --arg sha "$NEW_SHA" --arg correction "$CORRECTION_SHA" --arg workspace "$WORKSPACE_ID" --arg mr "$MR_ID" \
+  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,agent_run_id:$run,workspace_id:$workspace,initial_commit_sha:$sha,correction_commit_sha:$correction,merge_request_id:$mr,urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr),run:($base+"/repos/"+$impl+"/agent-runs/"+$run),feedback:($base+"/repos/"+$impl+"/agent-runs/"+$run+"/feedback")}}' \
   >"$ARTIFACT_DIR/manifest.json"
 jq -n --argjson passed "$PASS" '{scenario:"phase9e-traceability",status:"passed",passed:$passed,failed:0}' >"$ARTIFACT_DIR/result.json"
 echo "Scenario complete: $PASS checks passed"

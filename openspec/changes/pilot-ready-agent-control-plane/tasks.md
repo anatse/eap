@@ -35,7 +35,7 @@
 - [x] 4.3 Add one aggregated feedback read for MR state, stack, reviews,
   comments, checks, annotations, and Merge Gate blockers
 - [x] 4.4 Route idempotent feedback events to the originating run
-- [ ] 4.5 Verify a failed-check, correction-commit, and successful-recheck loop
+- [x] 4.5 Verify a failed-check, correction-commit, and successful-recheck loop
 
 ## Policy and requirement evidence
 
