@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText } from "lucide-react";
+import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
@@ -365,6 +365,28 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
   const [detail, setDetail] = useState<SpecChangeInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Newer servers include completed_task_count in the compact history
+  // response. During a rolling deployment an older server does not; load
+  // that row's detail in the background so the UI still shows a real status
+  // instead of making every change look identical.
+  useEffect(() => {
+    if (change.completed_task_count !== undefined || detail !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await getSpecChange(systemId, change.slug);
+        if (!cancelled) setDetail(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // `detail` and `error` are populated by this lazy compatibility effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [change.completed_task_count, expanded, systemId, change.slug]);
+
   useEffect(() => {
     if (!expanded || detail !== null || error !== null) return;
     let cancelled = false;
@@ -384,12 +406,15 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
   }, [expanded, systemId, change.slug]);
 
   const statusLabel = change.archived_at ? t("repo_spec_page.archived") : t("repo_spec_page.active");
-  const taskProgress = getChangeTaskProgress(change);
+  const taskProgress = detail
+    ? getChangeTaskProgress({ task_count: detail.tasks.length, completed_task_count: detail.tasks.filter((task) => task.done).length })
+    : getChangeTaskProgress(change);
 
   return (
     <Card className="p-4">
       <button type="button" onClick={() => setExpanded((value) => !value)} className="flex w-full flex-wrap items-center gap-2 text-left">
         {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
+        <ChangeTaskProgressIcon progress={taskProgress} />
         <span className="font-mono text-xs text-muted-foreground">{change.slug}</span>
         <span className="font-medium">{change.title ?? change.slug}</span>
         <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
@@ -421,6 +446,7 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
 type ChangeTaskProgress =
   | { kind: "completed"; done: number; total: number }
   | { kind: "in_progress"; done: number; total: number }
+  | { kind: "not_started"; done: 0; total: number }
   | { kind: "unknown"; done: 0; total: number }
   | { kind: "no_tasks"; done: 0; total: 0 };
 
@@ -430,7 +456,25 @@ function getChangeTaskProgress(change: Pick<SpecChangeSummaryInfo, "task_count" 
   if (change.completed_task_count === change.task_count) {
     return { kind: "completed", done: change.completed_task_count, total: change.task_count };
   }
+  if (change.completed_task_count === 0) return { kind: "not_started", done: 0, total: change.task_count };
   return { kind: "in_progress", done: change.completed_task_count, total: change.task_count };
+}
+
+function ChangeTaskProgressIcon({ progress }: { progress: ChangeTaskProgress }) {
+  const { t } = useTranslation();
+  if (progress.kind === "completed") {
+    return <CheckCircle2 className="size-4 shrink-0 text-emerald-600" aria-label={t("repo_spec_page.tasks_completed")} />;
+  }
+  if (progress.kind === "in_progress") {
+    return <ListChecks className="size-4 shrink-0 text-amber-600" aria-label={t("repo_spec_page.tasks_in_progress")} />;
+  }
+  if (progress.kind === "not_started") {
+    return <Circle className="size-4 shrink-0 text-muted-foreground" aria-label={t("repo_spec_page.tasks_not_started")} />;
+  }
+  if (progress.kind === "unknown") {
+    return <LoaderCircle className="size-4 shrink-0 animate-spin text-muted-foreground" aria-label={t("repo_spec_page.tasks_status_unavailable")} />;
+  }
+  return <Circle className="size-4 shrink-0 text-muted-foreground" aria-label={t("repo_spec_page.no_tasks")} />;
 }
 
 function ChangeTaskProgressBadge({ progress }: { progress: ChangeTaskProgress }) {
@@ -448,6 +492,14 @@ function ChangeTaskProgressBadge({ progress }: { progress: ChangeTaskProgress })
       <Badge variant="outline" className="gap-1 text-[10px] text-amber-700 dark:text-amber-400">
         <ListChecks className="size-3" aria-hidden="true" />
         {t("repo_spec_page.tasks_in_progress_short", { done: progress.done, total: progress.total })}
+      </Badge>
+    );
+  }
+  if (progress.kind === "not_started") {
+    return (
+      <Badge variant="secondary" className="gap-1 text-[10px] text-muted-foreground">
+        <Circle className="size-3" aria-hidden="true" />
+        {t("repo_spec_page.tasks_not_started_short", { total: progress.total })}
       </Badge>
     );
   }
@@ -526,15 +578,11 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
             {detail.deltas.map((delta, index) => (
               <div key={`${delta.requirement_key}-${index}`} className="rounded border p-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  {taskProgress.kind === "completed" ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400" title={t("repo_spec_page.requirement_completed_title")}>
-                      <CheckCircle2 className="size-4" aria-label={t("repo_spec_page.requirement_completed")} />
+                  {taskProgress.kind !== "unknown" && taskProgress.kind !== "no_tasks" && (
+                    <span className="inline-flex items-center gap-1" title={taskProgress.kind === "completed" ? t("repo_spec_page.requirement_completed_title") : t("repo_spec_page.requirement_in_progress_title")}>
+                      <ChangeTaskProgressIcon progress={taskProgress} />
                     </span>
-                  ) : taskProgress.kind === "in_progress" ? (
-                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400" title={t("repo_spec_page.requirement_in_progress_title")}>
-                      <ListChecks className="size-4" aria-label={t("repo_spec_page.requirement_in_progress")} />
-                    </span>
-                  ) : null}
+                  )}
                   <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
                   <code className="font-mono text-[11px]">{delta.requirement_key}</code>
                   <span className="font-medium">{delta.name}</span>
