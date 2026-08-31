@@ -120,6 +120,9 @@ pub struct AppState {
     /// NF-21: operator-provided MCP rate limits shared by the public gateway
     /// and the verification consumer.
     pub mcp_rate_limit_config: agentgw::RateLimitConfig,
+    /// Pilot Track PT-6: operator-provided maximum policy-evaluated actions
+    /// per Agent Run, selected by the run's immutable risk class.
+    pub agent_run_budget_config: agentgw::AgentRunBudgetConfig,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

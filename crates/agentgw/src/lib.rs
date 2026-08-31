@@ -495,6 +495,44 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Maximum number of policy-evaluated actions one Agent Run may attempt.
+/// Keeping this in the gateway crate avoids coupling the MCP surface to the
+/// server's configuration type while letting the composition root choose
+/// deployment-specific limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentRunBudgetConfig {
+    pub low_actions: i64,
+    pub medium_actions: i64,
+    pub high_actions: i64,
+}
+
+impl AgentRunBudgetConfig {
+    pub fn new(low_actions: i64, medium_actions: i64, high_actions: i64) -> Result<Self, String> {
+        if low_actions < 1 || medium_actions < 1 || high_actions < 1 {
+            return Err(format!(
+                "Agent Run action budgets must all be at least 1, got low={low_actions}, medium={medium_actions}, high={high_actions}"
+            ));
+        }
+        Ok(Self { low_actions, medium_actions, high_actions })
+    }
+
+    fn limit_for(&self, decision: &RiskDecision) -> i64 {
+        match decision.risk_class {
+            metadata::RiskClass::Low => self.low_actions,
+            metadata::RiskClass::Medium => self.medium_actions,
+            metadata::RiskClass::High => self.high_actions,
+        }
+    }
+}
+
+impl Default for AgentRunBudgetConfig {
+    fn default() -> Self {
+        // Conservative defaults: high-risk runs have fewer attempts and
+        // require the human gate already enforced by the risk policy.
+        Self { low_actions: 100, medium_actions: 50, high_actions: 10 }
+    }
+}
+
 struct TokenBucket {
     tokens: f64,
     last_refill: std::time::Instant,
@@ -527,7 +565,7 @@ impl TokenBucket {
 
 #[cfg(test)]
 mod rate_limit_tests {
-    use super::{RateLimitConfig, TokenBucket};
+    use super::{AgentRunBudgetConfig, RateLimitConfig, TokenBucket};
 
     #[test]
     fn exhausted_bucket_reports_a_retry_delay() {
@@ -553,6 +591,17 @@ mod rate_limit_tests {
         assert!(RateLimitConfig::new(1.0, 0.0).is_err());
         assert!(RateLimitConfig::new(f64::NAN, 1.0).is_err());
         assert!(RateLimitConfig::new(1.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn agent_run_budget_is_positive_and_risk_specific() {
+        let config = AgentRunBudgetConfig::new(7, 5, 2).expect("positive action budgets should be accepted");
+        assert_eq!(config.low_actions, 7);
+        assert_eq!(config.medium_actions, 5);
+        assert_eq!(config.high_actions, 2);
+        assert!(AgentRunBudgetConfig::new(0, 5, 2).is_err());
+        assert!(AgentRunBudgetConfig::new(7, -1, 2).is_err());
+        assert_eq!(AgentRunBudgetConfig::default(), AgentRunBudgetConfig { low_actions: 100, medium_actions: 50, high_actions: 10 });
     }
 }
 
@@ -648,6 +697,7 @@ pub struct AgentGateway {
     /// nothing outside this crate ever needs to reach it directly.
     rate_limits: Arc<Mutex<HashMap<String, TokenBucket>>>,
     rate_limit_config: RateLimitConfig,
+    agent_run_budget_config: AgentRunBudgetConfig,
 }
 
 impl AgentGateway {
@@ -711,6 +761,7 @@ impl AgentGateway {
             mcp_gateway_enabled,
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             rate_limit_config: RateLimitConfig::default(),
+            agent_run_budget_config: AgentRunBudgetConfig::default(),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -720,6 +771,14 @@ impl AgentGateway {
     /// letting the production composition root use `AppConfig` values.
     pub fn with_rate_limit_config(mut self, config: RateLimitConfig) -> Self {
         self.rate_limit_config = config;
+        self
+    }
+
+    /// Applies operator-provided Agent Run action budgets before the gateway
+    /// is mounted. Values are checked at the policy-evaluation boundary, so
+    /// a refused action is still persisted as an auditable evaluation.
+    pub fn with_agent_run_budget_config(mut self, config: AgentRunBudgetConfig) -> Self {
+        self.agent_run_budget_config = config;
         self
     }
 
@@ -1227,6 +1286,28 @@ impl AgentGateway {
         let decision_json = serde_json::to_value(&decision)
             .map_err(|error| McpError::internal_error(format!("failed to serialize policy decision: {error}"), None))?;
         let facts_hash = Self::policy_facts_hash(tool, &facts, paths)?;
+        let budget_limit = self.agent_run_budget_config.limit_for(&baseline);
+        // Serialize the check-and-record pair per run. Without a transaction
+        // lock, two concurrent MCP sessions could both observe the last free
+        // action and exceed the configured budget.
+        let mut tx = self
+            .db_pool
+            .begin()
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to start Agent Run policy transaction: {error}"), None))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(agent_run_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to serialize Agent Run policy evaluation: {error}"), None))?;
+        let budget_used: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id = $1",
+        )
+        .bind(agent_run_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run action budget: {error}"), None))?;
+        let budget_exhausted = budget_used >= budget_limit;
         let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
             sqlx::query_scalar(
                 "SELECT approved_by FROM agent_run_policy_approval
@@ -1236,13 +1317,18 @@ impl AgentGateway {
             .bind(agent_run_id)
             .bind(tool)
             .bind(&facts_hash)
-            .fetch_optional(&self.db_pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy approval: {error}"), None))?
         } else {
             None
         };
-        let (verdict, reason) = if let Some(approved_by) = approved_by {
+        let (verdict, reason) = if budget_exhausted {
+            (
+                "deny",
+                format!("Agent Run action budget exhausted ({budget_used}/{budget_limit} policy evaluations)"),
+            )
+        } else if let Some(approved_by) = approved_by {
             ("allow", format!("human approval by {approved_by} covers this exact action and facts hash"))
         } else {
             (initial_verdict, initial_reason)
@@ -1263,9 +1349,12 @@ impl AgentGateway {
         .bind(&reason)
         .bind(paths.to_vec())
         .bind(&facts_hash)
-        .execute(&self.db_pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to persist Agent Run policy evaluation: {error}"), None))?;
+        tx.commit()
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to commit Agent Run policy evaluation: {error}"), None))?;
 
         if verdict == "allow" {
             Ok(())
@@ -1287,6 +1376,8 @@ impl AgentGateway {
                     "risk_class": decision.risk_class.as_str(),
                     "reasons": decision.reasons,
                     "facts_hash": facts_hash,
+                    "budget_used": budget_used + 1,
+                    "budget_limit": budget_limit,
                 })),
             ))
         }

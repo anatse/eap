@@ -170,6 +170,16 @@ pub struct AppConfig {
     /// operator setting rather than a compile-time constant so production,
     /// pilot and demo traffic profiles can be chosen independently.
     pub mcp_rate_limit_refill_per_sec: f64,
+    /// Pilot Track PT-6: maximum number of policy-evaluated actions for a
+    /// low-risk Agent Run. This is configuration, not a compiled product
+    /// limit, so a pilot can choose a smaller or larger operating envelope.
+    pub agent_run_budget_low_actions: i64,
+    /// Pilot Track PT-6: maximum number of policy-evaluated actions for a
+    /// medium-risk Agent Run.
+    pub agent_run_budget_medium_actions: i64,
+    /// Pilot Track PT-6: maximum number of policy-evaluated actions for a
+    /// high-risk Agent Run. High-risk runs remain human-gated as well.
+    pub agent_run_budget_high_actions: i64,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
@@ -334,6 +344,9 @@ impl Default for AppConfig {
             validation_image_allowlist: String::new(),
             mcp_rate_limit_burst: 30.0,
             mcp_rate_limit_refill_per_sec: 0.02,
+            agent_run_budget_low_actions: 100,
+            agent_run_budget_medium_actions: 50,
+            agent_run_budget_high_actions: 10,
             region_role: "primary".to_string(),
             primary_base_url: None,
             strict_org_scoping: true,
@@ -409,6 +422,9 @@ mod tests {
         assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
         assert_eq!(cfg.mcp_rate_limit_burst, 30.0);
         assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 0.02);
+        assert_eq!(cfg.agent_run_budget_low_actions, 100);
+        assert_eq!(cfg.agent_run_budget_medium_actions, 50);
+        assert_eq!(cfg.agent_run_budget_high_actions, 10);
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
@@ -433,6 +449,9 @@ mod tests {
             jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
             jail.set_env("APP_MCP_RATE_LIMIT_BURST", "100");
             jail.set_env("APP_MCP_RATE_LIMIT_REFILL_PER_SEC", "2.5");
+            jail.set_env("APP_AGENT_RUN_BUDGET_LOW_ACTIONS", "11");
+            jail.set_env("APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS", "9");
+            jail.set_env("APP_AGENT_RUN_BUDGET_HIGH_ACTIONS", "3");
             jail.set_env("APP_INTELLIGENCE_BACKFILL_ENABLED", "false");
             jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
             jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
@@ -442,6 +461,9 @@ mod tests {
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
             assert_eq!(cfg.mcp_rate_limit_burst, 100.0);
             assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 2.5);
+            assert_eq!(cfg.agent_run_budget_low_actions, 11);
+            assert_eq!(cfg.agent_run_budget_medium_actions, 9);
+            assert_eq!(cfg.agent_run_budget_high_actions, 3);
             assert!(!cfg.intelligence_backfill_enabled);
             assert_eq!(cfg.index_backfill_concurrency, 3);
             assert_eq!(cfg.tokio_worker_threads, 6);

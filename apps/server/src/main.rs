@@ -463,6 +463,7 @@ async fn build_state(
         task_tracker,
         mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
+        agent_run_budget_config: agentgw::AgentRunBudgetConfig::default(),
         authorizer,
         keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
@@ -677,6 +678,12 @@ async fn async_main(cfg: AppConfig) {
         cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     state.mcp_rate_limit_config = agentgw::RateLimitConfig::new(cfg.mcp_rate_limit_burst, cfg.mcp_rate_limit_refill_per_sec)
         .unwrap_or_else(|error| panic!("invalid MCP rate-limit configuration: {error}"));
+    state.agent_run_budget_config = agentgw::AgentRunBudgetConfig::new(
+        cfg.agent_run_budget_low_actions,
+        cfg.agent_run_budget_medium_actions,
+        cfg.agent_run_budget_high_actions,
+    )
+    .unwrap_or_else(|error| panic!("invalid Agent Run action-budget configuration: {error}"));
     // The state builder is shared by a large test fixture set and keeps a
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the
@@ -1018,7 +1025,8 @@ async fn async_main(cfg: AppConfig) {
             Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             state.mcp_gateway_enabled.clone(),
         )
-        .with_rate_limit_config(state.mcp_rate_limit_config),
+        .with_rate_limit_config(state.mcp_rate_limit_config)
+        .with_agent_run_budget_config(state.agent_run_budget_config),
     );
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
@@ -1375,7 +1383,9 @@ fn build_app(state: AppState) -> Router {
                 state.context_packs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
                 state.mcp_gateway_enabled.clone(),
-            ).with_rate_limit_config(state.mcp_rate_limit_config)),
+            )
+            .with_rate_limit_config(state.mcp_rate_limit_config)
+            .with_agent_run_budget_config(state.agent_run_budget_config)),
         )
         .route(
             "/{*path}",
@@ -15684,6 +15694,109 @@ mod tests {
         )
         .await;
         assert!(revoked_call["error"].is_object(), "the terminal transition must revoke the child grant: {revoked_call}");
+    }
+
+    /// PT-6.4: the action budget is a real per-run boundary, not the
+    /// transport rate limit. One low-risk Agent Run may perform exactly the
+    /// configured number of policy-evaluated mutations; the next mutation is
+    /// denied, recorded as a policy evaluation, and does not create its
+    /// branch.
+    #[tokio::test]
+    async fn mcp_agent_run_action_budget_denies_and_records_the_next_action() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        state.agent_run_budget_config = agentgw::AgentRunBudgetConfig::new(1, 1, 1).unwrap();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Budget Org", common::OrgSlug::new(format!("budget_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "budget-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("budget-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let caller = auth::pat::create_agent(&pool, "budget-agent", "budget caller", None).await.unwrap();
+        let bearer = format!("Bearer {}", caller.token);
+        let app = build_app(state.clone());
+
+        let created = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&bearer),
+            "create_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "budget-test" }),
+        )
+        .await;
+        let run = &created["result"]["structuredContent"];
+        let run_id = Uuid::parse_str(run["id"].as_str().expect("create_agent_run should return an id")).unwrap();
+        let grant = run["grant_token"].as_str().expect("create_agent_run should return its grant");
+        let grant_bearer = format!("Bearer {grant}");
+        let started = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running" }),
+        )
+        .await;
+        assert_eq!(started["result"]["structuredContent"]["status"], "running", "{started}");
+
+        let first = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "budget-first",
+                "files": [{ "path": "src/first.rs", "content": "pub fn first() {}\n" }], "message": "first budgeted change",
+                "author_name": "Budget Agent", "author_email": "budget-agent@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(first["result"]["structuredContent"]["branch"], "budget-first", "the first action should fit the budget: {first}");
+
+        let second = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "budget-second",
+                "files": [{ "path": "src/second.rs", "content": "pub fn second() {}\n" }], "message": "second budgeted change",
+                "author_name": "Budget Agent", "author_email": "budget-agent@example.com"
+            }),
+        )
+        .await;
+        assert!(second["error"].is_object() || second["result"]["isError"] == true, "the second action must be denied: {second}");
+        assert_eq!(second["error"]["data"]["verdict"], "deny", "budget denial must be a policy denial: {second}");
+        assert!(second["error"]["data"]["budget_limit"].as_i64() == Some(1), "budget limit must be visible to the agent: {second}");
+
+        let evaluations: Vec<(String, String)> = sqlx::query_as(
+            "SELECT verdict, reason FROM agent_run_policy_evaluation WHERE agent_run_id = $1 ORDER BY created_at",
+        )
+        .bind(run_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(evaluations.len(), 2, "both the allowed action and budget denial must be recorded: {evaluations:?}");
+        assert_eq!(evaluations[0].0, "allow");
+        assert_eq!(evaluations[1].0, "deny");
+        assert!(evaluations[1].1.contains("action budget exhausted"), "the denial reason must explain the exhausted budget: {evaluations:?}");
+
+        let refs = state.git_backend.list_refs(repo_id).await.unwrap();
+        assert!(refs.iter().any(|reference| reference.name == "refs/heads/budget-first"), "the allowed action must create its branch");
+        assert!(!refs.iter().any(|reference| reference.name == "refs/heads/budget-second"), "the denied action must not create its branch");
     }
 
     /// The real point of 7A: an MCP tool call is authenticated (a PAT

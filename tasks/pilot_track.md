@@ -591,6 +591,22 @@ Run `47ca576d-ce5e-4fe4-9c57-982fece844da`, evaluation
 применение sandbox/budget/required-check policy и adversarial release-gate
 проверки из 6.5 ещё впереди.
 
+**2026-08-31 — реализован PT-6.4 (per-Run action budget).** Лимиты действий
+вынесены в конфигурацию сервера по профилям риска: `APP_AGENT_RUN_BUDGET_LOW_ACTIONS`,
+`APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS` и `APP_AGENT_RUN_BUDGET_HIGH_ACTIONS`.
+Каждый вызов, который проходит через Agent Run policy enforcement, учитывается
+как одна попытка. Проверка и запись evaluation сериализованы PostgreSQL
+advisory lock-ом на Run, поэтому параллельные MCP-сессии не могут совместно
+перерасходовать последний доступный слот. После исчерпания лимита операция
+получает `deny`, причина и счётчик сохраняются в `agent_run_policy_evaluation`,
+а Git/metadata mutation не выполняется.
+
+Подтверждено интеграционным тестом
+`mcp_agent_run_action_budget_denies_and_records_the_next_action`: конфигурация
+`1/1/1`, первая ветка создана, вторая операция получила `deny` с
+`budget_limit=1`, обе оценки (`allow`, `deny`) записаны, вторая ветка отсутствует.
+Sandbox и required-check enforcement остаются следующими частями PT-6.
+
 **2026-08-31 — усилен и проверен PT-2.4: grant привязан к Agent Run.** Дочерний
 PAT теперь хранит `agent_run_id` с внешним ключом на durable Run; выдача
 выполняется после создания Run, поэтому FK не допускает «висячий» grant. MCP
