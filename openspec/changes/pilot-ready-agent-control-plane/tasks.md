@@ -56,8 +56,8 @@
 - [ ] 6.1 Integrate one real Codex, Claude Code, or GigaCode harness, optionally
   using Maestro for file-based workflow and handoff, without embedding the
   solution in the demo script
-- [ ] 6.2 Run two separately scoped agents over one three-repository change
-- [ ] 6.3 Capture one out-of-scope denial without returning protected data
+- [x] 6.2 Run two separately scoped agents over one three-repository change
+- [x] 6.3 Capture one out-of-scope denial without returning protected data
 - [ ] 6.4 Produce the Pilot Scorecard and a machine-readable evidence export
 - [ ] 6.5 Execute ACL leak, stale context, policy tampering, grant revocation,
   CAS conflict, required-check, and human-only approval tests

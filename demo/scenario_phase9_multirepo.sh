@@ -28,6 +28,7 @@ trap 'rm -rf "$WORKDIR"' EXIT
 SUFFIX="$(date +%s)$$"
 AUTH=""
 PASS=0
+FAIL=0
 
 pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
@@ -300,7 +301,7 @@ jq -e --arg target "$TARGET_REPO_ID" --arg dependent "$DEPENDENT_REPO_ID" '
 ' "$ARTIFACT_DIR/rest-impact.json" >/dev/null || fail "REST impact analysis did not resolve the real .gitmodules edge"
 pass "REST impact analysis resolves the real dependency"
 
-AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","get_impact","list_spec_changes","get_spec_change","get_workspace_status","create_workspace","get_workspace","get_workspace_context","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task"]}')")" || fail "could not mint the MCP agent PAT"
+AGENT_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' -d "$(jq -n '{name:"phase9-multirepo-agent",kind:"agent",tool_allowlist:["list_capabilities","get_requirement","get_impact","list_spec_changes","get_spec_change","get_workspace_status","create_workspace","get_workspace","get_workspace_context","adopt_spec_change","list_change_tasks","list_open_tasks","claim_task","complete_task","list_agent_activity"]}')")" || fail "could not mint the MCP agent PAT"
 AGENT_PAT="$(echo "$AGENT_RESPONSE" | jq -r '.token')"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != null ] || fail "MCP agent PAT was not returned"
 echo "$AGENT_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/mcp-agent-grant.json"
@@ -314,6 +315,27 @@ mcp_call() {
   curl -sf -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' -H "mcp-session-id: $MCP_SESSION" \
     -H "Authorization: Bearer $AGENT_PAT" -d "$body" | grep '^data: ' | tail -1 | sed 's/^data: //'
+}
+
+# Keep the coordinator session above and the two implementation sessions below
+# deliberately separate.  The latter are the shape an external harness uses:
+# it receives one short-lived Agent Run grant and can only see its assigned
+# repository.
+mcp_call_as() {
+  agent_token="$1"
+  agent_session="$2"
+  tool="$3"
+  arguments="$4"
+  body="$(jq -n --arg name "$tool" --argjson args "$arguments" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:$name,arguments:$args}}')"
+  response="$(curl -sf -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' -H "mcp-session-id: $agent_session" \
+    -H "Authorization: Bearer $agent_token" -d "$body")" || return 1
+  json_line="$(echo "$response" | grep '^data: ' | tail -1 | sed 's/^data: //')"
+  if echo "$json_line" | jq -e '.result.structuredContent' >/dev/null 2>&1; then
+    echo "$json_line" | jq -c '.result.structuredContent'
+  else
+    echo "$json_line"
+  fi
 }
 MCP_IMPACT="$(mcp_call get_impact "$(jq -n --arg repo "$TARGET_REPO_ID" '{repo_id:$repo}')")" || fail "MCP get_impact transport failed"
 echo "$MCP_IMPACT" >"$ARTIFACT_DIR/mcp-get-impact.json"
@@ -553,10 +575,191 @@ if [ -n "${UPSTREAM_ROOT:-}" ]; then
   pass "independent Git oracle confirms the target baseline and two intentional fixture commits"
 fi
 
+# Materialize the base manifest before extending it with the pilot evidence
+# below.  Keeping the base facts in the same file makes the artifact export
+# self-contained even when a later pilot assertion fails.
 jq -n --arg system "$SYSTEM_ID" --arg spec "$SPEC_ID" --arg spec_sha "$SPEC_SHA" \
   --argjson snapshots "$(cat "$ARTIFACT_DIR/snapshots.json")" \
   '{system_id:$system,spec_repo_id:$spec,spec_commit:$spec_sha,implementation_repo_count:3,snapshot_count:($snapshots|length),snapshots:$snapshots,fixture_mode:(env.UPSTREAM_REMOTE_1 == null)}' \
   >"$ARTIFACT_DIR/manifest.json"
+
+# Pilot Track PT-6.2: the previous sections prove that one OpenSpec change can
+# span three repositories.  Now bind two independently scoped implementation
+# agents to two different repository-change rows of that same change.  This is
+# intentionally driven through MCP, like an external Codex/Claude/GigaCode
+# adapter would drive it; the script only supplies deterministic fixture edits.
+echo "== Two durable Agent Runs work in parallel on the same three-repository change =="
+for scoped_repo in "$TARGET_REPO_ID" "$DEPENDENT_REPO_ID" "$CONFLICT_REPO_ID"; do
+  scoped_adoption="$(mcp_call adopt_spec_change "$(jq -n --arg system "$SYSTEM_ID" --arg slug coordinate-three-services --arg repo "$scoped_repo" '{system_id:$system,slug:$slug,repo_id:$repo}')")" \
+    || fail "adopting the three-repository change for $scoped_repo failed"
+  echo "$scoped_adoption" >"$ARTIFACT_DIR/pilot-adoption-$scoped_repo.json"
+done
+pass "all three repository task queues are adopted for one OpenSpec change"
+
+SPEC_CHANGE_ID="$(jq -r '.repository_changes[0].spec_change_id' "$CHANGE_JSON")"
+RC_ONE="$(jq -r --arg repo "$TARGET_REPO_ID" '.repository_changes[] | select(.repo_id == $repo) | .id' "$CHANGE_JSON")"
+RC_TWO="$(jq -r --arg repo "$DEPENDENT_REPO_ID" '.repository_changes[] | select(.repo_id == $repo) | .id' "$CHANGE_JSON")"
+OPEN_ONE="$(mcp_call list_open_tasks "$(jq -n --arg repo "$TARGET_REPO_ID" '{repo_id:$repo}')")"
+OPEN_TWO="$(mcp_call list_open_tasks "$(jq -n --arg repo "$DEPENDENT_REPO_ID" '{repo_id:$repo}')")"
+TASK_ONE="$(echo "$OPEN_ONE" | jq -r --arg rc "$RC_ONE" '.result.structuredContent.tasks[] | select(.repository_change_id == $rc) | .id' | head -1)"
+TASK_TWO="$(echo "$OPEN_TWO" | jq -r --arg rc "$RC_TWO" '.result.structuredContent.tasks[] | select(.repository_change_id == $rc) | .id' | head -1)"
+[ -n "$TASK_ONE" ] && [ "$TASK_ONE" != null ] || fail "no open task found for the first scoped Agent Run"
+[ -n "$TASK_TWO" ] && [ "$TASK_TWO" != null ] || fail "no open task found for the second scoped Agent Run"
+
+RUN_TOOLS='["create_agent_run","transition_agent_run","create_context_pack","get_context_pack","get_workspace_context","get_agent_run","claim_task","complete_task","commit_workspace_changes","open_merge_request","list_agent_activity"]'
+PAT_ONE_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg repo "$TARGET_REPO_ID" --argjson tools "$RUN_TOOLS" \
+    '{name:"pilot-two-agents-one",kind:"agent",repo_ids:[$repo],path_globs:["tests/**"],tool_allowlist:$tools}')")" \
+  || fail "could not mint first separately scoped harness grant"
+PAT_ONE_ID="$(echo "$PAT_ONE_RESPONSE" | jq -r '.id')"
+PAT_ONE_TOKEN="$(echo "$PAT_ONE_RESPONSE" | jq -r '.token')"
+echo "$PAT_ONE_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/pilot-agent-one-grant.json"
+
+PAT_TWO_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg repo "$DEPENDENT_REPO_ID" --argjson tools "$RUN_TOOLS" \
+    '{name:"pilot-two-agents-two",kind:"agent",repo_ids:[$repo],path_globs:["tests/**"],tool_allowlist:$tools}')")" \
+  || fail "could not mint second separately scoped harness grant"
+PAT_TWO_ID="$(echo "$PAT_TWO_RESPONSE" | jq -r '.id')"
+PAT_TWO_TOKEN="$(echo "$PAT_TWO_RESPONSE" | jq -r '.token')"
+echo "$PAT_TWO_RESPONSE" | jq 'del(.token)' >"$ARTIFACT_DIR/pilot-agent-two-grant.json"
+[ "$PAT_ONE_ID" != "$PAT_TWO_ID" ] || fail "two harness grants unexpectedly share an id"
+pass "two external-harness sessions received distinct repository-scoped grants"
+
+INIT_ONE="$(curl -sf -D - -o /dev/null -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":31,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pilot-harness-one","version":"1"}}}')" \
+  || fail "first harness MCP session failed"
+PILOT_SESSION_ONE="$(echo "$INIT_ONE" | grep -i '^mcp-session-id:' | tr -d '\r' | awk '{print $2}')"
+INIT_TWO="$(curl -sf -D - -o /dev/null -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":32,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pilot-harness-two","version":"1"}}}')" \
+  || fail "second harness MCP session failed"
+PILOT_SESSION_TWO="$(echo "$INIT_TWO" | grep -i '^mcp-session-id:' | tr -d '\r' | awk '{print $2}')"
+[ -n "$PILOT_SESSION_ONE" ] && [ -n "$PILOT_SESSION_TWO" ] && [ "$PILOT_SESSION_ONE" != "$PILOT_SESSION_TWO" ] \
+  || fail "two harnesses did not receive independent MCP sessions"
+pass "two harnesses established independent MCP sessions"
+
+RUN_ONE="$(mcp_call_as "$PAT_ONE_TOKEN" "$PILOT_SESSION_ONE" create_agent_run "$(jq -n \
+  --arg repo "$TARGET_REPO_ID" --arg system "$SYSTEM_ID" --arg change "$SPEC_CHANGE_ID" --arg rc "$RC_ONE" --arg task "$TASK_ONE" \
+  '{repo_id:$repo,system_id:$system,spec_change_id:$change,repository_change_id:$rc,agent_task_id:$task,harness:"external-pilot-adapter",provider:"codex",model_id:"codex-pilot-agent-a"}')")" \
+  || fail "first durable Agent Run creation failed"
+RUN_TWO="$(mcp_call_as "$PAT_TWO_TOKEN" "$PILOT_SESSION_TWO" create_agent_run "$(jq -n \
+  --arg repo "$DEPENDENT_REPO_ID" --arg system "$SYSTEM_ID" --arg change "$SPEC_CHANGE_ID" --arg rc "$RC_TWO" --arg task "$TASK_TWO" \
+  '{repo_id:$repo,system_id:$system,spec_change_id:$change,repository_change_id:$rc,agent_task_id:$task,harness:"external-pilot-adapter",provider:"codex",model_id:"codex-pilot-agent-b"}')")" \
+  || fail "second durable Agent Run creation failed"
+echo "$RUN_ONE" | jq 'del(.grant_token)' >"$ARTIFACT_DIR/pilot-agent-one-run-created.json"
+echo "$RUN_TWO" | jq 'del(.grant_token)' >"$ARTIFACT_DIR/pilot-agent-two-run-created.json"
+RUN_ONE_ID="$(echo "$RUN_ONE" | jq -r '.id')"
+RUN_ONE_TOKEN="$(echo "$RUN_ONE" | jq -r '.grant_token')"
+RUN_TWO_ID="$(echo "$RUN_TWO" | jq -r '.id')"
+RUN_TWO_TOKEN="$(echo "$RUN_TWO" | jq -r '.grant_token')"
+echo "$RUN_ONE" | jq -e '.id != null and .policy_decision_id != null and .grant_token != null' >/dev/null || fail "first Agent Run has no policy decision or child grant"
+echo "$RUN_TWO" | jq -e '.id != null and .policy_decision_id != null and .grant_token != null' >/dev/null || fail "second Agent Run has no policy decision or child grant"
+echo "$RUN_ONE" | jq -e --arg repo "$TARGET_REPO_ID" --arg rc "$RC_ONE" --arg task "$TASK_ONE" '.repo_id == $repo and .repository_change_id == $rc and .agent_task_id == $task' >/dev/null || fail "first Agent Run trace links are wrong"
+echo "$RUN_TWO" | jq -e --arg repo "$DEPENDENT_REPO_ID" --arg rc "$RC_TWO" --arg task "$TASK_TWO" '.repo_id == $repo and .repository_change_id == $rc and .agent_task_id == $task' >/dev/null || fail "second Agent Run trace links are wrong"
+pass "two durable Agent Runs link different repository tasks in one change"
+
+run_pilot_agent() {
+  label="$1"; token="$2"; session="$3"; run_id="$4"; repo="$5"; task="$6"; rc="$7"; file="$8"; text="$9"; model="${10}"; prompt="${11}"
+  start_ms="$(date +%s%3N)"
+  transition="$(mcp_call_as "$token" "$session" transition_agent_run "$(jq -n --arg repo "$repo" --arg run "$run_id" '{repo_id:$repo,run_id:$run,status:"running",summary:"External harness started from the adopted OpenSpec task"}')")" || return 1
+  echo "$transition" >"$ARTIFACT_DIR/$label-run-running.json"
+  context="$(mcp_call_as "$token" "$session" create_context_pack "$(jq -n --arg repo "$repo" --arg run "$run_id" '{repo_id:$repo,run_id:$run,ref:"main"}')")" || return 1
+  echo "$context" >"$ARTIFACT_DIR/$label-context-pack.json"
+  echo "$context" | jq -e --arg run "$run_id" '.run_id == $run and .manifest_hash != null' >/dev/null || return 1
+  claim="$(mcp_call_as "$token" "$session" claim_task "$(jq -n --arg repo "$repo" --arg task "$task" '{repo_id:$repo,task_id:$task}')")" || return 1
+  echo "$claim" >"$ARTIFACT_DIR/$label-task-claimed.json"
+  echo "$claim" | jq -e '.status == "in_progress"' >/dev/null || return 1
+  # get_workspace_context is a System-scoped read.  A run grant is deliberately
+  # repository-scoped, so the coordinator supplies this narrow, pre-read fact;
+  # the implementation agent never receives the other repositories' context.
+  echo "$WORKSPACE_CONTEXT" | jq --arg repo "$repo" '.result.structuredContent | {workspace_id:.workspace_id,repository:(.repositories[] | select(.repo_id == $repo))}' \
+    >"$ARTIFACT_DIR/$label-workspace-context-before.json"
+  branch="$(echo "$WORKSPACE_CONTEXT" | jq -r --arg repo "$repo" '.result.structuredContent.repositories[] | select(.repo_id == $repo) | .branch_name')"
+  expected="$(echo "$WORKSPACE_CONTEXT" | jq -r --arg repo "$repo" '.result.structuredContent.repositories[] | select(.repo_id == $repo) | .current_sha')"
+  [ -n "$branch" ] && [ "$branch" != null ] && [ -n "$expected" ] && [ "$expected" != null ] || return 1
+  proposal="$(mcp_call_as "$token" "$session" commit_workspace_changes "$(jq -n \
+    --arg repo "$repo" --arg workspace "$WORKSPACE_ID" --arg run "$run_id" --arg expected "$expected" --arg file "$file" --arg content "$text" --arg model "$model" --arg prompt "$prompt" \
+    --arg msg "feat: implement coordinated contract slice ($label)" \
+    '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:$file,content:$content}],message:$msg,author_name:$model,author_email:(($model+"@pilot.example")),model_id:$model,prompt_hash:$prompt}')")" || return 1
+  echo "$proposal" >"$ARTIFACT_DIR/$label-workspace-commit.json"
+  commit="$(echo "$proposal" | jq -r '.commit')"
+  [ -n "$commit" ] && [ "$commit" != null ] || return 1
+  mr="$(mcp_call_as "$token" "$session" open_merge_request "$(jq -n \
+    --arg repo "$repo" --arg run "$run_id" --arg branch "$branch" --arg rc "$rc" --arg task "$task" --arg model "$model" --arg prompt "$prompt" \
+    '{repo_id:$repo,agent_run_id:$run,source_branch:$branch,target_branch:"main",title:("Coordinate release contract — "+$model),description:"External harness implementation linked to the same three-repository OpenSpec change.",repository_change_id:$rc,agent_task_id:$task,model_id:$model,prompt_hash:$prompt}')")" || return 1
+  echo "$mr" >"$ARTIFACT_DIR/$label-merge-request.json"
+  mr_id="$(echo "$mr" | jq -r '.id')"
+  [ -n "$mr_id" ] && [ "$mr_id" != null ] || return 1
+  complete="$(mcp_call_as "$token" "$session" complete_task "$(jq -n --arg repo "$repo" --arg task "$task" '{repo_id:$repo,task_id:$task}')")" || return 1
+  echo "$complete" >"$ARTIFACT_DIR/$label-task-completed.json"
+  echo "$complete" | jq -e '.status == "done"' >/dev/null || return 1
+  finished="$(mcp_call_as "$token" "$session" transition_agent_run "$(jq -n --arg repo "$repo" --arg run "$run_id" --arg mr "$mr_id" '{repo_id:$repo,run_id:$run,status:"completed",summary:("External harness opened Merge Request "+$mr),outcome:"completed"}')")" || return 1
+  echo "$finished" >"$ARTIFACT_DIR/$label-run-completed.json"
+  echo "$finished" | jq -e '.status == "completed"' >/dev/null || return 1
+  end_ms="$(date +%s%3N)"
+  jq -n --arg label "$label" --arg repo "$repo" --arg run "$run_id" --arg task "$task" --arg rc "$rc" --arg branch "$branch" --arg commit "$commit" --arg mr "$mr_id" --arg start "$start_ms" --arg end "$end_ms" \
+    '{agent:$label,repo_id:$repo,agent_run_id:$run,agent_task_id:$task,repository_change_id:$rc,branch:$branch,commit:$commit,merge_request_id:$mr,start_ms:($start|tonumber),end_ms:($end|tonumber)}' >"$ARTIFACT_DIR/$label-window.json"
+}
+
+run_pilot_agent "pilot-agent-one" "$RUN_ONE_TOKEN" "$PILOT_SESSION_ONE" "$RUN_ONE_ID" "$TARGET_REPO_ID" "$TASK_ONE" "$RC_ONE" \
+  "tests/pilot-agent-a.txt" "REQ-REL-MULTI-001: target service contract slice\n" "codex-pilot-agent-a" "pilot-multi-repo-agent-a" "pilot-multi-repo-prompt-a" &
+PILOT_ONE_PID=$!
+run_pilot_agent "pilot-agent-two" "$RUN_TWO_TOKEN" "$PILOT_SESSION_TWO" "$RUN_TWO_ID" "$DEPENDENT_REPO_ID" "$TASK_TWO" "$RC_TWO" \
+  "tests/pilot-agent-b.txt" "REQ-REL-MULTI-001: dependent service contract slice\n" "codex-pilot-agent-b" "pilot-multi-repo-agent-b" "pilot-multi-repo-prompt-b" &
+PILOT_TWO_PID=$!
+if ! wait "$PILOT_ONE_PID"; then fail "first independent Agent Run workflow failed"; fi
+if ! wait "$PILOT_TWO_PID"; then fail "second independent Agent Run workflow failed"; fi
+
+ONE_START="$(jq -r '.start_ms' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
+ONE_END="$(jq -r '.end_ms' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
+TWO_START="$(jq -r '.start_ms' "$ARTIFACT_DIR/pilot-agent-two-window.json")"
+TWO_END="$(jq -r '.end_ms' "$ARTIFACT_DIR/pilot-agent-two-window.json")"
+[ "$ONE_START" -lt "$TWO_END" ] && [ "$TWO_START" -lt "$ONE_END" ] || fail "two durable Agent Run windows did not overlap"
+ONE_MR="$(jq -r '.merge_request_id' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
+TWO_MR="$(jq -r '.merge_request_id' "$ARTIFACT_DIR/pilot-agent-two-window.json")"
+ONE_COMMIT="$(jq -r '.commit' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
+TWO_COMMIT="$(jq -r '.commit' "$ARTIFACT_DIR/pilot-agent-two-window.json")"
+[ "$ONE_COMMIT" != "$TWO_COMMIT" ] || fail "two independent Agent Runs produced the same commit"
+pass "two separately scoped Agent Runs produced overlapping, distinct commits and MRs"
+
+OWNER_ACTIVITY="$(mcp_call list_agent_activity "$(jq -n --arg repo "$TARGET_REPO_ID" '{repo_id:$repo,limit:100}')")" || fail "could not read first repository Agent Activity"
+echo "$OWNER_ACTIVITY" >"$ARTIFACT_DIR/pilot-agent-activity-one.json"
+AGENT_RUNS_ONE="$(curl -sf "$BASE/repos/$TARGET_REPO_ID/agent-runs?limit=20" -H "$AUTH")" || fail "could not read first repository Agent Runs"
+AGENT_RUNS_TWO="$(curl -sf "$BASE/repos/$DEPENDENT_REPO_ID/agent-runs?limit=20" -H "$AUTH")" || fail "could not read second repository Agent Runs"
+echo "$AGENT_RUNS_ONE" >"$ARTIFACT_DIR/pilot-agent-runs-one.json"
+echo "$AGENT_RUNS_TWO" >"$ARTIFACT_DIR/pilot-agent-runs-two.json"
+echo "$AGENT_RUNS_ONE" | jq -e --arg run "$RUN_ONE_ID" 'any(.[]; .id == $run and .status == "completed" and .repository_change_id != null and .agent_task_id != null)' >/dev/null || fail "first Agent Run is not visible as completed"
+echo "$AGENT_RUNS_TWO" | jq -e --arg run "$RUN_TWO_ID" 'any(.[]; .id == $run and .status == "completed" and .repository_change_id != null and .agent_task_id != null)' >/dev/null || fail "second Agent Run is not visible as completed"
+echo "$OWNER_ACTIVITY" | jq -e --arg run "$RUN_ONE_ID" --arg commit "$ONE_COMMIT" --arg mr "$ONE_MR" 'any(.result.structuredContent.entries[]; .agent_run_id == $run and .commit_sha == $commit) and any(.result.structuredContent.entries[]; .agent_run_id == $run and .merge_request_id == $mr)' >/dev/null || fail "first Agent Run provenance is missing commit/MR links"
+pass "REST and MCP expose both completed runs with commit and MR provenance"
+
+OUT_OF_SCOPE="$(mcp_call_as "$PAT_ONE_TOKEN" "$PILOT_SESSION_ONE" get_file_content "$(jq -n --arg repo "$DEPENDENT_REPO_ID" '{repo_id:$repo,path:"contract.txt"}')")" || true
+echo "$OUT_OF_SCOPE" >"$ARTIFACT_DIR/pilot-agent-one-out-of-scope.json"
+echo "$OUT_OF_SCOPE" | jq -e '.error != null' >/dev/null || fail "first scoped Agent Run read another repository"
+pass "first scoped Agent Run is denied when it requests the second repository"
+
+curl -sf -X DELETE "$BASE/pats/$PAT_ONE_ID" -H "$AUTH" >/dev/null || fail "first pilot grant revocation failed"
+curl -sf -X DELETE "$BASE/pats/$PAT_TWO_ID" -H "$AUTH" >/dev/null || fail "second pilot grant revocation failed"
+PILOT_REVOKED="$(mcp_call_as "$PAT_ONE_TOKEN" "$PILOT_SESSION_ONE" get_agent_run "$(jq -n --arg repo "$TARGET_REPO_ID" --arg run "$RUN_ONE_ID" '{repo_id:$repo,run_id:$run}')")" || true
+echo "$PILOT_REVOKED" >"$ARTIFACT_DIR/pilot-agent-one-revoked.json"
+echo "$PILOT_REVOKED" | jq -e '.error != null' >/dev/null || fail "revoked first pilot grant was still accepted"
+pass "finished Agent Run grants are revoked and rejected on the next MCP call"
+
+jq -n --argjson base "$(cat "$ARTIFACT_DIR/manifest.json")" --arg change "$SPEC_CHANGE_ID" --arg rc1 "$RC_ONE" --arg rc2 "$RC_TWO" \
+  --arg task1 "$TASK_ONE" --arg task2 "$TASK_TWO" --arg run1 "$RUN_ONE_ID" --arg run2 "$RUN_TWO_ID" --arg mr1 "$ONE_MR" --arg mr2 "$TWO_MR" --arg commit1 "$ONE_COMMIT" --arg commit2 "$TWO_COMMIT" \
+  --arg one_start "$ONE_START" --arg one_end "$ONE_END" --arg two_start "$TWO_START" --arg two_end "$TWO_END" \
+  '$base + {pilot:{spec_change_id:$change,repository_changes:[{repository_change_id:$rc1,agent_task_id:$task1,agent_run_id:$run1,merge_request_id:$mr1,commit:$commit1},{repository_change_id:$rc2,agent_task_id:$task2,agent_run_id:$run2,merge_request_id:$mr2,commit:$commit2}],parallel:true,overlap:true,windows:[{agent:"pilot-agent-one",start_ms:($one_start|tonumber),end_ms:($one_end|tonumber)},{agent:"pilot-agent-two",start_ms:($two_start|tonumber),end_ms:($two_end|tonumber)}]}}' \
+  >"$ARTIFACT_DIR/manifest.json"
+
+jq -n --argjson base "$(cat "$ARTIFACT_DIR/manifest.json")" --arg system "$SYSTEM_ID" --arg spec "$SPEC_ID" --arg spec_sha "$SPEC_SHA" \
+  --argjson snapshots "$(cat "$ARTIFACT_DIR/snapshots.json")" \
+  '$base + {system_id:$system,spec_repo_id:$spec,spec_commit:$spec_sha,implementation_repo_count:3,snapshot_count:($snapshots|length),snapshots:$snapshots,fixture_mode:(env.UPSTREAM_REMOTE_1 == null)}' \
+  >"$ARTIFACT_DIR/manifest.json"
+
+jq -n --arg scenario phase9-multirepo-pilot --argjson passed "$PASS" --argjson failed "$FAIL" \
+  '{scenario:$scenario,status:(if $failed == 0 then "passed" else "failed" end),passed:$passed,failed:$failed}' \
+  >"$ARTIFACT_DIR/result.json"
 
 echo
 echo "Scenario complete: $PASS checks passed"

@@ -1,0 +1,67 @@
+{
+  "system_id": "515d877a-d2a3-4a80-bb76-519e982af6e7",
+  "spec_repo_id": "77930a5f-59ff-4321-9440-de102dcd7c12",
+  "spec_commit": "7be5b085b00f6ae5839105886b7355eb89752669",
+  "implementation_repo_count": 3,
+  "snapshot_count": 4,
+  "snapshots": [
+    {
+      "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+      "repo_id": "5a50a3d9-d28a-48b5-8c8f-9255e3bfe438",
+      "base_sha": "2a31b1418502378e578df23fe2004b1658770ab1",
+      "taken_at": "2026-08-31T17:50:37.281237Z"
+    },
+    {
+      "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+      "repo_id": "77930a5f-59ff-4321-9440-de102dcd7c12",
+      "base_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+      "taken_at": "2026-08-31T17:50:37.281237Z"
+    },
+    {
+      "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+      "repo_id": "8024f05c-2562-4d81-b51e-bc6ddccb1a66",
+      "base_sha": "b2b99c9f3c2e2a70e4f8f7283f479302e0fa11dd",
+      "taken_at": "2026-08-31T17:50:37.281237Z"
+    },
+    {
+      "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+      "repo_id": "f6ef90f3-7115-4f6a-93ab-bbc92e82e2a4",
+      "base_sha": "919e9f91fbedc0be182435ef40674751f8f18750",
+      "taken_at": "2026-08-31T17:50:37.281237Z"
+    }
+  ],
+  "fixture_mode": true,
+  "pilot": {
+    "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+    "repository_changes": [
+      {
+        "repository_change_id": "f9850081-ecc9-45dc-bcc6-544ee8369a64",
+        "agent_task_id": "72d2ecf1-f408-4d2e-a1c9-b75ac8b7ef9b",
+        "agent_run_id": "d642b92c-66a4-4c2b-aaa7-3f7bb3fcca8f",
+        "merge_request_id": "6167a010-2f38-454b-bb84-da7df9477622",
+        "commit": "8d80f775219ade2024addf4221c7463fdd7d6263"
+      },
+      {
+        "repository_change_id": "343e372e-d9bf-42fd-ace5-084ce1530bec",
+        "agent_task_id": "a45e34e6-addd-4727-9c43-494561c477b2",
+        "agent_run_id": "f8c89185-834e-458e-87b9-1b032c0e6414",
+        "merge_request_id": "0196bf80-5609-4303-94f9-aa7796bc718b",
+        "commit": "e78bdca53ea8606d0286db0cbf7edd2eeda9a478"
+      }
+    ],
+    "parallel": true,
+    "overlap": true,
+    "windows": [
+      {
+        "agent": "pilot-agent-one",
+        "start_ms": 1788198641013,
+        "end_ms": 1788198641540
+      },
+      {
+        "agent": "pilot-agent-two",
+        "start_ms": 1788198641013,
+        "end_ms": 1788198641552
+      }
+    ]
+  }
+}

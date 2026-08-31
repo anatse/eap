@@ -1,0 +1,16 @@
+{
+  "initial": {
+    "status": "ready",
+    "current_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "source_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "last_good_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "parse_error": null
+  },
+  "final": {
+    "status": "ready",
+    "current_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "source_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "last_good_sha": "7be5b085b00f6ae5839105886b7355eb89752669",
+    "parse_error": null
+  }
+}

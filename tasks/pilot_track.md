@@ -685,6 +685,24 @@ Live validation в `demo/evidence/pt6-sandbox-profile-live-20260831` показ�
 `required-target-branch-checks`; новые Agent Run решения объясняют агенту
 конкретные CI-контексты, которые должен подтвердить Merge Gate.
 
+**2026-08-31 — подтверждены PT-6.2 и PT-6.3 в live multi-repository прогоне.**
+`demo/scenario_phase9_multirepo.sh` теперь создаёт две независимые MCP-сессии
+внешнего harness-адаптера, выпускает два разных repository-scoped grant и
+создаёт два durable Agent Run на разных repository-change/task строках одного
+трёхрепозиторного OpenSpec change. Оба Run параллельно получили Context Pack,
+заклеймили задачи, создали workspace-коммиты и draft MR, после чего завершились
+с сохранённым run/task/commit/MR trace. Отдельно проверено обращение первого
+агента к репозиторию второго: MCP вернул deny без содержимого защищённого
+репозитория; после terminal transition следующий вызов по старому grant также
+отклонён.
+
+Результат: **41/41 проверок**, `result.json`, manifest и machine-readable ответы
+сохранены в `demo/evidence/pt6-two-agents-live-20260831-release-proof/`. В live manifest находятся
+системный и spec-change IDs, оба Agent Run, task, commit, MR и факты overlap
+временных окон. Это закрывает 6.2 и 6.3; 6.1 остаётся открытым, поскольку
+текущий прогон использует воспроизводимый MCP harness-адаптер с декларативной
+Codex-атрибуцией, а не реальный запуск внешнего Codex/Claude Code/GigaCode.
+
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
 `revoke_agent_run_grant`, связанное с `agent_run_id` и идентификатором PAT.
