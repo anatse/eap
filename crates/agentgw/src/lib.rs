@@ -1161,6 +1161,7 @@ impl AgentGateway {
     async fn enforce_run_policy(
         &self,
         agent_run_id: Uuid,
+        subject: &str,
         tool: &str,
         paths: &[String],
         contains_deletion: bool,
@@ -1190,7 +1191,7 @@ impl AgentGateway {
         facts.changes_permission_mode |= changes_permission_mode;
         let decision = metadata::evaluate_risk(&facts);
 
-        let (verdict, reason) = if !decision.allow {
+        let (initial_verdict, initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
                 ("escalate", "concrete change facts increased the minimum risk; human decision required".to_string())
             } else {
@@ -1207,14 +1208,35 @@ impl AgentGateway {
             ("allow", "the run risk policy allows this action for the observed facts".to_string())
         };
 
-        let evaluation_id = Uuid::new_v4();
         let facts_json = serde_json::to_value(&facts)
             .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts: {error}"), None))?;
         let decision_json = serde_json::to_value(&decision)
             .map_err(|error| McpError::internal_error(format!("failed to serialize policy decision: {error}"), None))?;
+        let facts_hash = Self::policy_facts_hash(tool, &facts, paths)?;
+        let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
+            sqlx::query_scalar(
+                "SELECT approved_by FROM agent_run_policy_approval
+                 WHERE agent_run_id = $1 AND action = $2 AND facts_hash = $3
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(agent_run_id)
+            .bind(tool)
+            .bind(&facts_hash)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy approval: {error}"), None))?
+        } else {
+            None
+        };
+        let (verdict, reason) = if let Some(approved_by) = approved_by {
+            ("allow", format!("human approval by {approved_by} covers this exact action and facts hash"))
+        } else {
+            (initial_verdict, initial_reason)
+        };
+        let evaluation_id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(evaluation_id)
         .bind(agent_run_id)
@@ -1226,6 +1248,7 @@ impl AgentGateway {
         .bind(decision_json)
         .bind(&reason)
         .bind(paths.to_vec())
+        .bind(&facts_hash)
         .execute(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to persist Agent Run policy evaluation: {error}"), None))?;
@@ -1233,6 +1256,15 @@ impl AgentGateway {
         if verdict == "allow" {
             Ok(())
         } else {
+            if matches!(verdict, "human_gate" | "escalate") {
+                if let Ok(run) = self.agent_runs.get(agent_run_id).await {
+                    if run.status == AgentRunStatus::Running {
+                        if let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None).await {
+                            tracing::warn!(%error, %agent_run_id, "policy gate was recorded but Agent Run could not enter waiting_human");
+                        }
+                    }
+                }
+            }
             Err(McpError::invalid_request(
                 format!("Agent Run policy {verdict}: {reason}"),
                 Some(serde_json::json!({
@@ -1240,9 +1272,18 @@ impl AgentGateway {
                     "verdict": verdict,
                     "risk_class": decision.risk_class.as_str(),
                     "reasons": decision.reasons,
+                    "facts_hash": facts_hash,
                 })),
             ))
         }
+    }
+
+    fn policy_facts_hash(action: &str, facts: &RiskFacts, paths: &[String]) -> Result<String, McpError> {
+        let payload = serde_json::json!({ "action": action, "facts": facts, "requested_paths": paths });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts hash: {error}"), None))?;
+        let digest = Sha256::digest(bytes);
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     fn map_agent_run_error(error: common::Error) -> McpError {
@@ -3075,6 +3116,28 @@ pub struct TransitionAgentRunParams {
     #[serde(default)] pub outcome: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApproveAgentRunPolicyParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub policy_evaluation_id: Uuid,
+    #[serde(default)] pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunPolicyApprovalOutput {
+    pub approval_id: Uuid,
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub policy_evaluation_id: Uuid,
+    pub action: String,
+    pub risk_class: String,
+    pub approved_by: String,
+    pub approver_kind: String,
+    pub reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ContextPackOutput {
     pub id: Uuid,
@@ -4590,7 +4653,7 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(agent_run_id, "validate_proposed_change", &[], false, false, false).await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "validate_proposed_change", &[], false, false, false).await?;
         }
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
@@ -4756,6 +4819,7 @@ impl AgentGateway {
             let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
             self.enforce_run_policy(
                 agent_run_id,
+                &claims.subject,
                 "propose_file_change",
                 &paths,
                 contains_deletion,
@@ -4891,6 +4955,7 @@ impl AgentGateway {
         let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
         self.enforce_run_policy(
             params.agent_run_id,
+            &claims.subject,
             "commit_workspace_changes",
             &paths,
             contains_deletion,
@@ -5024,7 +5089,7 @@ impl AgentGateway {
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
 
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(agent_run_id, "open_merge_request", &[], false, false, false).await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "open_merge_request", &[], false, false, false).await?;
         }
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
@@ -5305,7 +5370,7 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(agent_run_id, "submit_review", &[], false, false, false).await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "submit_review", &[], false, false, false).await?;
         }
         self.owned_mr(repo_id, params.mr_id).await?;
         let review_state = ReviewState::parse(&params.state)
@@ -5386,7 +5451,7 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(agent_run_id, "post_check_run", &[], false, false, false).await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "post_check_run", &[], false, false, false).await?;
         }
         if let Some(mr_id) = params.mr_id {
             self.owned_mr(repo_id, mr_id).await?;
@@ -5624,6 +5689,97 @@ impl AgentGateway {
             }
         }
         Ok(Json(AgentRunOutput::from(run)))
+    }
+
+    /// PT-6.2/PT-6.3: a human may approve one concrete gated evaluation.
+    /// The approval is deliberately separate from the immutable evaluation;
+    /// an agent cannot approve its own escalation, and a retry is allowed
+    /// only when its action and server-observed facts produce the same hash.
+    #[tool(name = "approve_agent_run_policy", description = "Approve one exact human-gated Agent Run policy evaluation; the agent must resume and retry through its scoped grant")]
+    async fn approve_agent_run_policy(
+        &self,
+        Parameters(params): Parameters<ApproveAgentRunPolicyParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AgentRunPolicyApprovalOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if kind != auth::pat::TokenKind::Human {
+            return Err(McpError::invalid_request("only a human credential may approve an Agent Run policy gate", None));
+        }
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "approve_agent_run_policy", None).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id {
+            return Err(McpError::invalid_request("agent run is not in this repository", None));
+        }
+        if run.status.is_terminal() {
+            return Err(McpError::invalid_request("cannot approve a terminal Agent Run", None));
+        }
+        let evaluation: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, action, verdict, risk_class, facts_hash
+             FROM agent_run_policy_evaluation
+             WHERE id = $1 AND agent_run_id = $2",
+        )
+        .bind(params.policy_evaluation_id)
+        .bind(params.run_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to load policy evaluation: {error}"), None))?;
+        let Some((evaluation_id, action, verdict, risk_class, facts_hash)) = evaluation else {
+            return Err(McpError::invalid_request("policy evaluation is not attached to this Agent Run", None));
+        };
+        if !matches!(verdict.as_str(), "human_gate" | "escalate") {
+            return Err(McpError::invalid_request("only a human_gate or escalate evaluation can be approved", None));
+        }
+        if facts_hash.is_empty() {
+            return Err(McpError::invalid_request("policy evaluation predates approval hashing and cannot be approved safely", None));
+        }
+        sqlx::query(
+            "INSERT INTO agent_run_policy_approval
+                 (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind, reason)
+             VALUES ($1, $2, $3, $4, $5, $6, 'human', $7)
+             ON CONFLICT (agent_run_id, policy_evaluation_id) DO NOTHING",
+        )
+        .bind(params.run_id)
+        .bind(evaluation_id)
+        .bind(&action)
+        .bind(&risk_class)
+        .bind(&facts_hash)
+        .bind(&claims.subject)
+        .bind(&params.reason)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to persist policy approval: {error}"), None))?;
+        let approved: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+            "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
+             FROM agent_run_policy_approval
+             WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
+        )
+        .bind(params.run_id)
+        .bind(evaluation_id)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read persisted policy approval: {error}"), None))?;
+        self.record_provenance(
+            repo_id,
+            &claims.subject,
+            kind,
+            "approve_agent_run_policy",
+            &evaluation_id.to_string(),
+            None,
+            &ProvenanceMeta { agent_run_id: Some(params.run_id), ..Default::default() },
+        ).await;
+        Ok(Json(AgentRunPolicyApprovalOutput {
+            approval_id: approved.0,
+            repo_id: params.repo_id,
+            run_id: params.run_id,
+            policy_evaluation_id: evaluation_id,
+            action: approved.1,
+            risk_class: approved.2,
+            approved_by: approved.3,
+            approver_kind: approved.4,
+            reason: approved.5,
+            created_at: approved.6,
+        }))
     }
 
     /// 7E's own read side — every `agent_provenance` row recorded for a

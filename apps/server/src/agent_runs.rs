@@ -153,6 +153,43 @@ pub struct TransitionAgentRunRequest {
     pub outcome: Option<String>,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AgentRunPolicyEvaluationResponse {
+    pub id: Uuid,
+    pub agent_run_id: Uuid,
+    pub action: String,
+    pub verdict: String,
+    pub policy_version: String,
+    pub risk_class: String,
+    pub facts: serde_json::Value,
+    pub decision: serde_json::Value,
+    pub reason: String,
+    pub requested_paths: Vec<String>,
+    pub facts_hash: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApproveAgentRunPolicyRequest {
+    pub policy_evaluation_id: Uuid,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRunPolicyApprovalResponse {
+    pub approval_id: Uuid,
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub policy_evaluation_id: Uuid,
+    pub action: String,
+    pub risk_class: String,
+    pub approved_by: String,
+    pub approver_kind: String,
+    pub reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 fn error_response(error: Error) -> Response {
     match error {
         Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
@@ -397,6 +434,122 @@ pub async fn get_agent_run_feedback(
         Ok(events) => Json(events.into_iter().map(AgentRunFeedbackEventResponse::from).collect::<Vec<_>>()).into_response(),
         Err(error) => error_response(error),
     }
+}
+
+pub async fn get_agent_run_policy_evaluations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(error) = get_owned(&state, repo_id, run_id).await {
+        return error_response(error);
+    }
+    let rows: Result<Vec<AgentRunPolicyEvaluationResponse>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision,
+                reason, requested_paths, facts_hash, created_at
+         FROM agent_run_policy_evaluation
+         WHERE agent_run_id = $1
+         ORDER BY created_at ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&state.db_pool)
+    .await;
+    match rows {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => error_response(Error::Other(format!("failed to list policy evaluations: {error}"))),
+    }
+}
+
+pub async fn approve_agent_run_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<ApproveAgentRunPolicyRequest>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a human credential may approve an Agent Run policy gate").into_response();
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    if run.status.is_terminal() {
+        return (StatusCode::CONFLICT, "cannot approve a terminal Agent Run").into_response();
+    }
+    let evaluation: Option<(Uuid, String, String, String, String)> = match sqlx::query_as(
+        "SELECT id, action, verdict, risk_class, facts_hash
+         FROM agent_run_policy_evaluation
+         WHERE id = $1 AND agent_run_id = $2",
+    )
+    .bind(request.policy_evaluation_id)
+    .bind(run_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(evaluation) => evaluation,
+        Err(error) => return error_response(Error::Other(format!("failed to load policy evaluation: {error}"))),
+    };
+    let Some((evaluation_id, action, verdict, risk_class, facts_hash)) = evaluation else {
+        return (StatusCode::NOT_FOUND, "policy evaluation is not attached to this Agent Run").into_response();
+    };
+    if !matches!(verdict.as_str(), "human_gate" | "escalate") {
+        return (StatusCode::BAD_REQUEST, "only a human_gate or escalate evaluation can be approved").into_response();
+    }
+    if facts_hash.is_empty() {
+        return (StatusCode::CONFLICT, "policy evaluation predates approval hashing and cannot be approved safely").into_response();
+    }
+    if let Err(error) = sqlx::query(
+        "INSERT INTO agent_run_policy_approval
+             (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind, reason)
+         VALUES ($1, $2, $3, $4, $5, $6, 'human', $7)
+         ON CONFLICT (agent_run_id, policy_evaluation_id) DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(evaluation_id)
+    .bind(&action)
+    .bind(&risk_class)
+    .bind(&facts_hash)
+    .bind(&claims.subject)
+    .bind(&request.reason)
+    .execute(&state.db_pool)
+    .await
+    {
+        return error_response(Error::Other(format!("failed to persist policy approval: {error}")));
+    }
+    let approval: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = match sqlx::query_as(
+        "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
+         FROM agent_run_policy_approval
+         WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
+    )
+    .bind(run_id)
+    .bind(evaluation_id)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(approval) => approval,
+        Err(error) => return error_response(Error::Other(format!("failed to read persisted policy approval: {error}"))),
+    };
+    Json(AgentRunPolicyApprovalResponse {
+        approval_id: approval.0,
+        repo_id: id,
+        run_id,
+        policy_evaluation_id: evaluation_id,
+        action: approval.1,
+        risk_class: approval.2,
+        approved_by: approval.3,
+        approver_kind: approval.4,
+        reason: approval.5,
+        created_at: approval.6,
+    }).into_response()
 }
 
 pub async fn transition_agent_run(

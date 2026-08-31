@@ -1175,6 +1175,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs/{run_id}", get(agent_runs::get_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/context-pack", get(agent_runs::get_agent_run_context_pack))
         .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
+        .route("/repos/{id}/agent-runs/{run_id}/policy-evaluations", get(agent_runs::get_agent_run_policy_evaluations))
+        .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.
@@ -1779,6 +1781,8 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/policy-evaluations", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/policy-approvals", body: Some(r#"{"policy_evaluation_id":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
@@ -15497,6 +15501,133 @@ mod tests {
             .rfind(|data| !data.is_empty())
             .expect("SSE response should carry at least one non-empty data: line");
         serde_json::from_str(json_line).expect("the data: line should be valid JSON-RPC")
+    }
+
+    /// PT-6.2/PT-6.3: a real high-risk action pauses its Agent Run, rejects
+    /// self-approval by the agent grant, accepts one human approval, and
+    /// allows the same scoped action after the run is resumed. This is the
+    /// smallest complete proof of the pilot's human-gated control loop.
+    #[tokio::test]
+    async fn mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Policy Gate Org", common::OrgSlug::new(format!("policy_gate_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "policy-gate-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "policy-gate-human", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("policy-gate-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let caller = auth::pat::create_agent(&pool, "policy-gate-agent", "gate caller", None).await.unwrap();
+        let human = auth::pat::create(&pool, "policy-gate-human", "gate approver", None).await.unwrap();
+        let agent_bearer = format!("Bearer {}", caller.token);
+        let human_bearer = format!("Bearer {}", human.token);
+        let app = build_app(state.clone());
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&agent_bearer),
+            "create_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "policy-gate-test" }),
+        )
+        .await;
+        let run = &created["result"]["structuredContent"];
+        let run_id = Uuid::parse_str(run["id"].as_str().expect("create_agent_run should return an id")).unwrap();
+        let grant = run["grant_token"].as_str().expect("create_agent_run should return its one-time grant").to_string();
+        let grant_bearer = format!("Bearer {grant}");
+
+        let session_id = mcp_initialize(&app).await;
+        let started = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running" }),
+        )
+        .await;
+        assert_eq!(started["result"]["structuredContent"]["status"], "running", "{started}");
+
+        let high_risk_request = serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "agent_run_id": run_id,
+            "new_branch": "policy-gate-approved",
+            "files": [{ "path": "src/auth/security.rs", "content": "pub fn authenticated() -> bool { true }\n" }],
+            "message": "add authentication guard",
+            "author_name": "Policy Gate Agent", "author_email": "policy-gate-agent@example.com"
+        });
+        let session_id = mcp_initialize(&app).await;
+        let gated = mcp_call_tool(&app, &session_id, Some(&grant_bearer), "propose_file_change", high_risk_request.clone()).await;
+        let evaluation_id_value = gated["error"]["data"]["policy_evaluation_id"].as_str()
+            .or_else(|| gated["result"]["structuredContent"]["policy_evaluation_id"].as_str())
+            .unwrap_or_else(|| panic!("a gated action should return its evaluation id: {gated}"));
+        let evaluation_id = Uuid::parse_str(evaluation_id_value)
+        .unwrap();
+        assert_eq!(gated["error"]["data"]["verdict"], "escalate", "{gated}");
+
+        let session_id = mcp_initialize(&app).await;
+        let waiting = mcp_call_tool(&app, &session_id, Some(&grant_bearer), "get_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id })).await;
+        assert_eq!(waiting["result"]["structuredContent"]["status"], "waiting_human", "{waiting}");
+
+        let session_id = mcp_initialize(&app).await;
+        let self_approval = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant_bearer),
+            "approve_agent_run_policy",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "policy_evaluation_id": evaluation_id }),
+        )
+        .await;
+        assert!(self_approval["error"].is_object() || self_approval["result"]["isError"] == true, "agent self-approval must be rejected: {self_approval}");
+
+        let session_id = mcp_initialize(&app).await;
+        let approved = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&human_bearer),
+            "approve_agent_run_policy",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "policy_evaluation_id": evaluation_id, "reason": "Reviewed authentication change" }),
+        )
+        .await;
+        assert_eq!(approved["result"]["structuredContent"]["policy_evaluation_id"], evaluation_id.to_string(), "{approved}");
+        assert_eq!(approved["result"]["structuredContent"]["approver_kind"], "human", "{approved}");
+
+        let session_id = mcp_initialize(&app).await;
+        let resumed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running" }),
+        )
+        .await;
+        assert_eq!(resumed["result"]["structuredContent"]["status"], "running", "{resumed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(&app, &session_id, Some(&grant_bearer), "propose_file_change", high_risk_request).await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "policy-gate-approved", "approved retry should be allowed: {proposed}");
+
+        let rest_bearer = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", human.token)));
+        let (status, evaluations) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-runs/{run_id}/policy-evaluations")).await;
+        assert_eq!(status, StatusCode::OK, "{evaluations}");
+        let evaluations = evaluations.as_array().expect("policy evaluations REST response should be an array");
+        assert!(evaluations.iter().any(|evaluation| evaluation["verdict"] == "escalate"));
+        assert!(evaluations.iter().any(|evaluation| evaluation["verdict"] == "allow"));
+        assert!(evaluations.iter().all(|evaluation| evaluation["facts_hash"].as_str().unwrap_or_default().len() == 64));
     }
 
     /// The real point of 7A: an MCP tool call is authenticated (a PAT

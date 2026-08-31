@@ -565,3 +565,28 @@ immutable `agent_run_policy_evaluation` с `allow`, `deny`, `escalate` или
 реальный human approval/resume flow и неуклоняемая привязка child grant к
 конкретному run остаются следующими adversarial-подзадачами. Поэтому строки
 5.2/5.3 в OpenSpec намеренно остаются незакрытыми.
+
+**2026-08-31 — закрыт первый полный human-gate цикл PT-6.2/PT-6.3.** Введена
+таблица `agent_run_policy_approval`; каждая approval привязана к конкретной
+immutable evaluation и SHA-256 хешу server-observed facts (`action`, пути и
+флаги операции). Добавлены human-only операции через MCP
+`approve_agent_run_policy`, REST `POST .../policy-approvals` и read API
+`GET .../policy-evaluations`. При `escalate`/`human_gate` запущенный Run
+переходит в `waiting_human`; после одобрения агент явно переводит его обратно
+в `running`, а повторная операция проходит только при совпадении хеша.
+Одобрение самим scoped agent grant отклоняется.
+
+Подтверждено тестом
+`cargo test --locked -p server mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward -- --nocapture`:
+**1 passed**; полный сценарий проверил создание Run, gate, waiting_human,
+self-approval denial, human approval, resume, успешный retry и REST-список с
+`[escalate, allow]`. На живом HTTPS сервере с Minikube/Postgres/Liquibase
+changeset `0087-agent-run-policy-approval` повторён тот же прогон:
+Run `47ca576d-ce5e-4fe4-9c57-982fece844da`, evaluation
+`d88decdd-d364-47a7-b833-f883915051af`; артефакт сохранён в
+`demo/evidence/pt6-human-gate-live-20260831/result.json`. Временные PAT после
+прогона отозваны, master не изменялся.
+
+Это закрывает OpenSpec 5.3. PT-6 в целом остаётся `IN PROGRESS`: фактическое
+применение sandbox/budget/required-check policy и adversarial release-gate
+проверки из 6.5 ещё впереди.

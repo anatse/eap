@@ -121,6 +121,18 @@ sandboxing, budgets, checks, and human gates.
 - **AND** policy loaded from an untrusted source branch cannot weaken the
   target-branch policy
 
+#### Scenario: A high-risk action requires a human decision and can resume
+- **WHEN** an Agent Run attempts an action whose server-observed facts raise
+  the minimum risk to HIGH
+- **THEN** the platform persists an `escalate` or `human_gate` evaluation and
+  moves a running Agent Run to `waiting_human`
+- **AND** the scoped agent grant cannot approve its own evaluation
+- **WHEN** an authorized human approves that exact evaluation
+- **THEN** the approval records the approver, reason, policy action, and facts
+  hash
+- **AND** after the Agent Run resumes, only a retry with the same action and
+  facts hash is allowed to proceed
+
 ### Requirement: Requirement scenarios have executable evidence
 <!-- id: REQ-AGENT-SDD-015 -->
 The platform MUST link every pilot-critical OpenSpec requirement scenario to a
