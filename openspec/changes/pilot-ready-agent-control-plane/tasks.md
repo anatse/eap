@@ -49,8 +49,8 @@
   sandbox/check selection remains)
 - [x] 5.3 Persist allow, deny, escalation, and gate decisions with factual reasons
   and persist human approval against the exact gated evaluation and facts hash
-- [ ] 5.4 Link each required OpenSpec scenario to a check context or test command
-- [ ] 5.5 Make missing or failed scenario evidence visible to Merge Gate
+- [x] 5.4 Link each required OpenSpec scenario to a check context or test command
+- [x] 5.5 Make missing or failed scenario evidence visible to Merge Gate
 
 ## Real pilot and release gate
 

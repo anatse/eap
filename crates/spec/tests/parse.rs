@@ -10,7 +10,18 @@
 //! real tool) checkable against what the tool actually produced, rather
 //! than against my transcription of what it produces.
 
-use spec::{check_unique_ids, parse, render, Capability, FindingKind, ParseError, RequirementId};
+use spec::{check_unique_ids, parse, render, scenario_verifications, Capability, FindingKind, ParseError, RequirementId};
+
+#[test]
+fn scenario_verification_contracts_are_extracted_without_affecting_openspec_text() {
+    let text = "- **WHEN** a session expires\n<!-- verify: context=ci/session; command=cargo test --locked -p auth -->\n";
+    assert_eq!(
+        scenario_verifications(text),
+        vec![spec::ScenarioVerification { context: "ci/session".to_string(), command: Some("cargo test --locked -p auth".to_string()) }]
+    );
+    assert!(scenario_verifications("<!-- verify: context=bad context -->").is_empty());
+    assert_eq!(scenario_verifications("<!-- an ordinary comment -->"), Vec::new());
+}
 
 const OPENSPEC_EMITTED: &str = include_str!("fixtures/openspec-emitted.md");
 const NO_IDS: &str = include_str!("fixtures/no-ids.md");

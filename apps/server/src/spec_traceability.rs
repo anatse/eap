@@ -50,6 +50,17 @@ pub struct RequirementCoverage {
     pub artifact_recorded: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScenarioEvidence {
+    pub requirement: String,
+    pub scenario: String,
+    pub context: String,
+    pub command: Option<String>,
+    pub state: String,
+    pub check_status: Option<String>,
+    pub check_conclusion: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangeFacts {
     repository_change_id: Uuid,
@@ -59,6 +70,34 @@ struct ChangeFacts {
     requirements: Vec<(String, String)>,
     task_adopted: bool,
     artifact_recorded: bool,
+    scenario_evidence: Vec<ScenarioEvidence>,
+}
+
+fn scenario_evidence_state(check: Option<&CheckRun>) -> &'static str {
+    match check {
+        Some(run) if run.status == CheckStatus::Completed && run.conclusion == Some(CheckConclusion::Success) => "passed",
+        Some(run) if run.status == CheckStatus::Completed => "failed",
+        Some(_) => "pending",
+        None => "missing",
+    }
+}
+
+fn build_scenario_evidence(
+    requirement: &str,
+    scenario: &str,
+    verification: &spec::ScenarioVerification,
+    checks: &[CheckRun],
+) -> ScenarioEvidence {
+    let check = checks.iter().find(|run| run.context == verification.context);
+    ScenarioEvidence {
+        requirement: requirement.to_string(),
+        scenario: scenario.to_string(),
+        context: verification.context.clone(),
+        command: verification.command.clone(),
+        state: scenario_evidence_state(check).to_string(),
+        check_status: check.map(|run| run.status.as_str().to_string()),
+        check_conclusion: check.and_then(|run| run.conclusion.map(|conclusion| conclusion.as_str().to_string())),
+    }
 }
 
 fn status_is_at_least(status: &str, threshold: &str) -> bool {
@@ -124,6 +163,7 @@ pub async fn run_and_publish(
     })?;
 
     let mut changes = Vec::with_capacity(rows.len());
+    let checks = deps.check_runs.list_check_runs(repo_id, sha).await?;
     for (repository_change_id, spec_change_id, slug, status) in rows {
         let requirements: Vec<(String, String)> = sqlx::query_as(
             "SELECT requirement_key, operation FROM spec_change_delta \
@@ -164,6 +204,32 @@ pub async fn run_and_publish(
             ))
         })?;
 
+        // A scenario's verification contract is authored in the SPEC repo's
+        // current projection. The check evidence, however, belongs to the
+        // implementation repository and the exact commit being checked.
+        // The LEFT JOIN keeps an ADDED delta visible even before its new
+        // requirement has reached the current spec projection.
+        type ScenarioRow = (String, Option<String>, Option<String>);
+        let scenario_rows: Vec<ScenarioRow> = sqlx::query_as(
+            "SELECT d.requirement_key, s.name, s.text \
+             FROM spec_change_delta d \
+             JOIN spec_change sc ON sc.id = d.spec_change_id \
+             LEFT JOIN spec_requirement r ON r.repo_id = sc.repo_id AND r.requirement_key = d.requirement_key \
+             LEFT JOIN spec_scenario s ON s.requirement_id = r.id \
+             WHERE d.spec_change_id = $1 ORDER BY d.position, s.position",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&deps.db_pool)
+        .await
+        .map_err(|e| common::Error::Other(format!("failed to load scenario verification contracts for spec change {slug:?}: {e}")))?;
+        let mut scenario_evidence = Vec::new();
+        for (requirement, scenario, text) in scenario_rows {
+            let (Some(scenario), Some(text)) = (scenario, text) else { continue };
+            for verification in spec::scenario_verifications(&text) {
+                scenario_evidence.push(build_scenario_evidence(&requirement, &scenario, &verification, &checks));
+            }
+        }
+
         changes.push(ChangeFacts {
             repository_change_id,
             spec_change_id,
@@ -172,14 +238,30 @@ pub async fn run_and_publish(
             requirements,
             task_adopted: task_count > 0,
             artifact_recorded: !artifact_rows.is_empty(),
+            scenario_evidence,
         });
     }
 
     let mut findings = Vec::new();
     let mut coverage = Vec::new();
+    let mut scenario_evidence = Vec::new();
     let mut artifact_commits = BTreeSet::new();
     for change in &changes {
         coverage.extend(coverage_for_change(change));
+        scenario_evidence.extend(change.scenario_evidence.clone());
+        for evidence in &change.scenario_evidence {
+            if evidence.state != "passed" {
+                findings.push(TraceabilityFinding {
+                    kind: format!("scenario_evidence_{}", evidence.state),
+                    requirement: Some(evidence.requirement.clone()),
+                    repository_change_id: change.repository_change_id,
+                    detail: format!(
+                        "scenario {:?} requires check context {:?}, but evidence is {}",
+                        evidence.scenario, evidence.context, evidence.state
+                    ),
+                });
+            }
+        }
         if status_is_at_least(&change.status, "COMPLETED") && !change.artifact_recorded {
             findings.push(TraceabilityFinding {
                 kind: "completed_change_without_artifact".to_string(),
@@ -252,9 +334,11 @@ pub async fn run_and_publish(
             "requirements": coverage.len(),
         },
         "coverage": coverage,
+        "scenario_evidence": scenario_evidence,
         "findings": findings,
         "limitations": [
             "coverage is change-level because the current model does not yet map individual requirement deltas to source files or tests",
+            "scenario verification contracts are advisory; configure spec/traceability as a required branch check to make them merge-blocking",
             "semantic implementation verification is intentionally not part of structural Phase 9f",
         ],
     });
@@ -287,7 +371,31 @@ mod tests {
             requirements: vec![("REQ-DEMO-001".to_string(), "MODIFIED".to_string())],
             task_adopted,
             artifact_recorded,
+            scenario_evidence: Vec::new(),
         }
+    }
+
+    #[test]
+    fn scenario_evidence_requires_a_successful_named_check() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha = Oid::new("1111111111111111111111111111111111111111".to_string()).unwrap();
+        let checks = vec![CheckRun {
+            id: Uuid::new_v4(),
+            repo_id,
+            sha,
+            context: "ci/optional".to_string(),
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::Success),
+            details: serde_json::json!({}),
+            target_url: None,
+            annotations: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }];
+        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: Some("cargo test".to_string()) };
+        let evidence = build_scenario_evidence("REQ-DEMO-001", "Build passes", &contract, &checks);
+        assert_eq!(evidence.state, "missing");
+        assert_eq!(evidence.command.as_deref(), Some("cargo test"));
     }
 
     #[test]

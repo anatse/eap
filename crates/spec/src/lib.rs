@@ -47,8 +47,8 @@ pub use change::{
     ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
 };
 pub use parser::{
-    check_unique_ids, parse, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario, MAX_FILE_BYTES, MAX_REQUIREMENTS,
-    MAX_SCENARIOS_PER_REQUIREMENT,
+    check_unique_ids, parse, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
+    ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use render::render;
 pub use store::{ChangeSnapshotInput, ParsedChangeInput, RepositoryChangeStatus, SpecScope, SpecStore, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredRepositoryChange, StoredSpecs};

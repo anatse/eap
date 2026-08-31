@@ -171,6 +171,7 @@ fn projection_status(
 pub struct SpecScenarioResponse {
     pub name: String,
     pub text: String,
+    pub verifications: Vec<spec::ScenarioVerification>,
 }
 
 #[derive(Debug, Serialize)]
@@ -280,7 +281,7 @@ fn finding_response(f: &spec::Finding) -> SpecFindingResponse {
 }
 
 fn scenario_response(s: &spec::Scenario) -> SpecScenarioResponse {
-    SpecScenarioResponse { name: s.name.clone(), text: s.text.clone() }
+    SpecScenarioResponse { name: s.name.clone(), text: s.text.clone(), verifications: spec::scenario_verifications(&s.text) }
 }
 
 fn requirement_response(r: &spec::Requirement) -> SpecRequirementResponse {

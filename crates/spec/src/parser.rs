@@ -75,6 +75,10 @@ static STABLE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^REQ-[A-Z][A-Z
 /// anything that can escape its directory — it arrives from a path
 /// inside a git tree, which is attacker-controlled content.
 static CAPABILITY_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").expect("static regex"));
+/// Platform-owned, OpenSpec-compatible scenario verification metadata. It
+/// lives in an HTML comment so the upstream OpenSpec CLI preserves it.
+static VERIFY_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^<!--\s*verify:\s*(.*?)\s*-->$").expect("static regex"));
+static CHECK_CONTEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$").expect("static regex"));
 
 // ---------------------------------------------------------------------
 // Model
@@ -136,6 +140,46 @@ impl RequirementId {
 pub struct Scenario {
     pub name: String,
     pub text: String,
+}
+
+/// A factual link from an OpenSpec scenario to the check that proves it.
+/// `command` is explanatory metadata for a human or agent; the platform
+/// matches evidence by the exact `context` against the Check Run API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScenarioVerification {
+    pub context: String,
+    pub command: Option<String>,
+}
+
+/// Extracts platform verification contracts from a scenario body. Invalid
+/// or unrelated comments are ignored deliberately: the OpenSpec parser must
+/// remain tolerant of ordinary author comments, while the API can still
+/// expose valid contracts and the traceability check can report their facts.
+///
+/// Supported form:
+/// `<!-- verify: context=ci/build; command=cargo test --locked -->`
+pub fn scenario_verifications(text: &str) -> Vec<ScenarioVerification> {
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let Some(captures) = VERIFY_COMMENT.captures(line.trim()) else { continue };
+        let mut context = None;
+        let mut command = None;
+        for part in captures[1].split(';') {
+            let Some((key, value)) = part.trim().split_once('=') else { continue };
+            let value = value.trim();
+            match key.trim() {
+                "context" if CHECK_CONTEXT.is_match(value) => context = Some(value.to_string()),
+                "command" if !value.is_empty() && value.len() <= 512 => command = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        if let Some(context) = context {
+            if !result.iter().any(|contract: &ScenarioVerification| contract.context == context && contract.command == command) {
+                result.push(ScenarioVerification { context, command });
+            }
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

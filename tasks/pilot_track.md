@@ -647,6 +647,22 @@ child grant в другом запуске и делает связь Run → gr
 Машиночитаемый результат: `demo/evidence/pt2-grant-binding-live-20260831/`.
 Миграция — `0088-agent-run-grant-binding.sql`.
 
+**2026-08-31 — закрыты подпункты PT-7/5.4–5.5: связь сценария с доказательством.**
+В OpenSpec добавлен совместимый с markdown контракт сценария:
+`<!-- verify: context=ci/spec-requirement-search; command=cargo test --locked -p server -->`.
+Контракт не требует изменений в формате OpenSpec и сохраняется Git-источником. REST
+`/spec` возвращает его как `verifications`, а `spec/traceability` для каждого
+изменяемого requirement ищет Check Run на проверяемом SHA и публикует состояние
+`passed|failed|pending|missing`, точный context и команду. Отсутствующее или
+неуспешное доказательство становится именованным finding и видно Merge Gate; чтобы
+сделать его блокирующим, `spec/traceability` добавляется в список обязательных
+контекстов branch protection.
+
+Подтверждено: parser-тест контракта, unit-тест missing evidence и
+`cargo test --locked -p server spec_traceability -- --nocapture` (3 теста),
+`cargo check --locked -p server`. Старые спецификации без контрактов сохраняют
+прежнее поведение.
+
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
 `revoke_agent_run_grant`, связанное с `agent_run_id` и идентификатором PAT.

@@ -79,6 +79,7 @@ source revision from which the requirement was indexed.
 - **THEN** the result contains the capability key, stable requirement key,
   requirement text and vector distance
 - **AND** it contains the source SHA of the current OpenSpec projection
+<!-- verify: context=ci/spec-requirement-search; command=cargo test --locked -p server -->
 
 #### Scenario: Semantic requirement search respects repository ACLs
 - **WHEN** an agent lacks read access to the repository containing the
