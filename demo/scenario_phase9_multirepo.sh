@@ -24,11 +24,28 @@ case "$BASE" in https://*) CURL_INSECURE="-k" ;; esac
 curl() { command curl ${CURL_INSECURE:+'-k'} "$@"; }
 
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
 SUFFIX="$(date +%s)$$"
 AUTH=""
 PASS=0
 FAIL=0
+MIRROR_PAIRS=""
+
+cleanup() {
+  # Imports are intentionally retained as repositories for post-run
+  # inspection, but their pull bindings must not keep pointing at fixture
+  # paths that disappear with WORKDIR. Delete only mirror rows created by
+  # this scenario; never remove a repository or an operator's pre-existing
+  # mirror.
+  for pair in $MIRROR_PAIRS; do
+    repo_id="${pair%%:*}"
+    mirror_id="${pair#*:}"
+    if [ -n "$AUTH" ]; then
+      curl -sS -X DELETE "$BASE/repos/$repo_id/mirrors/$mirror_id" -H "$AUTH" >/dev/null 2>&1 || true
+    fi
+  done
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
 
 pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
@@ -105,6 +122,7 @@ while [ "$n" -le 3 ]; do
   [ "$status" = 201 ] || fail "POST /repos/import #$n -> $status: $(cat "$WORKDIR/import-$n.json")"
   repo_id="$(jq -r '.id' "$WORKDIR/import-$n.json")"
   mirror_id="$(jq -r '.mirror_id' "$WORKDIR/import-$n.json")"
+  MIRROR_PAIRS="$MIRROR_PAIRS $repo_id:$mirror_id"
   disk_path="$(jq -r '.disk_path' "$WORKDIR/import-$n.json")"
   if [ "$n" -eq 1 ]; then TARGET_MIRROR_DISK="$disk_path"; fi
   if [ "$n" -eq 2 ]; then DEPENDENT_MIRROR_DISK="$disk_path"; fi
