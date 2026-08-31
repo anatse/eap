@@ -1,0 +1,30 @@
+{
+  "scenario": "phase9e-traceability",
+  "status": "passed",
+  "system_id": "b2be104a-d3a3-4045-a514-c7bc7c2bca79",
+  "implementation_repo_id": "1df15a67-4e47-4d68-ad25-873c9430cc00",
+  "spec_repo_id": "70c80b0d-dd0e-49a4-8f1e-304cedcaa04b",
+  "repository_change_id": "2583db99-fd87-469e-b84c-7dec4f8f2a19",
+  "agent_task_id": "869187cf-6b4a-4f57-9343-606fcfb517c9",
+  "agent_run_id": "9ae7e3d4-a0e7-429c-b2a2-416ba75f129b",
+  "workspace_id": "bc62ad9c-242f-43f0-ba98-33a7eba285d0",
+  "initial_commit_sha": "2e64e94da2ba0957a5b49ac2944078598d22dd80",
+  "correction_commit_sha": "b2948ea61817a91048b6340170ebd3150c67b871",
+  "merge_request_id": "3b3d1382-40a7-4d75-b688-a734c0d80663",
+  "adversarial": {
+    "mid_run_grant_revocation": {
+      "agent_run_id": "f6209771-82b1-44a5-8c10-317242ce35c5",
+      "grant_revoked": true,
+      "mcp_denied": true,
+      "audited": true,
+      "closed_as": "cancelled"
+    }
+  },
+  "urls": {
+    "trace": "https://127.0.0.1:8080/systems/b2be104a-d3a3-4045-a514-c7bc7c2bca79/spec/changes/traceable-session",
+    "activity": "https://127.0.0.1:8080/repos/1df15a67-4e47-4d68-ad25-873c9430cc00/agent-activity",
+    "mr": "https://127.0.0.1:8080/repos/1df15a67-4e47-4d68-ad25-873c9430cc00/merge-requests/3b3d1382-40a7-4d75-b688-a734c0d80663",
+    "run": "https://127.0.0.1:8080/repos/1df15a67-4e47-4d68-ad25-873c9430cc00/agent-runs/9ae7e3d4-a0e7-429c-b2a2-416ba75f129b",
+    "feedback": "https://127.0.0.1:8080/repos/1df15a67-4e47-4d68-ad25-873c9430cc00/agent-runs/9ae7e3d4-a0e7-429c-b2a2-416ba75f129b/feedback"
+  }
+}

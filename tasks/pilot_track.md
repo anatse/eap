@@ -771,3 +771,18 @@ REST/UI-контракт также покрыт отдельным прогон
 `demo/evidence/pt6-context-freshness-rest-live-20260831/`: **27/27 проверок**.
 Артефакт `05d-rest-stale-context-pack.json` показывает те же
 `source_sha`, `current_source_sha` и `is_stale=true`, что и MCP-ответ.
+
+**2026-08-31 — проверен отзыв полномочий во время активного Agent Run.**
+REST revoke для run-scoped PAT теперь предварительно находит его связь с
+`agent_run_id` и записывает human provenance `revoke_agent_run_grant` с
+идентификаторами Run и PAT. Добавленный adversarial-срез создаёт второй Run,
+переводит его в `running`, отзывает grant, повторяет MCP `get_agent_run` и
+подтверждает отказ `invalid or expired token`. После этого человек закрывает
+Run как `cancelled`.
+
+Live-результат: **33/33 проверок** в
+`demo/evidence/pt6-mid-run-revocation-live-20260831/`. Артефакт
+`11d-revocation-activity.json` показывает audit-событие с правильной ссылкой
+на Run, а `11c-revoked-mcp-call.json` — фактический отказ отозванного grant.
+Это закрывает adversarial-кейс mid-run revocation; общий 6.5 всё ещё требует
+отдельной проверки policy tampering и полного release gate.

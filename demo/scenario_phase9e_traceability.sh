@@ -25,6 +25,7 @@ AGENT_RUN_ID=""
 AGENT_RUN_PAT=""
 MCP_SESSION=""
 DENY_BINDING_ID=""
+REVOCATION_GRANT_ID=""
 PASS=0
 
 cleanup() {
@@ -33,6 +34,9 @@ cleanup() {
   fi
   if [ -n "$PAT_ID" ] && [ -n "$OWNER_TOKEN" ]; then
     curl -s -X DELETE "$BASE/pats/$PAT_ID" -H "Authorization: Bearer $OWNER_TOKEN" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$REVOCATION_GRANT_ID" ] && [ -n "$OWNER_TOKEN" ]; then
+    curl -s -X DELETE "$BASE/pats/$REVOCATION_GRANT_ID" -H "Authorization: Bearer $OWNER_TOKEN" >/dev/null 2>&1 || true
   fi
   rm -rf "$WORKDIR"
 }
@@ -431,9 +435,59 @@ echo "$FINISHED" >"$ARTIFACT_DIR/10-agent-run-completed.json"
 echo "$FINISHED" | jq -e '.result.structuredContent.status == "completed"' >/dev/null || fail "Agent Run did not reach completed"
 pass "Agent Run completed and retains the OpenSpec/commit/MR trace"
 
+# Adversarial grant-revocation proof: revoke a second run's child grant while
+# its lifecycle is still running. The next MCP request must fail, and the
+# human revoke must be visible as provenance tied to that run.
+AGENT_PAT="$SYSTEM_AGENT_PAT"
+REVOCATION_RUN="$(mcp_call create_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg system "$SYSTEM_ID" --arg spec "$SPEC_CHANGE_ID" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
+  '{repo_id:$repo,system_id:$system,harness:"revocation-probe",provider:"codex",model_id:"codex-pilot",spec_change_id:$spec,repository_change_id:$rc,agent_task_id:$task}')")" \
+  || fail "creating revocation probe Agent Run failed"
+echo "$REVOCATION_RUN" | jq 'del(.result.content) | del(.result.structuredContent.grant_token)' >"$ARTIFACT_DIR/11-revocation-run-created.json"
+REVOCATION_RUN_ID="$(echo "$REVOCATION_RUN" | jq -r '.result.structuredContent.id')"
+REVOCATION_GRANT_ID="$(echo "$REVOCATION_RUN" | jq -r '.result.structuredContent.grant_id')"
+REVOCATION_PAT="$(echo "$REVOCATION_RUN" | jq -r '.result.structuredContent.grant_token')"
+[ -n "$REVOCATION_RUN_ID" ] && [ "$REVOCATION_RUN_ID" != null ] && [ -n "$REVOCATION_GRANT_ID" ] && [ "$REVOCATION_GRANT_ID" != null ] && [ -n "$REVOCATION_PAT" ] && [ "$REVOCATION_PAT" != null ] \
+  || fail "revocation probe did not return run, grant and child token"
+pass "revocation probe Agent Run and child grant were created"
+
+AGENT_PAT="$REVOCATION_PAT"
+REVOCATION_STARTED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$REVOCATION_RUN_ID" '{repo_id:$repo,run_id:$run,status:"running",summary:"Started revoke-during-run probe"}')")" \
+  || fail "starting revocation probe Agent Run failed"
+echo "$REVOCATION_STARTED" >"$ARTIFACT_DIR/11a-revocation-run-running.json"
+echo "$REVOCATION_STARTED" | jq -e '.result.structuredContent.status == "running"' >/dev/null || fail "revocation probe Agent Run did not enter running"
+pass "revocation probe is active while its grant is revoked"
+
+refresh_owner_token || fail "refreshing owner token before mid-run revoke failed"
+REVOKE_STATUS="$(curl -sS -o "$ARTIFACT_DIR/11b-revocation-response.txt" -w '%{http_code}' -X DELETE "$BASE/pats/$REVOCATION_GRANT_ID" \
+  -H "Authorization: Bearer $OWNER_TOKEN")"
+[ "$REVOKE_STATUS" = 204 ] || fail "mid-run grant revoke returned $REVOKE_STATUS: $(cat "$ARTIFACT_DIR/11b-revocation-response.txt")"
+REVOCATION_GRANT_ID=""
+pass "human revoked the child grant while Agent Run remained running"
+
+REVOKED_CALL="$(mcp_call get_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$REVOCATION_RUN_ID" '{repo_id:$repo,run_id:$run}')")" || true
+echo "$REVOKED_CALL" >"$ARTIFACT_DIR/11c-revoked-mcp-call.json"
+echo "$REVOKED_CALL" | jq -e '.error != null' >/dev/null || fail "revoked mid-run grant was still accepted by MCP"
+pass "next MCP call was denied immediately after mid-run grant revocation"
+
+AGENT_PAT="$SYSTEM_AGENT_PAT"
+REVOCATION_ACTIVITY="$(mcp_call list_agent_activity "$(jq -n --arg repo "$IMPL_ID" '{repo_id:$repo,limit:30}')")" \
+  || fail "reading Agent Activity after mid-run revoke failed"
+echo "$REVOCATION_ACTIVITY" >"$ARTIFACT_DIR/11d-revocation-activity.json"
+echo "$REVOCATION_ACTIVITY" | jq -e --arg run "$REVOCATION_RUN_ID" '
+  any(.result.structuredContent.entries[]; .action == "revoke_agent_run_grant" and .agent_run_id == $run)
+' >/dev/null || fail "mid-run grant revocation was not recorded against the Agent Run"
+pass "mid-run grant revocation is visible in Agent Activity with the Agent Run link"
+
+REVOCATION_FINISHED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$REVOCATION_RUN_ID" '{repo_id:$repo,run_id:$run,status:"cancelled",summary:"Cancelled after human grant revocation",outcome:"grant_revoked"}')")" \
+  || fail "cancelling revoked Agent Run failed"
+echo "$REVOCATION_FINISHED" >"$ARTIFACT_DIR/11e-revocation-run-cancelled.json"
+echo "$REVOCATION_FINISHED" | jq -e '.result.structuredContent.status == "cancelled"' >/dev/null || fail "revocation probe Agent Run did not close as cancelled"
+pass "human closed the revoked Agent Run as cancelled"
+
 jq -n --arg base "$BASE" --arg system "$SYSTEM_ID" --arg impl "$IMPL_ID" --arg spec "$SPEC_ID" \
   --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" --arg sha "$NEW_SHA" --arg correction "$CORRECTION_SHA" --arg workspace "$WORKSPACE_ID" --arg mr "$MR_ID" \
-  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,agent_run_id:$run,workspace_id:$workspace,initial_commit_sha:$sha,correction_commit_sha:$correction,merge_request_id:$mr,urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr),run:($base+"/repos/"+$impl+"/agent-runs/"+$run),feedback:($base+"/repos/"+$impl+"/agent-runs/"+$run+"/feedback")}}' \
+  --arg revoke_run "$REVOCATION_RUN_ID" \
+  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,agent_run_id:$run,workspace_id:$workspace,initial_commit_sha:$sha,correction_commit_sha:$correction,merge_request_id:$mr,adversarial:{mid_run_grant_revocation:{agent_run_id:$revoke_run,grant_revoked:true,mcp_denied:true,audited:true,closed_as:"cancelled"}},urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr),run:($base+"/repos/"+$impl+"/agent-runs/"+$run),feedback:($base+"/repos/"+$impl+"/agent-runs/"+$run+"/feedback")}}' \
   >"$ARTIFACT_DIR/manifest.json"
 jq -n --argjson passed "$PASS" '{scenario:"phase9e-traceability",status:"passed",passed:$passed,failed:0}' >"$ARTIFACT_DIR/result.json"
 echo "Scenario complete: $PASS checks passed"

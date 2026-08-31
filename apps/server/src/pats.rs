@@ -186,8 +186,42 @@ pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    let run_binding: Option<(Uuid, Uuid)> = match sqlx::query_as(
+        "SELECT p.agent_run_id, r.repo_id
+         FROM personal_access_token p
+         JOIN agent_run r ON r.id = p.agent_run_id
+         WHERE p.id = $1 AND p.subject = $2",
+    )
+    .bind(id)
+    .bind(&claims.subject)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            tracing::error!(%error, %id, subject = %claims.subject, "failed to inspect PAT Agent Run binding before revoke");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to inspect personal access token").into_response();
+        }
+    };
     match auth::pat::revoke(&state.db_pool, id, &claims.subject).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Some((run_id, repo_id)) = run_binding {
+                if let Err(error) = sqlx::query(
+                    "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, agent_run_id)
+                     VALUES ($1, $2, 'human', 'revoke_agent_run_grant', $3, $4)",
+                )
+                .bind(repo_id)
+                .bind(&claims.subject)
+                .bind(id.to_string())
+                .bind(run_id)
+                .execute(&state.db_pool)
+                .await
+                {
+                    tracing::warn!(%error, %id, %run_id, "PAT was revoked but Agent Run grant provenance could not be recorded");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(common::Error::NotFound(_)) => (StatusCode::NOT_FOUND, "PAT not found").into_response(),
         Err(e) => {
             tracing::error!(error = %e, subject = %claims.subject, "failed to revoke PAT");
