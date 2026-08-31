@@ -239,6 +239,28 @@ echo "$PACK" >"$ARTIFACT_DIR/05b-context-pack.json"
 echo "$PACK" | jq -e --arg run "$AGENT_RUN_ID" '.result.structuredContent.run_id == $run' >/dev/null || fail "context pack is not linked to Agent Run"
 pass "Agent Run $AGENT_RUN_ID started with OpenSpec trace and immutable Context Pack"
 
+# Adversarial freshness probe: a Context Pack is an immutable, reproducible
+# input. Advance the source branch after it was created and prove that reading
+# the same pack still returns the original source SHA and manifest, rather than
+# silently replacing the evidence with the new branch tip.
+PACK_ID="$(echo "$PACK" | jq -r '.result.structuredContent.id')"
+PACK_SOURCE_SHA="$(echo "$PACK" | jq -r '.result.structuredContent.source_sha')"
+printf '%s\n' 'stale context probe' >"$IMPL_WORK/context-stale-probe.txt"
+git -C "$IMPL_WORK" add context-stale-probe.txt
+git -C "$IMPL_WORK" commit -q -m 'test: advance source after context pack'
+STALE_MAIN_SHA="$(git -C "$IMPL_WORK" rev-parse HEAD)"
+GIT_SSL_NO_VERIFY=true git -C "$IMPL_WORK" -c "http.extraHeader=Authorization: Bearer $OWNER_TOKEN" push -q "$IMPL_URL" main
+AGENT_PAT="$AGENT_RUN_PAT"
+STALE_PACK="$(mcp_call get_context_pack "$(jq -n --arg repo "$IMPL_ID" --arg pack "$PACK_ID" '{repo_id:$repo,pack_id:$pack}')")" || fail "reading immutable Context Pack after source advance failed"
+echo "$STALE_PACK" >"$ARTIFACT_DIR/05c-stale-context-pack.json"
+echo "$STALE_PACK" | jq -e --arg pack "$PACK_ID" --arg old "$PACK_SOURCE_SHA" --arg newer "$STALE_MAIN_SHA" '
+  .result.structuredContent.id == $pack
+  and .result.structuredContent.source_sha == $old
+  and .result.structuredContent.source_sha != $newer
+  and .result.structuredContent.manifest.repository.source_sha == $old
+' >/dev/null || fail "Context Pack was silently replaced after source branch advanced"
+pass "immutable Context Pack remains pinned to its original SHA after source branch advanced"
+
 AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_BEFORE="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace before artifacts failed"
 echo "$TRACE_BEFORE" >"$ARTIFACT_DIR/05-trace-before-artifacts.json"
