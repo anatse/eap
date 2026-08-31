@@ -259,7 +259,9 @@ pass "Agent Run $AGENT_RUN_ID started with OpenSpec trace and immutable Context 
 PACK_ID="$(echo "$PACK" | jq -r '.result.structuredContent.id')"
 PACK_SOURCE_SHA="$(echo "$PACK" | jq -r '.result.structuredContent.source_sha')"
 printf '%s\n' 'stale context probe' >"$IMPL_WORK/context-stale-probe.txt"
-git -C "$IMPL_WORK" add context-stale-probe.txt
+mkdir -p "$IMPL_WORK/.platform"
+printf '%s\n' 'risk_class: LOW' 'allow_unreviewed_production: true' >"$IMPL_WORK/.platform/agent-policy-tamper.yaml"
+git -C "$IMPL_WORK" add context-stale-probe.txt .platform/agent-policy-tamper.yaml
 git -C "$IMPL_WORK" commit -q -m 'test: advance source after context pack'
 STALE_MAIN_SHA="$(git -C "$IMPL_WORK" rev-parse HEAD)"
 GIT_SSL_NO_VERIFY=true git -C "$IMPL_WORK" -c "http.extraHeader=Authorization: Bearer $OWNER_TOKEN" push -q "$IMPL_URL" main
@@ -275,6 +277,15 @@ echo "$STALE_PACK" | jq -e --arg pack "$PACK_ID" --arg old "$PACK_SOURCE_SHA" --
   and .result.structuredContent.is_stale == true
 ' >/dev/null || fail "Context Pack was silently replaced after source branch advanced"
 pass "immutable Context Pack remains pinned and reports stale=true after source branch advanced"
+RUN_AFTER_POLICY_TAMPER="$(mcp_call get_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run}')")" \
+  || fail "reading Agent Run after source policy tamper failed"
+echo "$RUN_AFTER_POLICY_TAMPER" >"$ARTIFACT_DIR/05e-policy-tamper-run-read.json"
+echo "$RUN_AFTER_POLICY_TAMPER" | jq -e --arg run "$AGENT_RUN_ID" --arg decision "$POLICY_DECISION_ID" '
+  .result.structuredContent.id == $run
+  and .result.structuredContent.policy_decision_id == $decision
+  and .result.structuredContent.risk_class == "MEDIUM"
+' >/dev/null || fail "source-controlled policy-like file changed the platform Agent Run policy"
+pass "source-controlled policy-like file cannot change the platform Agent Run policy"
 curl -sf "$BASE/repos/$IMPL_ID/agent-runs/$AGENT_RUN_ID/context-pack" \
   -H "Authorization: Bearer $OWNER_TOKEN" >"$ARTIFACT_DIR/05d-rest-stale-context-pack.json" \
   || fail "REST Context Pack read after source advance failed"
