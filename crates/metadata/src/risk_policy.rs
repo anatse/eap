@@ -62,6 +62,11 @@ pub struct RiskFacts {
     pub changes_shared_dependency: bool,
     pub protected_branch: bool,
     pub required_check_count: u32,
+    /// Exact branch-protection contexts when available. The count remains
+    /// for compatibility with policy rows written before context names were
+    /// persisted; new callers should populate both from one rule.
+    #[serde(default)]
+    pub required_check_contexts: Vec<String>,
     pub contains_deletion: bool,
     pub contains_binary: bool,
     pub changes_permission_mode: bool,
@@ -233,7 +238,11 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
             RiskClass::Medium => "pilot-medium".to_string(),
             RiskClass::High => "pilot-high-human-gated".to_string(),
         },
-        required_checks: if facts.required_check_count > 0 {
+        required_checks: if !facts.required_check_contexts.is_empty() {
+            facts.required_check_contexts.clone()
+        } else if facts.required_check_count > 0 {
+            // Compatibility representation for decisions created before
+            // exact context names became part of RiskFacts.
             vec!["required-target-branch-checks".to_string()]
         } else {
             Vec::new()
@@ -269,6 +278,16 @@ mod tests {
         assert!(decision.allow);
         assert!(!decision.human_gate_required);
         assert_eq!(decision.reasons.len(), 2);
+    }
+
+    #[test]
+    fn required_check_contexts_are_preserved_in_the_policy_decision() {
+        let decision = evaluate(&RiskFacts {
+            required_check_count: 2,
+            required_check_contexts: vec!["ci/build".to_string(), "spec/traceability".to_string()],
+            ..RiskFacts::default()
+        });
+        assert_eq!(decision.required_checks, ["ci/build", "spec/traceability"]);
     }
 
     #[test]

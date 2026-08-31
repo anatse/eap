@@ -5728,6 +5728,7 @@ impl AgentGateway {
             repository_count,
             protected_branch: matched_rule.is_some(),
             required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
+            required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
             ..RiskFacts::default()
         };
         let risk_decision = metadata::evaluate_risk(&risk_facts);

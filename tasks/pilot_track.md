@@ -673,8 +673,17 @@ RuntimeDefault изоляцию и использует Kata при конфиг
 отклоняется. Выбор нельзя изменить параметром MCP-вызова.
 
 Подтверждено unit-тестом выбора runtime-класса и `cargo check --locked -p server`;
-следующий live validation прогон должен показать `sandbox_profile` в ответе
-агента и в Kubernetes Job/Check Run.
+Live validation в `demo/evidence/pt6-sandbox-profile-live-20260831` показал
+`sandbox_profile=isolated` в ответе агента и в `agent/validate` Check Run;
+реальный Kubernetes Job завершился успешно. Полный showcase с двумя
+параллельными агентами и stacked MR: **47/47**.
+
+**2026-08-31 — PT-5.2: политика видит конкретные обязательные проверки.**
+`RiskFacts` и `RiskDecision` теперь сохраняют точный массив
+`required_check_contexts`, полученный из effective branch protection, а не
+только его размер. Для старых записей сохраняется fallback
+`required-target-branch-checks`; новые Agent Run решения объясняют агенту
+конкретные CI-контексты, которые должен подтвердить Merge Gate.
 
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
