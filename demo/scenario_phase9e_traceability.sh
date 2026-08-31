@@ -19,7 +19,10 @@ curl() { command curl ${CURL_INSECURE:+'-k'} "$@"; }
 WORKDIR="$(mktemp -d)"
 OWNER_TOKEN=""
 AGENT_PAT=""
+SYSTEM_AGENT_PAT=""
 PAT_ID=""
+AGENT_RUN_ID=""
+AGENT_RUN_PAT=""
 MCP_SESSION=""
 DENY_BINDING_ID=""
 PASS=0
@@ -38,6 +41,14 @@ trap cleanup EXIT
 pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
+refresh_owner_token() {
+  token_response="$(curl -sf -X POST "$KEYCLOAK_TOKEN_URL" \
+    -d grant_type=client_credentials -d client_id=platform-server \
+    -d client_secret=platform-server-secret)" || return 1
+  OWNER_TOKEN="$(echo "$token_response" | jq -r '.access_token')"
+  [ -n "$OWNER_TOKEN" ] && [ "$OWNER_TOKEN" != null ]
+}
+
 api_post() {
   endpoint="$1"
   body="$2"
@@ -51,19 +62,29 @@ mcp_call() {
   arguments="$2"
   body="$(jq -n --arg name "$tool" --argjson args "$arguments" \
     '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:$name,arguments:$args}}')"
-  response="$(curl -sf -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' \
-    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-    -H "mcp-session-id: $MCP_SESSION" -H "Authorization: Bearer $AGENT_PAT" -d "$body")" || return 1
-  echo "$response" | grep '^data: ' | tail -1 | sed 's/^data: //'
+  attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    response="$(curl -sf -X POST "$BASE/mcp" -H 'Host: 127.0.0.1' \
+      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+      -H "mcp-session-id: $MCP_SESSION" -H "Authorization: Bearer $AGENT_PAT" -d "$body")" || return 1
+    json_line="$(echo "$response" | grep '^data: ' | tail -1 | sed 's/^data: //')"
+    if echo "$json_line" | jq -e '.error.data.scope == "subject"' >/dev/null 2>&1; then
+      retry_after="$(echo "$json_line" | jq -r '.error.data.retry_after_seconds // 1')"
+      [ "$retry_after" -gt 30 ] 2>/dev/null && retry_after=30
+      echo "MCP subject rate limit for $tool; retrying in ${retry_after}s" >&2
+      sleep "$retry_after"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    echo "$json_line"
+    return 0
+  done
+  echo "$json_line"
 }
 
 echo "== Phase 9e traceability scenario against $BASE =="
 curl -sf "$BASE/healthz" >/dev/null || fail "API is unavailable"
-TOKEN_RESPONSE="$(curl -sf -X POST "$KEYCLOAK_TOKEN_URL" \
-  -d grant_type=client_credentials -d client_id=platform-server \
-  -d client_secret=platform-server-secret)" || fail "Keycloak is unavailable"
-OWNER_TOKEN="$(echo "$TOKEN_RESPONSE" | jq -r '.access_token')"
-[ -n "$OWNER_TOKEN" ] && [ "$OWNER_TOKEN" != null ] || fail "Keycloak returned no owner token"
+refresh_owner_token || fail "Keycloak is unavailable or returned no owner token"
 pass "real owner token acquired"
 
 SUFFIX="$(date +%s)$$"
@@ -170,10 +191,11 @@ pass "OpenSpec projection created repository_change $REPOSITORY_CHANGE_ID"
 # write. A repository-scoped grant cannot authorize it even when it contains
 # both member repositories; mint this demo grant under the owner identity so
 # the real System ACL is evaluated for the whole chain.
-PAT_RESPONSE="$(api_post /pats "$(jq -n '{name:"phase9e-traceability-agent",kind:"agent",tool_allowlist:["get_requirement","get_spec_change","get_change_trace","adopt_spec_change","propose_file_change","open_merge_request","list_agent_activity"]}')" "$WORKDIR/pat.json")"
+PAT_RESPONSE="$(api_post /pats "$(jq -n '{name:"phase9e-traceability-agent",kind:"agent",tool_allowlist:["get_requirement","get_spec_change","get_change_trace","adopt_spec_change","create_agent_run","create_context_pack","get_context_pack","get_agent_run","transition_agent_run","propose_file_change","open_merge_request","list_agent_activity","post_check_run","submit_review"]}')" "$WORKDIR/pat.json")"
 [ "$PAT_RESPONSE" = 201 ] || fail "creating agent PAT returned $PAT_RESPONSE: $(cat "$WORKDIR/pat.json")"
 PAT_ID="$(jq -r '.id' "$WORKDIR/pat.json")"
 AGENT_PAT="$(jq -r '.token' "$WORKDIR/pat.json")"
+SYSTEM_AGENT_PAT="$AGENT_PAT"
 echo "$(cat "$WORKDIR/pat.json")" | jq 'del(.token)' >"$ARTIFACT_DIR/02-agent-grant.json"
 [ -n "$AGENT_PAT" ] && [ "$AGENT_PAT" != null ] || fail "agent PAT is missing"
 
@@ -194,6 +216,22 @@ echo "$ADOPTION" | jq -e '.result.structuredContent.repository_change_status == 
 AGENT_TASK_ID="$(echo "$ADOPTION" | jq -r '.result.structuredContent.tasks[0].id')"
 pass "agent adopted the repository change as task $AGENT_TASK_ID"
 
+SPEC_CHANGE_ID="$(jq -r '.repository_changes[0].spec_change_id' "$CHANGE_FILE")"
+RUN="$(mcp_call create_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg spec_change "$SPEC_CHANGE_ID" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
+  '{repo_id:$repo,harness:"traceability-agent",provider:"codex",model_id:"codex-pilot",spec_change_id:$spec_change,repository_change_id:$rc,agent_task_id:$task}')")" || fail "create_agent_run transport failed"
+echo "$RUN" >"$ARTIFACT_DIR/05-agent-run-created.json"
+AGENT_RUN_ID="$(echo "$RUN" | jq -r '.result.structuredContent.id')"
+AGENT_RUN_PAT="$(echo "$RUN" | jq -r '.result.structuredContent.grant_token')"
+[ -n "$AGENT_RUN_ID" ] && [ "$AGENT_RUN_ID" != null ] && [ -n "$AGENT_RUN_PAT" ] && [ "$AGENT_RUN_PAT" != null ] || fail "Agent Run did not return an id and child grant: $RUN"
+AGENT_PAT="$AGENT_RUN_PAT"
+STARTED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,status:"running",summary:"Started from the adopted OpenSpec task"}')")" || fail "starting Agent Run failed"
+echo "$STARTED" >"$ARTIFACT_DIR/05a-agent-run-started.json"
+PACK="$(mcp_call create_context_pack "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,ref:"main"}')")" || fail "create_context_pack failed"
+echo "$PACK" >"$ARTIFACT_DIR/05b-context-pack.json"
+echo "$PACK" | jq -e --arg run "$AGENT_RUN_ID" '.result.structuredContent.run_id == $run' >/dev/null || fail "context pack is not linked to Agent Run"
+pass "Agent Run $AGENT_RUN_ID started with OpenSpec trace and immutable Context Pack"
+
+AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_BEFORE="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace before artifacts failed"
 echo "$TRACE_BEFORE" >"$ARTIFACT_DIR/05-trace-before-artifacts.json"
 echo "$TRACE_BEFORE" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" '
@@ -204,22 +242,60 @@ echo "$TRACE_BEFORE" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT
   and (.result.structuredContent.repositories[0].artifacts | length == 0)
 ' >/dev/null || fail "trace before artifacts is incomplete"
 pass "get_change_trace returns requirement, repository change and adopted task"
+AGENT_PAT="$AGENT_RUN_PAT"
 
 BRANCH="agent/traceable-session-$SUFFIX"
-PROPOSAL="$(mcp_call propose_file_change "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
-  '{repo_id:$repo,new_branch:$branch,base_ref:"main",files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at > now }\n"}],message:"feat: enforce expired session requirement (REQ-TRACE-SESSION-001)",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001",repository_change_id:$rc,agent_task_id:$task}')")" || fail "propose_file_change transport failed"
+PROPOSAL="$(mcp_call propose_file_change "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" \
+  '{repo_id:$repo,agent_run_id:$run,new_branch:$branch,base_ref:"main",files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at > now }\n"}],message:"feat: enforce expired session requirement (REQ-TRACE-SESSION-001)",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001",repository_change_id:$rc,agent_task_id:$task}')")" || fail "propose_file_change transport failed"
 echo "$PROPOSAL" >"$ARTIFACT_DIR/06-proposal.json"
 NEW_SHA="$(echo "$PROPOSAL" | jq -r '.result.structuredContent.commit')"
 [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != null ] || fail "proposal returned no commit: $PROPOSAL"
 pass "agent created commit $NEW_SHA with trace IDs"
 
-MR="$(mcp_call open_merge_request "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
-  '{repo_id:$repo,source_branch:$branch,target_branch:"main",title:"Enforce expired sessions — REQ-TRACE-SESSION-001",description:"Agent implementation is linked to the OpenSpec change and adopted task.",repository_change_id:$rc,agent_task_id:$task}')")" || fail "open_merge_request transport failed"
+MR="$(mcp_call open_merge_request "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" \
+  '{repo_id:$repo,agent_run_id:$run,source_branch:$branch,target_branch:"main",title:"Enforce expired sessions — REQ-TRACE-SESSION-001",description:"Agent implementation is linked to the OpenSpec change and adopted task.",repository_change_id:$rc,agent_task_id:$task}')")" || fail "open_merge_request transport failed"
 echo "$MR" >"$ARTIFACT_DIR/07-merge-request.json"
 MR_ID="$(echo "$MR" | jq -r '.result.structuredContent.id')"
 [ -n "$MR_ID" ] && [ "$MR_ID" != null ] || fail "MR returned no id: $MR"
 pass "agent opened draft Merge Request $MR_ID with trace IDs"
 
+# PT-5: the same agent reports a failing check and a corrective review. Both
+# facts carry the Agent Run id, so the feedback consumer can route them without
+# guessing from branch names; the REST read below proves durable persistence
+# and the lifecycle transition, not merely that Kafka accepted a message.
+FAILED_CHECK="$(mcp_call post_check_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" --arg mr "$MR_ID" --arg sha "$NEW_SHA" '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,sha:$sha,context:"agent/spec-contract",status:"completed",conclusion:"failure",details_json:{requirement:"REQ-TRACE-SESSION-001",finding:"boundary case is not covered"}}')")" || fail "post_check_run feedback call failed"
+echo "$FAILED_CHECK" >"$ARTIFACT_DIR/07a-failed-check.json"
+CHANGES_REQUESTED="$(mcp_call submit_review "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" --arg mr "$MR_ID" '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,state:"changes_requested",model_id:"codex-pilot",prompt_hash:"trace-req-session-001-feedback"}')")" || fail "submit_review feedback call failed"
+echo "$CHANGES_REQUESTED" >"$ARTIFACT_DIR/07b-changes-requested-review.json"
+refresh_owner_token || fail "refreshing owner token before feedback polling failed"
+FEEDBACK='[]'
+RUN_STATE='{}'
+FEEDBACK_FOUND=0
+i=0
+while [ "$i" -lt 20 ]; do
+  # REST currently authenticates Keycloak JWTs; the child PAT is intentionally
+  # MCP-only. Use the owner JWT for this read while preserving the same
+  # repository ACL boundary enforced by the endpoint.
+  FEEDBACK="$(curl -sf "$BASE/repos/$IMPL_ID/agent-runs/$AGENT_RUN_ID/feedback" -H "Authorization: Bearer $OWNER_TOKEN" 2>/dev/null || echo '[]')"
+  RUN_STATE="$(curl -sf "$BASE/repos/$IMPL_ID/agent-runs/$AGENT_RUN_ID" -H "Authorization: Bearer $OWNER_TOKEN" 2>/dev/null || echo '{}')"
+  if echo "$FEEDBACK" | jq -e 'length == 2 and any(.[]; .topic == "check-run-completed") and any(.[]; .topic == "review-submitted")' >/dev/null 2>&1 \
+    && echo "$RUN_STATE" | jq -e '.status == "waiting_feedback"' >/dev/null 2>&1; then
+    FEEDBACK_FOUND=1
+    break
+  fi
+  i=$((i + 1)); sleep 1
+done
+echo "$FEEDBACK" >"$ARTIFACT_DIR/07c-agent-run-feedback.json"
+echo "$RUN_STATE" >"$ARTIFACT_DIR/07d-agent-run-waiting-feedback.json"
+[ "$FEEDBACK_FOUND" = "1" ] || fail "feedback was not persisted and routed to waiting_feedback: run=$RUN_STATE events=$FEEDBACK"
+pass "failed check and requested changes were durably linked to Agent Run and moved it to waiting_feedback"
+
+RESUMED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,status:"running",summary:"Feedback acknowledged; correction work resumed"}')")" || fail "resuming Agent Run after feedback failed"
+echo "$RESUMED" >"$ARTIFACT_DIR/07e-agent-run-resumed.json"
+echo "$RESUMED" | jq -e '.result.structuredContent.status == "running"' >/dev/null || fail "Agent Run did not resume after feedback"
+pass "Agent Run resumed after feedback for correction work"
+
+AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_AFTER="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace after artifacts failed"
 echo "$TRACE_AFTER" >"$ARTIFACT_DIR/08-trace-after-artifacts.json"
 echo "$TRACE_AFTER" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" '
@@ -230,22 +306,26 @@ echo "$TRACE_AFTER" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_
   and ([.result.structuredContent.repositories[0].artifacts[] | select(.action == "open_merge_request" and .merge_request_id == $mr and .repository_change_id == $rc and .agent_task_id == $task)] | length == 1)
 ' >/dev/null || fail "trace does not contain factual commit and MR links"
 pass "get_change_trace reconstructs requirement → task → commit → Merge Request"
+AGENT_PAT="$AGENT_RUN_PAT"
 
 # Negative ACL proof: temporarily deny the current subject direct repository
 # reads while keeping its System-level read. The trace must still authorize
 # the System but omit the unreadable repository group and its artifacts.
+refresh_owner_token || fail "refreshing owner token before ACL probe failed"
 OWNER_SUB="$(curl -sf "$BASE/me" -H "Authorization: Bearer $OWNER_TOKEN" | jq -r '.subject')"
 DENY_STATUS="$(curl -sS -o "$WORKDIR/deny-binding.json" -w '%{http_code}' -X POST "$BASE/repos/$IMPL_ID/role-bindings" \
   -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
   -d "$(jq -n --arg subject "$OWNER_SUB" '{subject:$subject,role:"reader",effect:"deny"}')")"
 [ "$DENY_STATUS" = 201 ] || fail "creating temporary ACL deny returned $DENY_STATUS: $(cat "$WORKDIR/deny-binding.json")"
 DENY_BINDING_ID="$(jq -r '.id' "$WORKDIR/deny-binding.json")"
+AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_ACL="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace ACL probe failed"
 echo "$TRACE_ACL" >"$ARTIFACT_DIR/09-trace-acl-filtered.json"
 echo "$TRACE_ACL" | jq -e '.result.structuredContent.repositories | length == 0' >/dev/null || fail "trace leaked an unreadable repository group"
 pass "get_change_trace keeps the System visible but filters an unreadable repository"
 curl -sf -X DELETE "$BASE/repos/$IMPL_ID/role-bindings/$DENY_BINDING_ID" -H "Authorization: Bearer $OWNER_TOKEN" >/dev/null || fail "removing temporary ACL deny failed"
 DENY_BINDING_ID=""
+AGENT_PAT="$AGENT_RUN_PAT"
 
 ACTIVITY="$(mcp_call list_agent_activity "$(jq -n --arg repo "$IMPL_ID" '{repo_id:$repo,limit:20}')")" || fail "list_agent_activity transport failed"
 echo "$ACTIVITY" >"$ARTIFACT_DIR/09-agent-activity.json"
@@ -255,9 +335,14 @@ echo "$ACTIVITY" | jq -e --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TAS
 ' >/dev/null || fail "agent activity did not expose artifact links"
 pass "Agent Activity exposes the same commit/MR/task links"
 
+FINISHED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" --arg mr "$MR_ID" '{repo_id:$repo,run_id:$run,status:"completed",summary:("OpenSpec task implemented in Merge Request "+$mr),outcome:"completed"}')")" || fail "finishing Agent Run failed"
+echo "$FINISHED" >"$ARTIFACT_DIR/10-agent-run-completed.json"
+echo "$FINISHED" | jq -e '.result.structuredContent.status == "completed"' >/dev/null || fail "Agent Run did not reach completed"
+pass "Agent Run completed and retains the OpenSpec/commit/MR trace"
+
 jq -n --arg base "$BASE" --arg system "$SYSTEM_ID" --arg impl "$IMPL_ID" --arg spec "$SPEC_ID" \
-  --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" \
-  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,commit_sha:$sha,merge_request_id:$mr,urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr)}}' \
+  --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" --arg sha "$NEW_SHA" --arg mr "$MR_ID" \
+  '{scenario:"phase9e-traceability",status:"passed",system_id:$system,implementation_repo_id:$impl,spec_repo_id:$spec,repository_change_id:$rc,agent_task_id:$task,agent_run_id:$run,commit_sha:$sha,merge_request_id:$mr,urls:{trace:($base+"/systems/"+$system+"/spec/changes/traceable-session"),activity:($base+"/repos/"+$impl+"/agent-activity"),mr:($base+"/repos/"+$impl+"/merge-requests/"+$mr),run:($base+"/repos/"+$impl+"/agent-runs/"+$run),feedback:($base+"/repos/"+$impl+"/agent-runs/"+$run+"/feedback")}}' \
   >"$ARTIFACT_DIR/manifest.json"
 jq -n --argjson passed "$PASS" '{scenario:"phase9e-traceability",status:"passed",passed:$passed,failed:0}' >"$ARTIFACT_DIR/result.json"
 echo "Scenario complete: $PASS checks passed"

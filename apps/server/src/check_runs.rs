@@ -89,6 +89,10 @@ pub struct ReportCheckRunRequest {
     pub target_url: Option<String>,
     #[serde(default)]
     pub annotations: Vec<AnnotationRequest>,
+    /// Optional MR attribution for agent feedback routing. Commit checks
+    /// remain valid without it because the consumer has a SHA fallback.
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,7 +194,7 @@ pub async fn report_check_run(
             // non-transactional-but-still-outbox-backed shape).
             if let Some(conclusion) = check.conclusion.filter(|_| check.status == CheckStatus::Completed) {
                 let payload =
-                    events::CheckRunCompleted { repo_id: repo_id.to_string(), sha: sha.as_str().to_string(), context: check.context.clone(), conclusion: conclusion.as_str().to_string() };
+                    events::CheckRunCompleted { repo_id: repo_id.to_string(), sha: sha.as_str().to_string(), context: check.context.clone(), conclusion: conclusion.as_str().to_string(), mr_id: req.mr_id.map(|id| id.to_string()), agent_run_id: None };
                 let value = serde_json::to_value(&payload).expect("CheckRunCompleted always serializes to a valid JSON value");
                 let event_key = format!("{repo_id}:{sha}:{}", check.context);
                 if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::CHECK_RUN_COMPLETED_TOPIC, &event_key, &value).await {

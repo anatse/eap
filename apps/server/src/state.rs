@@ -11,7 +11,7 @@ use auth::IdentityProvider;
 use common::RepoId;
 use git::GitBackend;
 use metadata::{
-    AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository,
+    AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository,
     CommitCommentRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
     MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository,
     RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
@@ -85,6 +85,8 @@ pub struct AppState {
     /// The transport's MCP session remains separate from this product-level
     /// object, which is why REST and MCP share this repository.
     pub agent_runs: Arc<dyn AgentRunRepository>,
+    /// Pilot Track PT-5: immutable feedback facts routed back to an Agent Run.
+    pub agent_run_feedback: Arc<dyn AgentRunFeedbackRepository>,
     /// Pilot Track PT-3: immutable context manifests linked to runs.
     pub context_packs: Arc<dyn ContextPackRepository>,
     /// `commit_index`/`branch_metadata` rows (P2-6) — written by

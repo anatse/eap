@@ -22,6 +22,7 @@
 
 pub mod agent_task;
 pub mod agent_run;
+pub mod agent_run_feedback;
 pub mod branch_protection;
 pub mod check_run;
 pub mod context_pack;
@@ -50,6 +51,7 @@ use uuid::Uuid;
 
 pub use agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunRepository, AgentRunStatus, NewAgentRun, PostgresAgentRunRepository};
+pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent, PostgresAgentRunFeedbackRepository};
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
     OrgBranchProtectionDefault, PostgresBranchProtectionRepository,

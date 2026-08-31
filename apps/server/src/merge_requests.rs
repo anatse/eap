@@ -766,6 +766,7 @@ pub async fn submit_review(
                 repo_id: repo_id.to_string(),
                 reviewer_subject: review.reviewer_subject.clone(),
                 state: review.state.as_str().to_string(),
+                agent_run_id: None,
             };
             let value = serde_json::to_value(&payload).expect("ReviewSubmitted always serializes to a valid JSON value");
             if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::REVIEW_SUBMITTED_TOPIC, &review.id.to_string(), &value).await {

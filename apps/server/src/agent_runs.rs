@@ -16,7 +16,7 @@ use axum::{
 };
 use base64::Engine;
 use common::{Error, RepoId};
-use metadata::{AgentRun, AgentRunStatus, NewAgentRun};
+use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, NewAgentRun};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -52,6 +52,39 @@ pub struct AgentRunResponse {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// Returned only from create; credentials are never repeated by reads.
     pub grant_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRunFeedbackEventResponse {
+    pub id: Uuid,
+    pub agent_run_id: Uuid,
+    pub event_key: String,
+    pub topic: String,
+    pub merge_request_id: Option<Uuid>,
+    pub repo_id: Option<Uuid>,
+    pub sha: Option<String>,
+    pub context: Option<String>,
+    pub conclusion: Option<String>,
+    pub payload: serde_json::Value,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<AgentRunFeedbackEvent> for AgentRunFeedbackEventResponse {
+    fn from(event: AgentRunFeedbackEvent) -> Self {
+        Self {
+            id: event.id,
+            agent_run_id: event.agent_run_id,
+            event_key: event.event_key,
+            topic: event.topic,
+            merge_request_id: event.merge_request_id,
+            repo_id: event.repo_id,
+            sha: event.sha,
+            context: event.context,
+            conclusion: event.conclusion,
+            payload: event.payload,
+            created_at: event.created_at,
+        }
+    }
 }
 
 impl From<AgentRun> for AgentRunResponse {
@@ -344,6 +377,24 @@ pub async fn get_agent_run_context_pack(
     }
     match state.context_packs.get_for_run(run_id).await {
         Ok(pack) => Json(agentgw::ContextPackOutput::from(pack)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn get_agent_run_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(error) = get_owned(&state, repo_id, run_id).await {
+        return error_response(error);
+    }
+    match state.agent_run_feedback.list_for_run(run_id, 200).await {
+        Ok(events) => Json(events.into_iter().map(AgentRunFeedbackEventResponse::from).collect::<Vec<_>>()).into_response(),
         Err(error) => error_response(error),
     }
 }

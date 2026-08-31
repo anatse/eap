@@ -488,3 +488,21 @@ stack, последние reviews, source-tip comments, checks и annotations. �
 `cargo test -p agentgw --lib -- --nocapture` (19 тестов), `git diff --check`.
 Идемпотентная доставка событий и адресация feedback к исходному Agent Run
 остаются подпунктами 4.4–4.5.
+
+**2026-08-31 — закрыт подпункт PT-5/4.4 (маршрутизация feedback).** Добавлена
+durable-таблица `agent_run_feedback_event` с уникальным ключом доставки,
+consumer событий `review-submitted` и `check-run-completed`, адресация по
+`agent_run_id`/MR provenance и переход исходного запуска в
+`waiting_feedback`. MCP `submit_review` и `post_check_run` передают связь с
+запуском через outbox; REST предоставляет накопленный feedback по запуску.
+Дубликаты с тем же ключом не создают второй event и не повторяют переход
+lifecycle.
+
+Подтверждено unit-тестами `cargo test -p server agent_run_feedback -- --nocapture`
+(2 теста), компиляцией `cargo check -p agentgw -p server --tests` и живым
+MCP-прогоном `demo/evidence/phase9e-feedback-verified-6`: 17 проверок прошли.
+Прогон зафиксировал две реальные записи feedback (failed check и
+`changes_requested` review), `waiting_feedback`, resume, ACL-фильтрацию и
+финальную трассировку OpenSpec → task → Agent Run → commit → MR. Подпункт 4.5
+(отдельный correction commit и successful recheck после feedback) остаётся
+следующей задачей.

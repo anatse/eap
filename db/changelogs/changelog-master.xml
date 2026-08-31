@@ -94,4 +94,6 @@
     <include file="0080-agent-provenance-run-link.sql" relativeToChangelogFile="true"/>
     <include file="0081-agent-run-grant-fk.sql" relativeToChangelogFile="true"/>
     <include file="0082-context-pack.sql" relativeToChangelogFile="true"/>
+    <include file="0083-agent-run-feedback-event.sql" relativeToChangelogFile="true"/>
+    <include file="0084-agent-run-feedback-event-fk.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

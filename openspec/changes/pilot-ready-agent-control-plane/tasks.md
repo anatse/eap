@@ -34,7 +34,7 @@
 - [x] 4.2 Preserve run, task, requirement, commit, and ref-update provenance
 - [x] 4.3 Add one aggregated feedback read for MR state, stack, reviews,
   comments, checks, annotations, and Merge Gate blockers
-- [ ] 4.4 Route idempotent feedback events to the originating run
+- [x] 4.4 Route idempotent feedback events to the originating run
 - [ ] 4.5 Verify a failed-check, correction-commit, and successful-recheck loop
 
 ## Policy and requirement evidence

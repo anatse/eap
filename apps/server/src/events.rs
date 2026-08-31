@@ -184,6 +184,8 @@ pub struct ReviewSubmitted {
     pub repo_id: String,
     pub reviewer_subject: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run_id: Option<String>,
 }
 
 /// `NF-18`, published from `apps/server::check_runs::report_check_run`
@@ -195,6 +197,12 @@ pub struct CheckRunCompleted {
     pub sha: String,
     pub context: String,
     pub conclusion: String,
+    /// Present when the caller knows the MR. Older CI integrations may omit
+    /// it; the feedback consumer then resolves open source branches by SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run_id: Option<String>,
 }
 
 /// `NF-19`, published from `apps/server::mcp_audit::KafkaMcpAuditPublisher`

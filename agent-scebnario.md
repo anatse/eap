@@ -188,3 +188,27 @@ immutable snapshot, а не с задержанным поисковым инд�
 [mcp-get-workspace-status.json](demo/evidence/phase9-workspace-status-verified-1/mcp-get-workspace-status.json).
 [Проверка `diverged=true`](demo/evidence/phase9-workspace-status-verified-2/mcp-get-workspace-status-diverged.json).
 Итог расширенного прогона: **21 проверка из 21**.
+
+## Phase 9e: Agent Run и возврат feedback
+
+31 августа 2026 года сценарий был повторён после добавления durable-событий
+feedback. Агент через MCP прочитал OpenSpec-требование, принял изменение,
+создал `Agent Run` с временным grant и immutable Context Pack, выполнил
+изменение и открыл MR. Затем тот же запуск получил через MCP намеренно
+проваленную проверку и review со статусом `changes_requested`.
+
+Платформа через outbox и consumer сохранила оба события, адресовала их
+исходному запуску, перевела его в `waiting_feedback`, после чего агент
+возобновил работу. Дополнительно проверены ACL-фильтрация трассы и наличие
+связей до commit и MR в Agent Activity.
+
+**Итог: 17 проверок пройдены, 0 ошибок.** Машинные доказательства находятся
+в [phase9e-feedback-verified-6](demo/evidence/phase9e-feedback-verified-6/):
+[результат](demo/evidence/phase9e-feedback-verified-6/result.json),
+[manifest](demo/evidence/phase9e-feedback-verified-6/manifest.json),
+[две записи feedback](demo/evidence/phase9e-feedback-verified-6/07c-agent-run-feedback.json),
+[состояние `waiting_feedback`](demo/evidence/phase9e-feedback-verified-6/07d-agent-run-waiting-feedback.json).
+
+Это подтверждает маршрутизацию feedback к Agent Run. Отдельный correction
+commit и успешный повторный check после возобновления остаются следующим
+шагом PT-5/4.5.

@@ -42,6 +42,7 @@ mod git_http;
 mod gitlab_import;
 mod agent_activity;
 mod agent_runs;
+mod agent_run_feedback;
 mod history;
 mod hooks;
 mod indexer;
@@ -97,9 +98,9 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, ContextPackRepository, HttpTaskTrackerConnector,
+    AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, ContextPackRepository, HttpTaskTrackerConnector,
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
-    PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
+    PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
     PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoStarRepository,
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository,
@@ -246,6 +247,7 @@ async fn build_state(
     let releases: Arc<dyn ReleaseRepository> = Arc::new(PostgresReleaseRepository::new(db_pool.clone()));
     let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
     let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
+    let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
     let context_packs: Arc<dyn ContextPackRepository> = Arc::new(PostgresContextPackRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
@@ -426,6 +428,7 @@ async fn build_state(
         releases,
         agent_tasks,
         agent_runs,
+        agent_run_feedback,
         context_packs,
         commit_index,
         check_runs,
@@ -962,6 +965,18 @@ async fn main() {
             state.mcp_gateway_enabled.clone(),
         ),
     );
+    // Pilot Track PT-5: persist corrective reviews and failed checks against
+    // the originating Agent Run, then move an active run to waiting_feedback.
+    // The shared group makes this one logical consumer in a multi-node setup.
+    agent_run_feedback::spawn_consumer(
+        &cfg.kafka_brokers,
+        "agent-run-feedback",
+        state.db_pool.clone(),
+        state.git_backend.clone(),
+        state.merge_requests.clone(),
+        state.agent_runs.clone(),
+        state.agent_run_feedback.clone(),
+    );
 
     let internal_server = axum_server::tls_rustls::from_tcp_rustls(
         internal_std_listener,
@@ -1104,6 +1119,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}", get(agent_runs::get_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/context-pack", get(agent_runs::get_agent_run_context_pack))
+        .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.

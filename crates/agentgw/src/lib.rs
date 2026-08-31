@@ -1025,6 +1025,23 @@ impl AgentGateway {
         }
     }
 
+    /// Publishes a corrective-feedback event through the same transactional
+    /// outbox used by REST handlers. Keeping this tiny writer here lets MCP
+    /// reviews/checks participate in the same Agent Run feedback loop without
+    /// making the gateway depend on the server crate.
+    async fn record_feedback_event(&self, repo_id: RepoId, topic: &str, key: &str, payload: serde_json::Value) {
+        if let Err(error) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind(topic)
+            .bind(key)
+            .bind(payload)
+            .execute(&self.db_pool)
+            .await
+        {
+            tracing::error!(%error, %repo_id, %key, "failed to record MCP feedback event in the outbox");
+        }
+    }
+
     /// Validates the optional specification origin supplied by a write tool.
     /// Both ids are required together and must already be the adopted pair
     /// for this repository; callers cannot attach an unrelated task merely
@@ -2698,6 +2715,10 @@ pub struct AnnotationParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostCheckRunParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
     pub sha: String,
     pub context: String,
     /// `"queued"`, `"in_progress"`, or `"completed"`.
@@ -2936,7 +2957,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "post_check_run", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
-    "list_agent_runs", "get_agent_run", "transition_agent_run",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack",
 ];
 
 pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
@@ -5103,6 +5124,14 @@ impl AgentGateway {
 
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "submit_review", &review.id.to_string(), None, &meta).await;
+        let payload = serde_json::json!({
+            "mr_id": params.mr_id.to_string(),
+            "repo_id": repo_id.to_string(),
+            "reviewer_subject": claims.subject,
+            "state": review.state.as_str(),
+            "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
+        });
+        self.record_feedback_event(repo_id, "review-submitted", &review.id.to_string(), payload).await;
 
         Ok(Json(MrReviewDetail::from(review)))
     }
@@ -5148,17 +5177,19 @@ impl AgentGateway {
     /// needs, matching `POST/PATCH /repos/{id}/commits/{sha}/check-runs`'s
     /// own real authorization exactly (`ARCHITECTURE.md` §4.2a: "access
     /// for CI/CD is just another identity-path credential").
-    /// **A named, honest scope limit**: unlike the REST route, this tool
-    /// does not publish `NF-18`'s `check-run-completed` outbox event or
-    /// trigger `apps/server::failure_summary`'s auto-comment on failure
-    /// — this task's own DoD scopes it to "every backing method already
-    /// exists," i.e. a thin wrapper over `CheckRunRepository::upsert_check_run`
-    /// itself, not full parity with the REST handler's own side effects.
+    /// Completed outcomes are also published to the outbox with the optional
+    /// Agent Run and Merge Request identifiers, allowing the feedback consumer
+    /// to route corrective results back to the originating run. REST-only
+    /// failure-summary comments remain outside this MCP tool's contract.
     #[tool(name = "post_check_run", description = "Report (create or update) a check run's status for a commit -- queued, in_progress, or completed with a conclusion")]
     async fn post_check_run(&self, Parameters(params): Parameters<PostCheckRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CheckRunSummary>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        if let Some(mr_id) = params.mr_id {
+            self.owned_mr(repo_id, mr_id).await?;
+        }
         let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         if params.context.is_empty() {
             return Err(McpError::invalid_request("context must not be empty", None));
@@ -5180,6 +5211,17 @@ impl AgentGateway {
             .upsert_check_run(repo_id, &sha, &params.context, status, conclusion, params.details_json, params.target_url.as_deref(), &annotations)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to report check run: {e}"), None))?;
+        let payload = serde_json::json!({
+            "repo_id": repo_id.to_string(),
+            "sha": sha.as_str(),
+            "context": check.context,
+            "conclusion": check.conclusion.map(|value| value.as_str()),
+            "mr_id": params.mr_id.map(|id| id.to_string()),
+            "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
+        });
+        if check.status == CheckStatus::Completed {
+            self.record_feedback_event(repo_id, "check-run-completed", &format!("{}:{}", sha, params.context), payload).await;
+        }
         Ok(Json(CheckRunSummary::from(check)))
     }
 

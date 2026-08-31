@@ -60,3 +60,26 @@ test tests::mcp_write_tools_record_caller_supplied_model_id_and_prompt_hash_and_
 Исправленный live-сценарий `demo/scenario_phase9e_traceability.sh` прошёл
 13/13 проверок. Финальные доказательства находятся в
 `demo/evidence/phase9e-live-20260829-5/`.
+
+## Повторная проверка PT-5 2026-08-31
+
+Во время реализации возврата feedback были найдены и исправлены ошибки
+демо-обвязки:
+
+1. После пересборки сервера первый запуск использовал старый release-бинарник,
+   в котором не было `create_context_pack` в allowlist Agent Run. Это не ошибка
+   API; после пересборки сценарий получил правильный набор MCP-инструментов.
+2. Первый вариант polling отправлял MCP-only child PAT в REST endpoint, который
+   принимает Keycloak JWT. Ответ был `401`, хотя события уже были сохранены.
+   Polling переведён на owner JWT с сохранением repository ACL-проверки.
+3. Длинный сценарий упирался в subject rate limit MCP. Вызовы получили bounded
+   retry по `retry_after_seconds`; это сделало прогон воспроизводимым, но
+   увеличило его длительность.
+4. Из-за этого же ожидания истекал owner JWT перед ACL и feedback REST-чтением.
+   В сценарий добавлено обновление токена непосредственно перед длительными
+   проверками.
+
+После исправлений `demo/scenario_phase9e_traceability.sh` завершился с
+результатом **17/17**. Артефакты: `demo/evidence/phase9e-feedback-verified-6/`.
+Проверены две durable-записи (`check-run-completed` и `review-submitted`),
+переход `waiting_feedback`, resume, Agent Activity и ACL-фильтрация.
