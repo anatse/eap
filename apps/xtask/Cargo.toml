@@ -10,7 +10,7 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
-cargo_metadata = "0.23.1"
+cargo_metadata = "0.23"
 # P2-1: `merge` is not a default gix feature (it pulls in gix-merge, the
 # tree-editor, and blob-diff machinery) -- needed for `bench-merge`'s
 # gitoxide-vs-git-binary merge-readiness comparison.
@@ -28,16 +28,16 @@ search = { workspace = true }
 # NF-31: `capability-matrix` parses the real `apps/server/openapi.yaml`
 # the exact same typed way `apps/server`'s own `openapi_contract` test
 # already does -- reusing that, not a second hand-rolled YAML reader.
-openapiv3 = "2.2.0"
-serde_yaml = "0.9.34"
+openapiv3 = "2"
+serde_yaml = "0.9"
 # clippy-report (2026-08-17): parses `cargo clippy --message-format=json`
 # to turn real warnings into a PR-visible summary + check-run annotations
 # -- see ARCHITECTURE.md §4.2a and IMPLEMENTATION_PRINCIPLES.md §4a.
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
-tempfile = "3.27.0"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"branch\":\"agent/traceable-session-17881760952127510\",\"commit\":\"26236288fd88b711d8268fea6ddccfeefc07e216\"}"}],"structuredContent":{"branch":"agent/traceable-session-17881760952127510","commit":"26236288fd88b711d8268fea6ddccfeefc07e216"},"isError":false}}

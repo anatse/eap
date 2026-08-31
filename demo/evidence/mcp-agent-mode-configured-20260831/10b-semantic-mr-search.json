@@ -1,0 +1,1 @@
+{"hits":[{"description":"Specification Agent implementation traced to OpenSpec REQ-AUTH-001. Manual sandbox validation passed before opening this draft MR.","distance":0.13867495791017903,"mr_id":"aabcf6c9-483e-4fd4-895b-bffb01f7a795","source_sha":"3b50822399de8b29753838941cbe441f87324530","title":"Reject expired sessions — REQ-AUTH-001"}]}

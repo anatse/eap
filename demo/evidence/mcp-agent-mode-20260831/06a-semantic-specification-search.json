@@ -1,0 +1,1 @@
+{"hits":[{"capability_key":"session-authentication","distance":0.08312619723393233,"name":"Expired sessions are rejected","requirement_id":"f98bb629-f01a-4314-b51f-03bd124e8fcd","requirement_key":"REQ-AUTH-001","source_sha":"57f523cda633c366761773910bf034895385de87","text":"The system SHALL reject a session when its expiration time is earlier than the current time."}]}
