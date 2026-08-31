@@ -50,6 +50,9 @@ pub struct AgentRunResponse {
     pub summary: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// The immutable deterministic policy result created with this run.
+    pub policy_decision_id: Option<Uuid>,
+    pub risk_class: Option<String>,
     /// Returned only from create; credentials are never repeated by reads.
     pub grant_token: Option<String>,
 }
@@ -115,9 +118,27 @@ impl From<AgentRun> for AgentRunResponse {
             summary: run.summary,
             created_at: run.created_at,
             updated_at: run.updated_at,
+            policy_decision_id: None,
+            risk_class: None,
             grant_token: None,
         }
     }
+}
+
+async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunResponse, Error> {
+    let policy: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, risk_class FROM agent_run_policy_decision WHERE agent_run_id = $1",
+    )
+    .bind(run.id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read Agent Run policy decision: {error}")))?;
+    let mut response = AgentRunResponse::from(run);
+    if let Some((id, risk_class)) = policy {
+        response.policy_decision_id = Some(id);
+        response.risk_class = Some(risk_class);
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,7 +400,10 @@ pub async fn create_agent_run(
             return error_response(error);
         }
     };
-    let mut response = AgentRunResponse::from(run);
+    let mut response = match agent_run_response(&state, run).await {
+        Ok(response) => response,
+        Err(error) => return error_response(error),
+    };
     response.grant_token = Some(grant.token);
     (StatusCode::CREATED, Json(response)).into_response()
 }
@@ -396,12 +420,16 @@ pub async fn list_agent_runs(
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     match state.agent_runs.list_for_repo(repo_id, limit).await {
-        Ok(runs) => Json(
-            runs.into_iter()
-                .map(AgentRunResponse::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+        Ok(runs) => {
+            let mut responses = Vec::with_capacity(runs.len());
+            for run in runs {
+                match agent_run_response(&state, run).await {
+                    Ok(response) => responses.push(response),
+                    Err(error) => return error_response(error),
+                }
+            }
+            Json(responses).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -416,7 +444,10 @@ pub async fn get_agent_run(
         return response;
     }
     match get_owned(&state, repo_id, run_id).await {
-        Ok(run) => Json(AgentRunResponse::from(run)).into_response(),
+        Ok(run) => match agent_run_response(&state, run).await {
+            Ok(response) => Json(response).into_response(),
+            Err(error) => error_response(error),
+        },
         Err(error) => error_response(error),
     }
 }
@@ -611,7 +642,10 @@ pub async fn transition_agent_run(
                     }
                 }
             }
-            Json(AgentRunResponse::from(run)).into_response()
+            match agent_run_response(&state, run).await {
+                Ok(response) => Json(response).into_response(),
+                Err(error) => error_response(error),
+            }
         }
         Err(error) => error_response(error),
     }

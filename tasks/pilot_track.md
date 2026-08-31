@@ -739,3 +739,17 @@ feedback → correction commit → successful recheck loop. Артефакты �
 агента автоматически только потому, что pack старше текущей ветки: различие
 видно по SHA, а обязательное freshness-policy остаётся отдельным кандидатом
 для 6.5/полноценного пилотного release gate.
+
+**2026-08-31 — policy decision снова виден в чтении Agent Run.** Исправлена
+ошибка представления: MCP `get_agent_run`, `list_agent_runs` и lifecycle-read
+ранее преобразовывали durable Run без полей `policy_decision_id` и
+`risk_class`, хотя решение уже было неизменно сохранено при создании. Теперь
+каждый MCP read гидратирует эти поля из `agent_run_policy_decision`; REST
+ответы Agent Run используют тот же контракт.
+
+Регрессионный live-прогон `demo/evidence/pt6-policy-link-live-20260831/`
+прошёл **26/26 проверок**. Отдельный артефакт
+`05-agent-run-read.json` показывает тот же decision UUID и `MEDIUM`, что и
+ответ создания; затем успешно прошли stale-context, CAS и correction-loop
+проверки. Это важно для UI и аудита: policy, по которой разрешён Run, не
+теряется при переходе от create к последующим действиям.

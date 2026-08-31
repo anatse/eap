@@ -232,6 +232,15 @@ AGENT_RUN_PAT="$(echo "$RUN" | jq -r '.result.structuredContent.grant_token')"
   || fail "Agent Run did not return the deterministic MEDIUM policy decision: $RUN"
 pass "Agent Run records deterministic risk policy decision (MEDIUM for the two-repository System scope)"
 AGENT_PAT="$AGENT_RUN_PAT"
+RUN_READ="$(mcp_call get_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run}')")" || fail "reading Agent Run after creation failed"
+echo "$RUN_READ" >"$ARTIFACT_DIR/05-agent-run-read.json"
+echo "$RUN_READ" | jq -e --arg run "$AGENT_RUN_ID" --arg decision "$(echo "$RUN" | jq -r '.result.structuredContent.policy_decision_id')" '
+  .result.structuredContent.id == $run
+  and .result.structuredContent.policy_decision_id == $decision
+  and .result.structuredContent.risk_class == "MEDIUM"
+' >/dev/null || fail "Agent Run read did not retain its immutable policy decision"
+POLICY_DECISION_ID="$(echo "$RUN" | jq -r '.result.structuredContent.policy_decision_id')"
+pass "Agent Run read retains policy decision $POLICY_DECISION_ID and risk class MEDIUM"
 STARTED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,status:"running",summary:"Started from the adopted OpenSpec task"}')")" || fail "starting Agent Run failed"
 echo "$STARTED" >"$ARTIFACT_DIR/05a-agent-run-started.json"
 PACK="$(mcp_call create_context_pack "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,ref:"main"}')")" || fail "create_context_pack failed"

@@ -1,0 +1,21 @@
+{
+  "scenario": "phase9e-traceability",
+  "status": "passed",
+  "system_id": "112de696-9542-482c-9a02-d3c559bc2a04",
+  "implementation_repo_id": "29ed2f62-e832-4b22-8636-1d293e50eccc",
+  "spec_repo_id": "f2701a8d-1dd6-4f69-a7ab-c43f9e16b0f0",
+  "repository_change_id": "54f3ef7f-a74a-43f4-91f3-848b693e074e",
+  "agent_task_id": "1d7127eb-677b-4a07-9b02-8aa96e3fdda0",
+  "agent_run_id": "63d9a815-aa88-4afd-ae5c-1c9da88516f6",
+  "workspace_id": "6e504c44-e089-4779-8dc5-c84d825ba4c2",
+  "initial_commit_sha": "fac32e851a39c3d5d0e2a05b79c09de5c5c3cbdd",
+  "correction_commit_sha": "9ae56d3146f1262e99e7a9529fe945555c19d3da",
+  "merge_request_id": "b402cfa8-40be-40c4-ab69-3c2445256628",
+  "urls": {
+    "trace": "https://127.0.0.1:8080/systems/112de696-9542-482c-9a02-d3c559bc2a04/spec/changes/traceable-session",
+    "activity": "https://127.0.0.1:8080/repos/29ed2f62-e832-4b22-8636-1d293e50eccc/agent-activity",
+    "mr": "https://127.0.0.1:8080/repos/29ed2f62-e832-4b22-8636-1d293e50eccc/merge-requests/b402cfa8-40be-40c4-ab69-3c2445256628",
+    "run": "https://127.0.0.1:8080/repos/29ed2f62-e832-4b22-8636-1d293e50eccc/agent-runs/63d9a815-aa88-4afd-ae5c-1c9da88516f6",
+    "feedback": "https://127.0.0.1:8080/repos/29ed2f62-e832-4b22-8636-1d293e50eccc/agent-runs/63d9a815-aa88-4afd-ae5c-1c9da88516f6/feedback"
+  }
+}

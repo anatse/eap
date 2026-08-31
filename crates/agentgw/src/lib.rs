@@ -1410,6 +1410,26 @@ impl AgentGateway {
         }
     }
 
+    /// Hydrate the immutable policy decision that belongs to a durable run.
+    /// `AgentRun` is intentionally kept as the lifecycle record, while the
+    /// decision has its own append-only table; every MCP read must still expose
+    /// the relationship instead of silently returning empty policy fields.
+    async fn agent_run_output(&self, run: AgentRun) -> Result<AgentRunOutput, McpError> {
+        let policy: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, risk_class FROM agent_run_policy_decision WHERE agent_run_id = $1",
+        )
+        .bind(run.id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run policy decision: {error}"), None))?;
+        let mut output = AgentRunOutput::from(run);
+        if let Some((id, risk_class)) = policy {
+            output.policy_decision_id = Some(id);
+            output.risk_class = Some(risk_class);
+        }
+        Ok(output)
+    }
+
     /// Builds the first reproducible Context Pack shape. Only the requested
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
@@ -5785,9 +5805,7 @@ impl AgentGateway {
                 return Err(Self::map_agent_run_error(error));
             }
         };
-        let mut output = AgentRunOutput::from(run);
-        output.policy_decision_id = Some(policy_decision_id);
-        output.risk_class = Some(risk_decision.risk_class.as_str().to_string());
+        let mut output = self.agent_run_output(run).await?;
         output.grant_token = Some(grant.token);
         Ok(Json(output))
     }
@@ -5808,7 +5826,11 @@ impl AgentGateway {
         } else {
             runs
         };
-        Ok(Json(ListAgentRunsOutput { runs: runs.into_iter().map(AgentRunOutput::from).collect() }))
+        let mut outputs = Vec::with_capacity(runs.len());
+        for run in runs {
+            outputs.push(self.agent_run_output(run).await?);
+        }
+        Ok(Json(ListAgentRunsOutput { runs: outputs }))
     }
 
     #[tool(name = "get_agent_run", description = "Read one durable agent execution")]
@@ -5825,7 +5847,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("agent run is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
-        Ok(Json(AgentRunOutput::from(run)))
+        Ok(Json(self.agent_run_output(run).await?))
     }
 
     #[tool(name = "transition_agent_run", description = "Advance an agent execution lifecycle and revoke its child grant when it finishes")]
@@ -5860,7 +5882,7 @@ impl AgentGateway {
                 }
             }
         }
-        Ok(Json(AgentRunOutput::from(run)))
+        Ok(Json(self.agent_run_output(run).await?))
     }
 
     /// PT-6.2/PT-6.3: a human may approve one concrete gated evaluation.
