@@ -15665,6 +15665,16 @@ mod tests {
         )
         .await;
         assert_eq!(completed["result"]["structuredContent"]["status"], "completed", "{completed}");
+        let revoke_events: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM agent_provenance
+             WHERE agent_run_id = $1 AND action = 'revoke_agent_run_grant' AND resource_ref = $2",
+        )
+        .bind(run_id)
+        .bind(grant_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(revoke_events.0, 1, "grant revocation must be visible in Agent Activity");
         let revoked_call = mcp_call_tool(
             &app,
             &mcp_initialize(&app).await,

@@ -5697,7 +5697,7 @@ impl AgentGateway {
         Parameters(params): Parameters<TransitionAgentRunParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Write, "transition_agent_run", None).await?;
         let current = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
@@ -5709,8 +5709,17 @@ impl AgentGateway {
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
         if next.is_terminal() {
             if let Some(grant_id) = run.grant_id {
-                if let Err(error) = auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
-                    tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked");
+                match auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
+                    Ok(()) => self.record_provenance(
+                        repo_id,
+                        &claims.subject,
+                        kind,
+                        "revoke_agent_run_grant",
+                        &grant_id.to_string(),
+                        None,
+                        &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
+                    ).await,
+                    Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
                 }
             }
         }

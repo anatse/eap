@@ -228,6 +228,27 @@ async fn get_owned(state: &AppState, repo_id: RepoId, run_id: Uuid) -> Result<Ag
     Ok(run)
 }
 
+/// Records the server-confirmed revocation of a run-scoped grant. This is a
+/// separate provenance action rather than an inferred PAT-list state: an
+/// auditor can follow Agent Run -> grant -> revoke event after the token is
+/// no longer usable.
+async fn record_grant_revocation(state: &AppState, repo_id: RepoId, subject: &str, token_kind: &str, run_id: Uuid, grant_id: Uuid) {
+    if let Err(error) = sqlx::query(
+        "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, agent_run_id)
+         VALUES ($1, $2, $3, 'revoke_agent_run_grant', $4, $5)",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(subject)
+    .bind(token_kind)
+    .bind(grant_id.to_string())
+    .bind(run_id)
+    .execute(&state.db_pool)
+    .await
+    {
+        tracing::warn!(%error, %run_id, %grant_id, "Agent Run grant was revoked but its provenance row could not be recorded");
+    }
+}
+
 /// Returns the actual PAT kind for REST callers when the credential is a PAT.
 /// JWT and SSH-backed callers are human by default here; they do not carry the
 /// PAT kind marker, while MCP uses its transport-side `verify_with_kind` path.
@@ -584,10 +605,9 @@ pub async fn transition_agent_run(
         Ok(run) => {
             if run.status.is_terminal() {
                 if let Some(grant_id) = run.grant_id {
-                    if let Err(error) =
-                        auth::pat::revoke(&state.db_pool, grant_id, &claims.subject).await
-                    {
-                        tracing::warn!(%error, %grant_id, "failed to revoke terminal Agent Run grant");
+                    match auth::pat::revoke(&state.db_pool, grant_id, &claims.subject).await {
+                        Ok(()) => record_grant_revocation(&state, repo_id, &claims.subject, token_kind(&state, &headers).await, run.id, grant_id).await,
+                        Err(error) => tracing::warn!(%error, %grant_id, "failed to revoke terminal Agent Run grant"),
                     }
                 }
             }
