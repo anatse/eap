@@ -559,7 +559,7 @@ mod tests {
     use storage::{LocalFilesystemRepositoryStorage, RepositoryStorage};
 
     #[test]
-    fn scope_file_requires_repo_id_and_rejects_legacy_id() {
+    fn scope_file_accepts_only_repo_id_entries() {
         let repo_id = Uuid::new_v4();
         let valid = format!("repositories:\n  - repo_id: {repo_id}\n");
         match parse_scope_file("valid", &valid) {
@@ -567,9 +567,18 @@ mod tests {
             Err(_) => panic!("repo_id scope entry must be accepted"),
         }
 
-        let legacy = format!("repositories:\n  - id: {repo_id}\n");
-        match parse_scope_file("legacy", &legacy) {
+        let legacy_id = format!("repositories:\n  - id: {repo_id}\n");
+        match parse_scope_file("legacy-id", &legacy_id) {
             Ok(_) => panic!("legacy id scope entry must be rejected"),
+            Err(ChangesReadError::ParseFailed(message)) => {
+                assert!(message.contains("scope.yaml is invalid"));
+            }
+            Err(ChangesReadError::Retry(_)) => panic!("scope syntax errors are not retryable"),
+        }
+
+        let legacy_role = format!("repositories:\n  - repo_id: {repo_id}\n    role: implementation\n");
+        match parse_scope_file("legacy-role", &legacy_role) {
+            Ok(_) => panic!("role must not be accepted in a scope entry"),
             Err(ChangesReadError::ParseFailed(message)) => {
                 assert!(message.contains("scope.yaml is invalid"));
             }
