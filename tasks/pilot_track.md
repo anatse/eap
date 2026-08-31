@@ -213,7 +213,7 @@ CI, review или согласованиях — Pilot Scorecard должен п
 | **PT-2** | P0 | Выпускать run-scoped grant | PAT создаётся из task/change scope, имеет TTL/tool/path/repo limits, связан с run и автоматически отзывается при complete/cancel/timeout | `IN PROGRESS` |
 | **PT-3** | P0 | Реализовать `Context Pack v1` | ACL-filtered manifest содержит требования, snapshots, repo roles, tasks, architecture/impact, decisions, policies и source SHA; hash сохранён на run | `TODO` |
 | **PT-4** | P0 | Добавить безопасные повторные commits в workspace | MCP `commit_workspace_changes` двигает только принадлежащую run workspace-ветку по `expected_old_sha`, применяет multi-file ops, path scope и trace links | `IN PROGRESS` |
-| **PT-5** | P0 | Замкнуть feedback loop | Agent читает MR state, reviews/comments, checks и Merge Gate reasons; CI/review event адресуется исходному run; исправление создаёт следующий commit | `TODO` |
+| **PT-5** | P0 | Замкнуть feedback loop | Agent читает MR state, reviews/comments, checks и Merge Gate reasons; CI/review event адресуется исходному run; исправление создаёт следующий commit | `IN PROGRESS` |
 | **PT-6** | P1 | Добавить deterministic Risk Policy v1 | LOW/MEDIUM/HIGH вычисляется из platform facts; policy задаёт tools, paths, sandbox, budget и human gates; allow/deny reason записывается | `TODO` |
 | **PT-7** | P1 | Связать requirement scenarios с checks | Явный contract связывает requirement/scenario с check context или test command; Merge Gate видит каждый обязательный результат | `TODO` |
 | **PT-8** | P1 | Подключить реальный внешний agent harness | Codex/Claude Code/GigaCode adapter создаёт run, получает context/grant, передаёт feedback и завершает run; при необходимости агент использует Maestro workflow; код решения не зашит в demo | `TODO` |
@@ -474,3 +474,17 @@ contract и web build.
 `cargo test -p agentgw --lib -- --nocapture` (17 тестов), `git diff --check`.
 Полный failed-check → correction-commit → successful-recheck прогон через
 живой MCP ещё остаётся частью PT-5/пилотного verification gate.
+
+**2026-08-31 — начат PT-5 (агрегированный feedback read).** В MCP добавлен
+`get_merge_request_feedback`, который разрешает source tip MR и возвращает
+единый снимок для следующей итерации агента: состояние MR, parent/children
+stack, последние reviews, source-tip comments, checks и annotations. В блоке
+`merge_gate` видны причины блокировки, количество требуемых/полученных
+обычных и human approvals, а также явная отметка, что конфликт проверяется
+только внутри транзакции merge. Source repository дополнительно проверяется
+через ACL перед выдачей его checks/comments.
+
+Подтверждено: `cargo check -p agentgw -p server --tests`,
+`cargo test -p agentgw --lib -- --nocapture` (19 тестов), `git diff --check`.
+Идемпотентная доставка событий и адресация feedback к исходному Agent Run
+остаются подпунктами 4.4–4.5.

@@ -176,7 +176,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
     AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, ContextPackRepository,
-    McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
+    BranchProtectionRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
     TaskReferenceRepository, TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
@@ -526,6 +526,10 @@ pub struct AgentGateway {
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
+    /// Branch protection is part of the same Merge Gate facts exposed by
+    /// `apps/server`; the feedback read uses its effective rules so an agent
+    /// sees the same approval requirements as a human merge attempt.
+    branch_protection: Arc<dyn BranchProtectionRepository>,
     /// NF-22: `list_mr_reviews`/`submit_review`'s own backing store.
     mr_reviews: Arc<dyn MrReviewRepository>,
     /// NF-22: `list_comments`'s own backing store.
@@ -608,6 +612,7 @@ impl AgentGateway {
         git_backend: Arc<dyn GitBackend>,
         search_index: Arc<search::CommitSearchIndex>,
         merge_requests: Arc<dyn MergeRequestRepository>,
+        branch_protection: Arc<dyn BranchProtectionRepository>,
         mr_reviews: Arc<dyn MrReviewRepository>,
         commit_comments: Arc<dyn CommitCommentRepository>,
         code_intel: Arc<intelligence::CodeIntelIndex>,
@@ -636,6 +641,7 @@ impl AgentGateway {
             git_backend,
             search_index,
             merge_requests,
+            branch_protection,
             mr_reviews,
             commit_comments,
             code_intel,
@@ -2439,6 +2445,74 @@ pub struct GetMergeRequestParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMergeRequestFeedbackParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeGateFeedback {
+    pub allowed: bool,
+    pub blockers: Vec<String>,
+    pub check_state: String,
+    pub required_approvals: i32,
+    pub approved_approvals: i32,
+    pub required_human_approvals: i32,
+    pub approved_human_approvals: i32,
+    /// Merge conflicts are checked during the actual merge transaction in
+    /// the server; this read contract makes that boundary explicit instead
+    /// of claiming that a metadata-only read proved conflict freedom.
+    pub merge_conflict_check: &'static str,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetMergeRequestFeedbackOutput {
+    pub mr: MergeRequestDetail,
+    pub source_tip: String,
+    pub stacked_on: Option<MergeRequestDetail>,
+    pub children: Vec<MergeRequestDetail>,
+    pub reviews: Vec<MrReviewDetail>,
+    pub comments: Vec<CommitCommentSummary>,
+    pub checks: Vec<CheckRunSummary>,
+    pub merge_gate: MergeGateFeedback,
+}
+
+fn feedback_check_state(checks: &[CheckRun], now: chrono::DateTime<chrono::Utc>) -> (&'static str, Vec<String>) {
+    if checks.is_empty() {
+        return ("no_checks", Vec::new());
+    }
+
+    let mut pending = Vec::new();
+    let mut stale = Vec::new();
+    let mut failing = Vec::new();
+    for check in checks {
+        match check.status {
+            CheckStatus::Completed if check.conclusion != Some(CheckConclusion::Success) => {
+                failing.push(format!("required check {:?} is not successful", check.context));
+            }
+            CheckStatus::Completed => {}
+            CheckStatus::Queued | CheckStatus::InProgress => {
+                if now - check.updated_at > chrono::Duration::minutes(30) {
+                    stale.push(format!("required check {:?} is stale", check.context));
+                } else {
+                    pending.push(format!("required check {:?} is still pending", check.context));
+                }
+            }
+        }
+    }
+
+    if !failing.is_empty() {
+        ("failing", failing)
+    } else if !stale.is_empty() {
+        ("stale", stale)
+    } else if !pending.is_empty() {
+        ("pending", pending)
+    } else {
+        ("passing", Vec::new())
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListMrReviewsParams {
     pub repo_id: Uuid,
     pub mr_id: Uuid,
@@ -2859,7 +2933,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
-    "find_task_references", "get_merge_request", "list_mr_reviews",
+    "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
     "submit_review", "get_diff", "list_comments", "post_check_run", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
     "list_agent_runs", "get_agent_run", "transition_agent_run",
@@ -2897,6 +2971,63 @@ mod agent_run_scope_tests {
         assert!(tools.contains(&"propose_file_change".to_string()));
         assert!(tools.contains(&"commit_workspace_changes".to_string()));
         assert!(!tools.contains(&"create_agent_run".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod feedback_check_tests {
+    use super::feedback_check_state;
+    use chrono::{Duration, Utc};
+    use common::{Oid, RepoId};
+    use metadata::{CheckConclusion, CheckRun, CheckStatus};
+    use uuid::Uuid;
+
+    fn check(status: CheckStatus, conclusion: Option<CheckConclusion>, updated_at: chrono::DateTime<Utc>) -> CheckRun {
+        CheckRun {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::generate(),
+            sha: Oid::new("a".repeat(40)).unwrap(),
+            context: "ci/test".to_string(),
+            status,
+            conclusion,
+            details: serde_json::json!({}),
+            target_url: None,
+            annotations: vec![],
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn failed_check_takes_precedence_over_pending_and_stale() {
+        let now = Utc::now();
+        let checks = vec![
+            check(CheckStatus::Queued, None, now - Duration::hours(1)),
+            check(CheckStatus::InProgress, None, now - Duration::minutes(2)),
+            check(CheckStatus::Completed, Some(CheckConclusion::Failure), now),
+        ];
+        let (state, blockers) = feedback_check_state(&checks, now);
+        assert_eq!(state, "failing");
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].contains("ci/test"));
+    }
+
+    #[test]
+    fn fresh_pending_and_all_successful_checks_are_distinguished() {
+        let now = Utc::now();
+        let (pending, pending_blockers) = feedback_check_state(
+            &[check(CheckStatus::InProgress, None, now - Duration::minutes(1))],
+            now,
+        );
+        assert_eq!(pending, "pending");
+        assert_eq!(pending_blockers.len(), 1);
+
+        let (passing, passing_blockers) = feedback_check_state(
+            &[check(CheckStatus::Completed, Some(CheckConclusion::Success), now)],
+            now,
+        );
+        assert_eq!(passing, "passing");
+        assert!(passing_blockers.is_empty());
     }
 }
 
@@ -4782,6 +4913,147 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         Ok(Json(MergeRequestDetail::from(mr)))
+    }
+
+    /// Returns the complete read-side feedback needed for one agent
+    /// iteration. All data is resolved from the MR's current source tip:
+    /// comments and checks are therefore not accidentally mixed across
+    /// correction commits. Gate blockers mirror the server's approval/check
+    /// rules; merge conflicts remain explicitly unevaluated because the
+    /// server discovers those only inside the merge transaction.
+    #[tool(name = "get_merge_request_feedback", description = "Read one Merge Request's current stack, reviews, comments, checks, annotations, and Merge Gate blockers for the next agent iteration")]
+    async fn get_merge_request_feedback(
+        &self,
+        Parameters(params): Parameters<GetMergeRequestFeedbackParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetMergeRequestFeedbackOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(
+            &claims,
+            repo_id,
+            Action::Read,
+            "get_merge_request_feedback",
+            None,
+        )
+        .await?;
+        let mr = self.owned_mr(repo_id, params.mr_id).await?;
+        if self
+            .authorizer
+            .enforce(&claims, Resource::Repository(mr.source_repo_id), Action::Read)
+            .await
+            .is_err()
+        {
+            return Err(McpError::invalid_request(
+                "the merge request source repository is not readable",
+                None,
+            ));
+        }
+
+        let source_tip = self
+            .resolve_ref(mr.source_repo_id, &mr.source_branch)
+            .await?;
+        let checks = self
+            .check_runs
+            .list_check_runs(mr.source_repo_id, &source_tip)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read merge request checks: {error}"), None)
+            })?;
+        let reviews = self
+            .mr_reviews
+            .list_reviews(mr.id)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read merge request reviews: {error}"), None)
+            })?;
+        let comments = self
+            .commit_comments
+            .list_comments(mr.source_repo_id, &source_tip)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read source-tip comments: {error}"), None)
+            })?;
+
+        let stacked_on = match mr.stacked_on_mr_id {
+            Some(parent_id) => Some(MergeRequestDetail::from(self.owned_mr(repo_id, parent_id).await?)),
+            None => None,
+        };
+        let children = self
+            .merge_requests
+            .list_children(mr.id)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read stacked merge requests: {error}"), None)
+            })?
+            .into_iter()
+            .filter(|child| child.target_repo_id == repo_id)
+            .map(MergeRequestDetail::from)
+            .collect::<Vec<_>>();
+
+        let (check_state, mut blockers) = feedback_check_state(&checks, chrono::Utc::now());
+        if mr.status != MergeRequestStatus::Open {
+            blockers.push(format!("merge request is not open (status: {})", mr.status.as_str()));
+        }
+        if mr.is_draft {
+            blockers.push("merge request is still a draft".to_string());
+        }
+
+        let rules = self
+            .branch_protection
+            .list_effective_rules(mr.target_repo_id)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read effective branch protection: {error}"), None)
+            })?;
+        let matched_rule = metadata::matching_rule(
+            &rules,
+            &format!("refs/heads/{}", mr.target_branch),
+        );
+        let required_approvals = matched_rule.map(|rule| rule.required_approvals).unwrap_or(0);
+        let required_human_approvals = matched_rule
+            .map(|rule| rule.required_human_approvals)
+            .unwrap_or(0);
+        let approved_approvals = reviews
+            .iter()
+            .filter(|review| review.state == ReviewState::Approved)
+            .count() as i32;
+        let approved_human_approvals = reviews
+            .iter()
+            .filter(|review| {
+                review.state == ReviewState::Approved && review.author_kind.as_str() == "human"
+            })
+            .count() as i32;
+        if approved_approvals < required_approvals {
+            blockers.push(format!(
+                "required approvals are not yet satisfied ({approved_approvals}/{required_approvals})"
+            ));
+        }
+        if approved_human_approvals < required_human_approvals {
+            blockers.push(format!(
+                "required human approvals are not yet satisfied ({approved_human_approvals}/{required_human_approvals})"
+            ));
+        }
+
+        Ok(Json(GetMergeRequestFeedbackOutput {
+            mr: MergeRequestDetail::from(mr),
+            source_tip: source_tip.to_string(),
+            stacked_on,
+            children,
+            reviews: reviews.into_iter().map(MrReviewDetail::from).collect(),
+            comments: comments.into_iter().map(CommitCommentSummary::from).collect(),
+            checks: checks.into_iter().map(CheckRunSummary::from).collect(),
+            merge_gate: MergeGateFeedback {
+                allowed: blockers.is_empty(),
+                blockers,
+                check_state: check_state.to_string(),
+                required_approvals,
+                approved_approvals,
+                required_human_approvals,
+                approved_human_approvals,
+                merge_conflict_check: "not_evaluated_until_merge",
+            },
+        }))
     }
 
     /// NF-22. `Action::Read` only, same reasoning as `get_merge_request`
