@@ -180,6 +180,16 @@ pub struct AppConfig {
     /// Pilot Track PT-6: maximum number of policy-evaluated actions for a
     /// high-risk Agent Run. High-risk runs remain human-gated as well.
     pub agent_run_budget_high_actions: i64,
+    /// Minimum delay before retrying a failed pull mirror. The delay is
+    /// doubled for each consecutive failure and capped by the max below.
+    /// These are operator settings so demo, pilot and production can choose
+    /// different retry pressure without rebuilding the server.
+    pub mirror_failure_backoff_base_secs: u64,
+    pub mirror_failure_backoff_max_secs: u64,
+    /// Period between pull-mirror scheduler sweeps. Kept configurable so a
+    /// demo, pilot and production deployment can choose different freshness
+    /// and database/network pressure profiles.
+    pub mirror_scheduler_interval_secs: u64,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
@@ -347,6 +357,9 @@ impl Default for AppConfig {
             agent_run_budget_low_actions: 100,
             agent_run_budget_medium_actions: 50,
             agent_run_budget_high_actions: 10,
+            mirror_failure_backoff_base_secs: 900,
+            mirror_failure_backoff_max_secs: 21600,
+            mirror_scheduler_interval_secs: 300,
             region_role: "primary".to_string(),
             primary_base_url: None,
             strict_org_scoping: true,
@@ -425,6 +438,9 @@ mod tests {
         assert_eq!(cfg.agent_run_budget_low_actions, 100);
         assert_eq!(cfg.agent_run_budget_medium_actions, 50);
         assert_eq!(cfg.agent_run_budget_high_actions, 10);
+        assert_eq!(cfg.mirror_failure_backoff_base_secs, 900);
+        assert_eq!(cfg.mirror_failure_backoff_max_secs, 21600);
+        assert_eq!(cfg.mirror_scheduler_interval_secs, 300);
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
@@ -452,6 +468,9 @@ mod tests {
             jail.set_env("APP_AGENT_RUN_BUDGET_LOW_ACTIONS", "11");
             jail.set_env("APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS", "9");
             jail.set_env("APP_AGENT_RUN_BUDGET_HIGH_ACTIONS", "3");
+            jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
+            jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
+            jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
             jail.set_env("APP_INTELLIGENCE_BACKFILL_ENABLED", "false");
             jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
             jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
@@ -464,6 +483,9 @@ mod tests {
             assert_eq!(cfg.agent_run_budget_low_actions, 11);
             assert_eq!(cfg.agent_run_budget_medium_actions, 9);
             assert_eq!(cfg.agent_run_budget_high_actions, 3);
+            assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
+            assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
+            assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
             assert!(!cfg.intelligence_backfill_enabled);
             assert_eq!(cfg.index_backfill_concurrency, 3);
             assert_eq!(cfg.tokio_worker_threads, 6);

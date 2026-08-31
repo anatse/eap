@@ -1,0 +1,35 @@
+{
+  "scenario": "pull mirror scheduler failure backoff",
+  "date": "2026-08-31",
+  "server": {
+    "release": true,
+    "intelligence_backfill_enabled": false,
+    "scheduler_interval_secs": 10,
+    "failure_backoff_base_secs": 30,
+    "failure_backoff_max_secs": 60
+  },
+  "database": {
+    "mirror_count": 159,
+    "first_sweep": {
+      "mirrors_with_consecutive_failures": 159,
+      "min_consecutive_failures": 1,
+      "max_consecutive_failures": 1
+    },
+    "after_allowed_retry": {
+      "mirrors_with_consecutive_failures": 159,
+      "min_consecutive_failures": 2,
+      "max_consecutive_failures": 2
+    },
+    "backoff_window": {
+      "observed_seconds": 15,
+      "last_synced_at_before": "2026-08-31T19:01:19.935242Z",
+      "last_synced_at_after": "2026-08-31T19:01:19.935242Z",
+      "sweep_skipped": true
+    }
+  },
+  "process": {
+    "rss_kb_during_backfill_disabled_run": 119480,
+    "healthz": "ok"
+  },
+  "conclusion": "failed pull mirrors remain visible and auditable, while scheduler retries are exponentially backed off and capped"
+}

@@ -57,6 +57,10 @@ pub struct MirrorConfig {
     pub credentials_secret_id: Option<SecretId>,
     pub last_sync_status: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
+    /// Number of consecutive failed sync attempts. Persisted so a server
+    /// restart cannot turn an unavailable upstream back into a hot retry
+    /// loop.
+    pub consecutive_failures: i32,
     pub created_at: DateTime<Utc>,
 }
 
@@ -121,7 +125,7 @@ impl PostgresMirrorRepository {
 // sqlx 0.9 requires query strings to be `&'static str`, so column lists
 // are spelled out per query rather than composed — same note as
 // `branch_protection.rs`/`role_binding.rs`.
-type Row = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, DateTime<Utc>);
+type Row = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>);
 
 fn row_to_config(row: Row) -> Result<MirrorConfig> {
     Ok(MirrorConfig {
@@ -132,7 +136,8 @@ fn row_to_config(row: Row) -> Result<MirrorConfig> {
         credentials_secret_id: row.4.map(SecretId::new),
         last_sync_status: row.5,
         last_synced_at: row.6,
-        created_at: row.7,
+        consecutive_failures: row.7,
+        created_at: row.8,
     })
 }
 
@@ -149,7 +154,7 @@ impl MirrorRepository for PostgresMirrorRepository {
         let row: Row = sqlx::query_as(
             "INSERT INTO mirror_config (id, repo_id, direction, remote_url, credentials_secret_id) \
              VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, created_at",
+             RETURNING id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, consecutive_failures, created_at",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
@@ -164,7 +169,7 @@ impl MirrorRepository for PostgresMirrorRepository {
 
     async fn list_all_mirrors(&self) -> Result<Vec<MirrorConfig>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, created_at \
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, consecutive_failures, created_at \
              FROM mirror_config ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -175,7 +180,7 @@ impl MirrorRepository for PostgresMirrorRepository {
 
     async fn list_mirrors_for_repo(&self, repo_id: RepoId) -> Result<Vec<MirrorConfig>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, created_at \
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_sync_status, last_synced_at, consecutive_failures, created_at \
              FROM mirror_config WHERE repo_id = $1 ORDER BY id",
         )
         .bind(repo_id.as_uuid())
@@ -186,7 +191,13 @@ impl MirrorRepository for PostgresMirrorRepository {
     }
 
     async fn record_sync_result(&self, id: Uuid, status: &str, synced_at: DateTime<Utc>) -> Result<()> {
-        let result = sqlx::query("UPDATE mirror_config SET last_sync_status = $1, last_synced_at = $2 WHERE id = $3")
+        let result = sqlx::query(
+            "UPDATE mirror_config \
+             SET last_sync_status = $1, last_synced_at = $2, \
+                 consecutive_failures = CASE WHEN $1 LIKE 'error:%' \
+                     THEN LEAST(consecutive_failures + 1, 31) ELSE 0 END \
+             WHERE id = $3",
+        )
             .bind(status)
             .bind(synced_at)
             .bind(id)
@@ -241,6 +252,7 @@ mod tests {
         assert_eq!(created.credentials_secret_id, None);
         assert_eq!(created.last_sync_status, None, "a freshly created mirror has never synced");
         assert_eq!(created.last_synced_at, None);
+        assert_eq!(created.consecutive_failures, 0);
 
         let all = mirrors.list_all_mirrors().await.unwrap();
         assert!(all.iter().any(|m| m.id == id), "list_all_mirrors must include a just-created mirror");
@@ -275,6 +287,27 @@ mod tests {
         let updated = all.iter().find(|m| m.id == id).unwrap();
         assert_eq!(updated.last_sync_status.as_deref(), Some("success"));
         assert!(updated.last_synced_at.is_some());
+        assert_eq!(updated.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn record_sync_result_persists_failures_and_success_resets_them() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let id = Uuid::new_v4();
+        mirrors
+            .create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/upstream.git", None)
+            .await
+            .unwrap();
+
+        mirrors.record_sync_result(id, "error: upstream unavailable", Utc::now()).await.unwrap();
+        let failed = mirrors.list_all_mirrors().await.unwrap();
+        assert_eq!(failed.iter().find(|mirror| mirror.id == id).unwrap().consecutive_failures, 1);
+
+        mirrors.record_sync_result(id, "success", Utc::now()).await.unwrap();
+        let recovered = mirrors.list_all_mirrors().await.unwrap();
+        assert_eq!(recovered.iter().find(|mirror| mirror.id == id).unwrap().consecutive_failures, 0);
     }
 
     #[tokio::test]

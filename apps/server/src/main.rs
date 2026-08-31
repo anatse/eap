@@ -868,7 +868,9 @@ async fn async_main(cfg: AppConfig) {
         state.mirrors.clone(),
         state.secret_store.clone(),
         state.node_id.clone(),
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(cfg.mirror_scheduler_interval_secs),
+        std::time::Duration::from_secs(cfg.mirror_failure_backoff_base_secs),
+        std::time::Duration::from_secs(cfg.mirror_failure_backoff_max_secs),
     );
     // Phase 5, P5-3: push-mirror sync, real `RepositoryUpdated`-driven
     // (not a periodic sweep) `git push` to every configured push-mirror
@@ -14182,7 +14184,16 @@ mod tests {
         // not assumed -- the dedup assertion below compares against this
         // real number rather than a hardcoded guess.
         let before_calibration = fetch_count.load(std::sync::atomic::Ordering::SeqCst);
-        mirror_scheduler::run_once(&pool, local_state.git_backend.as_ref(), local_state.mirrors.as_ref(), local_state.secret_store.as_ref(), "calibration-node").await;
+        mirror_scheduler::run_once_with_backoff(
+            &pool,
+            local_state.git_backend.as_ref(),
+            local_state.mirrors.as_ref(),
+            local_state.secret_store.as_ref(),
+            "calibration-node",
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .await;
         let one_fetch_request_count = fetch_count.load(std::sync::atomic::Ordering::SeqCst) - before_calibration;
         assert!(one_fetch_request_count > 0, "a real sync should have produced at least one real HTTP request to the upstream");
 
@@ -14206,9 +14217,33 @@ mod tests {
         let (pool_b, backend_b, mirrors_b, secrets_b) = (pool.clone(), local_state.git_backend.clone(), local_state.mirrors.clone(), local_state.secret_store.clone());
         let (pool_c, backend_c, mirrors_c, secrets_c) = (pool.clone(), local_state.git_backend.clone(), local_state.mirrors.clone(), local_state.secret_store.clone());
         tokio::join!(
-            mirror_scheduler::run_once(&pool_a, backend_a.as_ref(), mirrors_a.as_ref(), secrets_a.as_ref(), "node-a"),
-            mirror_scheduler::run_once(&pool_b, backend_b.as_ref(), mirrors_b.as_ref(), secrets_b.as_ref(), "node-b"),
-            mirror_scheduler::run_once(&pool_c, backend_c.as_ref(), mirrors_c.as_ref(), secrets_c.as_ref(), "node-c"),
+            mirror_scheduler::run_once_with_backoff(
+                &pool_a,
+                backend_a.as_ref(),
+                mirrors_a.as_ref(),
+                secrets_a.as_ref(),
+                "node-a",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ),
+            mirror_scheduler::run_once_with_backoff(
+                &pool_b,
+                backend_b.as_ref(),
+                mirrors_b.as_ref(),
+                secrets_b.as_ref(),
+                "node-b",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ),
+            mirror_scheduler::run_once_with_backoff(
+                &pool_c,
+                backend_c.as_ref(),
+                mirrors_c.as_ref(),
+                secrets_c.as_ref(),
+                "node-c",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ),
         );
         let sync_lag = sync_lag_start.elapsed();
 

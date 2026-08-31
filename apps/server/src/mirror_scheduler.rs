@@ -50,11 +50,22 @@ pub fn spawn_scheduler(
     secret_store: Arc<dyn SecretStore>,
     node_id: String,
     interval: Duration,
+    failure_backoff_base: Duration,
+    failure_backoff_max: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            run_once(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &node_id).await;
+            run_once_with_backoff(
+                &pool,
+                git_backend.as_ref(),
+                mirrors.as_ref(),
+                secret_store.as_ref(),
+                &node_id,
+                failure_backoff_base,
+                failure_backoff_max,
+            )
+            .await;
         }
     })
 }
@@ -129,7 +140,55 @@ pub async fn sync_one(
     }
 }
 
-pub async fn run_once(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn MirrorRepository, secret_store: &dyn SecretStore, node_id: &str) {
+fn retry_delay(consecutive_failures: i32, base: Duration, max: Duration) -> Duration {
+    if consecutive_failures <= 0 || base.is_zero() || max.is_zero() {
+        return Duration::ZERO;
+    }
+    let exponent = (consecutive_failures - 1).min(31) as u32;
+    let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    base.checked_mul(multiplier).unwrap_or(max).min(max)
+}
+
+fn is_in_backoff(mirror: &MirrorConfig, now: chrono::DateTime<chrono::Utc>, base: Duration, max: Duration) -> bool {
+    let Some(last_attempt) = mirror.last_synced_at else {
+        return false;
+    };
+    let delay = retry_delay(mirror.consecutive_failures, base, max);
+    delay > Duration::ZERO && now < last_attempt + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn failure_backoff_doubles_and_is_capped() {
+        let base = Duration::from_secs(10);
+        let max = Duration::from_secs(35);
+        assert_eq!(retry_delay(0, base, max), Duration::ZERO);
+        assert_eq!(retry_delay(1, base, max), Duration::from_secs(10));
+        assert_eq!(retry_delay(2, base, max), Duration::from_secs(20));
+        assert_eq!(retry_delay(3, base, max), Duration::from_secs(35));
+        assert_eq!(retry_delay(31, base, max), Duration::from_secs(35));
+    }
+
+    #[test]
+    fn zero_backoff_keeps_manual_sweeps_immediate() {
+        assert_eq!(retry_delay(4, Duration::ZERO, Duration::from_secs(10)), Duration::ZERO);
+        assert_eq!(retry_delay(4, Duration::from_secs(10), Duration::ZERO), Duration::ZERO);
+    }
+}
+
+pub async fn run_once_with_backoff(
+    pool: &PgPool,
+    git_backend: &dyn GitBackend,
+    mirrors: &dyn MirrorRepository,
+    secret_store: &dyn SecretStore,
+    node_id: &str,
+    failure_backoff_base: Duration,
+    failure_backoff_max: Duration,
+) {
     let configs = match mirrors.list_all_mirrors().await {
         Ok(c) => c,
         Err(e) => {
@@ -141,6 +200,11 @@ pub async fn run_once(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn
     for mirror in configs {
         if mirror.direction != MirrorDirection::Pull {
             continue; // push-mirrors react to RepositoryUpdated directly, not this sweep
+        }
+
+        if is_in_backoff(&mirror, chrono::Utc::now(), failure_backoff_base, failure_backoff_max) {
+            tracing::debug!(mirror_id = %mirror.id, consecutive_failures = mirror.consecutive_failures, "mirror scheduler: retry is in backoff");
+            continue;
         }
 
         let job_kind = lease::mirror_job_kind(mirror.id);
