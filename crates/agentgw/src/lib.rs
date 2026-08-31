@@ -1434,7 +1434,7 @@ impl AgentGateway {
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
     /// empty rather than being confused with requirements.
-    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, source_sha: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
+    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, source_sha: &str, source_ref: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
         let spec_value = spec.as_ref().map(|stored| serde_json::json!({
@@ -1454,7 +1454,7 @@ impl AgentGateway {
         let manifest = serde_json::json!({
             "schema_version": 1,
             "run_id": run_id,
-            "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_sha": source_sha },
+            "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value },
             "retrieval_results": [],
             "scope": scope,
@@ -1465,6 +1465,24 @@ impl AgentGateway {
         hasher.update(bytes);
         let manifest_hash = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
+    }
+
+    async fn context_pack_output(&self, pack: metadata::ContextPack) -> ContextPackOutput {
+        let source_ref = pack
+            .manifest
+            .pointer("/repository/source_ref")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let current_source_sha = self
+            .resolve_ref(pack.repo_id, source_ref)
+            .await
+            .ok()
+            .map(|oid| oid.to_string());
+        let is_stale = current_source_sha.as_ref().map(|current| current != &pack.source_sha);
+        let mut output = ContextPackOutput::from(pack);
+        output.current_source_sha = current_source_sha;
+        output.is_stale = is_stale;
+        output
     }
 
     /// Phase 7, 7F: resolves `repo_id`'s own real, addressable clone
@@ -3299,11 +3317,19 @@ pub struct ContextPackOutput {
     pub manifest: serde_json::Value,
     pub manifest_hash: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The current tip of the source ref, when it still resolves. This is
+    /// deliberately read-time metadata; the immutable manifest and hash are
+    /// never changed when the source branch advances.
+    pub current_source_sha: Option<String>,
+    /// `Some(true)` means the source ref resolved to a different tip;
+    /// `Some(false)` means it still points at the pack SHA; `None` means the
+    /// ref could not be resolved and freshness is unknown.
+    pub is_stale: Option<bool>,
 }
 
 impl From<metadata::ContextPack> for ContextPackOutput {
     fn from(pack: metadata::ContextPack) -> Self {
-        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at }
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None }
     }
 }
 
@@ -5675,10 +5701,10 @@ impl AgentGateway {
             return Err(McpError::invalid_request("cannot create context for a terminal run", None));
         }
         let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let new_pack = self.build_context_pack(repo_id, run.id, source_sha.as_str(), &claims).await?;
+        let new_pack = self.build_context_pack(repo_id, run.id, source_sha.as_str(), &params.r#ref, &claims).await?;
         let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
         self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
-        Ok(Json(ContextPackOutput::from(pack)))
+        Ok(Json(self.context_pack_output(pack).await))
     }
 
     /// Reads an immutable pack by id after checking the repository boundary.
@@ -5696,7 +5722,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("context pack is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, pack.run_id)?;
-        Ok(Json(ContextPackOutput::from(pack)))
+        Ok(Json(self.context_pack_output(pack).await))
     }
 
     /// Creates a durable execution and a one-hour, repository-scoped child

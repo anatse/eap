@@ -753,3 +753,21 @@ feedback → correction commit → successful recheck loop. Артефакты �
 ответ создания; затем успешно прошли stale-context, CAS и correction-loop
 проверки. Это важно для UI и аудита: policy, по которой разрешён Run, не
 теряется при переходе от create к последующим действиям.
+
+**2026-08-31 — freshness Context Pack сделана явной.** MCP и REST теперь при
+чтении immutable pack дополнительно вычисляют read-time поля
+`current_source_sha` и `is_stale`. Манифест и `manifest_hash` остаются
+неизменными; если исходная ref продвинулась, агент и UI видят это как факт, а
+не получают молча обновлённый контекст.
+
+Live-подтверждение осталось в
+`demo/evidence/pt6-context-freshness-live-20260831/`: **26/26 проверок**,
+включая исходный SHA, новый tip, `is_stale=true`, CAS-конфликт и полный
+feedback/correction loop. Автоматический запрет записи по stale pack пока не
+включён: для пилота это осознанный следующий policy-вопрос, поскольку
+обновление ветки может потребовать явного rebase или нового запуска.
+
+REST/UI-контракт также покрыт отдельным прогоном
+`demo/evidence/pt6-context-freshness-rest-live-20260831/`: **27/27 проверок**.
+Артефакт `05d-rest-stale-context-pack.json` показывает те же
+`source_sha`, `current_source_sha` и `is_stale=true`, что и MCP-ответ.

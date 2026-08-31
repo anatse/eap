@@ -15,7 +15,7 @@ use axum::{
     Json,
 };
 use base64::Engine;
-use common::{Error, RepoId};
+use common::{Error, Oid, RepoId};
 use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, NewAgentRun};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -139,6 +139,42 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
         response.risk_class = Some(risk_class);
     }
     Ok(response)
+}
+
+async fn context_pack_response(state: &AppState, pack: metadata::ContextPack) -> agentgw::ContextPackOutput {
+    let source_ref = pack
+        .manifest
+        .pointer("/repository/source_ref")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let resolved_ref = if source_ref.is_empty() {
+        state.git_backend.resolve_head(pack.repo_id).await.ok().flatten()
+    } else {
+        Some(source_ref.to_string())
+    };
+    let current_source_sha = if let Some(resolved_ref) = resolved_ref {
+        match state.git_backend.list_refs(pack.repo_id).await {
+            Ok(refs) => {
+                let candidates = [
+                    format!("refs/heads/{resolved_ref}"),
+                    format!("refs/tags/{resolved_ref}"),
+                    resolved_ref.clone(),
+                ];
+                refs.iter()
+                    .find(|reference| candidates.iter().any(|candidate| candidate == &reference.name))
+                    .map(|reference| reference.target.to_string())
+                    .or_else(|| Oid::new(resolved_ref).ok().map(|oid| oid.to_string()))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let is_stale = current_source_sha.as_ref().map(|current| current != &pack.source_sha);
+    let mut response = agentgw::ContextPackOutput::from(pack);
+    response.current_source_sha = current_source_sha;
+    response.is_stale = is_stale;
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,7 +501,7 @@ pub async fn get_agent_run_context_pack(
         return error_response(error);
     }
     match state.context_packs.get_for_run(run_id).await {
-        Ok(pack) => Json(agentgw::ContextPackOutput::from(pack)).into_response(),
+        Ok(pack) => Json(context_pack_response(&state, pack).await).into_response(),
         Err(error) => error_response(error),
     }
 }

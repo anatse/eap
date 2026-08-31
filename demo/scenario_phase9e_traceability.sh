@@ -267,8 +267,20 @@ echo "$STALE_PACK" | jq -e --arg pack "$PACK_ID" --arg old "$PACK_SOURCE_SHA" --
   and .result.structuredContent.source_sha == $old
   and .result.structuredContent.source_sha != $newer
   and .result.structuredContent.manifest.repository.source_sha == $old
+  and .result.structuredContent.current_source_sha == $newer
+  and .result.structuredContent.is_stale == true
 ' >/dev/null || fail "Context Pack was silently replaced after source branch advanced"
-pass "immutable Context Pack remains pinned to its original SHA after source branch advanced"
+pass "immutable Context Pack remains pinned and reports stale=true after source branch advanced"
+curl -sf "$BASE/repos/$IMPL_ID/agent-runs/$AGENT_RUN_ID/context-pack" \
+  -H "Authorization: Bearer $OWNER_TOKEN" >"$ARTIFACT_DIR/05d-rest-stale-context-pack.json" \
+  || fail "REST Context Pack read after source advance failed"
+jq -e --arg pack "$PACK_ID" --arg old "$PACK_SOURCE_SHA" --arg newer "$STALE_MAIN_SHA" '
+  .id == $pack
+  and .source_sha == $old
+  and .current_source_sha == $newer
+  and .is_stale == true
+' "$ARTIFACT_DIR/05d-rest-stale-context-pack.json" >/dev/null || fail "REST Context Pack did not expose stale freshness metadata"
+pass "REST Context Pack read exposes the same stale freshness metadata"
 
 AGENT_PAT="$SYSTEM_AGENT_PAT"
 TRACE_BEFORE="$(mcp_call get_change_trace "$(jq -n --arg system "$SYSTEM_ID" '{system_id:$system,slug:"traceable-session"}')")" || fail "get_change_trace before artifacts failed"
