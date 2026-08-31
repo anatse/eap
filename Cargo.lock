@@ -74,6 +74,7 @@ dependencies = [
  "search",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "spec",
  "sqlx",
  "tempfile",

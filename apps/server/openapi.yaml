@@ -1910,6 +1910,95 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `read` on this repository.
+  /repos/{id}/agent-runs:
+    get:
+      operationId: listAgentRuns
+      summary: List durable agent executions for this repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer }
+      responses:
+        "200": { description: Agent runs, content: { application/json: { schema: { type: array } } } }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+    post:
+      operationId: createAgentRun
+      summary: Create a durable agent execution and short-lived grant.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [harness] } }
+      responses:
+        "201": { description: Created. }
+        "400": { description: Invalid run links or harness. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+  /repos/{id}/agent-runs/{run_id}:
+    get:
+      operationId: getAgentRun
+      summary: Read one durable agent execution.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Agent run. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+        "404": { description: Agent run not found. }
+  /repos/{id}/agent-runs/{run_id}/transition:
+    post:
+      operationId: transitionAgentRun
+      summary: Advance an agent execution lifecycle.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [status] } }
+      responses:
+        "200": { description: Updated agent run. }
+        "400": { description: Invalid transition. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access. }
+  /repos/{id}/agent-runs/{run_id}/context-pack:
+    get:
+      operationId: getAgentRunContextPack
+      summary: Read the immutable context pack attached to an agent run.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Immutable context pack. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+        "404": { description: Context pack not found. }
   /pats:
     get:
       operationId: listPats

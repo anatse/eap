@@ -90,4 +90,8 @@
     <include file="0076-semantic-spec-requirement-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0077-semantic-architecture-element-embedding.sql" relativeToChangelogFile="true"/>
     <include file="0078-semantic-decision-record-embedding.sql" relativeToChangelogFile="true"/>
+    <include file="0079-agent-run.sql" relativeToChangelogFile="true"/>
+    <include file="0080-agent-provenance-run-link.sql" relativeToChangelogFile="true"/>
+    <include file="0081-agent-run-grant-fk.sql" relativeToChangelogFile="true"/>
+    <include file="0082-context-pack.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

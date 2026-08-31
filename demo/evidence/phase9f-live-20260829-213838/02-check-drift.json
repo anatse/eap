@@ -1,0 +1,44 @@
+[
+  {
+    "id": "9cf62489-198c-42d4-aebf-3235c9723d1b",
+    "repo_id": "4bbfd14b-f6c3-4d9b-ba1a-66fff7fe0ebc",
+    "sha": "c7ad6614dc78165be0b51b2de686ef4c3dae2cc0",
+    "context": "spec/traceability",
+    "status": "completed",
+    "conclusion": "success",
+    "details_json": {
+      "blocking": false,
+      "check": "spec-traceability",
+      "coverage": [
+        {
+          "artifact_recorded": true,
+          "operation": "ADDED",
+          "requirement": "REQ-TRACE-SESSION-002",
+          "scoped": true,
+          "task_adopted": true
+        }
+      ],
+      "findings": [
+        {
+          "detail": "artifact commit f3954b96c0e8e471525953c78ab122893678921e cannot be resolved from checked commit c7ad6614dc78165be0b51b2de686ef4c3dae2cc0: merge-base lookup between f3954b96c0e8e471525953c78ab122893678921e and c7ad6614dc78165be0b51b2de686ef4c3dae2cc0 failed: Could not find a merge-base between commits f3954b96c0e8e471525953c78ab122893678921e and c7ad6614dc78165be0b51b2de686ef4c3dae2cc0",
+          "kind": "artifact_commit_unresolvable",
+          "repository_change_id": "8e7e9a7e-014e-4459-9d5e-29eb9a5ee66c",
+          "requirement": null
+        }
+      ],
+      "limitations": [
+        "coverage is change-level because the current model does not yet map individual requirement deltas to source files or tests",
+        "semantic implementation verification is intentionally not part of structural Phase 9f"
+      ],
+      "scope": {
+        "repository_changes": 1,
+        "requirements": 1
+      },
+      "version": 1
+    },
+    "target_url": null,
+    "annotations": [],
+    "created_at": "2026-08-29T18:39:09.063408Z",
+    "updated_at": "2026-08-29T18:39:09.063408Z"
+  }
+]

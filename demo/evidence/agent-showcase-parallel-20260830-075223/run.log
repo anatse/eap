@@ -1,0 +1,32 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (70b4d8b0-c8e0-495c-9baa-372a0875351b)
+PASS: repository created (406f00af-ff58-4b51-9453-0c186906e5b5)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (c039d04ebde8206193612d7b5a73a73455cbac64)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17880655432285547
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (e5d000fd-b267-41fa-8aa4-a39b896299f7)
+PASS: operator marked the MR ready; automatic verification was triggered
+PASS: automatic .platform/verify.yaml check completed successfully
+PASS: get_diff exposes the two-file agent change
+PASS: agent review recorded with author_kind=agent
+jq: error (at <stdin>:1): Cannot iterate over null (null)
+FAIL: provenance ledger misses an agent action

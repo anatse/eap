@@ -1,0 +1,18 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (065d7c96-61d0-4d4e-90a1-266b3faeccb9)
+PASS: repository created (f8475cdc-3b1f-48f3-bba0-66315bfa8255)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (2418b781c1622df7948d9db12c8d1291029e757a)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+== 4a. GPT-10c -- semantic_search_specifications finds the requirement and source SHA ==
+FAIL: semantic OpenSpec index did not return REQ-AUTH-001 within 32 seconds: {"hits":[]}

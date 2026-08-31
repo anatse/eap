@@ -435,6 +435,48 @@ export interface AgentActivityEntry {
   agent_task_id?: string;
   commit_sha?: string;
   merge_request_id?: string;
+  agent_run_id?: string;
+}
+
+/// Pilot Track PT-1 -- one durable external-agent execution. The UI keeps
+/// the technical identifiers available in details, but uses harness/model and
+/// lifecycle status as the human-facing summary.
+export interface AgentRunInfo {
+  id: string;
+  repo_id: string;
+  system_id?: string;
+  spec_change_id?: string;
+  agent_task_id?: string;
+  repository_change_id?: string;
+  parent_run_id?: string;
+  subject: string;
+  token_kind: "human" | "agent";
+  harness: string;
+  provider?: string;
+  model_id?: string;
+  status: "created" | "running" | "waiting_feedback" | "waiting_human" | "completed" | "failed" | "cancelled" | "timed_out";
+  context_pack_id?: string;
+  grant_id?: string;
+  started_at?: string;
+  finished_at?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  reported_cost_micros?: number;
+  usage_source?: string;
+  outcome?: string;
+  summary?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContextPackInfo {
+  id: string;
+  run_id: string;
+  repo_id: string;
+  source_sha: string;
+  manifest: Record<string, unknown>;
+  manifest_hash: string;
+  created_at: string;
 }
 
 /// UI-12: one registered outbound webhook (`GET/POST /repos/{id}/webhooks`,
@@ -1447,6 +1489,20 @@ export async function listAgentActivity(repoId: string, limit?: number): Promise
   const query = limit !== undefined ? `?limit=${limit}` : "";
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-activity${query}`), "GET agent activity");
   return (await res.json()) as AgentActivityEntry[];
+}
+
+/// `GET /repos/{id}/agent-runs` -- durable lifecycle objects for the pilot
+/// control plane, newest first. This deliberately lives beside activity: a
+/// run is the parent narrative, while activity rows are its observed actions.
+export async function listAgentRuns(repoId: string, limit?: number): Promise<AgentRunInfo[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs${query}`), "GET agent runs");
+  return (await res.json()) as AgentRunInfo[];
+}
+
+export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/context-pack`), "GET agent context pack");
+  return (await res.json()) as ContextPackInfo;
 }
 
 /// `GET /ssh-keys` (P3-6) -- the caller's own keys, including revoked

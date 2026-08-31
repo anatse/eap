@@ -1,0 +1,18 @@
+{
+  "repository_id": "96260892-f309-4f23-8e1e-9c6c2acf146f",
+  "pushed_sha": "94a3ae762ea03e7a750f6800d060c5d722b5cbed",
+  "observations": [
+    {
+      "status": "pending",
+      "current_sha": "94a3ae762ea03e7a750f6800d060c5d722b5cbed",
+      "source_sha": "33bacc642703a830999bb6823d123ec8127582b2",
+      "parse_error": null
+    },
+    {
+      "status": "ready",
+      "current_sha": "94a3ae762ea03e7a750f6800d060c5d722b5cbed",
+      "source_sha": "94a3ae762ea03e7a750f6800d060c5d722b5cbed",
+      "parse_error": null
+    }
+  ]
+}

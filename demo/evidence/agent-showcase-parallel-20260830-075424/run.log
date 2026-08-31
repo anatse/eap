@@ -1,0 +1,9 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (95e8b483-41a5-4417-9c9f-620cc2865b69)
+PASS: repository created (a971292c-e113-451f-a046-dfa8b3ff86ea)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (c954338e8aabd9a9d6d60bf81818ec11e53ce1ce)
+FAIL: OpenSpec projection did not become available within 60 seconds: HTTP 404 this repository has never declared an openspec/specs/ tree

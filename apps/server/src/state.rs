@@ -4,16 +4,18 @@
 //! `secrets`) actually get wired together into concrete implementations;
 //! every handler depends on the traits, never a concrete type directly.
 
+use crate::events::EventProducer;
+use crate::internal_tls::HookClientPaths;
 use auth::authz::Authorizer;
 use auth::IdentityProvider;
 use common::RepoId;
-use crate::events::EventProducer;
-use crate::internal_tls::HookClientPaths;
 use git::GitBackend;
 use metadata::{
-    AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, MergeRequestRepository,
-    MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository, RepoStarRepository,
-    RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
+    AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository,
+    CommitCommentRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
+    MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository,
+    RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
+    TaskTrackerConnector, ContextPackRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -79,6 +81,12 @@ pub struct AppState {
     /// `crates/agentgw`'s own `list_open_tasks`/`claim_task`/
     /// `release_task`/`complete_task`/`create_task` MCP tools.
     pub agent_tasks: Arc<dyn AgentTaskRepository>,
+    /// Pilot Track PT-1: durable lifecycle for one external agent execution.
+    /// The transport's MCP session remains separate from this product-level
+    /// object, which is why REST and MCP share this repository.
+    pub agent_runs: Arc<dyn AgentRunRepository>,
+    /// Pilot Track PT-3: immutable context manifests linked to runs.
+    pub context_packs: Arc<dyn ContextPackRepository>,
     /// `commit_index`/`branch_metadata` rows (P2-6) — written by
     /// `indexer::spawn_consumer`'s `RepositoryUpdated` handler, no REST
     /// route reads them yet (this task's own DoD is the read-model
@@ -332,7 +340,9 @@ impl RegionRole {
         match s {
             "primary" => Ok(RegionRole::Primary),
             "read_replica" => Ok(RegionRole::ReadReplica),
-            other => Err(format!("unrecognized region_role {other:?} (expected \"primary\" or \"read_replica\")")),
+            other => Err(format!(
+                "unrecognized region_role {other:?} (expected \"primary\" or \"read_replica\")"
+            )),
         }
     }
 }

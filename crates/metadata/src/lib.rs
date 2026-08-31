@@ -21,8 +21,10 @@
 //! (ratified 2026-07-28, see the method's own doc).
 
 pub mod agent_task;
+pub mod agent_run;
 pub mod branch_protection;
 pub mod check_run;
+pub mod context_pack;
 pub mod commit_comment;
 pub mod commit_index;
 pub mod external_issue;
@@ -47,11 +49,13 @@ use std::fmt;
 use uuid::Uuid;
 
 pub use agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
+pub use agent_run::{AgentRun, AgentRunRepository, AgentRunStatus, NewAgentRun, PostgresAgentRunRepository};
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
     OrgBranchProtectionDefault, PostgresBranchProtectionRepository,
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
+pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
 pub use commit_comment::{CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};

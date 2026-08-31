@@ -175,7 +175,7 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
+    AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, ContextPackRepository,
     McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
     TaskReferenceRepository, TaskTrackerConnector,
 };
@@ -185,6 +185,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -412,6 +413,8 @@ pub struct ProvenanceMeta {
     prompt_hash: Option<String>,
     repository_change_id: Option<Uuid>,
     agent_task_id: Option<Uuid>,
+    /// Optional durable Agent Run this action belongs to (Pilot Track PT-1).
+    agent_run_id: Option<Uuid>,
     commit_sha: Option<String>,
     merge_request_id: Option<Uuid>,
 }
@@ -565,6 +568,9 @@ pub struct AgentGateway {
     /// repo-scoped task queue so multiple agents can pull work without
     /// colliding (`claim` is an atomic CAS at the `metadata` layer).
     agent_tasks: Arc<dyn AgentTaskRepository>,
+    /// Pilot Track PT-1: durable lifecycle for one agent execution.
+    agent_runs: Arc<dyn AgentRunRepository>,
+    context_packs: Arc<dyn ContextPackRepository>,
     /// NF-19: publishes a real domain event (landing in `audit_event` the
     /// same way `NF-18`'s events do) once per real tool call
     /// `record_provenance` already records — see that trait's own doc
@@ -616,6 +622,8 @@ impl AgentGateway {
         image_allowlist: Vec<String>,
         check_runs: Arc<dyn CheckRunRepository>,
         agent_tasks: Arc<dyn AgentTaskRepository>,
+        agent_runs: Arc<dyn AgentRunRepository>,
+        context_packs: Arc<dyn ContextPackRepository>,
         mcp_audit: Arc<dyn McpAuditPublisher>,
         mcp_gateway_enabled: Arc<AtomicBool>,
     ) -> Self {
@@ -642,6 +650,8 @@ impl AgentGateway {
             image_allowlist,
             check_runs,
             agent_tasks,
+            agent_runs,
+            context_packs,
             mcp_audit,
             mcp_gateway_enabled,
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -976,8 +986,8 @@ impl AgentGateway {
         };
         let outcome_at = outcome.map(|_| chrono::Utc::now());
         if let Err(e) = sqlx::query(
-            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id, agent_run_id) \
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(repo_id.as_uuid())
         .bind(subject)
@@ -993,6 +1003,7 @@ impl AgentGateway {
         .bind(meta.agent_task_id)
         .bind(&meta.commit_sha)
         .bind(meta.merge_request_id)
+        .bind(meta.agent_run_id)
         .execute(&self.db_pool)
         .await
         {
@@ -1042,6 +1053,70 @@ impl AgentGateway {
                 Ok(())
             }
         }
+    }
+
+    /// Pilot Track PT-1: an action may be attributed to one active run only
+    /// when that run belongs to the same repository and subject.
+    async fn validate_agent_run(&self, repo_id: RepoId, agent_run_id: Option<Uuid>, subject: &str) -> Result<(), McpError> {
+        let Some(agent_run_id) = agent_run_id else { return Ok(()) };
+        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
+        if run.repo_id != repo_id {
+            return Err(McpError::invalid_request("agent_run_id is not scoped to this repository", None));
+        }
+        if run.subject != subject {
+            return Err(McpError::invalid_request("agent_run_id belongs to another subject", None));
+        }
+        if run.status.is_terminal() {
+            return Err(McpError::invalid_request("agent_run_id is already terminal", None));
+        }
+        Ok(())
+    }
+
+    fn map_agent_run_error(error: common::Error) -> McpError {
+        match error {
+            common::Error::NotFound(message)
+            | common::Error::Conflict(message)
+            | common::Error::Forbidden(message)
+            | common::Error::InvalidInput(message) => McpError::invalid_request(message, None),
+            other => McpError::internal_error(format!("agent run operation failed: {other}"), None),
+        }
+    }
+
+    /// Builds the first reproducible Context Pack shape. Only the requested
+    /// repository is included in this slice; its already ACL-filtered spec
+    /// projection is authoritative, while retrieval results are explicit and
+    /// empty rather than being confused with requirements.
+    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, source_sha: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
+        let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
+        let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
+        let spec_value = spec.as_ref().map(|stored| serde_json::json!({
+            "source_sha": stored.source_sha,
+            "last_good_sha": stored.last_good_sha,
+            "parse_error": stored.parse_error,
+            "scope": match stored.scope { spec::SpecScope::System => "system", spec::SpecScope::Repository => "repository" },
+            "system_id": stored.system_id,
+            "capabilities": stored.capabilities,
+            "findings": stored.findings,
+        }));
+        let scope = serde_json::json!({
+            "repositories": [repo_id.as_uuid()],
+            "paths": claims.agent_scope.path_globs,
+            "tools": claims.agent_scope.tool_allowlist,
+        });
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "run_id": run_id,
+            "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_sha": source_sha },
+            "authoritative": { "specification": spec_value },
+            "retrieval_results": [],
+            "scope": scope,
+            "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
+        });
+        let bytes = serde_json::to_vec(&manifest).map_err(|e| McpError::internal_error(format!("failed to serialize context manifest: {e}"), None))?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let manifest_hash = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
     }
 
     /// Phase 7, 7F: resolves `repo_id`'s own real, addressable clone
@@ -2046,6 +2121,8 @@ const VALIDATE_MEMORY_LIMIT: &str = "4Gi";
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ValidateProposedChangeParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
     /// Branch/tag short name or a raw commit sha to validate --
     /// typically the branch `propose_file_change` just created. Empty
     /// means the repository's own default branch.
@@ -2123,6 +2200,8 @@ fn parse_file_mode(mode: Option<&str>) -> Result<git::FileMode, McpError> {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProposeFileChangeParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
     /// Branch/tag short name or commit sha to base the change on. Empty
     /// means the repository's own default branch.
     #[serde(default)]
@@ -2162,6 +2241,8 @@ pub struct ProposeFileChangeOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OpenMergeRequestParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
     /// Typically the branch `propose_file_change` just created.
     pub source_branch: String,
     /// Empty means the repository's own default branch.
@@ -2302,6 +2383,8 @@ pub struct ListMrReviewsOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SubmitReviewParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
     pub mr_id: Uuid,
     /// `"approved"` or `"changes_requested"` — see `metadata::ReviewState`.
     pub state: String,
@@ -2543,6 +2626,7 @@ pub struct AgentActivityEntry {
     /// with server-confirmed artifact references for the new linked flow.
     pub model_id: Option<String>,
     pub session_id: Option<String>,
+    pub agent_run_id: Option<Uuid>,
     pub repository_change_id: Option<Uuid>,
     pub agent_task_id: Option<Uuid>,
     pub commit_sha: Option<String>,
@@ -2552,6 +2636,178 @@ pub struct AgentActivityEntry {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListAgentActivityOutput {
     pub entries: Vec<AgentActivityEntry>,
+}
+
+/// Durable execution state exposed through MCP. The grant secret is returned
+/// only by `create_agent_run`; all subsequent reads deliberately omit it.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub system_id: Option<Uuid>,
+    pub spec_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
+    pub parent_run_id: Option<Uuid>,
+    pub subject: String,
+    pub token_kind: String,
+    pub harness: String,
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    pub status: String,
+    pub context_pack_id: Option<Uuid>,
+    pub grant_id: Option<Uuid>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reported_cost_micros: Option<i64>,
+    pub usage_source: Option<String>,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub grant_token: Option<String>,
+}
+
+impl From<AgentRun> for AgentRunOutput {
+    fn from(run: AgentRun) -> Self {
+        Self {
+            id: run.id, repo_id: run.repo_id.as_uuid(), system_id: run.system_id,
+            spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
+            repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
+            subject: run.subject, token_kind: run.token_kind, harness: run.harness,
+            provider: run.provider, model_id: run.model_id, status: run.status.as_str().to_string(),
+            context_pack_id: run.context_pack_id, grant_id: run.grant_id,
+            started_at: run.started_at, finished_at: run.finished_at,
+            input_tokens: run.input_tokens, output_tokens: run.output_tokens,
+            reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
+            outcome: run.outcome, summary: run.summary, created_at: run.created_at,
+            updated_at: run.updated_at, grant_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateAgentRunParams {
+    pub repo_id: Uuid,
+    pub harness: String,
+    #[serde(default)] pub provider: Option<String>,
+    #[serde(default)] pub model_id: Option<String>,
+    #[serde(default)] pub system_id: Option<Uuid>,
+    #[serde(default)] pub spec_change_id: Option<Uuid>,
+    #[serde(default)] pub agent_task_id: Option<Uuid>,
+    #[serde(default)] pub repository_change_id: Option<Uuid>,
+    #[serde(default)] pub parent_run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListAgentRunsParams {
+    pub repo_id: Uuid,
+    #[serde(default)] pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListAgentRunsOutput {
+    pub runs: Vec<AgentRunOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetAgentRunParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TransitionAgentRunParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub status: String,
+    #[serde(default)] pub summary: Option<String>,
+    #[serde(default)] pub outcome: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ContextPackOutput {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub repo_id: Uuid,
+    pub source_sha: String,
+    pub manifest: serde_json::Value,
+    pub manifest_hash: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<metadata::ContextPack> for ContextPackOutput {
+    fn from(pack: metadata::ContextPack) -> Self {
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateContextPackParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    #[serde(default)] pub r#ref: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetContextPackParams {
+    pub repo_id: Uuid,
+    pub pack_id: Uuid,
+}
+
+/// The child grant is intentionally narrower than the caller's PAT: it is
+/// bound to one repository and cannot create another run or mint credentials.
+pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
+
+const AGENT_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
+    "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "list_change_tasks",
+    "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
+    "get_context_pack",
+    "propose_file_change", "open_merge_request", "list_agent_activity",
+    "index_repository", "find_code_references", "explain_commit", "record_decision",
+    "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
+    "find_task_references", "get_merge_request", "list_mr_reviews",
+    "submit_review", "get_diff", "list_comments", "post_check_run", "create_task", "list_open_tasks",
+    "claim_task", "release_task", "complete_task",
+    "list_agent_runs", "get_agent_run", "transition_agent_run",
+];
+
+pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let tool_allowlist = match &caller.tool_allowlist {
+        Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
+        None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
+    };
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist }
+}
+
+#[cfg(test)]
+mod agent_run_scope_tests {
+    use super::pilot_agent_run_scope;
+    use auth::pat::AgentScope;
+    use common::RepoId;
+    use uuid::Uuid;
+
+    #[test]
+    fn child_grant_is_bound_to_one_repo_and_intersects_tools() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let caller = AgentScope { repo_ids: None, path_globs: Some(vec!["src/**".to_string()]), tool_allowlist: Some(vec!["get_file_content".to_string(), "create_agent_run".to_string()]) };
+        let child = pilot_agent_run_scope(repo_id, &caller);
+        assert_eq!(child.repo_ids, Some(vec![repo_id]));
+        assert_eq!(child.path_globs, caller.path_globs);
+        assert_eq!(child.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    #[test]
+    fn an_unrestricted_caller_gets_only_the_safe_run_tool_set() {
+        let child = pilot_agent_run_scope(RepoId::new(Uuid::new_v4()), &AgentScope::default());
+        let tools = child.tool_allowlist.unwrap();
+        assert!(tools.contains(&"propose_file_change".to_string()));
+        assert!(!tools.contains(&"create_agent_run".to_string()));
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2773,6 +3029,8 @@ pub struct FindTaskReferencesOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecordDecisionParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
     pub title: String,
     pub body: String,
     /// A branch/tag short name, a full ref, or a raw commit sha this
@@ -3924,9 +4182,10 @@ impl AgentGateway {
         // below are what actually close the hole until a strict-mode
         // authorization flag (a later task) lands.
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
     }
 
@@ -4080,6 +4339,8 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
         }
 
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
         if params.new_branch.is_empty() {
@@ -4134,6 +4395,7 @@ impl AgentGateway {
             prompt_hash: params.prompt_hash.clone(),
             repository_change_id: params.repository_change_id,
             agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
             commit_sha: Some(commit.to_string()),
             ..Default::default()
         };
@@ -4163,6 +4425,8 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
+
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
@@ -4246,6 +4510,7 @@ impl AgentGateway {
             prompt_hash: params.prompt_hash.clone(),
             repository_change_id: params.repository_change_id,
             agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
             merge_request_id: Some(mr.id),
             ..Default::default()
         };
@@ -4298,6 +4563,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
         self.owned_mr(repo_id, params.mr_id).await?;
         let review_state = ReviewState::parse(&params.state)
             .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
@@ -4311,7 +4577,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "submit_review", &review.id.to_string(), None, &meta).await;
 
         Ok(Json(MrReviewDetail::from(review)))
@@ -4393,6 +4659,158 @@ impl AgentGateway {
         Ok(Json(CheckRunSummary::from(check)))
     }
 
+    /// Materializes an immutable, hashed context for one active run.
+    #[tool(name = "create_context_pack", description = "Create an immutable ACL-filtered Context Pack for an Agent Run, pinned to a repository commit")]
+    async fn create_context_pack(
+        &self,
+        Parameters(params): Parameters<CreateContextPackParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ContextPackOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "create_context_pack", None).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id || run.subject != claims.subject {
+            return Err(McpError::invalid_request("run is not owned by this subject in this repository", None));
+        }
+        if run.status.is_terminal() {
+            return Err(McpError::invalid_request("cannot create context for a terminal run", None));
+        }
+        let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let new_pack = self.build_context_pack(repo_id, run.id, source_sha.as_str(), &claims).await?;
+        let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
+        self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
+        Ok(Json(ContextPackOutput::from(pack)))
+    }
+
+    /// Reads an immutable pack by id after checking the repository boundary.
+    #[tool(name = "get_context_pack", description = "Read an immutable Context Pack and verify its manifest hash")]
+    async fn get_context_pack(
+        &self,
+        Parameters(params): Parameters<GetContextPackParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ContextPackOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_context_pack", None).await?;
+        let pack = self.context_packs.get(params.pack_id).await.map_err(Self::map_agent_run_error)?;
+        if pack.repo_id != repo_id {
+            return Err(McpError::invalid_request("context pack is not in this repository", None));
+        }
+        Ok(Json(ContextPackOutput::from(pack)))
+    }
+
+    /// Creates a durable execution and a one-hour, repository-scoped child
+    /// grant. The secret is returned once so the worker can use MCP with it.
+    #[tool(name = "create_agent_run", description = "Create a durable agent execution and receive its short-lived repository-scoped MCP grant")]
+    async fn create_agent_run(
+        &self,
+        Parameters(params): Parameters<CreateAgentRunParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AgentRunOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "create_agent_run", None).await?;
+        if params.harness.trim().is_empty() {
+            return Err(McpError::invalid_request("harness must not be empty", None));
+        }
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        if let Some(parent_id) = params.parent_run_id {
+            let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
+            if parent.repo_id != repo_id || parent.subject != claims.subject {
+                return Err(McpError::invalid_request("parent_run_id is not owned by this subject in this repository", None));
+            }
+        }
+        let grant = auth::pat::create_agent_scoped(
+            &self.db_pool,
+            &claims.subject,
+            &format!("agent-run-{}", params.harness),
+            Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
+            pilot_agent_run_scope(repo_id, &claims.agent_scope),
+        )
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to mint agent run grant: {e}"), None))?;
+        let new_run = metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: params.system_id,
+            spec_change_id: params.spec_change_id, agent_task_id: params.agent_task_id,
+            repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
+            subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness,
+            provider: params.provider, model_id: params.model_id,
+        };
+        let run = match self.agent_runs.create(new_run).await {
+            Ok(run) => run,
+            Err(error) => {
+                let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
+                return Err(Self::map_agent_run_error(error));
+            }
+        };
+        let run = match self.agent_runs.set_grant_id(run.id, &claims.subject, grant.id).await {
+            Ok(run) => run,
+            Err(error) => {
+                let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
+                return Err(Self::map_agent_run_error(error));
+            }
+        };
+        let mut output = AgentRunOutput::from(run);
+        output.grant_token = Some(grant.token);
+        Ok(Json(output))
+    }
+
+    #[tool(name = "list_agent_runs", description = "List durable agent executions for a repository, newest first")]
+    async fn list_agent_runs(
+        &self,
+        Parameters(params): Parameters<ListAgentRunsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListAgentRunsOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_runs", None).await?;
+        let limit = params.limit.unwrap_or(50).clamp(1, 200);
+        let runs = self.agent_runs.list_for_repo(repo_id, limit).await.map_err(Self::map_agent_run_error)?;
+        Ok(Json(ListAgentRunsOutput { runs: runs.into_iter().map(AgentRunOutput::from).collect() }))
+    }
+
+    #[tool(name = "get_agent_run", description = "Read one durable agent execution")]
+    async fn get_agent_run(
+        &self,
+        Parameters(params): Parameters<GetAgentRunParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AgentRunOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_agent_run", None).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if run.repo_id != repo_id {
+            return Err(McpError::invalid_request("agent run is not in this repository", None));
+        }
+        Ok(Json(AgentRunOutput::from(run)))
+    }
+
+    #[tool(name = "transition_agent_run", description = "Advance an agent execution lifecycle and revoke its child grant when it finishes")]
+    async fn transition_agent_run(
+        &self,
+        Parameters(params): Parameters<TransitionAgentRunParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AgentRunOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "transition_agent_run", None).await?;
+        let current = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
+        if current.repo_id != repo_id || current.subject != claims.subject {
+            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
+        }
+        let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
+        let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
+        if next.is_terminal() {
+            if let Some(grant_id) = run.grant_id {
+                if let Err(error) = auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
+                    tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked");
+                }
+            }
+        }
+        Ok(Json(AgentRunOutput::from(run)))
+    }
+
     /// 7E's own read side — every `agent_provenance` row recorded for a
     /// repository, newest first. `Action::Read` only: this is a record of
     /// *what happened*, not a capability that needs `Write` to observe.
@@ -4411,7 +4829,7 @@ impl AgentGateway {
             "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
                     d.title AS decision_title, d.body AS decision_body, \
                     d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
-                    p.model_id, p.session_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
+                    p.model_id, p.session_id, p.agent_run_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
              FROM agent_provenance p \
              LEFT JOIN decision_record d \
                ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
@@ -4691,6 +5109,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
@@ -4752,7 +5171,7 @@ impl AgentGateway {
             Err(error) => tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic embedding failed"),
         }
 
-        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))

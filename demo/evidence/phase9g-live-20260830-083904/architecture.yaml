@@ -1,0 +1,7 @@
+elements:
+  - id: ARCH-SHARED-RELEASE
+    name: Shared release contract
+    kind: component
+    bindings:
+      - repo: phase9-mirror-1-17880683452455370
+        path_glob: contract.txt

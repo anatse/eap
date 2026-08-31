@@ -1,0 +1,35 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (785e57fa-84c9-42bc-9640-8e98cdd3e7a6)
+PASS: repository created (81f212ea-8c9a-41e7-b1ed-3a73766ae7b0)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (8948b13e6160fb8561e0f7cabf17dcfd07062475)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17880654942281613
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (04a59c80-bd29-40e5-9e87-26945e025648)
+PASS: operator marked the MR ready; automatic verification was triggered
+PASS: automatic .platform/verify.yaml check completed successfully
+PASS: get_diff exposes the two-file agent change
+PASS: agent review recorded with author_kind=agent
+PASS: list_agent_activity shows proposal, MR and review provenance
+== 8. Agents 2 and 3 work in parallel on stacked MRs ==
+PASS: agents 2 and 3 received separate scoped grants
+PASS: agents 2 and 3 established separate MCP sessions
+FAIL: agent 2 parallel stacked workflow failed

@@ -1,0 +1,30 @@
+== Agent-Ready showcase against https://127.0.0.1:8080 ==
+== 1. Provision a real organization and repository ==
+PASS: Keycloak owner JWT fetched
+PASS: organization created (e5456960-d1da-451c-a015-ca24e433d0c9)
+PASS: repository created (94d4fb11-517d-4e17-9b11-8e794b955612)
+== 2. Seed real OpenSpec + validation policy + Rust source ==
+remote: recorded 1 update(s)
+PASS: fixture pushed over Smart HTTP (2f00385195b8ce586aa8b946c4a98b84651e4074)
+PASS: OpenSpec projection imported asynchronously and serves the session-authentication capability
+== 3. Mint a scoped agent grant and establish MCP ==
+PASS: agent 1 grant minted (token deliberately not stored)
+PASS: MCP Streamable HTTP session established
+== 4. Agent reads, searches and indexes the repository ==
+PASS: list_repositories is ACL-filtered to the real repository
+PASS: get_repo_tree sees OpenSpec, policy and source files
+PASS: get_file_content reads REQ-AUTH-001 from the committed OpenSpec
+PASS: keyword commit search finds the seed commit
+PASS: index_repository indexed 9 real source occurrences
+PASS: find_code_references resolves the Rust session symbol
+== 5. Semantic vector search catches up and returns a nearest commit ==
+PASS: semantic_search_commits returned a real pgvector nearest-neighbor hit
+== 5a. GPT-10a -- semantic_search_files returns a source path and blob identity ==
+PASS: semantic_search_files returned a real path with its indexed blob identity
+== 6. Agent proposes a multi-file change and validates it in isolation ==
+PASS: propose_file_change created one atomic commit on agent/implement-expired-session-17880754592868590
+PASS: validate_proposed_change ran a real isolated Kubernetes Job successfully
+== 7. Agent opens an MR; human boundary marks it ready; auto-verify runs ==
+PASS: open_merge_request created a draft MR (fcc2dbe6-ef8a-4a28-84cb-734fe223be88)
+== 7a. GPT-10b -- semantic_search_merge_requests finds review context and source revision ==
+FAIL: semantic MR index did not return the newly opened MR within 32 seconds: {"hits":[]}

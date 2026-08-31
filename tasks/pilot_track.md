@@ -1,0 +1,460 @@
+# Pilot Track — от agent-ready Git к управляемой агентной разработке
+
+**Статус:** in progress
+
+**Дата:** 2026-08-31
+
+**Связанная OpenSpec-спецификация:**
+`openspec/changes/pilot-ready-agent-control-plane/`
+
+## 1. Решение о направлении продукта
+
+Разработку стоит продолжать, но продукт больше нельзя позиционировать как
+«ещё один GitLab/Gitea с AI-функциями». В этой категории MCP, векторный поиск
+и specification-driven tooling быстро становятся стандартными возможностями и
+сами по себе не образуют долгосрочного преимущества.
+
+Целевая роль продукта:
+
+> **Место, в котором люди и AI-агенты безопасно, доказуемо и совместно
+> работают над изменениями в корпоративных системах.**
+
+Платформа не должна конкурировать с моделью, IDE или оркестратором агентов.
+Она должна быть корпоративной плоскостью управления и доказательств:
+
+- Git и Merge Request дают фактические артефакты изменения;
+- OpenSpec сохраняет намерение, требования и сценарии;
+- MCP даёт моделям типизированный машинный интерфейс;
+- ACL и краткоживущие grants ограничивают возможности агента;
+- Context Pack определяет, что агент знал;
+- Agent Run определяет, какую задачу, с какими правами и результатом он
+  выполнял;
+- checks, review и Merge Gate определяют, чем результат подтверждён;
+- provenance и outcome отвечают, кто что сделал и чем это закончилось.
+
+## 2. Что уже реализовано
+
+Текущая система уже содержит значительную часть технического основания:
+
+- Git-хостинг, организации, RBAC/ABAC, branch protection и аудит;
+- agent-kind PAT с ограничениями по репозиториям, путям, MCP tools и TTL;
+- UI для создания и отзыва агентских grants;
+- MCP-навигация, полнотекстовый и семантический поиск;
+- OpenSpec projection, System-level changes и immutable snapshots;
+- многорепозиторные agent workspace и task routing;
+- multi-file proposal, draft MR и stacked MR;
+- чтение MR, diff и reviews, отправка agent review и check runs через MCP;
+- Kubernetes validation и автоматические проверки из
+  `.platform/verify.yaml`;
+- traceability `requirement → repository change → task → commit/MR`;
+- agent provenance и outcomes `merged`/`closed`;
+- structural drift и impact analysis.
+
+Эта база подтверждена тестами и живыми сценариями. При этом текущий
+`demo/scenario_agent_showcase.sh` является black-box проверкой платформы, а не
+пилотом автономной разработки: роли агентов выполняют shell-процессы с разными
+PAT и MCP-сессиями, а содержимое изменений заранее записано в сценарии.
+
+Следовательно, showcase доказывает корректность механизмов, но пока не
+доказывает, что реальный внешний агент самостоятельно понял незнакомую задачу,
+спланировал работу, отреагировал на CI/review и довёл изменение до проверенного
+результата.
+
+## 3. Главный продуктовый разрыв
+
+Сегодня платформа контролирует **отдельное действие агента**, но не весь
+**агентный запуск** как единый объект.
+
+Она уже может ответить: «кто вызвал `propose_file_change` и какой commit был
+создан». Для полноценного продукта она должна дополнительно отвечать:
+
+- какую задачу выполнял агент;
+- какой контекст и каких версий он получил;
+- какие полномочия и лимиты ему были выданы;
+- какие действия, проверки и исправления составили один запуск;
+- когда и почему агент запросил участие человека;
+- сколько времени и ресурсов потребовал результат;
+- был ли результат принят, переработан, закрыт или откачен.
+
+Целевой контур:
+
+```text
+Business intent / OpenSpec
+          │
+          ▼
+Reproducible Context Pack
+          │
+          ▼
+Agent Run ── run-scoped grant + policy + budget
+          │
+          ▼
+Workspace commits ── stacked MR ── CI/review feedback
+          │                              │
+          └──────── iterative fix loop ──┘
+                         │
+                         ▼
+              Human decision + outcome
+                         │
+                         ▼
+                Evidence / Pilot Scorecard
+```
+
+## 4. Место в экосистеме AI-разработки
+
+| Подход или инструмент | Что он даёт | Как встраивается платформа |
+|---|---|---|
+| **Amazon AI-DLC** — в исходном запросе Amazon AI PDLC | Методика: AI формирует планы и исполняет работу, человек сохраняет контроль критических решений; контекст накапливается между inception, construction и operations | Платформа материализует методику в факты: требования, Context Pack, Agent Run, policy decisions, MR, checks, human gates и outcomes |
+| **[Maestro](https://github.com/pjasielski/maestro)** | Лёгкий spec-driven workflow: requirements, design, roadmap, tasks, decisions и handoff сохраняются в Git между сессиями | Maestro может готовить и оркестрировать работу, а платформа через MCP предоставляет безопасное исполнение, репозиторные факты, проверку и audit trail |
+| **GigaCode / GigaIDE** | IDE-ассистент и coding agent: генерация, объяснение и review кода | GigaCode становится одним из внешних исполнителей Agent Run; получает scoped MCP grant и Context Pack, а результат возвращает в commit/MR/check lifecycle |
+| **OpenSpec** | Формат намерения, требований, scenarios и change artifacts | Git остаётся source of truth; платформа проецирует спецификацию и связывает её с задачами, репозиториями и результатами |
+| **Jenkins / ArgoCD / внешние security tools** | Специализированная сборка, проверка и поставка | Платформа принимает результаты как checks и применяет общую политику допуска |
+| **Векторная БД / корпоративный RAG** | Поиск по большим внешним корпусам знаний | Встроенный pgvector покрывает инженерные факты; внешний retrieval подключается как источник Context Pack, не подменяя ACL и provenance |
+
+Вывод: Amazon AI-DLC — методика, Maestro — workflow/handoff, GigaCode —
+исполнитель. Платформа занимает отсутствующий между ними слой: доверенный
+корпоративный контекст, полномочия, инженерные артефакты, проверки и
+доказательства результата.
+
+## 5. Контракт первого пилота
+
+### 5.1 Периметр
+
+Первый пилот использует реальный инженерный change из системы с 16
+репозиториями, но ограничивает исполняемый scope тремя репозиториями:
+
+1. spec repository;
+2. один прикладной сервис;
+3. shared library или зависимый сервис.
+
+В пилоте участвуют:
+
+- один человек — владелец намерения и финального решения;
+- один coordinator/executor agent;
+- второй независимый implementation или review agent;
+- один выбранный внешний harness: Codex, Claude Code или GigaCode; Maestro
+  может использоваться внутри этого прогона как файловый workflow и handoff.
+
+### 5.2 Обязательный сценарий
+
+1. Человек фиксирует business intent и acceptance scenarios в OpenSpec.
+2. Платформа формирует immutable baseline и Context Pack.
+3. Coordinator agent предлагает план и разбиение на repository tasks.
+4. Человек подтверждает план или возвращает его на уточнение.
+5. Два агента получают разные run-scoped grants и работают параллельно.
+6. Агенты создают отдельные workspace commits и связанные/stacked MR.
+7. Одна проверка намеренно завершается ошибкой.
+8. Ошибка CI или review возвращается тому же Agent Run.
+9. Агент создаёт следующий commit в своей workspace-ветке.
+10. Повторная проверка проходит успешно.
+11. Одна попытка доступа за пределы repo/path/tool scope отклоняется и
+    сохраняется как policy decision.
+12. Человек принимает или отклоняет итоговое изменение.
+13. Платформа строит полный отчёт от требования до outcome.
+
+### 5.3 Контрольный прогон
+
+Та же задача выполняется тем же классом модели на обычном Git-хостинге без
+Pilot Track-функций. Контрольный прогон не обязан быть искусственно ухудшен:
+агент может использовать обычный Git, API Git-сервиса и CI, но контекст,
+разрешения и evidence придётся организовать стандартными средствами.
+
+## 6. Метрики и критерии go/no-go
+
+### 6.1 Безопасность и доказательность — обязательные
+
+- 100% создающих артефакты агентских действий имеют `run_id`, subject,
+  grant, model/harness attribution и server-confirmed commit/MR reference;
+- Context Pack воспроизводим по manifest hash и source SHA;
+- чтение чужого repository/path и запрещённый tool call не возвращают данные;
+- истёкший, завершённый или отменённый Agent Run больше не может использовать
+  свой grant;
+- обязательная неуспешная проверка действительно блокирует merge;
+- human-only approval нельзя удовлетворить agent review;
+- trace не приписывает агенту или требованию связи, которых платформа не
+  наблюдала.
+
+### 6.2 Эффективность — измеряемые, но не назначаемые заранее
+
+- elapsed time от принятого требования до review-ready MR;
+- активное время человека;
+- количество clarification и handoff;
+- число CI/review iterations;
+- first-pass success rate;
+- доля agent MRs `merged`, `closed` и materially revised;
+- input/output tokens, стоимость и продолжительность run — если runtime
+  предоставляет эти данные;
+- время ожидания человека отдельно от времени исполнения агента.
+
+Порог экономического успеха устанавливается после контрольного прогона. До
+этого объявлять условные «30% ускорения» или «10× дешевле» нельзя.
+
+### 6.3 Решение после пилота
+
+**Продолжать:** если пилот показывает измеримое снижение lead time или human
+effort и заказчик считает governance/traceability самостоятельной ценностью.
+
+**Скорректировать:** если агент ускоряет кодирование, но узкое место остаётся в
+CI, review или согласованиях — Pilot Scorecard должен показать конкретное
+звено, а не свести всё к качеству модели.
+
+**Остановить или радикально перепозиционировать:** если заказчику не нужна
+системная доказательность, существующий Git + agent harness решает задачу с
+сопоставимым результатом, а обязательность отдельного Git-хоста создаёт больше
+трения, чем ценности.
+
+## 7. Набор доработок
+
+Статусы ниже относятся к Pilot Track, а не к уже завершённым Phase 7–9.
+
+| ID | Приоритет | Доработка | Критерий готовности | Статус |
+|---|---:|---|---|---|
+| **PT-0** | P0 | Зафиксировать pilot fixture, business intent, control run и scorecard | Один реальный change, три repo, два агента, failure/fix loop и отрицательный security case описаны до реализации | `TODO` |
+| **PT-1** | P0 | Ввести first-class `Agent Run` | Run связан с System/change/task, harness/model, lifecycle, parent run, context pack, grant, timestamps, usage и outcome; REST/MCP/UI показывают одну timeline | `IN PROGRESS` |
+| **PT-2** | P0 | Выпускать run-scoped grant | PAT создаётся из task/change scope, имеет TTL/tool/path/repo limits, связан с run и автоматически отзывается при complete/cancel/timeout | `IN PROGRESS` |
+| **PT-3** | P0 | Реализовать `Context Pack v1` | ACL-filtered manifest содержит требования, snapshots, repo roles, tasks, architecture/impact, decisions, policies и source SHA; hash сохранён на run | `TODO` |
+| **PT-4** | P0 | Добавить безопасные повторные commits в workspace | MCP `commit_workspace_changes` двигает только принадлежащую run workspace-ветку по `expected_old_sha`, применяет multi-file ops, path scope и trace links | `TODO` |
+| **PT-5** | P0 | Замкнуть feedback loop | Agent читает MR state, reviews/comments, checks и Merge Gate reasons; CI/review event адресуется исходному run; исправление создаёт следующий commit | `TODO` |
+| **PT-6** | P1 | Добавить deterministic Risk Policy v1 | LOW/MEDIUM/HIGH вычисляется из platform facts; policy задаёт tools, paths, sandbox, budget и human gates; allow/deny reason записывается | `TODO` |
+| **PT-7** | P1 | Связать requirement scenarios с checks | Явный contract связывает requirement/scenario с check context или test command; Merge Gate видит каждый обязательный результат | `TODO` |
+| **PT-8** | P1 | Подключить реальный внешний agent harness | Codex/Claude Code/GigaCode adapter создаёт run, получает context/grant, передаёт feedback и завершает run; при необходимости агент использует Maestro workflow; код решения не зашит в demo | `TODO` |
+| **PT-9** | P1 | Построить Pilot Scorecard | UI и машиночитаемый export показывают context hash, actions, denied calls, commits/MRs, iterations, human decisions, time, usage/cost и outcome | `TODO` |
+| **PT-10** | P1 | Провести adversarial pilot verification | Проверены ACL leak, stale context, modified policy from source branch, revocation mid-run, CAS conflict, failed required check и human-only gate | `TODO` |
+| **PT-11** | P1 | Стабилизировать pilot release | Полный тестовый набор имеет bounded runtime; Kafka tests изолированы; index freshness видима; deployment/preflight/backup/recovery описаны и прогнаны | `TODO` |
+| **PT-12** | P2 | Добавить узкий adapter к существующему Git provider | Для выбранного пилотом GitLab/GitVerse/GitHub поддержан минимальный sync MR/check/comment flow, чтобы platform adoption не требовал немедленной миграции source of truth | `TODO` |
+
+## 8. Требования к ключевым сущностям
+
+### 8.1 Agent Run
+
+Минимальные поля:
+
+```text
+id
+system_id
+spec_change_id
+agent_task_id
+parent_run_id
+subject
+token_kind
+harness
+provider
+model_id
+status
+context_pack_id
+grant_id
+started_at
+finished_at
+input_tokens / output_tokens / reported_cost
+usage_source
+outcome
+summary
+```
+
+`usage` от внешнего runtime является reported fact и должен маркироваться как
+caller-reported, пока платформа не измеряет его самостоятельно.
+
+### 8.2 Context Pack
+
+Context Pack — immutable manifest, а не архив произвольных текстов. Каждый
+элемент содержит identity, type, source repository, source SHA, scope и
+provenance. Семантически найденная информация маркируется как retrieval result,
+а не authoritative requirement.
+
+Минимальный состав:
+
+- requirement и scenarios;
+- spec change, tasks и repository scope;
+- immutable snapshots;
+- workspace branches и current SHA;
+- architecture boundaries и factual impact edges;
+- связанные decision records и ранее принятые MR;
+- target-branch policy и required checks;
+- разрешённые tools, repositories и paths;
+- открытые вопросы и human decision points.
+
+### 8.3 Повторный workspace commit
+
+Новый MCP tool не ослабляет безопасный контракт существующего
+`propose_file_change`. Первый tool продолжает создавать только новый ref.
+Повторное изменение реализуется отдельной операцией со следующими условиями:
+
+- branch создан и зарегистрирован в `agent_workspace_repository`;
+- run владеет task/repository change этой ветки;
+- caller grant разрешает repo, tool и каждый path;
+- caller передаёт `expected_old_sha`;
+- ref update является CAS и не допускает force;
+- default/protected branch недоступна;
+- commit и ref update записываются в provenance с `run_id`.
+
+### 8.4 Feedback
+
+Для агента нужен один агрегированный read contract, а не знание десятка
+внутренних REST routes:
+
+- MR status и stack relations;
+- diff revision;
+- reviews и unresolved comments;
+- check runs и annotations;
+- Merge Gate blockers;
+- новые события с момента cursor/timestamp.
+
+Event delivery должен быть at-least-once и idempotent. Автоматический запуск
+агента по событию разрешается только policy, а не самим наличием webhook.
+
+### 8.5 Risk Policy v1
+
+Первая версия не использует LLM для принятия security-решения. Risk class
+вычисляется детерминированно из наблюдаемых фактов:
+
+- число репозиториев и файлов;
+- sensitive path patterns;
+- изменение security/infrastructure/public API;
+- shared-library impact;
+- branch protection;
+- required checks;
+- наличие deletion/binary/permission-mode changes.
+
+LLM может рекомендовать более высокий risk class, но не понижать вычисленный
+платформой.
+
+## 9. Последовательность реализации
+
+```text
+PT-0 Pilot contract
+  ├── PT-1 Agent Run ── PT-2 Run grant
+  └── PT-3 Context Pack
+          │
+          ▼
+PT-4 Iterative commit ── PT-5 Feedback loop
+          │                       │
+          ├── PT-6 Risk Policy ───┤
+          └── PT-7 Requirement checks
+                                  │
+                                  ▼
+                       PT-8 Real harness adapter
+                                  │
+                                  ▼
+                  PT-9 Scorecard + PT-10 adversarial run
+                                  │
+                                  ▼
+                      PT-11 pilot release gate
+                                  │
+                                  ▼
+                     PT-12 external Git provider
+```
+
+`PT-1`–`PT-3` проектируются вместе: run должен ссылаться на immutable context
+и grant с первого дня, иначе эти связи потом придётся восстанавливать по
+неполным логам. Реализация может идти двумя параллельными ветками после
+фиксации схемы.
+
+## 10. Что не входит в подготовку первого пилота
+
+- собственная foundation model;
+- собственная IDE;
+- Agent Marketplace;
+- универсальный multi-model orchestrator;
+- self-merge агента;
+- AI-based security verdict без детерминированной policy;
+- новые semantic corpora без подтверждённой потребности пилота;
+- полная parity с GitHub/GitLab;
+- production geo-expansion, не требуемая выбранным контуром;
+- обещание полного автономного `OpenSpec → production` до живой проверки.
+
+## 11. Roadmap от текущего состояния к продукту
+
+### Горизонт A — текущий Git/Agent substrate
+
+Git, MCP, scoped grants, OpenSpec, semantic/code intelligence, agent tasks,
+multi-repo workspace, stacked MR, sandbox, review и structural traceability.
+
+### Горизонт B — Pilot-ready Agent Control Plane
+
+Agent Run, Context Pack, run-scoped permissions, iterative commits, feedback
+loop, Risk Policy и requirement checks.
+
+### Горизонт C — доказанный реальный пилот
+
+Два настоящих внешних агента работают над незнакомым change в трёх
+репозиториях; один failure/fix loop, один denied action, human decision и
+контрольный прогон на обычном Git-сервисе.
+
+### Горизонт D — полноценный продукт
+
+Adapters к существующим Git providers и agent harnesses, policy catalog,
+Context Supply Chain, cost/outcome analytics, production hardening,
+масштабирование и повторяемый onboarding разных команд.
+
+## 12. Источники и ориентиры
+
+- Amazon, AI-Driven Development Lifecycle:
+  <https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle/>
+- Amazon AI-DLC для регулируемого финансового сектора:
+  <https://aws.amazon.com/blogs/industries/ai-driven-development-lifecycle-for-financial-services/>
+- Maestro: <https://github.com/pjasielski/maestro>
+- GigaCode: <https://works.sbertech.ru/products/giga-code>
+- GigaCode-агент в GitVerse:
+  <https://gitverse.ru/docs/ai/gigacode-on-gitverse/gigacode-agent>
+- Разбор AI-Disrupt PDLC и Context Supply Chain:
+  <https://habr.com/ru/companies/oleg-bunin/articles/1038588/>
+
+## 13. Журнал реализации
+
+**2026-08-31 — первый вертикальный срез PT-1.** Реализованы миграции
+`0079-agent-run.sql` и `0080-agent-provenance-run-link.sql`, durable-модель
+`AgentRun` с явным lifecycle и CAS-переходами, repository-scoped REST API и
+четыре MCP-инструмента: `create_agent_run`, `list_agent_runs`, `get_agent_run`,
+`transition_agent_run`. Действия MCP могут передавать `agent_run_id`, а REST
+и MCP-активность показывают ссылку на запуск. На странице «Активность агентов»
+добавлен список запусков с состоянием, harness/model и переходом к связанным
+действиям.
+
+Подтверждено:
+
+- `cargo check -p spec -p server --tests`;
+- `cargo test -p metadata --lib -- --nocapture`: 187 тестов успешно;
+- отдельный интеграционный тест lifecycle с реальным PostgreSQL: успешно;
+- `web`: `npm run build` успешно.
+
+Ограничение среза: timeline пока собирается из Agent Run и связанных строк
+`agent_provenance`; отдельная таблица событий переходов, Context Pack, grant,
+usage и автоматическое завершение/отзыв полномочий будут закрыты следующими
+пунктами PT-2/PT-3/PT-5. Поэтому PT-1 остаётся `IN PROGRESS`, а не объявляется
+готовым к пилоту.
+
+**2026-08-31 — начат PT-2.** При создании запуска через REST/MCP выпускается
+одноразово возвращаемый agent-kind PAT с TTL 1 час. Grant получает только
+текущий репозиторий, сохраняет входные ограничения путей и пересекает
+входной tool allowlist с безопасным набором pilot-инструментов. Его `id`
+сохраняется в `agent_run.grant_id`; переход запуска в любое terminal-состояние
+отзывает PAT. Pure-тесты проверяют, что child grant не расширяет ни репозиторий,
+ни tool scope; Liquibase changeset `0081-agent-run-grant-fk.sql` добавляет
+внешнюю связь с `personal_access_token`.
+
+Граница текущего среза: grant уже ограничен репозиторием, путями и безопасным
+набором инструментов и отзывается при terminal-переходе, но ещё не строится из
+полного task/change-derived policy и не имеет отдельной UI-команды «отозвать
+полномочия запуска». Эти части остаются следующим шагом PT-2 после появления
+Context Pack и Risk Policy.
+
+**2026-08-31 — начат PT-3 (Context Pack v1).** Добавлена immutable-таблица
+`context_pack` и связь с `Agent Run`. MCP-инструменты
+`create_context_pack` и `get_context_pack` формируют и читают манифест с
+SHA-256 hash, source SHA, идентичностью репозитория, авторитетной
+OpenSpec-проекцией, scope и отдельным пустым разделом
+`retrieval_results`. REST добавляет чтение контекста запуска, UI показывает
+наличие контекста и его стабильный идентификатор. На этом шаге контекст
+строится для одного repository; aggregation трёхрепозиторного System change,
+snapshots, tasks, policy и semantic retrieval будут добавлены следующими
+итерациями, поэтому PT-3 остаётся `IN PROGRESS`.
+
+Подтверждено: миграция `0082-context-pack.sql`, round-trip тест
+репозитория Context Pack на PostgreSQL, MCP/server compilation, OpenAPI
+contract и web build.
+
+**2026-08-31 — восстановление после проверки сборки.** После случайного
+широкого запуска `rustfmt` были восстановлены только два затронутых больших
+файла (`apps/server/src/main.rs` и `crates/agentgw/src/lib.rs`), затем
+повторно применены изменения Pilot Track. Проверки после восстановления:
+`cargo check -p agentgw -p server --tests`, `cargo test -p agentgw --lib`
+(17 тестов), `cargo test -p server openapi_contract::` (4 теста) — успешно.

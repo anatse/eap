@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, ChevronDown, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { getCurrentUser, listAgentActivity, type AgentActivityEntry, type CurrentUser } from "@/api";
+import { getCurrentUser, listAgentActivity, listAgentRuns, type AgentActivityEntry, type AgentRunInfo, type CurrentUser } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -23,17 +23,25 @@ export function AgentActivityPage() {
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
 
   const [entries, setEntries] = useState<AgentActivityEntry[] | null>(null);
+  const [runs, setRuns] = useState<AgentRunInfo[] | null>(null);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [error, setError] = useState<string | null>(null);
   const query = new URLSearchParams(location.search);
   const focusAction = query.get("action");
   const focusResourceRef = query.get("resource_ref");
+  const focusRun = query.get("run");
   const hasFocus = Boolean(focusAction && focusResourceRef);
 
   useEffect(() => {
     listAgentActivity(repoId)
       .then(setEntries)
       .catch((e: unknown) => setError(String(e)));
+  }, [repoId]);
+
+  useEffect(() => {
+    listAgentRuns(repoId)
+      .then(setRuns)
+      .catch(() => setRuns([]));
   }, [repoId]);
 
   useEffect(() => {
@@ -45,6 +53,8 @@ export function AgentActivityPage() {
 
   const displayedEntries = entries && hasFocus
     ? entries.filter((entry) => entry.action === focusAction && entry.resource_ref === focusResourceRef)
+    : entries && focusRun
+      ? entries.filter((entry) => entry.agent_run_id === focusRun)
     : entries;
 
   return (
@@ -92,6 +102,19 @@ export function AgentActivityPage() {
 
       {entries && (
         <>
+          {runs && runs.length > 0 && (
+            <section className="mb-6" aria-labelledby="agent-runs-heading">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div>
+                  <h2 id="agent-runs-heading" className="text-lg font-semibold">{t("agent_activity_page.runs_title")}</h2>
+                  <p className="text-sm text-muted-foreground">{t("agent_activity_page.runs_description")}</p>
+                </div>
+              </div>
+              <div className="grid gap-3 lg:grid-cols-2">
+                {runs.map((run) => <AgentRunCard key={run.id} run={run} currentUser={currentUser} t={t} repoId={repoId} />)}
+              </div>
+            </section>
+          )}
           {hasFocus && (
             <Alert className="mb-4">
               <Bot />
@@ -153,6 +176,11 @@ export function AgentActivityPage() {
                             {t("agent_activity_page.open_artifact_mr")}
                           </Link>
                         )}
+                        {entry.agent_run_id && (
+                          <Link to={`/repos/${repoId}/agent-activity?run=${entry.agent_run_id}`} className="text-primary hover:underline">
+                            {t("agent_activity_page.open_agent_run")}
+                          </Link>
+                        )}
                       </div>
                       <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_1fr] sm:gap-x-3">
                         {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><span className="break-all font-mono">{entry.repository_change_id}</span></>}
@@ -175,6 +203,7 @@ export function AgentActivityPage() {
                       <dd className="break-all font-mono">{entry.resource_ref}</dd>
                       {entry.model_id && <><dt>{t("agent_activity_page.model")}</dt><dd>{entry.model_id}</dd></>}
                       {entry.session_id && <><dt>{t("agent_activity_page.session")}</dt><dd className="break-all font-mono">{entry.session_id}</dd></>}
+                      {entry.agent_run_id && <><dt>{t("agent_activity_page.agent_run")}</dt><dd className="break-all font-mono">{entry.agent_run_id}</dd></>}
                     </dl>
                   </details>
                   <p className="mt-2 text-xs text-muted-foreground">
@@ -189,6 +218,53 @@ export function AgentActivityPage() {
         </>
       )}
     </div>
+  );
+}
+
+function AgentRunCard({
+  run,
+  currentUser,
+  t,
+  repoId,
+}: {
+  run: AgentRunInfo;
+  currentUser: CurrentUser | null;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  repoId: string;
+}) {
+  const actor = run.token_kind === "agent"
+    ? (run.model_id ? `${run.harness} · ${run.model_id}` : run.harness)
+    : (currentUser?.subject === run.subject ? currentUser.display_name : t("agent_activity_page.human_actor"));
+  return (
+    <Card className="p-4">
+      <div className="flex items-start gap-3">
+        <CircleDot className="mt-0.5 size-4 shrink-0 text-primary" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="font-medium">{actor}</h3>
+            <TokenKindBadge kind={run.token_kind} />
+            <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
+          <p className="mt-2 text-xs text-muted-foreground">
+            {t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}
+          </p>
+          {run.context_pack_id && (
+            <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
+              <div className="font-medium">{t("agent_activity_page.context_pack")}</div>
+              <div className="mt-1 break-all font-mono text-muted-foreground">{run.context_pack_id}</div>
+              <div className="mt-1 text-muted-foreground">{t("agent_activity_page.context_pack_hint")}</div>
+            </div>
+          )}
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <Link to={`/repos/${repoId}/agent-activity?run=${run.id}`} className="text-primary hover:underline">
+              {t("agent_activity_page.open_run_activity")}
+            </Link>
+            <span className="font-mono text-muted-foreground">{run.id.slice(0, 12)}</span>
+          </div>
+        </div>
+      </div>
+    </Card>
   );
 }
 

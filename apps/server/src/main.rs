@@ -41,6 +41,7 @@ mod gc;
 mod git_http;
 mod gitlab_import;
 mod agent_activity;
+mod agent_runs;
 mod history;
 mod hooks;
 mod indexer;
@@ -96,9 +97,9 @@ use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
-    AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, HttpTaskTrackerConnector,
+    AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, ContextPackRepository, HttpTaskTrackerConnector,
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
-    PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository,
+    PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
     PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoStarRepository,
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository,
@@ -244,6 +245,8 @@ async fn build_state(
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
     let releases: Arc<dyn ReleaseRepository> = Arc::new(PostgresReleaseRepository::new(db_pool.clone()));
     let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
+    let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
+    let context_packs: Arc<dyn ContextPackRepository> = Arc::new(PostgresContextPackRepository::new(db_pool.clone()));
     let commit_index: Arc<dyn CommitIndexRepository> = Arc::new(PostgresCommitIndexRepository::new(db_pool.clone()));
     let check_runs: Arc<dyn CheckRunRepository> = Arc::new(PostgresCheckRunRepository::new(db_pool.clone()));
     let commit_comments: Arc<dyn CommitCommentRepository> = Arc::new(PostgresCommitCommentRepository::new(db_pool.clone()));
@@ -422,6 +425,8 @@ async fn build_state(
         mr_reviews,
         releases,
         agent_tasks,
+        agent_runs,
+        context_packs,
         commit_index,
         check_runs,
         commit_comments,
@@ -950,6 +955,8 @@ async fn main() {
             state.validation_image_allowlist.clone(),
             state.check_runs.clone(),
             state.agent_tasks.clone(),
+            state.agent_runs.clone(),
+            state.context_packs.clone(),
             Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             state.mcp_gateway_enabled.clone(),
         ),
@@ -1093,6 +1100,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/release", post(agent_tasks::release_task))
         .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
+        .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        .route("/repos/{id}/agent-runs/{run_id}", get(agent_runs::get_agent_run))
+        .route("/repos/{id}/agent-runs/{run_id}/context-pack", get(agent_runs::get_agent_run_context_pack))
+        .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         // P3-7: pull-mirror config admin API (`mirrors.rs`).
         // Backlog item 2: the "about this repository" sidebar API.
         .route("/repos/{id}/stats", get(repo_stats::get_repo_stats))
@@ -1285,6 +1296,8 @@ fn build_app(state: AppState) -> Router {
                 state.validation_image_allowlist.clone(),
                 state.check_runs.clone(),
                 state.agent_tasks.clone(),
+                state.agent_runs.clone(),
+                state.context_packs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             )),
@@ -1689,6 +1702,11 @@ mod tests {
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/import/gitlab-metadata", body: Some(r#"{"gitlab_base_url":"https://gitlab.example","project_path":"group/project"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/users", body: None },
@@ -1765,6 +1783,7 @@ mod tests {
             .replace("{release_id}", &id.to_string())
             .replace("{asset_id}", &id.to_string())
             .replace("{task_id}", &id.to_string())
+            .replace("{run_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -17840,6 +17859,8 @@ mod tests {
                 state.validation_image_allowlist.clone(),
                 check_runs.clone(),
                 state.agent_tasks.clone(),
+                state.agent_runs.clone(),
+                state.context_packs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             ),
@@ -17964,6 +17985,8 @@ mod tests {
                 state.validation_image_allowlist.clone(),
                 check_runs.clone(),
                 state.agent_tasks.clone(),
+                state.agent_runs.clone(),
+                state.context_packs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(pool.clone())),
                 state.mcp_gateway_enabled.clone(),
             ),

@@ -34,13 +34,22 @@ pub struct AgentActivityQuery {
     pub limit: Option<i64>,
 }
 
-pub async fn list_agent_activity(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<AgentActivityQuery>) -> Response {
+pub async fn list_agent_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AgentActivityQuery>,
+) -> Response {
     let repo_id = RepoId::new(id);
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+    if let Err(e) = state
+        .authorizer
+        .enforce(&claims, Resource::Repository(repo_id), Action::Read)
+        .await
+    {
         return authn::forbidden(e);
     }
 
@@ -49,7 +58,7 @@ pub async fn list_agent_activity(State(state): State<AppState>, headers: HeaderM
         "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
                 d.title AS decision_title, d.body AS decision_body, \
                 d.commit_sha AS decision_commit_sha, d.mr_id AS decision_mr_id, \
-                p.model_id, p.session_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
+                p.model_id, p.session_id, p.agent_run_id, p.repository_change_id, p.agent_task_id, p.commit_sha, p.merge_request_id \
          FROM agent_provenance p \
          LEFT JOIN decision_record d \
            ON p.action = 'record_decision' AND d.id::text = p.resource_ref \
@@ -64,7 +73,11 @@ pub async fn list_agent_activity(State(state): State<AppState>, headers: HeaderM
         Ok(entries) => Json(entries).into_response(),
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, "failed to list agent activity");
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list agent activity").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to list agent activity",
+            )
+                .into_response()
         }
     }
 }
