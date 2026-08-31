@@ -177,7 +177,7 @@ use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
     AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, ContextPackRepository,
     BranchProtectionRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
-    TaskReferenceRepository, TaskTrackerConnector,
+    RiskFacts, TaskReferenceRepository, TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -2851,6 +2851,10 @@ pub struct AgentRunOutput {
     pub summary: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// The immutable deterministic policy result created with this run.
+    /// Reads omit the secret grant but keep this decision visible.
+    pub policy_decision_id: Option<Uuid>,
+    pub risk_class: Option<String>,
     pub grant_token: Option<String>,
 }
 
@@ -2867,7 +2871,8 @@ impl From<AgentRun> for AgentRunOutput {
             input_tokens: run.input_tokens, output_tokens: run.output_tokens,
             reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
             outcome: run.outcome, summary: run.summary, created_at: run.created_at,
-            updated_at: run.updated_at, grant_token: None,
+            updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
+            grant_token: None,
         }
     }
 }
@@ -5287,6 +5292,32 @@ impl AgentGateway {
                 return Err(McpError::invalid_request("parent_run_id is not owned by this subject in this repository", None));
             }
         }
+        // PT-6: establish the minimum risk before minting the child grant.
+        // The inputs below come from platform state, not an LLM or a caller
+        // supplied score. File-level facts are added when a concrete commit
+        // is evaluated; run creation already knows the System scope and the
+        // target repository's effective branch protection.
+        let repository_count = if let Some(system_id) = params.system_id {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM system_repository WHERE system_id = $1")
+                .bind(system_id)
+                .fetch_one(&self.db_pool)
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to inspect Agent Run repository scope: {error}"), None))?
+                .max(1) as u32
+        } else {
+            1
+        };
+        let default_branch = self.git_backend.resolve_head(repo_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect target branch for risk policy: {error}"), None))?;
+        let protected_branch = match default_branch.as_deref() {
+            Some(branch) => self.branch_protection.list_effective_rules(repo_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for risk evaluation: {error}"), None))?
+                .iter()
+                .any(|rule| rule.matches(branch)),
+            None => false,
+        };
+        let risk_facts = RiskFacts { repository_count, protected_branch, ..RiskFacts::default() };
+        let risk_decision = metadata::evaluate_risk(&risk_facts);
         let grant = auth::pat::create_agent_scoped(
             &self.db_pool,
             &claims.subject,
@@ -5310,6 +5341,26 @@ impl AgentGateway {
                 return Err(Self::map_agent_run_error(error));
             }
         };
+        let policy_decision_id = Uuid::new_v4();
+        let facts_json = serde_json::to_value(&risk_facts)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize risk facts: {error}"), None))?;
+        let decision_json = serde_json::to_value(&risk_decision)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize risk decision: {error}"), None))?;
+        if let Err(error) = sqlx::query(
+            "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(policy_decision_id)
+        .bind(run.id)
+        .bind(&risk_decision.policy_version)
+        .bind(risk_decision.risk_class.as_str())
+        .bind(facts_json)
+        .bind(decision_json)
+        .execute(&self.db_pool)
+        .await
+        {
+            let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
+            return Err(McpError::internal_error(format!("failed to persist Agent Run risk policy decision: {error}"), None));
+        }
         let run = match self.agent_runs.set_grant_id(run.id, &claims.subject, grant.id).await {
             Ok(run) => run,
             Err(error) => {
@@ -5318,6 +5369,8 @@ impl AgentGateway {
             }
         };
         let mut output = AgentRunOutput::from(run);
+        output.policy_decision_id = Some(policy_decision_id);
+        output.risk_class = Some(risk_decision.risk_class.as_str().to_string());
         output.grant_token = Some(grant.token);
         Ok(Json(output))
     }

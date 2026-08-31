@@ -39,7 +39,7 @@
 
 ## Policy and requirement evidence
 
-- [ ] 5.1 Implement deterministic LOW/MEDIUM/HIGH risk classification from
+- [x] 5.1 Implement deterministic LOW/MEDIUM/HIGH risk classification from
   platform-observed facts
 - [ ] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
   human gates

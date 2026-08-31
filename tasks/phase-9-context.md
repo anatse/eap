@@ -1633,3 +1633,36 @@ token-free rationale result is
 `demo/evidence/agent-showcase-semantic-decision-20260830/16b-semantic-decision-search.json`;
 the same run's browser captures are in that directory. The only preflight
 finding was the previously documented non-blocking clone-URL warning.
+
+## 2026-08-31 — PT-6.1 deterministic Risk Policy v1
+
+The first policy slice is now implemented in `crates/metadata/src/risk_policy.rs`.
+`evaluate(&RiskFacts)` is a pure, versioned (`risk-v1`) function with ordered
+`LOW`/`MEDIUM`/`HIGH` classes. High-risk signals are explicit and independently
+named, so the reason list is reproducible from stored facts; a model is not
+part of the security decision. The returned plan already describes tools, path
+globs, sandbox, budget, required checks and the human gate that later
+enforcement will consume.
+
+`create_agent_run` now observes the System's repository count and the target
+repository's effective branch protection, persists the facts and decision in
+the immutable `agent_run_policy_decision` table, and exposes its UUID/class in
+the MCP result. The scenario passes `system_id`, so its two-repository scope
+is classified as `MEDIUM` rather than silently looking like a single-repo
+run. A direct PostgreSQL read confirmed the same decision row and facts.
+
+Evidence: migration `0085-agent-run-policy-decision.sql`; four unit tests
+under `metadata::risk_policy`; the committed machine-readable summary
+`demo/evidence/phase9f-risk-policy-verified/policy-summary.json` records the
+MCP response and matching database facts; the raw local response is in
+`demo/evidence/phase9f-risk-policy-verified-final-2/05-agent-run-created.json`.
+It contains `risk_class=MEDIUM` and the decision UUID; the corresponding database
+row reports `allow=true` and `human_gate_required=false`. The existing full
+correction-loop evidence remains in
+`demo/evidence/phase9f-risk-policy-verified-final/`.
+
+This is deliberately not claimed as full PT-6: file-level facts from a
+concrete workspace commit, policy persistence for every action, and actual
+blocking/approval enforcement are still 5.2–5.3 work. The current decision at
+run creation is therefore a conservative, auditable baseline, not a complete
+change-risk verdict.

@@ -1,0 +1,18 @@
+{
+  "scenario": "phase9e-traceability",
+  "verification": "live MCP create_agent_run plus PostgreSQL read",
+  "system_id": "df507f24-1d35-411f-bb84-58d627c3bb6b",
+  "agent_run_id": "b0dec4b5-79fd-41bf-913e-448c4d4286f4",
+  "policy_decision_id": "c984a1c9-db7b-4d04-827c-191ec626c2ce",
+  "policy_version": "risk-v1",
+  "risk_class": "MEDIUM",
+  "facts": {
+    "repository_count": 2,
+    "protected_branch": false
+  },
+  "decision": {
+    "allow": true,
+    "human_gate_required": false
+  },
+  "scenario_policy_assertion": "passed"
+}

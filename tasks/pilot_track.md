@@ -214,7 +214,7 @@ CI, review или согласованиях — Pilot Scorecard должен п
 | **PT-3** | P0 | Реализовать `Context Pack v1` | ACL-filtered manifest содержит требования, snapshots, repo roles, tasks, architecture/impact, decisions, policies и source SHA; hash сохранён на run | `TODO` |
 | **PT-4** | P0 | Добавить безопасные повторные commits в workspace | MCP `commit_workspace_changes` двигает только принадлежащую run workspace-ветку по `expected_old_sha`, применяет multi-file ops, path scope и trace links | `IN PROGRESS` |
 | **PT-5** | P0 | Замкнуть feedback loop | Agent читает MR state, reviews/comments, checks и Merge Gate reasons; CI/review event адресуется исходному run; исправление создаёт следующий commit | `IN PROGRESS` |
-| **PT-6** | P1 | Добавить deterministic Risk Policy v1 | LOW/MEDIUM/HIGH вычисляется из platform facts; policy задаёт tools, paths, sandbox, budget и human gates; allow/deny reason записывается | `TODO` |
+| **PT-6** | P1 | Добавить deterministic Risk Policy v1 | LOW/MEDIUM/HIGH вычисляется из platform facts; policy задаёт tools, paths, sandbox, budget и human gates; allow/deny reason записывается | `IN PROGRESS` |
 | **PT-7** | P1 | Связать requirement scenarios с checks | Явный contract связывает requirement/scenario с check context или test command; Merge Gate видит каждый обязательный результат | `TODO` |
 | **PT-8** | P1 | Подключить реальный внешний agent harness | Codex/Claude Code/GigaCode adapter создаёт run, получает context/grant, передаёт feedback и завершает run; при необходимости агент использует Maestro workflow; код решения не зашит в demo | `TODO` |
 | **PT-9** | P1 | Построить Pilot Scorecard | UI и машиночитаемый export показывают context hash, actions, denied calls, commits/MRs, iterations, human decisions, time, usage/cost и outcome | `TODO` |
@@ -519,3 +519,31 @@ feedback, возобновление запуска, correction commit чере�
 финальную Agent Activity/ACL-трассировку. Пункт 4.5 закрыт; PT-5 в целом
 остаётся `IN PROGRESS`, поскольку дальнейшие pilot gates (policy, external
 harness и scorecard) ещё не выполнены.
+
+**2026-08-31 — начат PT-6 (Risk Policy v1, подпункт 5.1).** В общий
+`metadata`-контракт добавлен детерминированный классификатор `risk-v1` с
+классами `LOW`, `MEDIUM`, `HIGH`. Он принимает факты, наблюдаемые платформой:
+размер repository scope, число файлов, sensitive/security/infrastructure/API
+сигналы, shared dependency, protected branch, required checks, deletion,
+binary и permission-mode changes. Результат содержит фактические причины,
+разрешённые tools/path globs, sandbox/budget profile и human gate; модель не
+участвует в security-решении и не может понизить класс.
+
+Agent Run теперь получает минимальный run-level срез фактов из System scope и
+effective branch protection. Версия, факты и полный JSON результата сохраняются
+в immutable `agent_run_policy_decision`, а MCP-ответ `create_agent_run`
+возвращает `policy_decision_id` и `risk_class`. Это уже реальная связь
+System → Agent Run → Policy, но file-level evaluation при commit и отдельное
+enforcement high-risk human gate остаются следующими подпунктами 5.2–5.3.
+
+Подтверждено: Liquibase применил changeset `0085-agent-run-policy-decision`;
+4 unit-теста `metadata::risk_policy` прошли; свежий HTTPS server прошёл
+контрольный Agent Run сценарий с **23-м отдельным policy assertion** до
+остальных этапов; в MCP-ответе зафиксированы `risk_class=MEDIUM` и UUID
+решения для двухрепозиторного System scope, а PostgreSQL подтвердил ту же
+строку (`allow=true`, `human_gate_required=false`, `repository_count=2`).
+Полный correction-loop артефакт предыдущего среза остаётся в
+`demo/evidence/phase9f-risk-policy-verified-final/`; новый policy-focused
+машиночитаемый summary — `demo/evidence/phase9f-risk-policy-verified/policy-summary.json`;
+сырой MCP-ответ находится в локальном прогоне
+`demo/evidence/phase9f-risk-policy-verified-final-2/05-agent-run-created.json`.

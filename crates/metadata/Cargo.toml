@@ -17,6 +17,7 @@ percent-encoding = "2.3"
 # P2-7: org-configurable task-reference extraction patterns are real regexes
 # ("a Jira project-key regex", ARCHITECTURE.md §4.8's own example).
 regex = "1.11.3"
+serde = { version = "1.0.229", features = ["derive"] }
 # UI-8d: `TaskTrackerConnector` moved here from `apps/server` (a bin-only
 # crate `agentgw`, a library, structurally cannot depend on) -- `metadata`
 # is the one crate both `apps/server` and `agentgw` already depend on, so

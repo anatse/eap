@@ -222,12 +222,15 @@ AGENT_TASK_ID="$(echo "$ADOPTION" | jq -r '.result.structuredContent.tasks[0].id
 pass "agent adopted the repository change as task $AGENT_TASK_ID"
 
 SPEC_CHANGE_ID="$(jq -r '.repository_changes[0].spec_change_id' "$CHANGE_FILE")"
-RUN="$(mcp_call create_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg spec_change "$SPEC_CHANGE_ID" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
-  '{repo_id:$repo,harness:"traceability-agent",provider:"codex",model_id:"codex-pilot",spec_change_id:$spec_change,repository_change_id:$rc,agent_task_id:$task}')")" || fail "create_agent_run transport failed"
+RUN="$(mcp_call create_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg system "$SYSTEM_ID" --arg spec_change "$SPEC_CHANGE_ID" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" \
+  '{repo_id:$repo,system_id:$system,harness:"traceability-agent",provider:"codex",model_id:"codex-pilot",spec_change_id:$spec_change,repository_change_id:$rc,agent_task_id:$task}')")" || fail "create_agent_run transport failed"
 echo "$RUN" | jq 'del(.result.content) | del(.result.structuredContent.grant_token)' >"$ARTIFACT_DIR/05-agent-run-created.json"
 AGENT_RUN_ID="$(echo "$RUN" | jq -r '.result.structuredContent.id')"
 AGENT_RUN_PAT="$(echo "$RUN" | jq -r '.result.structuredContent.grant_token')"
 [ -n "$AGENT_RUN_ID" ] && [ "$AGENT_RUN_ID" != null ] && [ -n "$AGENT_RUN_PAT" ] && [ "$AGENT_RUN_PAT" != null ] || fail "Agent Run did not return an id and child grant: $RUN"
+[ "$AGENT_RUN_ID" != null ] && echo "$RUN" | jq -e '.result.structuredContent.policy_decision_id != null and .result.structuredContent.risk_class == "MEDIUM"' >/dev/null \
+  || fail "Agent Run did not return the deterministic MEDIUM policy decision: $RUN"
+pass "Agent Run records deterministic risk policy decision (MEDIUM for the two-repository System scope)"
 AGENT_PAT="$AGENT_RUN_PAT"
 STARTED="$(mcp_call transition_agent_run "$(jq -n --arg repo "$IMPL_ID" --arg run "$AGENT_RUN_ID" '{repo_id:$repo,run_id:$run,status:"running",summary:"Started from the adopted OpenSpec task"}')")" || fail "starting Agent Run failed"
 echo "$STARTED" >"$ARTIFACT_DIR/05a-agent-run-started.json"
