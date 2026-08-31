@@ -117,6 +117,9 @@ pub struct AppState {
     /// hand the same live handle to both a REST caller and the gateway
     /// itself) rather than built fresh inside `AgentGateway::new`.
     pub mcp_gateway_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// NF-21: operator-provided MCP rate limits shared by the public gateway
+    /// and the verification consumer.
+    pub mcp_rate_limit_config: agentgw::RateLimitConfig,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

@@ -8,7 +8,7 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     /// Address the HTTP server binds to, e.g. "0.0.0.0:8080".
     pub bind_addr: String,
@@ -152,6 +152,14 @@ pub struct AppConfig {
     /// into a real `Vec<String>` at startup (`main()`), same shape as
     /// `region_role` being parsed once into `state::RegionRole`.
     pub validation_image_allowlist: String,
+    /// NF-21: maximum MCP calls a subject may make before the sustained
+    /// refill rate applies. Production keeps a conservative default; demo
+    /// stands may raise it explicitly with `APP_MCP_RATE_LIMIT_BURST`.
+    pub mcp_rate_limit_burst: f64,
+    /// NF-21: tokens added to a subject's MCP bucket per second. This is an
+    /// operator setting rather than a compile-time constant so production,
+    /// pilot and demo traffic profiles can be chosen independently.
+    pub mcp_rate_limit_refill_per_sec: f64,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
@@ -289,6 +297,8 @@ impl Default for AppConfig {
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
             validation_image_allowlist: String::new(),
+            mcp_rate_limit_burst: 30.0,
+            mcp_rate_limit_refill_per_sec: 0.02,
             region_role: "primary".to_string(),
             primary_base_url: None,
             strict_org_scoping: true,
@@ -357,6 +367,8 @@ mod tests {
         assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.kata_runtime_class, None);
         assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
+        assert_eq!(cfg.mcp_rate_limit_burst, 30.0);
+        assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 0.02);
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
@@ -374,8 +386,12 @@ mod tests {
         #[allow(clippy::result_large_err)]
         figment::Jail::expect_with(|jail| {
             jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
+            jail.set_env("APP_MCP_RATE_LIMIT_BURST", "100");
+            jail.set_env("APP_MCP_RATE_LIMIT_REFILL_PER_SEC", "2.5");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
+            assert_eq!(cfg.mcp_rate_limit_burst, 100.0);
+            assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 2.5);
             Ok(())
         });
     }

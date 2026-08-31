@@ -463,17 +463,43 @@ mod path_glob_scope_tests {
 /// `AgentGateway::authenticate_with_kind` — the one function every tool
 /// call already passes through — so no new tool can bypass it the way a
 /// per-tool check could be forgotten on.
-const MCP_RATE_LIMIT_BURST: f64 = 30.0;
-const MCP_RATE_LIMIT_REFILL_PER_SEC: f64 = 0.02;
+/// MCP rate-limit settings supplied by the composition root. Keeping this
+/// type here makes the gateway independent of `apps/server::AppConfig`, while
+/// still ensuring production and demo use the same code path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RateLimitConfig {
+    pub burst: f64,
+    pub refill_per_sec: f64,
+}
+
+impl RateLimitConfig {
+    pub fn new(burst: f64, refill_per_sec: f64) -> Result<Self, String> {
+        if !burst.is_finite() || burst < 1.0 {
+            return Err(format!("MCP rate-limit burst must be finite and at least 1, got {burst}"));
+        }
+        if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
+            return Err(format!("MCP rate-limit refill must be finite and greater than 0, got {refill_per_sec}"));
+        }
+        Ok(Self { burst, refill_per_sec })
+    }
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        // Safe production defaults: 30-call burst, then one call per ~50s.
+        Self { burst: 30.0, refill_per_sec: 0.02 }
+    }
+}
 
 struct TokenBucket {
     tokens: f64,
     last_refill: std::time::Instant,
+    config: RateLimitConfig,
 }
 
 impl TokenBucket {
-    fn full() -> Self {
-        Self { tokens: MCP_RATE_LIMIT_BURST, last_refill: std::time::Instant::now() }
+    fn with_config(config: RateLimitConfig) -> Self {
+        Self { tokens: config.burst, last_refill: std::time::Instant::now(), config }
     }
 
     /// Refills for the elapsed time (capped at full), then consumes one
@@ -483,13 +509,13 @@ impl TokenBucket {
     fn try_consume(&mut self) -> Result<(), u64> {
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * MCP_RATE_LIMIT_REFILL_PER_SEC).min(MCP_RATE_LIMIT_BURST);
+        self.tokens = (self.tokens + elapsed * self.config.refill_per_sec).min(self.config.burst);
         self.last_refill = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             Ok(())
         } else {
-            let seconds = ((1.0 - self.tokens) / MCP_RATE_LIMIT_REFILL_PER_SEC).ceil().max(1.0) as u64;
+            let seconds = ((1.0 - self.tokens) / self.config.refill_per_sec).ceil().max(1.0) as u64;
             Err(seconds)
         }
     }
@@ -497,14 +523,32 @@ impl TokenBucket {
 
 #[cfg(test)]
 mod rate_limit_tests {
-    use super::TokenBucket;
+    use super::{RateLimitConfig, TokenBucket};
 
     #[test]
     fn exhausted_bucket_reports_a_retry_delay() {
-        let mut bucket = TokenBucket::full();
+        let mut bucket = TokenBucket::with_config(RateLimitConfig::default());
         bucket.tokens = 0.0;
         let retry_after = bucket.try_consume().expect_err("an empty bucket must refuse immediately");
         assert!(retry_after >= 49, "one token should take roughly 50 seconds to refill, got {retry_after}");
+    }
+
+    #[test]
+    fn accepts_a_fast_demo_configuration_without_changing_the_default() {
+        let config = RateLimitConfig::new(2.0, 1.0).expect("positive finite settings should be accepted");
+        let mut bucket = TokenBucket::with_config(config);
+        assert!(bucket.try_consume().is_ok());
+        assert!(bucket.try_consume().is_ok());
+        assert_eq!(bucket.try_consume().unwrap_err(), 1);
+        assert_eq!(RateLimitConfig::default(), RateLimitConfig { burst: 30.0, refill_per_sec: 0.02 });
+    }
+
+    #[test]
+    fn rejects_non_positive_or_non_finite_configuration() {
+        assert!(RateLimitConfig::new(0.0, 1.0).is_err());
+        assert!(RateLimitConfig::new(1.0, 0.0).is_err());
+        assert!(RateLimitConfig::new(f64::NAN, 1.0).is_err());
+        assert!(RateLimitConfig::new(1.0, f64::INFINITY).is_err());
     }
 }
 
@@ -599,6 +643,7 @@ pub struct AgentGateway {
     /// `validation_in_flight` already documents), built fresh here since
     /// nothing outside this crate ever needs to reach it directly.
     rate_limits: Arc<Mutex<HashMap<String, TokenBucket>>>,
+    rate_limit_config: RateLimitConfig,
 }
 
 impl AgentGateway {
@@ -661,8 +706,17 @@ impl AgentGateway {
             mcp_audit,
             mcp_gateway_enabled,
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            rate_limit_config: RateLimitConfig::default(),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Applies operator-provided rate limits before the gateway is mounted.
+    /// The builder keeps existing test fixtures on the safe defaults while
+    /// letting the production composition root use `AppConfig` values.
+    pub fn with_rate_limit_config(mut self, config: RateLimitConfig) -> Self {
+        self.rate_limit_config = config;
+        self
     }
 
     /// NF-21: flips the kill-switch — `false` refuses every subsequent
@@ -939,7 +993,8 @@ impl AgentGateway {
     /// own mutex already uses).
     fn check_rate_limit(&self, subject: &str) -> Result<(), u64> {
         let mut limits = self.rate_limits.lock().expect("rate_limits mutex poisoned");
-        limits.entry(subject.to_string()).or_insert_with(TokenBucket::full).try_consume()
+        let config = self.rate_limit_config;
+        limits.entry(subject.to_string()).or_insert_with(|| TokenBucket::with_config(config)).try_consume()
     }
 
     /// NF-4: the `Mcp-Session-Id` header rmcp's own streamable-HTTP

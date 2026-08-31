@@ -436,6 +436,7 @@ async fn build_state(
         task_references,
         task_tracker,
         mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
         authorizer,
         keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
@@ -639,6 +640,8 @@ async fn main() {
     // become a real (and confusing) empty-string "allowed image".
     state.validation_image_allowlist =
         cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    state.mcp_rate_limit_config = agentgw::RateLimitConfig::new(cfg.mcp_rate_limit_burst, cfg.mcp_rate_limit_refill_per_sec)
+        .unwrap_or_else(|error| panic!("invalid MCP rate-limit configuration: {error}"));
     state.code_search_batch_bytes = cfg.code_search_batch_bytes;
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
@@ -963,7 +966,8 @@ async fn main() {
             state.context_packs.clone(),
             Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             state.mcp_gateway_enabled.clone(),
-        ),
+        )
+        .with_rate_limit_config(state.mcp_rate_limit_config),
     );
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
@@ -1318,7 +1322,7 @@ fn build_app(state: AppState) -> Router {
                 state.context_packs.clone(),
                 Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
                 state.mcp_gateway_enabled.clone(),
-            )),
+            ).with_rate_limit_config(state.mcp_rate_limit_config)),
         )
         .route(
             "/{*path}",

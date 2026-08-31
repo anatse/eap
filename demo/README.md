@@ -39,6 +39,13 @@ Product materials:
 - [`../docs/ru/product-presentation.md`](../docs/ru/product-presentation.md) — редактируемая Markdown-версия.
 
 `run-agent-demo.sh` is the reproducible evidence run for the agent-ready demo.
+
+The demo launcher uses an explicit MCP traffic profile so parallel agents do
+not spend the production safety quota: `APP_MCP_RATE_LIMIT_BURST=100` and
+`APP_MCP_RATE_LIMIT_REFILL_PER_SEC=1` unless overridden by the environment.
+Production keeps the conservative defaults (`30` and `0.02`) from
+`AppConfig`; set these variables deliberately for a pilot's measured traffic
+profile rather than changing source code.
 It creates an isolated organization and repository, pushes the tracked fixture
 from `demo/fixtures/agent-showcase/`, mints three repo/path/tool-scoped agent
 grants, then drives the real Streamable HTTP MCP endpoint. Agent 1 reads the

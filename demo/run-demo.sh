@@ -219,6 +219,8 @@ cmd_up() {
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
       APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
       APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest}" \
+      APP_MCP_RATE_LIMIT_BURST="${APP_MCP_RATE_LIMIT_BURST:-100}" \
+      APP_MCP_RATE_LIMIT_REFILL_PER_SEC="${APP_MCP_RATE_LIMIT_REFILL_PER_SEC:-1}" \
       APP_TLS_ENABLED="$TLS_ENABLED" \
       APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \
       "$ROOT_DIR/target/release/server" >"$DEMO_DIR/server.log" 2>&1 &
