@@ -8,6 +8,16 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
+fn default_tokio_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get().min(16))
+        .unwrap_or(4)
+}
+
+fn default_embedding_intra_threads() -> usize {
+    std::thread::available_parallelism().map(|parallelism| parallelism.get().min(4)).unwrap_or(1)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     /// Address the HTTP server binds to, e.g. "0.0.0.0:8080".
@@ -208,6 +218,31 @@ pub struct AppConfig {
     /// on its own first use (`build_state`'s `LazyEmbedder`), same as
     /// today; this flag only stops the *automatic* background path.
     pub intelligence_enabled: bool,
+    /// Whether startup should replay existing semantic rows/files. Keeping
+    /// this separate from `intelligence_enabled` lets a memory-constrained
+    /// node serve semantic search and index new events without launching a
+    /// potentially large historical replay at boot.
+    pub intelligence_backfill_enabled: bool,
+    /// Maximum number of repository/index backfills allowed to run at once.
+    /// Backfills share the Tantivy writers and the ONNX embedder; a default
+    /// of one prevents several whole-repository scans from multiplying their
+    /// transient memory while larger deployments can raise it explicitly.
+    pub index_backfill_concurrency: usize,
+    /// Tokio's default is the host's complete CPU count. That is excessive
+    /// for this I/O-heavy server on high-core developer machines and creates
+    /// a large virtual address-space footprint from thread stacks. This is
+    /// an explicit deployment setting rather than an implicit host choice.
+    pub tokio_worker_threads: usize,
+    /// Maximum number of ONNX Runtime threads used inside one embedding
+    /// operation.  `fastembed` otherwise defaults to every host CPU, which
+    /// is unsafe for a background indexer on high-core machines.  This is a
+    /// real deployment knob (`APP_EMBEDDING_INTRA_THREADS`), not a fixed
+    /// production limit.
+    pub embedding_intra_threads: usize,
+    /// Maximum number of texts passed to one ONNX inference batch. Small
+    /// batches avoid retaining large memory patterns when source-file
+    /// lengths vary; operators can raise this when throughput is preferred.
+    pub embedding_batch_size: usize,
     /// NF-29 (`tasks/new_features_plan.md`): where the real, node-local,
     /// on-disk tantivy commit-search index lives — **deliberately not
     /// under `repo_root`**. `repo_root` is routinely a *shared*
@@ -303,6 +338,11 @@ impl Default for AppConfig {
             primary_base_url: None,
             strict_org_scoping: true,
             intelligence_enabled: true,
+            intelligence_backfill_enabled: true,
+            index_backfill_concurrency: 1,
+            tokio_worker_threads: default_tokio_worker_threads(),
+            embedding_intra_threads: default_embedding_intra_threads(),
+            embedding_batch_size: 1,
             search_index_dir: "./data/search-index".to_string(),
             // 8 MiB: small enough to keep a single batch's transient
             // memory modest even on a memory-constrained host, large
@@ -372,6 +412,11 @@ mod tests {
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
+        assert!(cfg.intelligence_backfill_enabled);
+        assert_eq!(cfg.index_backfill_concurrency, 1);
+        assert!(cfg.tokio_worker_threads >= 1);
+        assert!(cfg.embedding_intra_threads >= 1);
+        assert!(cfg.embedding_batch_size >= 1);
         assert_eq!(cfg.code_search_batch_bytes, 8 * 1024 * 1024);
     }
 
@@ -388,10 +433,20 @@ mod tests {
             jail.set_env("APP_BIND_ADDR", "127.0.0.1:9999");
             jail.set_env("APP_MCP_RATE_LIMIT_BURST", "100");
             jail.set_env("APP_MCP_RATE_LIMIT_REFILL_PER_SEC", "2.5");
+            jail.set_env("APP_INTELLIGENCE_BACKFILL_ENABLED", "false");
+            jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
+            jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
+            jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
+            jail.set_env("APP_EMBEDDING_BATCH_SIZE", "7");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
             assert_eq!(cfg.mcp_rate_limit_burst, 100.0);
             assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 2.5);
+            assert!(!cfg.intelligence_backfill_enabled);
+            assert_eq!(cfg.index_backfill_concurrency, 3);
+            assert_eq!(cfg.tokio_worker_threads, 6);
+            assert_eq!(cfg.embedding_intra_threads, 2);
+            assert_eq!(cfg.embedding_batch_size, 7);
             Ok(())
         });
     }

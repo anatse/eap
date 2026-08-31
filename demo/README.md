@@ -46,6 +46,13 @@ not spend the production safety quota: `APP_MCP_RATE_LIMIT_BURST=100` and
 Production keeps the conservative defaults (`30` and `0.02`) from
 `AppConfig`; set these variables deliberately for a pilot's measured traffic
 profile rather than changing source code.
+It also starts the release server with `APP_TOKIO_WORKER_THREADS=16`,
+`APP_EMBEDDING_INTRA_THREADS=4`, `APP_EMBEDDING_BATCH_SIZE=1`,
+`APP_INDEX_BACKFILL_CONCURRENCY=1`, and a bounded-decay `MALLOC_CONF` unless
+those variables are explicitly overridden. This keeps the demo's large
+high-core development host from reserving an unnecessary worker pool and
+prevents concurrent historical replays and dynamic ONNX batches from
+multiplying transient memory.
 It creates an isolated organization and repository, pushes the tracked fixture
 from `demo/fixtures/agent-showcase/`, mints three repo/path/tool-scoped agent
 grants, then drives the real Streamable HTTP MCP endpoint. Agent 1 reads the

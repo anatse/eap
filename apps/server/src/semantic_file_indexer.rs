@@ -212,12 +212,66 @@ pub async fn backfill_all_repositories(
         let Ok(Some(branch)) = git_backend.resolve_head(repo_id).await else { continue };
         let Ok(refs) = git_backend.list_refs(repo_id).await else { continue };
         let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.to_string()) else { continue };
-        let event = RepositoryUpdated { repo: repo_id.to_string(), r#ref: format!("refs/heads/{branch}"), old: "0".repeat(40), new: tip };
-        if matches!(index(git_backend.as_ref(), embedder.as_ref(), vector_index.as_ref(), &serde_json::to_vec(&event).unwrap()).await, HandlerOutcome::Handled) {
-            total += 1;
+        let Ok(tip) = Oid::new(tip) else { continue };
+
+        // A full-tree backfill must not use `diff_tree(EMPTY_TREE_OID, tip)`:
+        // that API intentionally computes line hunks for the diff UI, which
+        // turns a large repository into a very large temporary allocation.
+        // Walk the tree directly and keep the same byte-bounded embedding
+        // batches as the push path instead.
+        match backfill_repository(git_backend.as_ref(), embedder.as_ref(), vector_index.as_ref(), repo_id, tip).await {
+            Ok(indexed) => total += indexed,
+            Err(error) => tracing::warn!(%repo_id, %error, "semantic file backfill failed for repository"),
         }
     }
     total
+}
+
+/// Indexes the files present at one repository tip without constructing a
+/// `TreeDiff`.  `diff_tree` is the right primitive for an incremental push,
+/// where its hunks are useful, but a cold-start scan only needs paths, blob
+/// ids and content.  Keeping the traversal iterative also avoids building a
+/// recursive future for deeply nested repositories.
+async fn backfill_repository(
+    git_backend: &dyn GitBackend,
+    embedder: &dyn Embedder,
+    vector_index: &PgVectorIndex,
+    repo_id: RepoId,
+    tip: Oid,
+) -> common::Result<usize> {
+    let mut directories = vec![String::new()];
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    let mut total = 0usize;
+
+    while let Some(directory) = directories.pop() {
+        let Some(entries) = git_backend.list_tree(repo_id, tip.clone(), &directory).await? else { continue };
+        for entry in entries {
+            let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
+            if entry.is_dir {
+                directories.push(path);
+                continue;
+            }
+            if entry.is_submodule {
+                continue;
+            }
+
+            let Some(bytes) = git_backend.read_blob_at_path(repo_id, tip.clone(), &path).await? else { continue };
+            if excluded(&path, bytes.len()) {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(bytes) else { continue };
+            batch_bytes += content.len();
+            batch.push((path, entry.oid.to_string(), content));
+            if batch_bytes >= MAX_BATCH_BYTES {
+                total += flush(repo_id, embedder, vector_index, &mut batch).await?;
+                batch_bytes = 0;
+            }
+        }
+    }
+
+    total += flush(repo_id, embedder, vector_index, &mut batch).await?;
+    Ok(total)
 }
 
 #[cfg(test)]

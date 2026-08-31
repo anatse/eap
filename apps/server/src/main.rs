@@ -106,6 +106,7 @@ use metadata::{
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository,
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
+use std::future::Future;
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -123,12 +124,10 @@ use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
 /// returns memory to the OS far more proactively by default, closing
 /// this whole class of problem process-wide (every current and future
 /// batch-shaped workload) rather than one hand-placed `malloc_trim` call
-/// at a time. Deliberately the *only* change this investigation shipped
-/// — further tuning (a smaller/configurable batch size, a smaller
-/// tantivy writer memory budget) was tried first and measured to have
-/// no real effect once the allocator itself was the actual cause, and
-/// chasing it further here would be solving a problem that no longer
-/// exists.
+/// at a time. The semantic indexer adds its own controls for a different
+/// high-water-mark source: ONNX Runtime thread count and dynamic embedding
+/// batch size are explicit deployment settings, because they affect the
+/// model's allocator footprint independently of code-search indexing.
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -153,12 +152,12 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// the same real workspace-relative pattern
 /// `intelligence`'s own test module already uses for the identical
 /// reason.
-fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
+fn shared_embedder_with_options(intra_threads: usize, batch_size: usize) -> Arc<dyn intelligence::Embedder> {
     static EMBEDDER: OnceLock<Arc<dyn intelligence::Embedder>> = OnceLock::new();
     EMBEDDER
         .get_or_init(|| {
             let cache_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-cache");
-            Arc::new(intelligence::FastEmbedEmbedder::new(cache_dir).expect("failed to load the embedding model"))
+            Arc::new(intelligence::FastEmbedEmbedder::new_with_options(cache_dir, intra_threads, batch_size).expect("failed to load the embedding model"))
         })
         .clone()
 }
@@ -183,12 +182,15 @@ fn shared_embedder() -> Arc<dyn intelligence::Embedder> {
 /// never loads the model at all — the "disable-able" half of this task;
 /// this struct is the "lazy" half, and benefits every caller, disabled or
 /// not.
-struct LazyEmbedder;
+struct LazyEmbedder {
+    intra_threads: usize,
+    batch_size: usize,
+}
 
 #[async_trait::async_trait]
 impl intelligence::Embedder for LazyEmbedder {
     async fn embed(&self, texts: &[String]) -> common::Result<Vec<Vec<f32>>> {
-        shared_embedder().embed(texts).await
+        shared_embedder_with_options(self.intra_threads, self.batch_size).embed(texts).await
     }
 
     fn dimensions(&self) -> usize {
@@ -198,6 +200,30 @@ impl intelligence::Embedder for LazyEmbedder {
     fn model_id(&self) -> &str {
         intelligence::EMBEDDING_MODEL_ID
     }
+}
+
+/// Run one cold-start index replay at a time by default. The source walks and
+/// embedding calls are individually bounded, but launching all replay types
+/// together multiplies their temporary Git/Tantivy/ONNX allocations. The
+/// semaphore keeps that bound meaningful while retaining an explicit operator
+/// escape hatch for larger nodes.
+fn spawn_index_backfill<F>(gate: Arc<tokio::sync::Semaphore>, name: &'static str, backfill: F)
+where
+    F: Future<Output = usize> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let permit = match gate.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!(backfill = name, "index backfill gate was closed before the replay started");
+                return;
+            }
+        };
+        tracing::info!(backfill = name, "index backfill started");
+        let indexed = backfill.await;
+        tracing::info!(backfill = name, indexed, "index backfill finished");
+        drop(permit);
+    });
 }
 
 /// Wires the five target trait crates' concrete implementations into an
@@ -402,7 +428,7 @@ async fn build_state(
     // nothing, and a real deployment with `intelligence_enabled = false`
     // (see `main()`'s own gate on `semantic_indexer::spawn_consumer`
     // below) never triggers it in the background either.
-    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder);
+    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { intra_threads: 1, batch_size: 1 });
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
@@ -509,8 +535,18 @@ fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let cfg = AppConfig::load().expect("failed to load config");
+    let worker_threads = cfg.tokio_worker_threads.max(1);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime")
+        .block_on(async_main(cfg));
+}
+
+async fn async_main(cfg: AppConfig) {
     // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
     // `validate_proposed_change`) panics ("Could not automatically
     // determine the process-level CryptoProvider") unless a process-wide
@@ -522,7 +558,6 @@ async fn main() {
     // `ring`, matching that same existing choice, installed once, here,
     // before anything in this binary could possibly need it.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = AppConfig::load().expect("failed to load config");
     // Kept alive for the process's whole lifetime by staying bound in
     // `main()`'s own top-level scope — main() itself never returns until
     // the process exits, so this is exactly the right lifetime. Dropping
@@ -642,6 +677,11 @@ async fn main() {
         cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     state.mcp_rate_limit_config = agentgw::RateLimitConfig::new(cfg.mcp_rate_limit_burst, cfg.mcp_rate_limit_refill_per_sec)
         .unwrap_or_else(|error| panic!("invalid MCP rate-limit configuration: {error}"));
+    // The state builder is shared by a large test fixture set and keeps a
+    // conservative lazy default. Production boot replaces only this cheap
+    // wrapper before any consumer can call `embed()`, applying the
+    // operator-selected ONNX thread cap.
+    state.embedder = Arc::new(LazyEmbedder { intra_threads: cfg.embedding_intra_threads, batch_size: cfg.embedding_batch_size });
     state.code_search_batch_bytes = cfg.code_search_batch_bytes;
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
@@ -856,7 +896,8 @@ async fn main() {
     // deliberately not awaited -- it must not delay the server from
     // serving `/healthz`/every other route.
     code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone(), state.code_search_batch_bytes);
-    tokio::spawn(code_search_indexer::backfill_all_repositories(
+    let backfill_gate = Arc::new(tokio::sync::Semaphore::new(cfg.index_backfill_concurrency.max(1)));
+    spawn_index_backfill(backfill_gate.clone(), "code-search", code_search_indexer::backfill_all_repositories(
         state.metadata.clone(),
         state.git_backend.clone(),
         state.file_content_index.clone(),
@@ -876,12 +917,14 @@ async fn main() {
     if cfg.intelligence_enabled {
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        tokio::spawn(semantic_file_indexer::backfill_all_repositories(
-            state.metadata.clone(),
-            state.git_backend.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-        ));
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-file", semantic_file_indexer::backfill_all_repositories(
+                state.metadata.clone(),
+                state.git_backend.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+            ));
+        }
         semantic_mr_indexer::spawn_consumer(
             &cfg.kafka_brokers,
             state.git_backend.clone(),
@@ -889,20 +932,24 @@ async fn main() {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        tokio::spawn(semantic_mr_indexer::backfill_all_merge_requests(
-            state.metadata.clone(),
-            state.merge_requests.clone(),
-            state.git_backend.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-        ));
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-merge-request", semantic_mr_indexer::backfill_all_merge_requests(
+                state.metadata.clone(),
+                state.merge_requests.clone(),
+                state.git_backend.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+            ));
+        }
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        tokio::spawn(semantic_spec_indexer::backfill_all_repositories(
-            state.metadata.clone(),
-            state.db_pool.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-        ));
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-specification", semantic_spec_indexer::backfill_all_repositories(
+                state.metadata.clone(),
+                state.db_pool.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+            ));
+        }
         semantic_architecture_indexer::spawn_consumer(
             &cfg.kafka_brokers,
             state.db_pool.clone(),
@@ -910,17 +957,21 @@ async fn main() {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        tokio::spawn(semantic_architecture_indexer::backfill_all_repositories(
-            state.metadata.clone(),
-            state.db_pool.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-        ));
-        tokio::spawn(semantic_decision_indexer::backfill_all(
-            state.db_pool.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-        ));
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-architecture", semantic_architecture_indexer::backfill_all_repositories(
+                state.metadata.clone(),
+                state.db_pool.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+            ));
+            spawn_index_backfill(backfill_gate, "semantic-decision", semantic_decision_indexer::backfill_all(
+                state.db_pool.clone(),
+                state.embedder.clone(),
+                state.vector_index.clone(),
+            ));
+        } else {
+            tracing::info!("semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_ENABLED=false)");
+        }
     } else {
         tracing::info!("intelligence layer disabled (APP_INTELLIGENCE_ENABLED=false): semantic_indexer consumer not started, embedding model will not load");
     }

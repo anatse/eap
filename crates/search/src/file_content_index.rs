@@ -139,6 +139,17 @@ impl FileContentIndex {
         Ok(Self { reader, writer: Mutex::new(writer), query_parser, fields })
     }
 
+    /// Returns whether this persistent index has any committed documents.
+    ///
+    /// A cold-start replay is only needed when the node has no file-content
+    /// index yet. Replaying every repository into an existing Tantivy index
+    /// on every restart is not idempotent: this index intentionally stores
+    /// historical blob revisions, so the same tree would be appended again,
+    /// growing the index and creating an unbounded merge backlog.
+    pub fn is_empty(&self) -> bool {
+        self.reader.searcher().num_docs() == 0
+    }
+
     /// Indexes a batch of files and makes them visible to subsequent
     /// [`Self::search`] calls. Takes `files` by value, not `&[IndexedFile]`
     /// — `code_search_indexer`'s own real caller already builds each batch
@@ -294,6 +305,17 @@ mod tests {
         assert_eq!(hit.path, "src/auth.rs");
         assert_eq!(hit.blob_oid, "a1");
         assert_eq!(hit.content, "fn authenticate(user: &str) -> bool { validate_token(user) }");
+    }
+
+    #[test]
+    fn persistent_backfill_guard_tracks_committed_documents() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        assert!(index.is_empty());
+        index
+            .index_files(vec![file(repo, "src/lib.rs", "blob-1", "fn authenticate() {}")])
+            .unwrap();
+        assert!(!index.is_empty());
     }
 
     #[test]

@@ -8,11 +8,12 @@ exist (because the cost genuinely doesn't scale with repo count, or
 because it depends on data this platform doesn't control), that's
 stated directly rather than papered over with an invented number.
 
-The core finding, and the actual answer platform engineers ask for on a
-demo call: **this platform's own fixed overhead is small and flat.**
-Hosting 100 repos costs about the same idle RAM/CPU as hosting 10,000 —
-the only real per-repo-scaling cost this exercise found is on disk, in
-the commit search index.
+The core finding is more nuanced: **idle overhead is small, but active
+historical indexing is a real, data-dependent workload.** Hosting 100 repos
+does not by itself create one application object per repository, but a node
+that loads the ONNX model and replays current files needs materially more RAM
+than the idle process. The measurements below separate those states instead
+of presenting the idle number as a production sizing promise.
 
 ## RAM
 
@@ -26,23 +27,28 @@ before any request traffic.
 | Default (`NF-27`'s `LazyEmbedder`, intelligence layer never yet triggered) | 26,984 KB | 61,704 KB | `NF-27`, this session, live release binary |
 | `APP_INTELLIGENCE_ENABLED=false` | 25,868 KB | 60,400 KB | `NF-27`, this session, live release binary |
 | Intelligence layer *in active use* (real ONNX embedder loaded) | 223,720 KB | 271,296 KB | `NF-7`, prior session |
+| Demo backfill, bounded profile, after 110s (`INTRA_THREADS=4`, `BATCH_SIZE=1`) | — | 915,184–1,094,152 KB | 2026-08-31 live run; `VmData` 3,009,472–3,374,408 KB, `VmSwap=0` |
+| Same demo backfill before embedding caps | — | 13,086,844 KB at 90s | 2026-08-31 live run; `VmData` 20,746,560 KB |
 
-**This is a step function, not a per-repo rate.** The ~197 MB jump
-between "cold, unused" and "in active use" is the ONNX model's own
-fixed footprint — paid exactly once, the moment anything first calls
-`.embed()` (a real push with `intelligence_enabled = true`, or a direct
-`semantic_search_commits` call), and never again per additional repo or
-additional commit. A 10,000-repo deployment that never touches semantic
-search pays the same ~27 MB as a 100-repo one; a 100-repo deployment
-that does use it pays the same extra ~197 MB as a 10,000-repo one.
+The ~197 MB jump between "cold, unused" and "in active use" is only the
+model-load component. A historical file backfill adds a workload-dependent
+working set. On the real demo corpus, the bounded profile reached roughly
+0.9–1.1 GB RSS and then remained flat for the final 110-second observation
+window; the uncapped profile reached 13.1 GB RSS in about 90 seconds. The
+uncapped result was caused by the combination of all-host-CPU ONNX inference
+and dynamic batches retaining memory patterns, not by a single repository
+row being intentionally kept forever.
 
 **Formula:**
 
 ```
-RAM (RssAnon) ≈ 27 MB                              (baseline, any repo count)
-              + 197 MB  if the intelligence layer is ever exercised
-              + (search index RAM — see Disk below; tantivy's own
-                 index is memory-mapped, not separately resident)
+RAM (VmRSS) ≈ 60 MB                                (idle baseline)
+            + ~210 MB                               (model loaded, no replay)
+            + data-dependent backfill working set    (measure on corpus)
+            + memory-mapped search-index pages      (OS-managed/cacheable)
+
+Demo reference: ~0.9–1.1 GB RSS after bounded semantic replay;
+uncapped replay was not an acceptable deployment profile.
 ```
 
 No real per-repo RAM component was found. `AppState`'s own per-request
@@ -137,3 +143,27 @@ The RAM and CPU columns are identical across both rows on purpose —
 that flatness, not a smaller absolute number, is NF-30's actual
 deliverable. The only line that grows with repo count is disk, and it
 grows at a real, measured, published rate.
+
+## Resource controls for cold-start indexing
+
+The measurements above describe an idle server after its indexes are warm;
+they do not justify starting one replay per index type on a high-core host.
+The release server therefore exposes five deployment controls:
+
+- `APP_TOKIO_WORKER_THREADS` caps Tokio workers (default: the smaller of the
+  host CPU count and 16).
+- `APP_INDEX_BACKFILL_CONCURRENCY` limits concurrent code/semantic replays
+  (default: `1`). Raising it is a throughput choice that should be validated
+  against the deployment's memory limit.
+- `APP_INTELLIGENCE_BACKFILL_ENABLED=false` skips historical semantic replay
+  while retaining live semantic consumers and on-demand search.
+- `APP_EMBEDDING_INTRA_THREADS` caps ONNX Runtime's intra-op worker count
+  (demo default: `4`; `fastembed`'s unrestricted default is all host CPUs).
+- `APP_EMBEDDING_BATCH_SIZE` caps texts per ONNX inference batch (demo default:
+  `1`). Increase only with a measured memory soak, because dynamic input shapes
+  can retain ONNX memory patterns.
+
+The demo also sets jemalloc's `MALLOC_CONF` to use background decay and a
+bounded arena count. It is intentionally an environment-level allocator
+policy, so a production deployment can choose values appropriate to its
+cgroup rather than inheriting a hidden source-level limit.

@@ -76,6 +76,17 @@ A third option, real (not aspirational): [`k8s/dev-stack/`](k8s/dev-stack/) runs
 | `APP_KATA_RUNTIME_CLASS=kata-qemu` | Requests real Kata isolation for `validate_proposed_change`'s own Job (7F, `k8s/kata-runtimeclass.yaml`). **Unset by default** — most deployments won't have done the real, sudo-gated P4-4 Kata install; the Job falls back to the cluster's plain `runc` handler until this is set. |
 | `APP_REGION_ROLE=read_replica` | Phase 5 (P5-4, geo-replication). `primary` by default (every existing deployment is unaffected). A `read_replica` node serves reads from its own local state and transparently reverse-proxies every write to `APP_PRIMARY_BASE_URL` — see `tasks/phase-5-geo-replication.md`. |
 | `APP_PRIMARY_BASE_URL=http://region-a.internal:8080` | Required when `APP_REGION_ROLE=read_replica` — the real write region's own reachable base URL. Refused at startup (a loud panic, not a silent fallback) if set without `read_replica`'s counterpart missing. |
+| `APP_TOKIO_WORKER_THREADS=16` | Caps the async worker pool instead of implicitly creating one worker per host CPU. Raise it for a measured high-throughput deployment; the default is capped at 16. |
+| `APP_INDEX_BACKFILL_CONCURRENCY=1` | Maximum concurrent cold-start index replays. The default serializes code/semantic replays so their temporary Git, Tantivy and embedding memory does not multiply. |
+| `APP_INTELLIGENCE_BACKFILL_ENABLED=false` | Skips historical semantic replay at startup while keeping semantic consumers and on-demand search available. Useful for a memory-constrained node; new events are still indexed. |
+| `APP_EMBEDDING_INTRA_THREADS=4` | Caps ONNX Runtime threads inside embedding inference. `fastembed` otherwise uses every host CPU; raise only after measuring the node's memory and CPU headroom. |
+| `APP_EMBEDDING_BATCH_SIZE=1` | Caps texts per ONNX inference batch. Small batches prevent dynamic input shapes from retaining large ONNX memory patterns; raise for throughput only after a soak test. |
+
+The release binary uses jemalloc. For a deployment with bursty indexing, set its
+standard `MALLOC_CONF` environment variable (for example,
+`background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:16`)
+through the deployment manifest rather than changing source code. This makes
+allocator retention an operator-level memory policy.
 
 ## Building & checking your changes
 

@@ -293,6 +293,10 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
 /// not treated as an error — the same "ordinary, not exceptional" stance
 /// `browse::resolve_ref` already takes for an unborn HEAD.
 pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>, batch_bytes: usize) -> usize {
+    if !file_content_index.is_empty() {
+        tracing::info!("code-search backfill skipped: persistent file-content index already contains documents");
+        return 0;
+    }
     let repo_ids = match metadata.list_all_repository_ids().await {
         Ok(ids) => ids,
         Err(e) => {

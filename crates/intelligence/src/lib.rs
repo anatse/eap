@@ -477,14 +477,37 @@ pub struct FastEmbedEmbedder {
     // `tokio::sync::Mutex`) because every lock is only ever held inside
     // `spawn_blocking`, never held across an `.await`.
     model: Arc<std::sync::Mutex<fastembed::TextEmbedding>>,
+    batch_size: usize,
 }
 
 impl FastEmbedEmbedder {
     /// `cache_dir`: where the model + tokenizer land on first run.
     pub fn new(cache_dir: std::path::PathBuf) -> Result<Self> {
+        let threads = std::thread::available_parallelism().map(|parallelism| parallelism.get().min(4)).unwrap_or(1);
+        Self::new_with_intra_threads(cache_dir, threads)
+    }
+
+    /// Constructs the model with an explicit ONNX Runtime intra-op thread
+    /// cap.  `fastembed` otherwise uses every CPU available to the process;
+    /// on a 72-core host that creates a large thread/allocator footprint and
+    /// makes a background backfill look like a memory leak.  The server
+    /// supplies this from `APP_EMBEDDING_INTRA_THREADS` so deployments can
+    /// choose the throughput/memory trade-off for their own node size.
+    pub fn new_with_intra_threads(cache_dir: std::path::PathBuf, intra_threads: usize) -> Result<Self> {
+        Self::new_with_options(cache_dir, intra_threads, 1)
+    }
+
+    /// Constructs the model with both ONNX thread and inference batch caps.
+    /// A small batch is intentionally the safe default for a long-running
+    /// indexer: fastembed's default is 256 and ONNX Runtime's memory pattern
+    /// is shaped by each dynamic batch, retaining a high-water mark when file
+    /// lengths vary. The server exposes this as a deployment setting so a
+    /// larger node may trade memory headroom for throughput deliberately.
+    pub fn new_with_options(cache_dir: std::path::PathBuf, intra_threads: usize, batch_size: usize) -> Result<Self> {
         let options = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small).with_cache_dir(cache_dir);
+        let options = options.with_intra_threads(intra_threads.max(1));
         let model = fastembed::TextEmbedding::try_new(options).map_err(|e| Error::Other(format!("failed to load the embedding model: {e}")))?;
-        Ok(Self { model: Arc::new(std::sync::Mutex::new(model)) })
+        Ok(Self { model: Arc::new(std::sync::Mutex::new(model)), batch_size: batch_size.max(1) })
     }
 }
 
@@ -493,6 +516,7 @@ impl Embedder for FastEmbedEmbedder {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let texts = texts.to_vec();
         let model = self.model.clone();
+        let batch_size = self.batch_size;
         // spawn_blocking: real, synchronous CPU inference must not run
         // directly on an async worker thread, the same reasoning any
         // CPU-bound work in an async context needs regardless of how
@@ -500,7 +524,7 @@ impl Embedder for FastEmbedEmbedder {
         tokio::task::spawn_blocking(move || {
             let mut model = model.lock().map_err(|_| Error::Other("embedding model mutex poisoned".to_string()))?;
             let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-            model.embed(refs, None).map_err(|e| Error::Other(format!("embedding failed: {e}")))
+            model.embed(refs, Some(batch_size)).map_err(|e| Error::Other(format!("embedding failed: {e}")))
         })
         .await
         .map_err(|e| Error::Other(format!("embedding task panicked: {e}")))?
