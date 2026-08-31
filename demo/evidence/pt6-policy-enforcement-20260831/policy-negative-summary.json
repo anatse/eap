@@ -1,0 +1,13 @@
+{
+  "scenario": "pt6-policy-negative-out-of-policy-path",
+  "status": "passed",
+  "agent_run_id": "7ecca40b-8c23-48e0-aa6c-45cb401ec5e3",
+  "policy_evaluation_id": "4f6cf4ee-313e-4630-a759-d769b89f2238",
+  "action": "propose_file_change",
+  "verdict": "deny",
+  "risk_class": "LOW",
+  "requested_paths": ["README.md"],
+  "reason": "one or more requested paths are outside the run risk policy",
+  "protected_data_returned": false,
+  "commit_or_ref_created": false
+}

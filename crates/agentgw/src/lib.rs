@@ -175,9 +175,13 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository, ContextPackRepository,
-    BranchProtectionRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation, OrganizationRepository, ReviewState,
-    RiskFacts, TaskReferenceRepository, TaskTrackerConnector,
+    observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority,
+    AgentTaskRepository, AgentTaskStatus, Annotation, BranchProtectionRepository, CheckConclusion,
+    CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
+    ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
+    MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
+    OrganizationRepository, RiskDecision, RiskFacts, ReviewState, TaskReferenceRepository,
+    TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -1148,6 +1152,97 @@ impl AgentGateway {
             return Err(McpError::invalid_request("agent_run_id is already terminal", None));
         }
         Ok(())
+    }
+
+    /// PT-6.2/PT-6.3: apply the immutable run baseline to a concrete tool
+    /// action, augmenting it with facts observed from the submitted files.
+    /// The evaluation is persisted before the caller is allowed to mutate
+    /// Git or metadata, so a missing audit row fails closed.
+    async fn enforce_run_policy(
+        &self,
+        agent_run_id: Uuid,
+        tool: &str,
+        paths: &[String],
+        contains_deletion: bool,
+        contains_binary: bool,
+        changes_permission_mode: bool,
+    ) -> Result<(), McpError> {
+        let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT facts, decision FROM agent_run_policy_decision WHERE agent_run_id = $1",
+        )
+        .bind(agent_run_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy: {error}"), None))?;
+        let Some((facts_json, baseline_json)) = row else {
+            return Err(McpError::invalid_request(
+                "Agent Run has no persisted risk policy decision",
+                None,
+            ));
+        };
+        let mut facts: RiskFacts = serde_json::from_value(facts_json)
+            .map_err(|error| McpError::internal_error(format!("stored Agent Run policy facts are invalid: {error}"), None))?;
+        let baseline: RiskDecision = serde_json::from_value(baseline_json)
+            .map_err(|error| McpError::internal_error(format!("stored Agent Run policy decision is invalid: {error}"), None))?;
+        observe_changed_paths(&mut facts, paths);
+        facts.contains_deletion |= contains_deletion;
+        facts.contains_binary |= contains_binary;
+        facts.changes_permission_mode |= changes_permission_mode;
+        let decision = metadata::evaluate_risk(&facts);
+
+        let (verdict, reason) = if !decision.allow {
+            if decision.risk_class > baseline.risk_class {
+                ("escalate", "concrete change facts increased the minimum risk; human decision required".to_string())
+            } else {
+                ("human_gate", "the run risk policy requires human approval before this action".to_string())
+            }
+        } else if !decision.allowed_tools.iter().any(|allowed| allowed == tool) {
+            ("deny", format!("tool {tool:?} is not allowed by the run risk policy"))
+        } else if !paths.is_empty()
+            && !decision.allowed_path_globs.is_empty()
+            && paths.iter().any(|path| !decision.allowed_path_globs.iter().any(|glob| path_glob_matches(path, glob)))
+        {
+            ("deny", "one or more requested paths are outside the run risk policy".to_string())
+        } else {
+            ("allow", "the run risk policy allows this action for the observed facts".to_string())
+        };
+
+        let evaluation_id = Uuid::new_v4();
+        let facts_json = serde_json::to_value(&facts)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts: {error}"), None))?;
+        let decision_json = serde_json::to_value(&decision)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy decision: {error}"), None))?;
+        sqlx::query(
+            "INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(evaluation_id)
+        .bind(agent_run_id)
+        .bind(tool)
+        .bind(verdict)
+        .bind(&decision.policy_version)
+        .bind(decision.risk_class.as_str())
+        .bind(facts_json)
+        .bind(decision_json)
+        .bind(&reason)
+        .bind(paths.to_vec())
+        .execute(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to persist Agent Run policy evaluation: {error}"), None))?;
+
+        if verdict == "allow" {
+            Ok(())
+        } else {
+            Err(McpError::invalid_request(
+                format!("Agent Run policy {verdict}: {reason}"),
+                Some(serde_json::json!({
+                    "policy_evaluation_id": evaluation_id,
+                    "verdict": verdict,
+                    "risk_class": decision.risk_class.as_str(),
+                    "reasons": decision.reasons,
+                })),
+            ))
+        }
     }
 
     fn map_agent_run_error(error: common::Error) -> McpError {
@@ -2335,6 +2430,15 @@ fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
             })
         })
         .collect()
+}
+
+fn policy_file_facts(files: &[FileChangeParam]) -> (Vec<String>, bool, bool, bool) {
+    (
+        files.iter().map(|file| file.path.clone()).collect(),
+        files.iter().any(|file| file.delete),
+        files.iter().any(|file| file.content_base64.is_some()),
+        files.iter().any(|file| matches!(file.mode.as_deref(), Some("executable" | "symlink"))),
+    )
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4485,6 +4589,9 @@ impl AgentGateway {
         // authorization flag (a later task) lands.
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, "validate_proposed_change", &[], false, false, false).await?;
+        }
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
@@ -4645,6 +4752,19 @@ impl AgentGateway {
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
+        if let Some(agent_run_id) = params.agent_run_id {
+            let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
+            self.enforce_run_policy(
+                agent_run_id,
+                "propose_file_change",
+                &paths,
+                contains_deletion,
+                contains_binary,
+                changes_permission_mode,
+            )
+            .await?;
+        }
+
         if params.new_branch.is_empty() {
             return Err(McpError::invalid_request("new_branch must not be empty", None));
         }
@@ -4767,6 +4887,17 @@ impl AgentGateway {
             )
             .await?;
         }
+
+        let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
+        self.enforce_run_policy(
+            params.agent_run_id,
+            "commit_workspace_changes",
+            &paths,
+            contains_deletion,
+            contains_binary,
+            changes_permission_mode,
+        )
+        .await?;
 
         let expected_old_sha = common::Oid::new(params.expected_old_sha.clone())
             .map_err(|_| McpError::invalid_request("expected_old_sha must be a valid commit sha", None))?;
@@ -4891,6 +5022,10 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
 
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, "open_merge_request", &[], false, false, false).await?;
+        }
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
@@ -5169,6 +5304,9 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, "submit_review", &[], false, false, false).await?;
+        }
         self.owned_mr(repo_id, params.mr_id).await?;
         let review_state = ReviewState::parse(&params.state)
             .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
@@ -5247,6 +5385,9 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, "post_check_run", &[], false, false, false).await?;
+        }
         if let Some(mr_id) = params.mr_id {
             self.owned_mr(repo_id, mr_id).await?;
         }

@@ -81,6 +81,66 @@ pub struct RiskDecision {
     pub required_checks: Vec<String>,
 }
 
+/// Add server-observed file facts to a run-level policy input. The matcher is
+/// deliberately conservative: a false positive escalates a change for human
+/// attention, while a false negative would weaken the pilot boundary.
+pub fn observe_changed_paths(facts: &mut RiskFacts, paths: &[String]) {
+    facts.file_count = facts.file_count.max(paths.len() as u32);
+    for path in paths {
+        let normalized = path.trim_start_matches('/').to_ascii_lowercase();
+        if normalized == ".env"
+            || normalized.starts_with(".env.")
+            || normalized.contains("secret")
+            || normalized.contains("credential")
+            || normalized.contains("password")
+            || normalized.contains("private_key")
+            || normalized.ends_with(".pem")
+            || normalized.ends_with(".key")
+        {
+            facts.sensitive_path_count = facts.sensitive_path_count.saturating_add(1);
+        }
+        if path_has_segment(&normalized, &["auth", "security", "crypto"]) {
+            facts.changes_security = true;
+        }
+        if normalized.starts_with("k8s/")
+            || normalized.starts_with("kubernetes/")
+            || normalized.starts_with("terraform/")
+            || normalized.starts_with("helm/")
+            || normalized.starts_with("deploy/")
+            || normalized.starts_with("infra/")
+            || normalized.starts_with(".github/workflows/")
+            || normalized == "dockerfile"
+        {
+            facts.changes_infrastructure = true;
+        }
+        if normalized.contains("openapi")
+            || normalized.contains("swagger")
+            || normalized.starts_with("api/")
+            || normalized.starts_with("src/api/")
+            || normalized.contains("/routes/")
+        {
+            facts.changes_public_api = true;
+        }
+        if matches!(
+            normalized.as_str(),
+            "cargo.toml"
+                | "cargo.lock"
+                | "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "go.mod"
+                | "go.sum"
+        ) {
+            facts.changes_shared_dependency = true;
+        }
+    }
+}
+
+fn path_has_segment(path: &str, segments: &[&str]) -> bool {
+    path.split('/').any(|part| segments.iter().any(|segment| part == *segment))
+}
+
 /// Evaluate the platform's minimum risk.  The thresholds are intentionally
 /// conservative and named here so a policy decision can be reproduced from
 /// its stored facts and version, without relying on an LLM explanation.
@@ -138,15 +198,23 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
             vec![
                 "get_context_pack".to_string(),
                 "get_workspace_context".to_string(),
+                "propose_file_change".to_string(),
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
+                "validate_proposed_change".to_string(),
+                "submit_review".to_string(),
+                "post_check_run".to_string(),
             ]
         } else {
             vec![
                 "get_context_pack".to_string(),
                 "get_workspace_context".to_string(),
+                "propose_file_change".to_string(),
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
+                "validate_proposed_change".to_string(),
+                "submit_review".to_string(),
+                "post_check_run".to_string(),
             ]
         },
         allowed_path_globs: if high {
@@ -175,7 +243,7 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate, RiskClass, RiskFacts, RISK_POLICY_VERSION};
+    use super::{evaluate, observe_changed_paths, RiskClass, RiskFacts, RISK_POLICY_VERSION};
 
     #[test]
     fn ordinary_scoped_change_is_low_and_allowed() {
@@ -245,5 +313,26 @@ mod tests {
             .allowed_tools
             .contains(&"get_agent_run".to_string()));
         assert!(decision.allowed_path_globs.is_empty());
+    }
+
+    #[test]
+    fn changed_paths_raise_conservative_platform_facts() {
+        let mut facts = RiskFacts::default();
+        observe_changed_paths(
+            &mut facts,
+            &[
+                "src/auth/session.rs".to_string(),
+                "k8s/deployment.yaml".to_string(),
+                "openapi.yaml".to_string(),
+                "Cargo.toml".to_string(),
+                ".env.production".to_string(),
+            ],
+        );
+        assert_eq!(facts.file_count, 5);
+        assert_eq!(facts.sensitive_path_count, 1);
+        assert!(facts.changes_security);
+        assert!(facts.changes_infrastructure);
+        assert!(facts.changes_public_api);
+        assert!(facts.changes_shared_dependency);
     }
 }

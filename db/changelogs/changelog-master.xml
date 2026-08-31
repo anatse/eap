@@ -97,4 +97,5 @@
     <include file="0083-agent-run-feedback-event.sql" relativeToChangelogFile="true"/>
     <include file="0084-agent-run-feedback-event-fk.sql" relativeToChangelogFile="true"/>
     <include file="0085-agent-run-policy-decision.sql" relativeToChangelogFile="true"/>
+    <include file="0086-agent-run-policy-evaluation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

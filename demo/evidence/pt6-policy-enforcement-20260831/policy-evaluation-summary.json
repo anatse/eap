@@ -1,0 +1,16 @@
+{
+  "scenario": "pt6-policy-enforcement",
+  "status": "passed",
+  "traceability_checks": 23,
+  "agent_run_id": "6dfa6e73-4171-456a-a969-e4f6b7fbfec8",
+  "repository_id": "a48c89a0-acce-46c4-a2f7-41a7fafc4054",
+  "policy_evaluations": [
+    {"action": "commit_workspace_changes", "verdict": "allow", "risk_class": "MEDIUM"},
+    {"action": "open_merge_request", "verdict": "allow", "risk_class": "MEDIUM"},
+    {"action": "post_check_run", "verdict": "allow", "risk_class": "MEDIUM"},
+    {"action": "submit_review", "verdict": "allow", "risk_class": "MEDIUM"},
+    {"action": "commit_workspace_changes", "verdict": "allow", "risk_class": "MEDIUM"},
+    {"action": "post_check_run", "verdict": "allow", "risk_class": "MEDIUM"}
+  ],
+  "database_verification": "SELECT agent_run_policy_evaluation by agent_run_id returned the six rows above"
+}

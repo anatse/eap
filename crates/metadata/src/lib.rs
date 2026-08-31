@@ -73,7 +73,7 @@ pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
-pub use risk_policy::{evaluate as evaluate_risk, RiskClass, RiskDecision, RiskFacts, RISK_POLICY_VERSION};
+pub use risk_policy::{evaluate as evaluate_risk, observe_changed_paths, RiskClass, RiskDecision, RiskFacts, RISK_POLICY_VERSION};
 pub use system_repository::{PostgresSystemRepositoryRepository, SystemRepository, SystemRepositoryRepository, SystemRepositoryRole};
 pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
 pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};

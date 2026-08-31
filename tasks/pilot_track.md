@@ -547,3 +547,21 @@ enforcement high-risk human gate остаются следующими подп�
 машиночитаемый summary — `demo/evidence/phase9f-risk-policy-verified/policy-summary.json`;
 сырой MCP-ответ находится в локальном прогоне
 `demo/evidence/phase9f-risk-policy-verified-final-2/05-agent-run-created.json`.
+
+**2026-08-31 — начат PT-6.2/PT-6.3 (action-level enforcement).** Для действий,
+привязанных к `Agent Run`, платформа теперь повторно вычисляет policy из
+server-observed путей и операций до изменения Git/metadata и сохраняет
+immutable `agent_run_policy_evaluation` с `allow`, `deny`, `escalate` или
+`human_gate`, `risk_class`, полными facts/decision и фактической причиной.
+Покрыты `propose_file_change`, `commit_workspace_changes`,
+`validate_proposed_change`, `open_merge_request`, `submit_review` и
+`post_check_run`. Реальный Phase 9e correction loop прошёл **23/23**; в БД
+зафиксированы шесть `allow|MEDIUM` evaluations. Отдельный MCP negative smoke
+отклонил попытку изменить `README.md` с verdict `deny`, без commit/ref и без
+возврата содержимого; результат сохранён в
+`demo/evidence/pt6-policy-enforcement-20260831/`.
+
+Это не закрывает PT-6 целиком: sandbox/budget/required-check enforcement,
+реальный human approval/resume flow и неуклоняемая привязка child grant к
+конкретному run остаются следующими adversarial-подзадачами. Поэтому строки
+5.2/5.3 в OpenSpec намеренно остаются незакрытыми.

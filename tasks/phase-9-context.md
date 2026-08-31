@@ -1666,3 +1666,26 @@ concrete workspace commit, policy persistence for every action, and actual
 blocking/approval enforcement are still 5.2–5.3 work. The current decision at
 run creation is therefore a conservative, auditable baseline, not a complete
 change-risk verdict.
+
+## 2026-08-31 — PT-6.2/PT-6.3 action-level policy enforcement
+
+The first enforcement slice now evaluates run-attributed MCP actions against
+the immutable run baseline plus server-observed file paths and operations.
+`agent_run_policy_evaluation` stores one immutable row per action with the
+policy version, LOW/MEDIUM/HIGH result, facts, full decision, requested paths,
+verdict (`allow`, `deny`, `escalate`, or `human_gate`) and factual reason.
+The check runs before the Git or metadata mutation, so failure to persist the
+evaluation fails closed. The covered actions are `propose_file_change`,
+`commit_workspace_changes`, `validate_proposed_change`,
+`open_merge_request`, `submit_review` and `post_check_run`.
+
+Live verification on the Minikube-backed stand: the existing Phase 9e
+correction loop passed **23/23** and produced six `allow|MEDIUM` rows for one
+Agent Run. A separate MCP negative smoke attempted `propose_file_change` on
+`README.md`; the server returned `deny`, persisted the requested path and
+reason, and created neither commit nor ref. Evidence is in
+`demo/evidence/pt6-policy-enforcement-20260831/`.
+
+This slice intentionally does not claim complete PT-6. Sandbox and budget
+enforcement, required-check gating, human approval/resume, and binding the
+child PAT itself to a run identity remain adversarial follow-ups.

@@ -42,8 +42,11 @@
 - [x] 5.1 Implement deterministic LOW/MEDIUM/HIGH risk classification from
   platform-observed facts
 - [ ] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
-  human gates
+  human gates (the first action/path enforcement slice is implemented; sandbox,
+  budget and human approval enforcement remain)
 - [ ] 5.3 Persist allow, deny, escalation, and gate decisions with factual reasons
+  (allow/deny evaluations are durable; escalation and human-gate approval flow
+  remain)
 - [ ] 5.4 Link each required OpenSpec scenario to a check context or test command
 - [ ] 5.5 Make missing or failed scenario evidence visible to Merge Gate
 
