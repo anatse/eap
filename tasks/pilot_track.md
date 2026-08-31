@@ -212,7 +212,7 @@ CI, review или согласованиях — Pilot Scorecard должен п
 | **PT-1** | P0 | Ввести first-class `Agent Run` | Run связан с System/change/task, harness/model, lifecycle, parent run, context pack, grant, timestamps, usage и outcome; REST/MCP/UI показывают одну timeline | `IN PROGRESS` |
 | **PT-2** | P0 | Выпускать run-scoped grant | PAT создаётся из task/change scope, имеет TTL/tool/path/repo limits, связан с run и автоматически отзывается при complete/cancel/timeout | `IN PROGRESS` |
 | **PT-3** | P0 | Реализовать `Context Pack v1` | ACL-filtered manifest содержит требования, snapshots, repo roles, tasks, architecture/impact, decisions, policies и source SHA; hash сохранён на run | `TODO` |
-| **PT-4** | P0 | Добавить безопасные повторные commits в workspace | MCP `commit_workspace_changes` двигает только принадлежащую run workspace-ветку по `expected_old_sha`, применяет multi-file ops, path scope и trace links | `TODO` |
+| **PT-4** | P0 | Добавить безопасные повторные commits в workspace | MCP `commit_workspace_changes` двигает только принадлежащую run workspace-ветку по `expected_old_sha`, применяет multi-file ops, path scope и trace links | `IN PROGRESS` |
 | **PT-5** | P0 | Замкнуть feedback loop | Agent читает MR state, reviews/comments, checks и Merge Gate reasons; CI/review event адресуется исходному run; исправление создаёт следующий commit | `TODO` |
 | **PT-6** | P1 | Добавить deterministic Risk Policy v1 | LOW/MEDIUM/HIGH вычисляется из platform facts; policy задаёт tools, paths, sandbox, budget и human gates; allow/deny reason записывается | `TODO` |
 | **PT-7** | P1 | Связать requirement scenarios с checks | Явный contract связывает requirement/scenario с check context или test command; Merge Gate видит каждый обязательный результат | `TODO` |
@@ -458,3 +458,19 @@ contract и web build.
 повторно применены изменения Pilot Track. Проверки после восстановления:
 `cargo check -p agentgw -p server --tests`, `cargo test -p agentgw --lib`
 (17 тестов), `cargo test -p server openapi_contract::` (4 теста) — успешно.
+
+**2026-08-31 — начат PT-4 (повторный commit в workspace).** В MCP добавлен
+`commit_workspace_changes`: он принимает только активный `agent_run_id`,
+`workspace_id` и `expected_old_sha`, находит принадлежащую subject workspace-
+ветку и проверяет её `repository_change_id`. Изменение строится тем же
+атомарным multi-file tree builder, создаёт следующий commit и двигает только
+зарегистрированную workspace-ветку через CAS. Default branch недоступна по
+структуре операции; path/tool scope и provenance сохраняются с run/task/change
+связями. Общий разбор file operations вынесен в один helper, чтобы первый и
+повторный commit имели одинаковые правила для удаления, режимов и бинарного
+контента.
+
+Подтверждено: `cargo check -p agentgw -p server --tests`,
+`cargo test -p agentgw --lib -- --nocapture` (17 тестов), `git diff --check`.
+Полный failed-check → correction-commit → successful-recheck прогон через
+живой MCP ещё остаётся частью PT-5/пилотного verification gate.

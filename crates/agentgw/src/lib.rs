@@ -2197,6 +2197,68 @@ fn parse_file_mode(mode: Option<&str>) -> Result<git::FileMode, McpError> {
     }
 }
 
+fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
+    files
+        .iter()
+        .map(|file| {
+            if file.delete {
+                if file.content.is_some() || file.content_base64.is_some() || file.mode.is_some() {
+                    return Err(McpError::invalid_request(
+                        format!(
+                            "{:?}: delete must not also set content/content_base64/mode",
+                            file.path
+                        ),
+                        None,
+                    ));
+                }
+                return Ok(git::FileOp::Delete {
+                    path: file.path.clone(),
+                });
+            }
+
+            let mode = parse_file_mode(file.mode.as_deref())?;
+            let content = match (&file.content, &file.content_base64) {
+                (Some(text), None) => text.clone().into_bytes(),
+                (None, Some(base64)) => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(base64)
+                        .map_err(|error| {
+                            McpError::invalid_request(
+                                format!("{:?}: invalid base64 content: {error}", file.path),
+                                None,
+                            )
+                        })?
+                }
+                (None, None) => {
+                    return Err(McpError::invalid_request(
+                        format!(
+                            "{:?}: set content, content_base64, or delete",
+                            file.path
+                        ),
+                        None,
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(McpError::invalid_request(
+                        format!(
+                            "{:?}: set at most one of content/content_base64",
+                            file.path
+                        ),
+                        None,
+                    ));
+                }
+            };
+
+            Ok(git::FileOp::Write {
+                path: file.path.clone(),
+                mode,
+                content,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProposeFileChangeParams {
     pub repo_id: Uuid,
@@ -2236,6 +2298,33 @@ pub struct ProposeFileChangeParams {
 pub struct ProposeFileChangeOutput {
     pub commit: String,
     pub branch: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CommitWorkspaceChangesOutput {
+    pub workspace_id: Uuid,
+    pub commit: String,
+    pub branch: String,
+    pub previous_commit: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CommitWorkspaceChangesParams {
+    pub repo_id: Uuid,
+    pub workspace_id: Uuid,
+    pub agent_run_id: Uuid,
+    /// The exact current tip the caller observed. The ref update is a CAS;
+    /// stale callers cannot overwrite a correction commit from another
+    /// process or agent.
+    pub expected_old_sha: String,
+    pub files: Vec<FileChangeParam>,
+    pub message: String,
+    pub author_name: String,
+    pub author_email: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2767,7 +2856,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_spec_change", "get_change_trace", "adopt_spec_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
-    "propose_file_change", "open_merge_request", "list_agent_activity",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "list_mr_reviews",
@@ -2806,6 +2895,7 @@ mod agent_run_scope_tests {
         let child = pilot_agent_run_scope(RepoId::new(Uuid::new_v4()), &AgentScope::default());
         let tools = child.tool_allowlist.unwrap();
         assert!(tools.contains(&"propose_file_change".to_string()));
+        assert!(tools.contains(&"commit_workspace_changes".to_string()));
         assert!(!tools.contains(&"create_agent_run".to_string()));
     }
 }
@@ -4347,28 +4437,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("new_branch must not be empty", None));
         }
 
-        let mut ops = Vec::with_capacity(params.files.len());
-        for file in &params.files {
-            let op = if file.delete {
-                if file.content.is_some() || file.content_base64.is_some() || file.mode.is_some() {
-                    return Err(McpError::invalid_request(format!("{:?}: delete must not also set content/content_base64/mode", file.path), None));
-                }
-                git::FileOp::Delete { path: file.path.clone() }
-            } else {
-                let mode = parse_file_mode(file.mode.as_deref())?;
-                let content = match (&file.content, &file.content_base64) {
-                    (Some(text), None) => text.clone().into_bytes(),
-                    (None, Some(b64)) => {
-                        use base64::Engine;
-                        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| McpError::invalid_request(format!("{:?}: invalid base64 content: {e}", file.path), None))?
-                    }
-                    (None, None) => return Err(McpError::invalid_request(format!("{:?}: set content, content_base64, or delete", file.path), None)),
-                    (Some(_), Some(_)) => return Err(McpError::invalid_request(format!("{:?}: set at most one of content/content_base64", file.path), None)),
-                };
-                git::FileOp::Write { path: file.path.clone(), mode, content }
-            };
-            ops.push(op);
-        }
+        let ops = file_ops(&params.files)?;
 
         let base_oid = self.resolve_ref(repo_id, &params.base_ref).await?;
         let new_tree = self
@@ -4402,6 +4471,189 @@ impl AgentGateway {
         self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
 
         Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
+    }
+
+    /// Adds the next commit to a branch owned by a durable coordinated
+    /// workspace. Unlike `propose_file_change`, this operation is allowed to
+    /// move one existing ref, but only after resolving that ref from the
+    /// workspace row and proving that the active run owns its repository
+    /// change. The caller's expected tip is passed to `update_ref` as a real
+    /// CAS, so two agents cannot silently overwrite one another's correction.
+    #[tool(
+        name = "commit_workspace_changes",
+        description = "Commit a correction to the active Agent Run's owned workspace branch using an expected-old-sha CAS"
+    )]
+    async fn commit_workspace_changes(
+        &self,
+        Parameters(params): Parameters<CommitWorkspaceChangesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<CommitWorkspaceChangesOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        if params.files.is_empty() {
+            return Err(McpError::invalid_request("files must not be empty", None));
+        }
+        for file in &params.files {
+            self.authorize_tool(
+                &claims,
+                repo_id,
+                Action::Write,
+                "commit_workspace_changes",
+                Some(&file.path),
+            )
+            .await?;
+        }
+
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject)
+            .await?;
+        let run = self
+            .agent_runs
+            .get(params.agent_run_id)
+            .await
+            .map_err(Self::map_agent_run_error)?;
+        let (repository_change_id, branch_name, _baseline_sha, branch_status):
+            (Uuid, String, Option<String>, String) = sqlx::query_as(
+                "SELECT awr.repository_change_id, awr.branch_name, awr.baseline_sha, awr.status
+                 FROM agent_workspace_repository awr
+                 JOIN agent_workspace aw ON aw.id = awr.workspace_id
+                 WHERE awr.workspace_id = $1 AND awr.repo_id = $2 AND aw.created_by = $3",
+            )
+            .bind(params.workspace_id)
+            .bind(repo_id.as_uuid())
+            .bind(&claims.subject)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(
+                    format!("failed to resolve owned workspace branch: {error}"),
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "workspace branch is not owned by this subject in this repository",
+                    None,
+                )
+            })?;
+        if branch_status != "CREATED" {
+            return Err(McpError::invalid_request(
+                format!("workspace branch is not ready (status: {branch_status})"),
+                None,
+            ));
+        }
+        if run.repository_change_id != Some(repository_change_id) {
+            return Err(McpError::invalid_request(
+                "agent run is not assigned to this workspace repository change",
+                None,
+            ));
+        }
+        if let Some(agent_task_id) = run.agent_task_id {
+            self.validate_artifact_trace(
+                repo_id,
+                Some(repository_change_id),
+                Some(agent_task_id),
+            )
+            .await?;
+        }
+
+        let expected_old_sha = common::Oid::new(params.expected_old_sha.clone())
+            .map_err(|_| McpError::invalid_request("expected_old_sha must be a valid commit sha", None))?;
+        let default_branch = self.git_backend.resolve_head(repo_id).await.map_err(|error| {
+            McpError::internal_error(format!("failed to resolve repository HEAD: {error}"), None)
+        })?;
+        if default_branch.as_deref() == Some(branch_name.as_str()) {
+            return Err(McpError::invalid_request(
+                "workspace branch cannot be the repository default branch",
+                None,
+            ));
+        }
+        let ref_name = format!("refs/heads/{branch_name}");
+        let refs = self
+            .git_backend
+            .list_refs(repo_id)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect workspace branch: {error}"), None))?;
+        let current = refs
+            .iter()
+            .find(|reference| reference.name == ref_name)
+            .map(|reference| reference.target.clone())
+            .ok_or_else(|| McpError::invalid_request("workspace branch does not exist", None))?;
+        if current != expected_old_sha {
+            return Err(McpError::invalid_request(
+                format!(
+                    "expected_old_sha does not match workspace branch tip (current: {current})"
+                ),
+                None,
+            ));
+        }
+
+        let ops = file_ops(&params.files)?;
+        let new_tree = self
+            .git_backend
+            .write_tree_with_files(repo_id, expected_old_sha.clone(), &ops)
+            .await
+            .map_err(|error| {
+                McpError::invalid_request(
+                    format!("failed to build workspace correction tree: {error}"),
+                    None,
+                )
+            })?;
+        let commit = self
+            .git_backend
+            .create_commit(
+                repo_id,
+                new_tree,
+                &[expected_old_sha.clone()],
+                git::Signature {
+                    name: params.author_name,
+                    email: params.author_email,
+                },
+                &params.message,
+            )
+            .await
+            .map_err(|error| {
+                McpError::internal_error(
+                    format!("failed to create workspace correction commit: {error}"),
+                    None,
+                )
+            })?;
+        self.git_backend
+            .update_ref(repo_id, &ref_name, expected_old_sha.clone(), commit.clone())
+            .await
+            .map_err(|error| {
+                McpError::invalid_request(
+                    format!("workspace branch changed before correction could be applied: {error}"),
+                    None,
+                )
+            })?;
+
+        let meta = ProvenanceMeta {
+            model_id: params.model_id,
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash,
+            repository_change_id: Some(repository_change_id),
+            agent_task_id: run.agent_task_id,
+            agent_run_id: Some(params.agent_run_id),
+            commit_sha: Some(commit.to_string()),
+            ..Default::default()
+        };
+        self.record_provenance(
+            repo_id,
+            &claims.subject,
+            kind,
+            "commit_workspace_changes",
+            &commit.to_string(),
+            None,
+            &meta,
+        )
+        .await;
+
+        Ok(Json(CommitWorkspaceChangesOutput {
+            workspace_id: params.workspace_id,
+            commit: commit.to_string(),
+            branch: branch_name,
+            previous_commit: expected_old_sha.to_string(),
+        }))
     }
 
     /// Opens a real Merge Request from an already-pushed branch —

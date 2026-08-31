@@ -29,9 +29,9 @@
 
 ## Iteration and feedback
 
-- [ ] 4.1 Add `commit_workspace_changes` with multi-file operations,
+- [x] 4.1 Add `commit_workspace_changes` with multi-file operations,
   `expected_old_sha`, workspace ownership, and path/tool scope enforcement
-- [ ] 4.2 Preserve run, task, requirement, commit, and ref-update provenance
+- [x] 4.2 Preserve run, task, requirement, commit, and ref-update provenance
 - [ ] 4.3 Add one aggregated feedback read for MR state, stack, reviews,
   comments, checks, annotations, and Merge Gate blockers
 - [ ] 4.4 Route idempotent feedback events to the originating run
