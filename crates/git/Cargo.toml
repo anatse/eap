@@ -12,7 +12,7 @@ chrono = "0.4.45"
 common = { workspace = true }
 # P2-3: `blob-diff` is not a default gix feature -- needed for real
 # rename/copy detection (`gix_diff::tree_with_rewrites`) in `diff_tree`.
-gix = { version = "0.86.0", features = ["blob-diff"] }
+gix = { version = "0.87", features = ["blob-diff"] }
 # P2-3: line/word-level diff rendering, ARCHITECTURE.md §3.3's own Review
 # & Collaboration Service component list ("gix::diff + similar crate").
 similar = "2.7.0"
