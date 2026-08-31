@@ -1,0 +1,25 @@
+{
+  "scenario": "phase9g-scenario-verification",
+  "status": "passed",
+  "repository_id": "8099b55b-9f5d-4c55-ae57-0f109ca80a3c",
+  "spec_source_sha": "ea3f5c4d74e60d40d122ba9b6394ff571af8dc89",
+  "missing_evidence": {
+    "sha": "18e861794e59a2ded1dd798f0e1b63cef83b4eac",
+    "context": "ci/spec-requirement-search",
+    "requirement": "REQ-AGENT-SDD-006",
+    "scenario": "Semantic requirement search returns traceable context",
+    "state": "missing",
+    "finding": "scenario_evidence_missing"
+  },
+  "passed_evidence": {
+    "sha": "1929ea1feed9046d2867d49fac4ef70208725ebe",
+    "context": "ci/spec-requirement-search",
+    "requirement": "REQ-AGENT-SDD-006",
+    "scenario": "Semantic requirement search returns traceable context",
+    "state": "passed",
+    "check_status": "completed",
+    "check_conclusion": "success",
+    "findings": []
+  },
+  "healthz": 200
+}
