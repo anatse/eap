@@ -1,0 +1,36 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "structuredContent": {
+      "agent_task_id": "2239da82-b5a7-4b86-9cc2-ce41c818c063",
+      "context_pack_id": null,
+      "created_at": "2026-08-31T18:01:55.655515Z",
+      "finished_at": null,
+      "grant_id": "5cdac56a-b0e9-4b7f-9132-c65fe3f1f554",
+      "harness": "traceability-agent",
+      "id": "a4b79d06-dc0f-4664-a160-e413f201b2ab",
+      "input_tokens": null,
+      "model_id": "codex-pilot",
+      "outcome": null,
+      "output_tokens": null,
+      "parent_run_id": null,
+      "policy_decision_id": "ddb8b825-7ba0-42e9-a588-f4c7a22204b7",
+      "provider": "codex",
+      "repo_id": "08921ae1-63d4-43b9-8879-607e90c5c30d",
+      "reported_cost_micros": null,
+      "repository_change_id": "64d81b27-bf09-44e6-93de-647abab83f78",
+      "risk_class": "MEDIUM",
+      "spec_change_id": "a547960a-def7-4474-81cb-fa8f9a9c92ba",
+      "started_at": null,
+      "status": "created",
+      "subject": "2811bc9a-04d7-4d1e-917f-9a4e8db9383a",
+      "summary": null,
+      "system_id": "294de6ee-571b-4ff6-bd74-f11437c4b090",
+      "token_kind": "agent",
+      "updated_at": "2026-08-31T18:01:55.677472Z",
+      "usage_source": null
+    },
+    "isError": false
+  }
+}

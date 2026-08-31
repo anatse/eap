@@ -271,6 +271,15 @@ NEW_SHA="$(echo "$PROPOSAL" | jq -r '.result.structuredContent.commit')"
 [ -n "$NEW_SHA" ] && [ "$NEW_SHA" != null ] || fail "initial workspace commit returned no commit: $PROPOSAL"
 pass "agent created initial workspace commit $NEW_SHA with trace IDs"
 
+# Adversarial CAS proof: a stale worker may know the old baseline, but it can
+# never overwrite the workspace tip created above. The server must reject the
+# request before creating a second commit or moving the branch.
+STALE_CAS="$(mcp_call commit_workspace_changes "$(jq -n --arg repo "$IMPL_ID" --arg workspace "$WORKSPACE_ID" --arg run "$AGENT_RUN_ID" --arg expected "$BASELINE_SHA" \
+  '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:"src/session.rs",content:"pub fn session_is_valid(expires_at: i64, now: i64) -> bool { expires_at >= now }\n"}],message:"test: reject stale workspace writer",author_name:"Traceability Agent",author_email:"agent@example.com",model_id:"traceability-agent",prompt_hash:"trace-req-session-001-stale-cas"}')")" || fail "stale workspace CAS transport failed"
+echo "$STALE_CAS" >"$ARTIFACT_DIR/06a-stale-cas.json"
+echo "$STALE_CAS" | jq -e '.error != null and (.error.message | contains("expected_old_sha"))' >/dev/null || fail "stale workspace CAS was accepted: $STALE_CAS"
+pass "stale workspace writer was rejected by expected_old_sha before mutation"
+
 MR="$(mcp_call open_merge_request "$(jq -n --arg repo "$IMPL_ID" --arg branch "$BRANCH" --arg rc "$REPOSITORY_CHANGE_ID" --arg task "$AGENT_TASK_ID" --arg run "$AGENT_RUN_ID" \
   '{repo_id:$repo,agent_run_id:$run,source_branch:$branch,target_branch:"main",title:"Enforce expired sessions — REQ-TRACE-SESSION-001",description:"Agent implementation is linked to the OpenSpec change and adopted task.",repository_change_id:$rc,agent_task_id:$task}')")" || fail "open_merge_request transport failed"
 echo "$MR" >"$ARTIFACT_DIR/07-merge-request.json"

@@ -709,6 +709,14 @@ scorecard.json и краткий scorecard.md, не подставляет от�
 Измеренное окно в текущем экспорте — только перекрывающийся период работы двух
 агентов, а не полный lead time.
 
+**2026-08-31 — добавлена adversarial-проверка CAS для 6.5.** В
+`scenario_phase9e_traceability.sh` после первого workspace-коммита выполняется
+повторная запись со старым `expected_old_sha`. Live MCP-прогон получил deny до
+создания commit/ref, после чего обычный feedback → correction commit loop
+успешно продолжился. Результат: **24/24 проверок** в
+`demo/evidence/pt6-cas-live-20260831/`. Это подтверждает защиту от stale writer;
+остальные adversarial-кейсы 6.5 ещё не закрыты.
+
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
 `revoke_agent_run_grant`, связанное с `agent_run_id` и идентификатором PAT.
