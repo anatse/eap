@@ -703,6 +703,12 @@ Live validation в `demo/evidence/pt6-sandbox-profile-live-20260831` показ�
 текущий прогон использует воспроизводимый MCP harness-адаптер с декларативной
 Codex-атрибуцией, а не реальный запуск внешнего Codex/Claude Code/GigaCode.
 
+Для 6.4 добавлен demo/pilot_scorecard.sh: он собирает платформенные факты в
+scorecard.json и краткий scorecard.md, не подставляет отсутствующие значения
+и явно оставляет control run и go/no-go в статусе unavailable/not_ready.
+Измеренное окно в текущем экспорте — только перекрывающийся период работы двух
+агентов, а не полный lead time.
+
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
 `revoke_agent_run_grant`, связанное с `agent_run_id` и идентификатором PAT.

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-08-31T18:01:16Z",
+  "scenario": "phase9-multirepo-pilot",
+  "platform": {
+    "status": "passed",
+    "system_id": "515d877a-d2a3-4a80-bb76-519e982af6e7",
+    "spec_change_id": "0d39ec4e-ac84-43f3-9f91-8ecf329fa6f9",
+    "implementation_repositories": 3,
+    "agent_runs": 2,
+    "context_packs": 2,
+    "commits": 2,
+    "merge_requests": 2,
+    "scenario_checks": {
+      "passed": 41,
+      "failed": 0
+    },
+    "agent_execution_window_ms": 539,
+    "trace_completeness": true,
+    "denied_operations": 1,
+    "explicit_grant_revocation_assertions": 1,
+    "human_effort": "unavailable",
+    "clarifications": "unavailable",
+    "ci_review_iterations": "unavailable",
+    "first_pass_success": "unavailable",
+    "usage": "unavailable",
+    "cost": "unavailable"
+  },
+  "control_run": {
+    "status": "unavailable",
+    "reason": "standard-Git control evidence was not supplied"
+  },
+  "go_no_go": {
+    "status": "not_ready",
+    "reason": "control run and remaining pilot gates are not yet evidenced"
+  }
+}
