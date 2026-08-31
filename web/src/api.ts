@@ -1872,6 +1872,9 @@ export interface SpecChangeSummaryInfo {
   archived_at: string | null;
   delta_count: number;
   task_count: number;
+  /// Optional for rolling deployments: an older server still returns the
+  /// original summary shape, in which case the UI must not guess progress.
+  completed_task_count?: number;
 }
 
 export interface SpecChangeDeltaInfo {

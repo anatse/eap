@@ -384,6 +384,7 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
   }, [expanded, systemId, change.slug]);
 
   const statusLabel = change.archived_at ? t("repo_spec_page.archived") : t("repo_spec_page.active");
+  const taskProgress = getChangeTaskProgress(change);
 
   return (
     <Card className="p-4">
@@ -392,6 +393,7 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
         <span className="font-mono text-xs text-muted-foreground">{change.slug}</span>
         <span className="font-medium">{change.title ?? change.slug}</span>
         <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
+        <ChangeTaskProgressBadge progress={taskProgress} />
         <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
       </button>
 
@@ -416,6 +418,53 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
   );
 }
 
+type ChangeTaskProgress =
+  | { kind: "completed"; done: number; total: number }
+  | { kind: "in_progress"; done: number; total: number }
+  | { kind: "unknown"; done: 0; total: number }
+  | { kind: "no_tasks"; done: 0; total: 0 };
+
+function getChangeTaskProgress(change: Pick<SpecChangeSummaryInfo, "task_count" | "completed_task_count">): ChangeTaskProgress {
+  if (change.task_count === 0) return { kind: "no_tasks", done: 0, total: 0 };
+  if (change.completed_task_count === undefined) return { kind: "unknown", done: 0, total: change.task_count };
+  if (change.completed_task_count === change.task_count) {
+    return { kind: "completed", done: change.completed_task_count, total: change.task_count };
+  }
+  return { kind: "in_progress", done: change.completed_task_count, total: change.task_count };
+}
+
+function ChangeTaskProgressBadge({ progress }: { progress: ChangeTaskProgress }) {
+  const { t } = useTranslation();
+  if (progress.kind === "completed") {
+    return (
+      <Badge variant="secondary" className="gap-1 text-[10px] text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="size-3" aria-hidden="true" />
+        {t("repo_spec_page.tasks_completed")}
+      </Badge>
+    );
+  }
+  if (progress.kind === "in_progress") {
+    return (
+      <Badge variant="outline" className="gap-1 text-[10px] text-amber-700 dark:text-amber-400">
+        <ListChecks className="size-3" aria-hidden="true" />
+        {t("repo_spec_page.tasks_in_progress_short", { done: progress.done, total: progress.total })}
+      </Badge>
+    );
+  }
+  if (progress.kind === "unknown") {
+    return (
+      <Badge variant="secondary" className="text-[10px]">
+        {t("repo_spec_page.tasks_status_unavailable")}
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="secondary" className="text-[10px]">
+      {t("repo_spec_page.no_tasks")}
+    </Badge>
+  );
+}
+
 function relatedAgentActions(activity: AgentActivityEntry[], change: SpecChangeSummaryInfo): AgentActivityEntry[] {
   return activity.filter((entry) => entry.resource_ref === change.created_from_sha || entry.decision_commit_sha === change.created_from_sha);
 }
@@ -423,12 +472,16 @@ function relatedAgentActions(activity: AgentActivityEntry[], change: SpecChangeS
 function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; agentActivity: AgentActivityEntry[] }) {
   const { t } = useTranslation();
   const doneTasks = detail.tasks.filter((task) => task.done).length;
+  const taskProgress = getChangeTaskProgress({ task_count: detail.tasks.length, completed_task_count: doneTasks });
   return (
     <div className="flex flex-col gap-3 text-xs">
       <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted-foreground">
         <span>{t("repo_spec_page.created_from")}: <Link to={`/repos/${detail.source_repo_id}/commits/${detail.created_from_sha}`} className="font-mono text-primary hover:underline">{detail.created_from_sha.slice(0, 10)}</Link></span>
         <span>{t("repo_spec_page.affected_repositories")}: {detail.scope.length}</span>
-        <span>{t("repo_spec_page.tasks_progress", { done: doneTasks, total: detail.tasks.length })}</span>
+        <span className="inline-flex items-center gap-1.5">
+          {taskProgress.kind === "completed" && <CheckCircle2 className="size-3.5 text-emerald-600" aria-hidden="true" />}
+          {t("repo_spec_page.tasks_progress", { done: doneTasks, total: detail.tasks.length })}
+        </span>
       </div>
 
       <div className="rounded-lg border bg-muted/20 p-3">
@@ -468,10 +521,20 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
       {detail.deltas.length > 0 && (
         <div>
           <div className="mb-1 font-medium">{t("repo_spec_page.deltas")}</div>
+          <p className="mb-2 text-muted-foreground">{t("repo_spec_page.requirement_progress_note")}</p>
           <div className="flex flex-col gap-1.5">
             {detail.deltas.map((delta, index) => (
               <div key={`${delta.requirement_key}-${index}`} className="rounded border p-2">
                 <div className="flex flex-wrap items-center gap-2">
+                  {taskProgress.kind === "completed" ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400" title={t("repo_spec_page.requirement_completed_title")}>
+                      <CheckCircle2 className="size-4" aria-label={t("repo_spec_page.requirement_completed")} />
+                    </span>
+                  ) : taskProgress.kind === "in_progress" ? (
+                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400" title={t("repo_spec_page.requirement_in_progress_title")}>
+                      <ListChecks className="size-4" aria-label={t("repo_spec_page.requirement_in_progress")} />
+                    </span>
+                  ) : null}
                   <Badge variant="outline" className="text-[10px]">{delta.operation}</Badge>
                   <code className="font-mono text-[11px]">{delta.requirement_key}</code>
                   <span className="font-medium">{delta.name}</span>

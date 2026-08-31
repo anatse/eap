@@ -9924,6 +9924,7 @@ mod tests {
             assert_eq!(changes[0]["slug"], "add-release-notes");
             assert_eq!(changes[0]["delta_count"], 1);
             assert_eq!(changes[0]["task_count"], 2);
+            assert_eq!(changes[0]["completed_task_count"], 1);
             assert_eq!(changes[1]["slug"], "retire-legacy-feed");
             assert!(changes[1]["archived_at"].as_str().is_some(), "archive date must be projected: {body}");
 

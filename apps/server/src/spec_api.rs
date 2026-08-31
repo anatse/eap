@@ -209,6 +209,7 @@ pub struct SpecChangeSummaryResponse {
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
     pub delta_count: usize,
     pub task_count: usize,
+    pub completed_task_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,6 +302,7 @@ fn change_summary_response(c: spec::StoredChangeSummary) -> SpecChangeSummaryRes
         archived_at: c.archived_at,
         delta_count: c.delta_count,
         task_count: c.task_count,
+        completed_task_count: c.completed_task_count,
     }
 }
 

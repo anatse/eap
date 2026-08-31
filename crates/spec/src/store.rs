@@ -234,6 +234,10 @@ pub struct StoredChangeSummary {
     pub archived_at: Option<DateTime<Utc>>,
     pub delta_count: usize,
     pub task_count: usize,
+    /// Number of checklist tasks marked `[x]` in the projected `tasks.md`.
+    /// This is intentionally a count, not a requirement-level status: the
+    /// OpenSpec task file is flat and has no FK to a particular delta.
+    pub completed_task_count: usize,
 }
 
 /// One change, in full — [`SpecStore::get_change`]'s own return shape.
@@ -1036,12 +1040,15 @@ impl SpecStore {
     /// Every change projected for `system_id`, newest-slug-first is *not*
     /// promised — ordered by `slug` for a stable, boring listing (9b-4 is
     /// expected to add richer ordering/filtering). Delta/task counts come
-    /// from one grouped query rather than N+1 round trips.
+    /// from one grouped query rather than N+1 round trips. `completed_task_count`
+    /// is included so a history list can expose implementation progress
+    /// without loading every change's full task list.
     pub async fn get_changes(&self, system_id: Uuid) -> Result<Vec<StoredChangeSummary>> {
-        type ChangeSummaryRow = (Uuid, String, Option<String>, String, Option<DateTime<Utc>>, i64, i64);
+        type ChangeSummaryRow = (Uuid, String, Option<String>, String, Option<DateTime<Utc>>, i64, i64, i64);
         let rows: Vec<ChangeSummaryRow> = sqlx::query_as(
             "SELECT c.repo_id, c.slug, c.title, c.created_from_sha, c.archived_at, \
-                    COUNT(DISTINCT d.id), COUNT(DISTINCT t.id) \
+                    COUNT(DISTINCT d.id), COUNT(DISTINCT t.id), \
+                    COUNT(DISTINCT t.id) FILTER (WHERE t.done) \
              FROM spec_change c \
              LEFT JOIN spec_change_delta d ON d.spec_change_id = c.id \
              LEFT JOIN spec_change_task t ON t.spec_change_id = c.id \
@@ -1056,7 +1063,7 @@ impl SpecStore {
 
         Ok(rows
             .into_iter()
-            .map(|(source_repo_id, slug, title, created_from_sha, archived_at, delta_count, task_count)| StoredChangeSummary {
+            .map(|(source_repo_id, slug, title, created_from_sha, archived_at, delta_count, task_count, completed_task_count)| StoredChangeSummary {
                 source_repo_id: RepoId::new(source_repo_id),
                 slug,
                 title,
@@ -1064,6 +1071,7 @@ impl SpecStore {
                 archived_at,
                 delta_count: delta_count as usize,
                 task_count: task_count as usize,
+                completed_task_count: completed_task_count as usize,
             })
             .collect())
     }
