@@ -565,7 +565,7 @@ impl TokenBucket {
 
 #[cfg(test)]
 mod rate_limit_tests {
-    use super::{AgentRunBudgetConfig, RateLimitConfig, TokenBucket};
+    use super::{AgentGateway, AgentRunBudgetConfig, RateLimitConfig, TokenBucket};
 
     #[test]
     fn exhausted_bucket_reports_a_retry_delay() {
@@ -602,6 +602,15 @@ mod rate_limit_tests {
         assert!(AgentRunBudgetConfig::new(0, 5, 2).is_err());
         assert!(AgentRunBudgetConfig::new(7, -1, 2).is_err());
         assert_eq!(AgentRunBudgetConfig::default(), AgentRunBudgetConfig { low_actions: 100, medium_actions: 50, high_actions: 10 });
+    }
+
+    #[test]
+    fn sandbox_profile_selects_runtime_class_and_fails_closed_for_gated_runs() {
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", None).unwrap(), None);
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
+        assert!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", None).is_err());
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
+        assert!(AgentGateway::runtime_class_for_sandbox_profile("untrusted", Some("kata-qemu")).is_err());
     }
 }
 
@@ -1475,6 +1484,17 @@ impl AgentGateway {
     /// dump back through MCP.
     const LOG_BYTE_LIMIT: usize = 64 * 1024;
 
+    fn runtime_class_for_sandbox_profile(profile: &str, kata_runtime_class: Option<&str>) -> Result<Option<String>, String> {
+        match profile {
+            "isolated" => Ok(kata_runtime_class.map(str::to_string)),
+            "isolated-human-gated" => kata_runtime_class
+                .map(str::to_string)
+                .ok_or_else(|| "sandbox profile isolated-human-gated requires a configured Kata RuntimeClass".to_string())
+                .map(Some),
+            other => Err(format!("unknown sandbox profile {other:?}")),
+        }
+    }
+
     /// Runs `command` against `sha`, checked out fresh inside a real,
     /// ephemeral Kubernetes `Job` in [`Self::VALIDATION_NAMESPACE`].
     /// Always attempts cleanup (the Job and its Pods) before returning,
@@ -1498,6 +1518,7 @@ impl AgentGateway {
         image: &str,
         command: &[String],
         timeout_secs: u64,
+        sandbox_profile: &str,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let client = kube::Client::try_default()
             .await
@@ -1571,8 +1592,10 @@ impl AgentGateway {
             "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
             "containers": [container_spec.take()],
         });
-        if let Some(runtime_class) = &self.kata_runtime_class {
-            pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class.clone());
+        let runtime_class = Self::runtime_class_for_sandbox_profile(sandbox_profile, self.kata_runtime_class.as_deref())
+            .map_err(|error| McpError::internal_error(error, None))?;
+        if let Some(runtime_class) = runtime_class {
+            pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class);
         }
         let job_spec = serde_json::json!({
             "apiVersion": "batch/v1",
@@ -1635,7 +1658,7 @@ impl AgentGateway {
             tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
         }
 
-        Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs })
+        Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs, sandbox_profile: sandbox_profile.to_string() })
     }
 
     /// NF-20: a real, macro-maintained enumeration of every registered
@@ -2479,6 +2502,10 @@ pub struct ValidateProposedChangeOutput {
     /// Combined stdout/stderr from the validation container, truncated
     /// to a real, bounded size -- not the raw, unbounded k8s log stream.
     pub logs: String,
+    /// The immutable risk-policy profile used to construct the validation
+    /// Job. This makes the isolation level visible to an agent and to the
+    /// resulting `agent/validate` Check Run.
+    pub sandbox_profile: String,
 }
 
 /// NF-23: one file operation inside a `propose_file_change` call.
@@ -4802,6 +4829,19 @@ impl AgentGateway {
         if !self.image_allowlist.iter().any(|allowed| allowed == image) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
+        let sandbox_profile = if let Some(agent_run_id) = meta.agent_run_id {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT decision->>'sandbox_profile' FROM agent_run_policy_decision WHERE agent_run_id = $1",
+            )
+            .bind(agent_run_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to load Agent Run sandbox profile: {e}"), None))?
+            .flatten()
+            .ok_or_else(|| McpError::internal_error("Agent Run has no persisted sandbox profile", None))?
+        } else {
+            "isolated".to_string()
+        };
         // NF-1: refuse a second concurrent validation for this same
         // principal before doing any real work (minting a credential) —
         // held for the rest of this call via RAII, so it releases on
@@ -4831,7 +4871,7 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, timeout_secs).await;
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, timeout_secs, &sandbox_profile).await;
 
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
@@ -4859,7 +4899,7 @@ impl AgentGateway {
         // validation Job that already ran.
         let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
         let details = match &result {
-            Ok(output) => serde_json::json!({ "outcome": outcome, "logs": output.logs }),
+            Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
             Err(_) => serde_json::json!({ "outcome": outcome }),
         };
         if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, None, &[]).await {

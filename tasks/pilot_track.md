@@ -663,6 +663,19 @@ child grant в другом запуске и делает связь Run → gr
 `cargo check --locked -p server`. Старые спецификации без контрактов сохраняют
 прежнее поведение.
 
+**2026-08-31 — усилен PT-6.2/5.2: профиль sandbox действительно применяется.**
+`validate_proposed_change` теперь читает `sandbox_profile` из сохранённого
+решения конкретного Agent Run. Профиль возвращается в MCP-результате и в
+`agent/validate` Check Run. Обычный `isolated` сохраняет текущую non-root/
+RuntimeDefault изоляцию и использует Kata при конфигурации; профиль
+`isolated-human-gated` обязан иметь настроенный Kata RuntimeClass, иначе
+валидатор завершается fail-closed до создания Job. Неизвестный профиль также
+отклоняется. Выбор нельзя изменить параметром MCP-вызова.
+
+Подтверждено unit-тестом выбора runtime-класса и `cargo check --locked -p server`;
+следующий live validation прогон должен показать `sandbox_profile` в ответе
+агента и в Kubernetes Job/Check Run.
+
 **2026-08-31 — отзыв grant добавлен в Agent Activity.** MCP и REST lifecycle
 теперь после успешного revoke записывают серверное событие
 `revoke_agent_run_grant`, связанное с `agent_run_id` и идентификатором PAT.
