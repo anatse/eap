@@ -14,8 +14,9 @@
 - [ ] 2.2 Link runs to System, spec change, task, Context Pack, grant, actions,
   commits, merge requests, checks, human decisions, usage, and outcome
 - [x] 2.3 Derive and issue run-scoped repository/path/tool grants
-- [ ] 2.4 Revoke the run grant on completion, cancellation, timeout, or explicit
-  human revocation
+- [x] 2.4 Revoke the run grant on completion, cancellation, timeout, or explicit
+  human revocation (terminal transition revokes it; the persisted grant is also
+  bound to the exact Agent Run)
 - [ ] 2.5 Add the Agent Run timeline and attribution to the UI
 
 ## Reproducible context
@@ -42,8 +43,8 @@
 - [x] 5.1 Implement deterministic LOW/MEDIUM/HIGH risk classification from
   platform-observed facts
 - [ ] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
-  human gates (the first action/path enforcement slice is implemented; sandbox,
-  budget and human approval enforcement remain)
+  human gates (action/path and human approval enforcement are implemented;
+  sandbox, budget and required-check enforcement remain)
 - [x] 5.3 Persist allow, deny, escalation, and gate decisions with factual reasons
   and persist human approval against the exact gated evaluation and facts hash
 - [ ] 5.4 Link each required OpenSpec scenario to a check context or test command

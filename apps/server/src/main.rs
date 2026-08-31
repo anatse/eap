@@ -15547,10 +15547,18 @@ mod tests {
             serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "policy-gate-test" }),
         )
         .await;
+        assert!(created["result"]["structuredContent"]["id"].is_string(), "create_agent_run failed: {created}");
         let run = &created["result"]["structuredContent"];
         let run_id = Uuid::parse_str(run["id"].as_str().expect("create_agent_run should return an id")).unwrap();
         let grant = run["grant_token"].as_str().expect("create_agent_run should return its one-time grant").to_string();
         let grant_bearer = format!("Bearer {grant}");
+        let grant_id = Uuid::parse_str(run["grant_id"].as_str().expect("create_agent_run should return its grant id")).unwrap();
+        let bound_run: (Option<Uuid>,) = sqlx::query_as("SELECT agent_run_id FROM personal_access_token WHERE id = $1")
+            .bind(grant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(bound_run.0, Some(run_id), "the child grant must be bound to the exact Agent Run");
 
         let session_id = mcp_initialize(&app).await;
         let started = mcp_call_tool(
@@ -15628,6 +15636,44 @@ mod tests {
         assert!(evaluations.iter().any(|evaluation| evaluation["verdict"] == "escalate"));
         assert!(evaluations.iter().any(|evaluation| evaluation["verdict"] == "allow"));
         assert!(evaluations.iter().all(|evaluation| evaluation["facts_hash"].as_str().unwrap_or_default().len() == 64));
+
+        let second_created = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&agent_bearer),
+            "create_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "policy-gate-second-run" }),
+        )
+        .await;
+        let second_run_id = Uuid::parse_str(second_created["result"]["structuredContent"]["id"].as_str().unwrap()).unwrap();
+        let cross_run = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": second_run_id, "status": "running" }),
+        )
+        .await;
+        assert!(cross_run["error"].is_object(), "a child grant must not operate another Agent Run: {cross_run}");
+
+        let completed = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "completed" }),
+        )
+        .await;
+        assert_eq!(completed["result"]["structuredContent"]["status"], "completed", "{completed}");
+        let revoked_call = mcp_call_tool(
+            &app,
+            &mcp_initialize(&app).await,
+            Some(&grant_bearer),
+            "get_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id }),
+        )
+        .await;
+        assert!(revoked_call["error"].is_object(), "the terminal transition must revoke the child grant: {revoked_call}");
     }
 
     /// The real point of 7A: an MCP tool call is authenticated (a PAT
@@ -17452,7 +17498,7 @@ mod tests {
             "nf20-scoped-agent",
             "repo-a-only",
             None,
-            auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None },
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None, agent_run_id: None },
         )
         .await
         .unwrap();
@@ -17499,7 +17545,7 @@ mod tests {
             "nf20-tool-agent",
             "tree-only",
             None,
-            auth::pat::AgentScope { repo_ids: None, path_globs: None, tool_allowlist: Some(vec!["get_repo_tree".to_string()]) },
+            auth::pat::AgentScope { repo_ids: None, path_globs: None, tool_allowlist: Some(vec!["get_repo_tree".to_string()]), agent_run_id: None },
         )
         .await
         .unwrap();

@@ -590,3 +590,22 @@ Run `47ca576d-ce5e-4fe4-9c57-982fece844da`, evaluation
 Это закрывает OpenSpec 5.3. PT-6 в целом остаётся `IN PROGRESS`: фактическое
 применение sandbox/budget/required-check policy и adversarial release-gate
 проверки из 6.5 ещё впереди.
+
+**2026-08-31 — усилен и проверен PT-2.4: grant привязан к Agent Run.** Дочерний
+PAT теперь хранит `agent_run_id` с внешним ключом на durable Run; выдача
+выполняется после создания Run, поэтому FK не допускает «висячий» grant. MCP
+пути чтения запуска, Context Pack, lifecycle и все run-attributed операции
+проверяют эту привязку. Terminal transition отзывает PAT, а следующий вызов
+тем же секретом не проходит аутентификацию. Это закрывает переиспользование
+child grant в другом запуске и делает связь Run → grant проверяемой в БД, а не
+выводимой из имени токена.
+
+Подтверждено unit/integration-тестом
+`mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward` и
+реальным HTTPS прогоном `scenario_phase9e_traceability.sh`: **23/23** базовых
+проверки прошли. Для live-прогона Agent Run
+`923206f8-accf-4e56-a4d8-6295df6575ce` grant
+`0d185fbe-bfcf-42db-a321-cc0cc1d63b7c` в PostgreSQL содержит тот же
+`agent_run_id`, меж-run операция отклонена, после завершения grant отозван.
+Машиночитаемый результат: `demo/evidence/pt2-grant-binding-live-20260831/`.
+Миграция — `0088-agent-run-grant-binding.sql`.

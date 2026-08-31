@@ -96,6 +96,9 @@ pub struct PatSummaryResponse {
     pub path_globs: Option<Vec<String>>,
     #[serde(default)]
     pub tool_allowlist: Option<Vec<String>>,
+    /// The durable Agent Run bound to this grant, when present.
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
 }
 
 impl From<auth::pat::PatSummary> for PatSummaryResponse {
@@ -110,6 +113,7 @@ impl From<auth::pat::PatSummary> for PatSummaryResponse {
             repo_ids: pat.scope.repo_ids.map(|ids| ids.into_iter().map(|id| id.as_uuid()).collect()),
             path_globs: pat.scope.path_globs,
             tool_allowlist: pat.scope.tool_allowlist,
+            agent_run_id: pat.scope.agent_run_id,
         }
     }
 }
@@ -147,6 +151,7 @@ pub async fn create_pat(State(state): State<AppState>, headers: HeaderMap, Json(
                 repo_ids: req.repo_ids.map(|ids| ids.into_iter().map(RepoId::new).collect()),
                 path_globs: req.path_globs,
                 tool_allowlist: req.tool_allowlist,
+                agent_run_id: None,
             };
             auth::pat::create_agent_scoped(&state.db_pool, &claims.subject, &req.name, req.expires_at, scope).await
         }

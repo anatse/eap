@@ -64,7 +64,7 @@ impl AgentRunStatus {
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Created => matches!(next, Self::Running | Self::Cancelled),
+            Self::Created => matches!(next, Self::Running | Self::Failed | Self::Cancelled),
             Self::Running => matches!(
                 next,
                 Self::WaitingFeedback
@@ -349,6 +349,7 @@ mod tests {
     #[test]
     fn lifecycle_allows_feedback_loop_and_rejects_terminal_reopen() {
         assert!(AgentRunStatus::Created.can_transition_to(AgentRunStatus::Running));
+        assert!(AgentRunStatus::Created.can_transition_to(AgentRunStatus::Failed));
         assert!(AgentRunStatus::Running.can_transition_to(AgentRunStatus::WaitingFeedback));
         assert!(AgentRunStatus::WaitingFeedback.can_transition_to(AgentRunStatus::Running));
         assert!(AgentRunStatus::Running.can_transition_to(AgentRunStatus::Completed));

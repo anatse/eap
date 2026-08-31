@@ -868,7 +868,7 @@ async fn a_repo_scoped_token_is_denied_a_repo_its_own_subject_is_allowed() {
     f.assert_allowed("alice", Resource::Repository(repo_a), Action::Read).await;
     f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await;
 
-    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None });
+    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None, agent_run_id: None });
     assert!(f.authorizer.enforce(&scoped, Resource::Repository(repo_a), Action::Read).await.is_ok(), "in-scope repo must still be allowed");
     let denied = f.authorizer.enforce(&scoped, Resource::Repository(repo_b), Action::Read).await;
     assert!(matches!(denied, Err(Error::Forbidden(_))), "out-of-scope repo must be denied even though the real subject is allowed, got {denied:?}");
@@ -891,7 +891,7 @@ async fn a_repo_scoped_denial_does_not_poison_the_memo_for_the_unscoped_subject(
     let repo_b = f.repo_in(Some(org)).await;
     f.bind(org, "alice", Role::Owner, Effect::Allow).await;
 
-    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None });
+    let scoped = Claims::from_subject_scoped("alice".to_string(), auth::pat::AgentScope { repo_ids: Some(vec![repo_a]), path_globs: None, tool_allowlist: None, agent_run_id: None });
     assert!(f.authorizer.enforce(&scoped, Resource::Repository(repo_b), Action::Read).await.is_err());
 
     f.assert_allowed("alice", Resource::Repository(repo_b), Action::Read).await;

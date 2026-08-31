@@ -92,6 +92,10 @@ pub struct AgentScope {
     pub repo_ids: Option<Vec<RepoId>>,
     pub path_globs: Option<Vec<String>>,
     pub tool_allowlist: Option<Vec<String>>,
+    /// PT-2: the concrete Agent Run this child grant belongs to. `None` is
+    /// retained for ordinary human/agent PATs and ephemeral validation
+    /// credentials that intentionally predate a durable run.
+    pub agent_run_id: Option<Uuid>,
 }
 
 /// A freshly minted token: `id` for bookkeeping (revocation, listing),
@@ -161,6 +165,21 @@ pub async fn create_agent_scoped(pool: &PgPool, subject: &str, name: &str, expir
     insert(pool, subject, name, expires_at, "agent", &scope).await
 }
 
+/// PT-2: mint a scoped child grant that is permanently attributable to one
+/// durable Agent Run. The run id is stored alongside the attenuation, never
+/// inferred later from a mutable name or an audit row.
+pub async fn create_agent_scoped_for_run(
+    pool: &PgPool,
+    subject: &str,
+    name: &str,
+    expires_at: Option<DateTime<Utc>>,
+    mut scope: AgentScope,
+    agent_run_id: Uuid,
+) -> Result<IssuedToken> {
+    scope.agent_run_id = Some(agent_run_id);
+    insert(pool, subject, name, expires_at, "agent", &scope).await
+}
+
 async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<DateTime<Utc>>, kind: &str, scope: &AgentScope) -> Result<IssuedToken> {
     let id = Uuid::new_v4();
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -173,8 +192,8 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 
     let scope_repo_ids = scope.repo_ids.as_ref().map(|ids| ids.iter().map(RepoId::as_uuid).collect::<Vec<_>>());
     sqlx::query(
-        "INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(subject)
@@ -185,6 +204,7 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
     .bind(&scope_repo_ids)
     .bind(&scope.path_globs)
     .bind(&scope.tool_allowlist)
+    .bind(scope.agent_run_id)
     .execute(pool)
     .await
     .map_err(|e| Error::Other(format!("failed to store PAT: {e}")))?;
@@ -199,7 +219,7 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 /// [`PatSummary`]'s own doc.
 pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSummary>> {
     let rows: Vec<PatSummaryRow> = sqlx::query_as(
-        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist \
+        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
          FROM personal_access_token WHERE subject = $1 ORDER BY created_at DESC",
     )
     .bind(subject)
@@ -209,7 +229,7 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
 
     Ok(rows
         .into_iter()
-        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist)| PatSummary {
+        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id)| PatSummary {
             id,
             subject,
             name,
@@ -217,7 +237,7 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
             created_at,
             expires_at,
             revoked_at,
-            scope: AgentScope { repo_ids: scope_repo_ids.map(|ids: Vec<Uuid>| ids.into_iter().map(RepoId::new).collect()), path_globs: scope_path_globs, tool_allowlist: scope_tool_allowlist },
+            scope: AgentScope { repo_ids: scope_repo_ids.map(|ids: Vec<Uuid>| ids.into_iter().map(RepoId::new).collect()), path_globs: scope_path_globs, tool_allowlist: scope_tool_allowlist, agent_run_id },
         })
         .collect())
 }
@@ -225,7 +245,7 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
 /// `(id, subject, name, kind, created_at, expires_at, revoked_at)`.
 #[allow(clippy::type_complexity)]
 type PatSummaryRow =
-    (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>);
+    (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
 
 /// Classifies a failure to reach `personal_access_token` as
 /// [`Error::Unavailable`] (a connection-level failure — Postgres itself may
@@ -285,13 +305,13 @@ pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<(String,
 }
 
 /// `(subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist)`.
-type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>);
+type PatRow = (String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
 
 async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind, AgentScope)> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
     let row: Option<PatRow> = sqlx::query_as(
-        "SELECT subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist \
+        "SELECT subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
          FROM personal_access_token WHERE id = $1",
     )
     .bind(id)
@@ -299,7 +319,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
     .await
     .map_err(lookup_error)?;
 
-    let (subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist) =
+    let (subject, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;
 
     if revoked_at.is_some() {
@@ -320,6 +340,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
         repo_ids: scope_repo_ids.map(|ids| ids.into_iter().map(RepoId::new).collect()),
         path_globs: scope_path_globs,
         tool_allowlist: scope_tool_allowlist,
+        agent_run_id,
     };
     Ok((subject, TokenKind::from_db_str(&kind), scope))
 }

@@ -1,0 +1,26 @@
+{
+  "scenario": "PT-2 run-scoped grant binding and revocation",
+  "status": "passed",
+  "base_url": "https://127.0.0.1:8080",
+  "traceability_control_run": {
+    "system_id": "ada14264-d834-48f6-8e71-33498e0e3797",
+    "agent_run_id": "923206f8-accf-4e56-a4d8-6295df6575ce",
+    "repository_change_id": "ea0ad48a-4f4f-4c3c-b4d0-311739184677",
+    "agent_task_id": "970df5c2-c573-4e48-ae16-ac8a4cc49506",
+    "workspace_id": "a76661ca-0a56-4d79-8022-e6502d760ed1",
+    "checks": 23
+  },
+  "grant_checks": {
+    "database_agent_run_id_matches_run": true,
+    "cross_run_operation_denied": true,
+    "terminal_run_revokes_grant": true,
+    "revoked_grant_cannot_authenticate": true
+  },
+  "database_observation": {
+    "grant_id": "0d185fbe-bfcf-42db-a321-cc0cc1d63b7c",
+    "grant_agent_run_id": "923206f8-accf-4e56-a4d8-6295df6575ce",
+    "revoked_at": "2026-08-31T16:26:10.043529Z"
+  },
+  "master_changed": false,
+  "token_material": "not stored"
+}

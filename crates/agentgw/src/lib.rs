@@ -1139,7 +1139,12 @@ impl AgentGateway {
 
     /// Pilot Track PT-1: an action may be attributed to one active run only
     /// when that run belongs to the same repository and subject.
-    async fn validate_agent_run(&self, repo_id: RepoId, agent_run_id: Option<Uuid>, subject: &str) -> Result<(), McpError> {
+    async fn validate_agent_run(&self, repo_id: RepoId, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
+        if let Some(bound_run_id) = bound_run_id {
+            if agent_run_id != Some(bound_run_id) {
+                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
+            }
+        }
         let Some(agent_run_id) = agent_run_id else { return Ok(()) };
         let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
         if run.repo_id != repo_id {
@@ -1150,6 +1155,15 @@ impl AgentGateway {
         }
         if run.status.is_terminal() {
             return Err(McpError::invalid_request("agent_run_id is already terminal", None));
+        }
+        Ok(())
+    }
+
+    fn validate_bound_run(bound_run_id: Option<Uuid>, requested_run_id: Uuid) -> Result<(), McpError> {
+        if let Some(bound_run_id) = bound_run_id {
+            if bound_run_id != requested_run_id {
+                return Err(McpError::invalid_request("this Agent Run grant may only access its bound run", None));
+            }
         }
         Ok(())
     }
@@ -3192,7 +3206,7 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
         Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
         None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
     };
-    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist }
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
 }
 
 #[cfg(test)]
@@ -3205,7 +3219,7 @@ mod agent_run_scope_tests {
     #[test]
     fn child_grant_is_bound_to_one_repo_and_intersects_tools() {
         let repo_id = RepoId::new(Uuid::new_v4());
-        let caller = AgentScope { repo_ids: None, path_globs: Some(vec!["src/**".to_string()]), tool_allowlist: Some(vec!["get_file_content".to_string(), "create_agent_run".to_string()]) };
+        let caller = AgentScope { repo_ids: None, path_globs: Some(vec!["src/**".to_string()]), tool_allowlist: Some(vec!["get_file_content".to_string(), "create_agent_run".to_string()]), agent_run_id: None };
         let child = pilot_agent_run_scope(repo_id, &caller);
         assert_eq!(child.repo_ids, Some(vec![repo_id]));
         assert_eq!(child.path_globs, caller.path_globs);
@@ -4651,7 +4665,7 @@ impl AgentGateway {
         // below are what actually close the hole until a strict-mode
         // authorization flag (a later task) lands.
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "validate_proposed_change", &[], false, false, false).await?;
         }
@@ -4721,7 +4735,7 @@ impl AgentGateway {
             subject,
             "validate_proposed_change (ephemeral)",
             Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
-            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None },
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
         )
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
@@ -4811,7 +4825,7 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
         }
 
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
@@ -4900,7 +4914,7 @@ impl AgentGateway {
             .await?;
         }
 
-        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject)
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id)
             .await?;
         let run = self
             .agent_runs
@@ -5086,7 +5100,7 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
 
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "open_merge_request", &[], false, false, false).await?;
@@ -5368,7 +5382,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "submit_review", &[], false, false, false).await?;
         }
@@ -5449,7 +5463,7 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "post_check_run", &[], false, false, false).await?;
         }
@@ -5501,6 +5515,7 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "create_context_pack", None).await?;
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id || run.subject != claims.subject {
             return Err(McpError::invalid_request("run is not owned by this subject in this repository", None));
@@ -5529,6 +5544,7 @@ impl AgentGateway {
         if pack.repo_id != repo_id {
             return Err(McpError::invalid_request("context pack is not in this repository", None));
         }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, pack.run_id)?;
         Ok(Json(ContextPackOutput::from(pack)))
     }
 
@@ -5579,27 +5595,30 @@ impl AgentGateway {
         };
         let risk_facts = RiskFacts { repository_count, protected_branch, ..RiskFacts::default() };
         let risk_decision = metadata::evaluate_risk(&risk_facts);
-        let grant = auth::pat::create_agent_scoped(
+        let run_id = Uuid::new_v4();
+        let new_run = metadata::NewAgentRun {
+            id: run_id, repo_id, system_id: params.system_id,
+            spec_change_id: params.spec_change_id, agent_task_id: params.agent_task_id,
+            repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
+            subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
+            provider: params.provider, model_id: params.model_id,
+        };
+        let run = match self.agent_runs.create(new_run).await {
+            Ok(run) => run,
+            Err(error) => return Err(Self::map_agent_run_error(error)),
+        };
+        let grant = match auth::pat::create_agent_scoped_for_run(
             &self.db_pool,
             &claims.subject,
             &format!("agent-run-{}", params.harness),
             Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
             pilot_agent_run_scope(repo_id, &claims.agent_scope),
-        )
-        .await
-        .map_err(|e| McpError::internal_error(format!("failed to mint agent run grant: {e}"), None))?;
-        let new_run = metadata::NewAgentRun {
-            id: Uuid::new_v4(), repo_id, system_id: params.system_id,
-            spec_change_id: params.spec_change_id, agent_task_id: params.agent_task_id,
-            repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
-            subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness,
-            provider: params.provider, model_id: params.model_id,
-        };
-        let run = match self.agent_runs.create(new_run).await {
-            Ok(run) => run,
+            run.id,
+        ).await {
+            Ok(grant) => grant,
             Err(error) => {
-                let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
-                return Err(Self::map_agent_run_error(error));
+                let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("failed to mint the run-scoped grant"), Some("grant_creation_failed")).await;
+                return Err(McpError::internal_error(format!("failed to mint agent run grant: {error}"), None));
             }
         };
         let policy_decision_id = Uuid::new_v4();
@@ -5647,6 +5666,11 @@ impl AgentGateway {
         self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_runs", None).await?;
         let limit = params.limit.unwrap_or(50).clamp(1, 200);
         let runs = self.agent_runs.list_for_repo(repo_id, limit).await.map_err(Self::map_agent_run_error)?;
+        let runs = if let Some(bound_run_id) = claims.agent_scope.agent_run_id {
+            runs.into_iter().filter(|run| run.id == bound_run_id).collect()
+        } else {
+            runs
+        };
         Ok(Json(ListAgentRunsOutput { runs: runs.into_iter().map(AgentRunOutput::from).collect() }))
     }
 
@@ -5663,6 +5687,7 @@ impl AgentGateway {
         if run.repo_id != repo_id {
             return Err(McpError::invalid_request("agent run is not in this repository", None));
         }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
         Ok(Json(AgentRunOutput::from(run)))
     }
 
@@ -5679,6 +5704,7 @@ impl AgentGateway {
         if current.repo_id != repo_id || current.subject != claims.subject {
             return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
         }
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
         let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
         if next.is_terminal() {
@@ -6080,7 +6106,7 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None).await?;
-        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
