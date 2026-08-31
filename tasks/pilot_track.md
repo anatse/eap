@@ -605,7 +605,28 @@ advisory lock-ом на Run, поэтому параллельные MCP-сес�
 `mcp_agent_run_action_budget_denies_and_records_the_next_action`: конфигурация
 `1/1/1`, первая ветка создана, вторая операция получила `deny` с
 `budget_limit=1`, обе оценки (`allow`, `deny`) записаны, вторая ветка отсутствует.
-Sandbox и required-check enforcement остаются следующими частями PT-6.
+Привязка sandbox runtime profile и OpenSpec scenario к обязательным check
+contexts остаются отдельными частями PT-6/PT-7.
+
+**2026-08-31 — реализован platform boundary для required checks (PT-6.5/PT-7
+foundation).** В branch protection и наследуемых org defaults добавлен явный
+список `required_check_contexts`. Если список пуст, сохраняется совместимость
+с прежней агрегацией всех check runs. Если список задан, Merge Gate учитывает
+только названные контексты и возвращает отдельную причину при отсутствии
+обязательной проверки; посторонняя успешная проверка больше не маскирует
+пропущенный build/security результат. При создании Agent Run это число
+контекстов попадает в server-observed `RiskFacts.required_check_count`, поэтому
+policy видит, что запуск затрагивает ветку с обязательными проверками.
+
+Контракт доступен через REST branch-protection API и сохраняется в PostgreSQL;
+changeset `0090-required-check-contexts` применён к live Minikube PostgreSQL.
+Подтверждено тестами: 13 unit-тестов Merge Gate, REST round-trip branch
+protection, 19 metadata-тестов и интеграционный MR-сценарий
+`merge_requires_named_check_contexts_and_ignores_optional_results` — сначала
+отсутствующий `ci/build` блокирует MR при успешном `ci/optional`, затем
+успешный `ci/build` разрешает merge. Политика теперь умеет видеть required
+checks, но привязка каждого OpenSpec scenario к конкретному check context и
+policy-driven выбор sandbox/check набора остаются отдельными задачами.
 
 **2026-08-31 — усилен и проверен PT-2.4: grant привязан к Agent Run.** Дочерний
 PAT теперь хранит `agent_run_id` с внешним ключом на durable Run; выдача

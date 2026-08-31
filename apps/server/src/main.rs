@@ -4200,9 +4200,9 @@ mod tests {
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
         // `main`: fully locked -- even an ordinary fast-forward push needs admin.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[], &[]).await.unwrap();
         // `feature/*`: only force-pushes/deletes are blocked.
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[], &[]).await.unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4335,7 +4335,7 @@ mod tests {
 
         state
             .branch_protection
-            .create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &["release-bot".to_string()])
+            .create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[], &["release-bot".to_string()])
             .await
             .unwrap();
 
@@ -4410,8 +4410,8 @@ mod tests {
         bind_and_invalidate(&state, org_id, "dev", metadata::Role::Developer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org_id, "admin-alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
 
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[], &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[], &[]).await.unwrap();
 
         let work_root = tempfile::tempdir().unwrap();
         let work = work_root.path().join("work");
@@ -4554,6 +4554,7 @@ mod tests {
                 true,
                 0,
                 0,
+                &[],
                 &["release-bot".to_string(), "team:nonexistent-group".to_string()],
             )
             .await
@@ -4703,7 +4704,7 @@ mod tests {
     #[tokio::test]
     async fn create_branch_matching_a_fully_locked_pattern_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "locked/*", true, true, 0, 0, &[], &[]).await.unwrap();
         let app = build_app(state.clone());
 
         let (status, body) =
@@ -4754,7 +4755,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_protected_branch_through_the_rest_route_is_refused_by_the_same_rule_the_hook_enforces() {
         let (state, repo_id, _bare_path, dev, admin) = branches_fixture().await;
-        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[]).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "feature/*", false, true, 0, 0, &[], &[]).await.unwrap();
         let app = build_app(state.clone());
         let (status, _) =
             post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/branches"), serde_json::json!({ "name": "feature/x", "from": "main" })).await;
@@ -4914,6 +4915,7 @@ mod tests {
             &format!("/repos/{repo_id}/branch-protection"),
             serde_json::json!({
                 "pattern": "main", "block_direct_push": true, "required_human_approvals": 1,
+                "required_check_contexts": ["ci/build"],
                 "allowed_pushers": ["alice", "team:release-managers"],
             }),
         )
@@ -4925,6 +4927,7 @@ mod tests {
         // NF-41: recorded and returned, independent of required_approvals
         // (defaults to 0, unset here).
         assert_eq!(created["required_human_approvals"], 1, "{created}");
+        assert_eq!(created["required_check_contexts"], serde_json::json!(["ci/build"]), "{created}");
         assert_eq!(created["allowed_pushers"], serde_json::json!(["alice", "team:release-managers"]), "{created}");
         assert_eq!(created["required_approvals"], 0, "{created}");
         let rule_id = created["id"].as_str().unwrap().to_string();
@@ -11074,7 +11077,7 @@ mod tests {
             // route's own org-scoping requirement, which isn't what this
             // test is about) the same way other fixtures here bypass the
             // thing under test when it isn't the point.
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[]).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[], &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -11107,7 +11110,7 @@ mod tests {
             // -- the REST route's own authorization/round-trip is proven
             // separately (`org_branch_protection_defaults_admin_api_round_trips_and_the_repo_view_shows_inheritance`);
             // this test is about enforcement, not the admin API.
-            state.branch_protection.create_org_default(Uuid::new_v4(), org_id, "main", false, true, 2, 0, &[]).await.unwrap();
+            state.branch_protection.create_org_default(Uuid::new_v4(), org_id, "main", false, true, 2, 0, &[], &[]).await.unwrap();
 
             let alice = authenticated_as(&state.db_pool, "alice").await;
             bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
@@ -11131,7 +11134,7 @@ mod tests {
             // A repo-level rule for the identical pattern overrides the
             // inherited default outright -- zero required approvals now,
             // so the merge that was just blocked must succeed unchanged.
-            branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[]).await.unwrap();
+            branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[], &[]).await.unwrap();
             let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::OK, "a repo-level rule for the same pattern must override the inherited org default: {body}");
         }
@@ -11145,7 +11148,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[]).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 2, 0, &[], &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -11187,7 +11190,7 @@ mod tests {
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
             // required_approvals=1 (an agent alone can satisfy this),
             // required_human_approvals=1 (only a human review can).
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 1, &[]).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 1, &[], &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -11206,6 +11209,44 @@ mod tests {
 
             let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::OK, "a real human approval alongside the agent's should now satisfy both minimums: {merged}");
+        }
+
+        #[tokio::test]
+        async fn merge_requires_named_check_contexts_and_ignores_optional_results() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("required-check-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let source_sha = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["ci/build".to_string()], &[])
+                .await
+                .unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/optional", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "an unrelated successful check must not satisfy ci/build: {body}");
+            assert!(body.as_str().unwrap_or_default().contains("has not reported"), "the missing required context should be named: {body}");
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "the named successful check should unblock the merge: {merged}");
         }
 
         #[tokio::test]
@@ -11285,7 +11326,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
             let base_oid = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
             branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[]).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[], &[]).await.unwrap();
             let app = build_app(state);
 
             let mr_id = open_mr(&app, &alice, repo_id).await;
@@ -11507,7 +11548,7 @@ mod tests {
             let (repo_id, disk_path) = create_test_repo(&state, &unique("edit-repo")).await;
             let base_sha = init_branch_with_commit(&disk_path, "main", "architecture.yaml", EDIT_ARCH_V1.as_bytes()).await;
             seed_arch_source(&state, repo_id, &base_sha, EDIT_ARCH_V1).await;
-            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[]).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 1, 0, &[], &[]).await.unwrap();
             let app = build_app(state);
 
             let (status, body) = propose_edit(&app, &alice, repo_id, &base_sha, EDIT_ARCH_V2, "architecture-edit-w2", "Add Ledger").await;

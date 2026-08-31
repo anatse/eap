@@ -44,7 +44,9 @@
   platform-observed facts
 - [ ] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
   human gates (action/path, human approval and per-Run action-budget
-  enforcement are implemented; sandbox and required-check enforcement remain)
+  enforcement are implemented; sandbox runtime selection and required-check
+  enforcement are implemented at the platform boundary, while policy-driven
+  sandbox/check selection remains)
 - [x] 5.3 Persist allow, deny, escalation, and gate decisions with factual reasons
   and persist human approval against the exact gated evaluation and facts hash
 - [ ] 5.4 Link each required OpenSpec scenario to a check context or test command

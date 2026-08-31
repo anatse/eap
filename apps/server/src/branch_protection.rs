@@ -100,6 +100,10 @@ pub struct CreateBranchProtectionRequest {
     /// beyond the two boolean flags above.
     #[serde(default)]
     pub allowed_pushers: Vec<String>,
+    /// Explicit CI contexts required by the Merge Gate. Empty preserves the
+    /// legacy behavior of evaluating every reported check.
+    #[serde(default)]
+    pub required_check_contexts: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -116,6 +120,7 @@ pub struct BranchProtectionResponse {
     pub required_approvals: i32,
     pub required_human_approvals: i32,
     pub allowed_pushers: Vec<String>,
+    pub required_check_contexts: Vec<String>,
 }
 
 impl From<BranchProtection> for BranchProtectionResponse {
@@ -129,6 +134,7 @@ impl From<BranchProtection> for BranchProtectionResponse {
             required_approvals: r.required_approvals,
             required_human_approvals: r.required_human_approvals,
             allowed_pushers: r.allowed_pushers,
+            required_check_contexts: r.required_check_contexts,
         }
     }
 }
@@ -148,6 +154,7 @@ pub struct OrgBranchProtectionDefaultResponse {
     pub required_approvals: i32,
     pub required_human_approvals: i32,
     pub allowed_pushers: Vec<String>,
+    pub required_check_contexts: Vec<String>,
 }
 
 impl From<metadata::OrgBranchProtectionDefault> for OrgBranchProtectionDefaultResponse {
@@ -161,6 +168,7 @@ impl From<metadata::OrgBranchProtectionDefault> for OrgBranchProtectionDefaultRe
             required_approvals: d.required_approvals,
             required_human_approvals: d.required_human_approvals,
             allowed_pushers: d.allowed_pushers,
+            required_check_contexts: d.required_check_contexts,
         }
     }
 }
@@ -285,6 +293,7 @@ pub async fn create_rule(
             req.block_force_push,
             req.required_approvals,
             req.required_human_approvals,
+            &req.required_check_contexts,
             &req.allowed_pushers,
         )
         .await
@@ -409,6 +418,7 @@ pub async fn create_org_default(
             req.block_force_push,
             req.required_approvals,
             req.required_human_approvals,
+            &req.required_check_contexts,
             &req.allowed_pushers,
         )
         .await

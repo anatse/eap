@@ -64,6 +64,8 @@ pub enum CheckState {
     /// (a dead build agent, a crashed job) and worth a human's attention,
     /// not indistinguishable from `Pending`.
     Stale,
+    /// At least one explicitly required context has not reported a result.
+    Missing,
 }
 
 /// Aggregates every check run reported against one commit into a single
@@ -100,6 +102,20 @@ pub fn aggregate_check_state(checks: &[CheckRun], now: DateTime<Utc>) -> CheckSt
     } else {
         CheckState::Passing
     }
+}
+
+/// Aggregates only the contexts named by branch protection. An empty list
+/// keeps the historical behavior of considering every reported check; a
+/// non-empty list makes an omitted required context a first-class blocker.
+pub fn aggregate_required_check_state(checks: &[CheckRun], required_contexts: &[String], now: DateTime<Utc>) -> CheckState {
+    if required_contexts.is_empty() {
+        return aggregate_check_state(checks, now);
+    }
+    if required_contexts.iter().any(|context| !checks.iter().any(|check| check.context == *context)) {
+        return CheckState::Missing;
+    }
+    let required: Vec<CheckRun> = checks.iter().filter(|check| required_contexts.iter().any(|context| context == &check.context)).cloned().collect();
+    aggregate_check_state(&required, now)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +156,7 @@ pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approv
         CheckState::Failing => reasons.push("a required check is failing".to_string()),
         CheckState::Pending => reasons.push("a required check is still pending".to_string()),
         CheckState::Stale => reasons.push("a required check is stale (stuck pending past the staleness window)".to_string()),
+        CheckState::Missing => reasons.push("a required check has not reported a result".to_string()),
     }
 
     GateDecision { allowed: reasons.is_empty(), reasons }
@@ -216,6 +233,22 @@ mod tests {
         let now = Utc::now();
         let checks = vec![check(CheckStatus::Queued, None, now - Duration::hours(2)), check(CheckStatus::Completed, Some(CheckConclusion::Failure), now)];
         assert_eq!(aggregate_check_state(&checks, now), CheckState::Failing, "a definite failure should be reported over an uncertain stale one");
+    }
+
+    #[test]
+    fn explicitly_required_contexts_ignore_unrelated_checks_and_block_missing_ones() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        build.context = "ci/build".to_string();
+        let mut unrelated = check(CheckStatus::Completed, Some(CheckConclusion::Failure), now);
+        unrelated.context = "ci/optional".to_string();
+        let required = vec!["ci/build".to_string(), "ci/security".to_string()];
+
+        assert_eq!(aggregate_required_check_state(&[build.clone(), unrelated], &required, now), CheckState::Missing);
+
+        let mut security = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        security.context = "ci/security".to_string();
+        assert_eq!(aggregate_required_check_state(&[build, security, check(CheckStatus::Completed, Some(CheckConclusion::Failure), now)], &required, now), CheckState::Passing);
     }
 
     #[test]

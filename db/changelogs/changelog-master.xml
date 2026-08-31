@@ -101,4 +101,5 @@
     <include file="0087-agent-run-policy-approval.sql" relativeToChangelogFile="true"/>
     <include file="0088-agent-run-grant-binding.sql" relativeToChangelogFile="true"/>
     <include file="0089-agent-run-grant-cascade.sql" relativeToChangelogFile="true"/>
+    <include file="0090-required-check-contexts.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

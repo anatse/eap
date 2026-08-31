@@ -5677,14 +5677,19 @@ impl AgentGateway {
         };
         let default_branch = self.git_backend.resolve_head(repo_id).await
             .map_err(|error| McpError::internal_error(format!("failed to inspect target branch for risk policy: {error}"), None))?;
-        let protected_branch = match default_branch.as_deref() {
-            Some(branch) => self.branch_protection.list_effective_rules(repo_id).await
-                .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for risk evaluation: {error}"), None))?
-                .iter()
-                .any(|rule| rule.matches(branch)),
-            None => false,
+        let effective_rules = self
+            .branch_protection
+            .list_effective_rules(repo_id)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for risk evaluation: {error}"), None))?;
+        let target_ref = default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+        let matched_rule = target_ref.as_deref().and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
+        let risk_facts = RiskFacts {
+            repository_count,
+            protected_branch: matched_rule.is_some(),
+            required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
+            ..RiskFacts::default()
         };
-        let risk_facts = RiskFacts { repository_count, protected_branch, ..RiskFacts::default() };
         let risk_decision = metadata::evaluate_risk(&risk_facts);
         let run_id = Uuid::new_v4();
         let new_run = metadata::NewAgentRun {

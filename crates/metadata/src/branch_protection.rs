@@ -42,6 +42,9 @@ pub struct BranchProtection {
     /// same product-owner policy answer this whole task's own DoD names
     /// — recorded now so that day needs no migration first.
     pub required_human_approvals: i32,
+    /// Named check contexts that must pass before an MR can merge. An empty
+    /// list preserves the legacy policy of aggregating every reported check.
+    pub required_check_contexts: Vec<String>,
     /// GitHub/Bitbucket-style "restrict who can push" — subjects allowed
     /// to bypass `block_direct_push`/`block_force_push` without needing
     /// full repo `admin`. Same grammar `org_role_binding.subject` already
@@ -102,6 +105,7 @@ pub struct OrgBranchProtectionDefault {
     pub block_force_push: bool,
     pub required_approvals: i32,
     pub required_human_approvals: i32,
+    pub required_check_contexts: Vec<String>,
     pub allowed_pushers: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
@@ -120,6 +124,7 @@ pub trait BranchProtectionRepository: Send + Sync {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        required_check_contexts: &[String],
         allowed_pushers: &[String],
     ) -> Result<BranchProtection>;
 
@@ -144,6 +149,7 @@ pub trait BranchProtectionRepository: Send + Sync {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        required_check_contexts: &[String],
         allowed_pushers: &[String],
     ) -> Result<OrgBranchProtectionDefault>;
 
@@ -229,7 +235,7 @@ impl PostgresBranchProtectionRepository {
 // spelled out per query rather than composed — same note as
 // `role_binding.rs`/`organization.rs`.
 
-type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>);
+type Row = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>, Vec<String>);
 
 fn row_to_rule(row: Row) -> BranchProtection {
     BranchProtection {
@@ -241,11 +247,12 @@ fn row_to_rule(row: Row) -> BranchProtection {
         created_at: row.5,
         required_approvals: row.6,
         required_human_approvals: row.7,
-        allowed_pushers: row.8,
+        required_check_contexts: row.8,
+        allowed_pushers: row.9,
     }
 }
 
-type OrgDefaultRow = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>);
+type OrgDefaultRow = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>, Vec<String>);
 
 fn row_to_org_default(row: OrgDefaultRow) -> OrgBranchProtectionDefault {
     OrgBranchProtectionDefault {
@@ -257,7 +264,8 @@ fn row_to_org_default(row: OrgDefaultRow) -> OrgBranchProtectionDefault {
         created_at: row.5,
         required_approvals: row.6,
         required_human_approvals: row.7,
-        allowed_pushers: row.8,
+        required_check_contexts: row.8,
+        allowed_pushers: row.9,
     }
 }
 
@@ -272,12 +280,13 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        required_check_contexts: &[String],
         allowed_pushers: &[String],
     ) -> Result<BranchProtection> {
         let row: Row = sqlx::query_as(
-            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers",
+            "INSERT INTO branch_protection (id, repo_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
@@ -286,6 +295,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         .bind(block_force_push)
         .bind(required_approvals)
         .bind(required_human_approvals)
+        .bind(required_check_contexts)
         .bind(allowed_pushers)
         .fetch_one(&self.pool)
         .await
@@ -310,7 +320,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
 
     async fn list_rules(&self, repo_id: RepoId) -> Result<Vec<BranchProtection>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers \
+            "SELECT id, repo_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers \
              FROM branch_protection WHERE repo_id = $1 ORDER BY pattern",
         )
         .bind(repo_id.as_uuid())
@@ -330,12 +340,13 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         block_force_push: bool,
         required_approvals: i32,
         required_human_approvals: i32,
+        required_check_contexts: &[String],
         allowed_pushers: &[String],
     ) -> Result<OrgBranchProtectionDefault> {
         let row: OrgDefaultRow = sqlx::query_as(
-            "INSERT INTO org_branch_protection_default (id, org_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             RETURNING id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers",
+            "INSERT INTO org_branch_protection_default (id, org_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers",
         )
         .bind(id)
         .bind(org_id.as_uuid())
@@ -344,6 +355,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         .bind(block_force_push)
         .bind(required_approvals)
         .bind(required_human_approvals)
+        .bind(required_check_contexts)
         .bind(allowed_pushers)
         .fetch_one(&self.pool)
         .await
@@ -368,7 +380,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
 
     async fn list_org_defaults(&self, org_id: OrgId) -> Result<Vec<OrgBranchProtectionDefault>> {
         let rows: Vec<OrgDefaultRow> = sqlx::query_as(
-            "SELECT id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers \
+            "SELECT id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers \
              FROM org_branch_protection_default WHERE org_id = $1 ORDER BY pattern",
         )
         .bind(org_id.as_uuid())
@@ -391,7 +403,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         // contract.
         let inherited_rows: Vec<OrgDefaultRow> = sqlx::query_as(
             "SELECT d.id, d.org_id, d.pattern, d.block_direct_push, d.block_force_push, d.created_at, \
-                    d.required_approvals, d.required_human_approvals, d.allowed_pushers \
+                    d.required_approvals, d.required_human_approvals, d.required_check_contexts, d.allowed_pushers \
              FROM repository r \
              JOIN organization ro ON ro.id = r.org_id \
              JOIN organization o ON o.path @> ro.path \
@@ -427,6 +439,7 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
                 created_at: d.created_at,
                 required_approvals: d.required_approvals,
                 required_human_approvals: d.required_human_approvals,
+                required_check_contexts: d.required_check_contexts,
                 allowed_pushers: d.allowed_pushers,
             });
         }
@@ -437,10 +450,10 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
         let own_rules = self.list_rules(repo_id).await?;
         let own_patterns: std::collections::HashSet<String> = own_rules.iter().map(|r| r.pattern.clone()).collect();
 
-        type RowWithOrgPath = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>, String);
+        type RowWithOrgPath = (Uuid, Uuid, String, bool, bool, DateTime<Utc>, i32, i32, Vec<String>, Vec<String>, String);
         let rows: Vec<RowWithOrgPath> = sqlx::query_as(
             "SELECT d.id, d.org_id, d.pattern, d.block_direct_push, d.block_force_push, d.created_at, \
-                    d.required_approvals, d.required_human_approvals, d.allowed_pushers, o.path::text \
+                    d.required_approvals, d.required_human_approvals, d.required_check_contexts, d.allowed_pushers, o.path::text \
              FROM repository r \
              JOIN organization ro ON ro.id = r.org_id \
              JOIN organization o ON o.path @> ro.path \
@@ -455,8 +468,8 @@ impl BranchProtectionRepository for PostgresBranchProtectionRepository {
 
         let mut seen_patterns = std::collections::HashSet::new();
         let mut inherited = Vec::new();
-        for (id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers, org_path) in rows {
-            let default = row_to_org_default((id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, allowed_pushers));
+        for (id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers, org_path) in rows {
+            let default = row_to_org_default((id, org_id, pattern, block_direct_push, block_force_push, created_at, required_approvals, required_human_approvals, required_check_contexts, allowed_pushers));
             // Nearest ancestor wins here too, same as `list_effective_rules`
             // -- a more distant ancestor's own default for a pattern a
             // closer org already declares is not itself "inherited" by
@@ -485,6 +498,7 @@ mod tests {
             block_force_push: true,
             required_approvals: 0,
             required_human_approvals: 0,
+            required_check_contexts: vec![],
             allowed_pushers: vec![],
             created_at: Utc::now(),
         }
@@ -540,7 +554,7 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[], &[]).await.unwrap();
         assert_eq!(created.pattern, "main");
         assert!(created.block_direct_push);
         assert!(created.block_force_push);
@@ -562,12 +576,15 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
+        let required_checks = vec!["ci/build".to_string(), "ci/security".to_string()];
         let pushers = vec!["alice".to_string(), "team:release-managers".to_string()];
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &pushers).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &required_checks, &pushers).await.unwrap();
         assert_eq!(created.allowed_pushers, pushers);
+        assert_eq!(created.required_check_contexts, required_checks);
 
         let listed = repos.list_rules(repo_id).await.unwrap();
         assert_eq!(listed[0].allowed_pushers, pushers);
+        assert_eq!(listed[0].required_check_contexts, required_checks);
     }
 
     /// NF-41: `required_human_approvals` round-trips like every other
@@ -581,7 +598,7 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 3, 1, &[]).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 3, 1, &[], &[]).await.unwrap();
         assert_eq!(created.required_approvals, 3);
         assert_eq!(created.required_human_approvals, 1);
 
@@ -596,8 +613,8 @@ mod tests {
         let repo_id = RepoId::generate();
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[]).await.unwrap();
-        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[]).await.unwrap_err();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &[], &[]).await.unwrap();
+        let err = repos.create_rule(Uuid::new_v4(), repo_id, "main", true, true, 0, 0, &[], &[]).await.unwrap_err();
         assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
     }
 
@@ -606,8 +623,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[], &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[], &[]).await.unwrap();
     }
 
     #[tokio::test]
@@ -624,7 +641,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[]).await.unwrap();
+        let created = repos.create_rule(Uuid::new_v4(), RepoId::generate(), "main", false, true, 0, 0, &[], &[]).await.unwrap();
         let other_repo = RepoId::generate();
 
         let err = repos.delete_rule(other_repo, created.id).await.unwrap_err();
@@ -689,9 +706,9 @@ mod tests {
         let repo_id = RepoId::generate();
         metadata.create_repository(repo_id, unique_path("scoped"), Some(root.as_uuid()), "/data/repos/scoped.git").await.unwrap();
 
-        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[]).await.unwrap();
-        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 1, 0, &[]).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[], &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 1, 0, &[], &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[], &[]).await.unwrap();
 
         let inherited = repos.list_inherited_defaults(repo_id).await.unwrap();
         assert_eq!(inherited.len(), 2, "both org defaults are listed, even the shadowed one: {inherited:?}");
@@ -711,7 +728,7 @@ mod tests {
         let (root, _child, _repo_id) = nested_org_with_repo(&pool).await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        let created = repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 1, &[]).await.unwrap();
+        let created = repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 1, &[], &[]).await.unwrap();
         assert_eq!(created.pattern, "main");
         assert_eq!(created.required_approvals, 2);
 
@@ -728,7 +745,7 @@ mod tests {
         let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 2, 0, &[], &[]).await.unwrap();
 
         let effective = repos.list_effective_rules(repo_id).await.unwrap();
         assert_eq!(effective.len(), 1);
@@ -747,9 +764,9 @@ mod tests {
         let (root, child, repo_id) = nested_org_with_repo(&pool).await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
-        repos.create_org_default(Uuid::new_v4(), child, "main", false, true, 1, 0, &[]).await.unwrap();
-        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 3, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[], &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), child, "main", false, true, 1, 0, &[], &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "release/*", false, true, 3, 0, &[], &[]).await.unwrap();
 
         let effective = repos.list_effective_rules(repo_id).await.unwrap();
         assert_eq!(effective.len(), 2, "one effective rule per distinct pattern, not one per declaring org: {effective:?}");
@@ -768,8 +785,8 @@ mod tests {
         let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[], &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &[], &[]).await.unwrap();
 
         let effective = repos.list_effective_rules(repo_id).await.unwrap();
         assert_eq!(effective.len(), 1, "the repo's own rule replaces the inherited default outright, never merges with it: {effective:?}");
@@ -784,8 +801,8 @@ mod tests {
         let (root, _child, repo_id) = nested_org_with_repo(&pool).await;
         let repos = PostgresBranchProtectionRepository::new(pool);
 
-        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[]).await.unwrap();
-        repos.create_rule(Uuid::new_v4(), repo_id, "hotfix/*", true, true, 0, 0, &[]).await.unwrap();
+        repos.create_org_default(Uuid::new_v4(), root, "main", true, true, 5, 0, &[], &[]).await.unwrap();
+        repos.create_rule(Uuid::new_v4(), repo_id, "hotfix/*", true, true, 0, 0, &[], &[]).await.unwrap();
 
         let effective = repos.list_effective_rules(repo_id).await.unwrap();
         assert_eq!(effective.len(), 2, "both the repo's own rule and the unrelated inherited default must be present: {effective:?}");
