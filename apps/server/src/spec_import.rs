@@ -558,6 +558,25 @@ mod tests {
     use metadata::PostgresSystemRepositoryRepository;
     use storage::{LocalFilesystemRepositoryStorage, RepositoryStorage};
 
+    #[test]
+    fn scope_file_requires_repo_id_and_rejects_legacy_id() {
+        let repo_id = Uuid::new_v4();
+        let valid = format!("repositories:\n  - repo_id: {repo_id}\n");
+        match parse_scope_file("valid", &valid) {
+            Ok(ids) => assert_eq!(ids, vec![repo_id]),
+            Err(_) => panic!("repo_id scope entry must be accepted"),
+        }
+
+        let legacy = format!("repositories:\n  - id: {repo_id}\n");
+        match parse_scope_file("legacy", &legacy) {
+            Ok(_) => panic!("legacy id scope entry must be rejected"),
+            Err(ChangesReadError::ParseFailed(message)) => {
+                assert!(message.contains("scope.yaml is invalid"));
+            }
+            Err(ChangesReadError::Retry(_)) => panic!("scope syntax errors are not retryable"),
+        }
+    }
+
     async fn run_git(args: &[&str], cwd: &std::path::Path) {
         let status = tokio::process::Command::new("git").args(args).current_dir(cwd).status().await.unwrap();
         assert!(status.success(), "git {args:?} in {} failed", cwd.display());

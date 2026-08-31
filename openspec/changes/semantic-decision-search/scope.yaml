@@ -1,3 +1,3 @@
 repositories:
-  - id: 8099b55b-9f5d-4c55-ae57-0f109ca80a3c
+  - repo_id: 8099b55b-9f5d-4c55-ae57-0f109ca80a3c
     role: implementation
