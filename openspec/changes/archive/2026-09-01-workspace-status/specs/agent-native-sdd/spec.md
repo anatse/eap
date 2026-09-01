@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: An agent can compare workspace baselines
-<!-- id: REQ-AGENT-SDD-004 -->
+<!-- id: REQ-AGENT-SDD-024 -->
 The coordinator MUST be able to compare each readable implementation
 repository's current default-branch tip with the immutable snapshot recorded
 for a System-level change.

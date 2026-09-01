@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: An agent can create a coordinated workspace
-<!-- id: REQ-AGENT-SDD-005 -->
+<!-- id: REQ-AGENT-SDD-025 -->
 The platform MUST provide a durable workspace identity for a System-level
 change and create one branch from the immutable snapshot baseline for each
 implementation repository in scope.

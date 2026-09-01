@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: An agent can receive routed workspace context
-<!-- id: REQ-AGENT-SDD-006 -->
+<!-- id: REQ-AGENT-SDD-026 -->
 The platform MUST expose the changed files and linked agent tasks for each
 readable repository in a coordinated workspace.
 

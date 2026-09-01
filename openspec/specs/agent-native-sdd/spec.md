@@ -1,5 +1,12 @@
 # Agent-native specification development
 
+## Purpose
+
+Дать агенту работать по спецификации системы как по маршруту: находить
+требования и изменения по смыслу, видеть принятые задачи своего репозитория и
+оставлять следы, по которым каждый артефакт возводится к требованию, которое
+его породило.
+
 ## Requirements
 
 ### Requirement: An agent can inspect adopted change tasks by repository
@@ -122,3 +129,49 @@ that motivated the decision.
 #### Scenario: Semantic decision search respects repository ACLs
 - **WHEN** an agent lacks read access to the repository containing a decision
 - **THEN** the semantic decision search is rejected before vector retrieval
+
+### Requirement: An agent can compare workspace baselines
+<!-- id: REQ-AGENT-SDD-024 -->
+The coordinator MUST be able to compare each readable implementation
+repository's current default-branch tip with the immutable snapshot recorded
+for a System-level change.
+
+#### Scenario: The workspace reports divergence
+- **WHEN** an authorized agent calls `get_workspace_status`
+- **THEN** each readable scoped repository includes its lifecycle status,
+  baseline SHA and current SHA
+- **AND** `diverged` is true when the current tip differs from the snapshot
+
+### Requirement: An agent can create a coordinated workspace
+<!-- id: REQ-AGENT-SDD-025 -->
+The platform MUST provide a durable workspace identity for a System-level
+change and create one branch from the immutable snapshot baseline for each
+implementation repository in scope.
+
+#### Scenario: Repeating creation is idempotent
+- **WHEN** an authorized agent requests a workspace with the same System,
+  change and workspace key more than once
+- **THEN** the platform returns the same workspace identity and branch names
+- **AND** it does not create a second branch set
+
+#### Scenario: Partial branch creation remains visible
+- **WHEN** branch creation succeeds in one repository but fails in another
+- **THEN** the workspace result records each repository independently
+- **AND** the overall status is `PARTIAL` rather than falsely reporting ready
+
+### Requirement: An agent can receive routed workspace context
+<!-- id: REQ-AGENT-SDD-026 -->
+The platform MUST expose the changed files and linked agent tasks for each
+readable repository in a coordinated workspace.
+
+#### Scenario: Context follows the workspace baseline
+- **WHEN** an agent changes a file on one coordinated workspace branch
+- **THEN** the workspace context returns that file relative to the immutable
+  snapshot baseline
+- **AND** it returns tasks linked to that repository's `repository_change`
+
+#### Scenario: Repository access remains bounded
+- **WHEN** the caller can read the System but cannot read one implementation
+  repository
+- **THEN** that repository is omitted from workspace context
+- **AND** no task or file from it is returned
