@@ -177,6 +177,7 @@ pub fn spawn_consumer(brokers: &str, deps: SpecImportDeps) -> tokio::task::JoinH
 /// independent consumer instances against the same broker without them
 /// stealing each other's messages — `architecture_import::spawn_consumer_with_group_id`'s
 /// own reasoning, applied here.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer_with_group_id(brokers: &str, group_id: &str, deps: SpecImportDeps) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -552,6 +553,7 @@ async fn record_error(deps: &SpecImportDeps, repo_id: RepoId, system_id: Option<
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use common::OrgId;

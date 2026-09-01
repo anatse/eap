@@ -84,6 +84,7 @@ use uuid::Uuid;
 const MAX_RETRIES: u32 = 5;
 const SEARCH_INDEXER_DLQ_TOPIC: &str = "search-indexer.dlq";
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     node_id: &str,
@@ -237,6 +238,7 @@ async fn index(git_backend: &dyn GitBackend, search_index: &CommitSearchIndex, p
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

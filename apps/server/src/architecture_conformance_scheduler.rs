@@ -120,6 +120,7 @@ pub fn spawn_debounce_flusher(pool: PgPool, deps: ConformanceDeps, node_id: Stri
 /// rather than the constant baked in directly, so a test can pass
 /// `Duration::ZERO` and flush immediately instead of sleeping out a real
 /// wall-clock window.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub async fn flush_dirty(pool: &PgPool, deps: &ConformanceDeps, node_id: &str, coalesce_window: Duration) {
     let settled_before = chrono::Utc::now() - chrono::Duration::from_std(coalesce_window).unwrap();
     let dirty: Vec<(uuid::Uuid, String, String, chrono::DateTime<chrono::Utc>)> =
@@ -187,6 +188,7 @@ async fn run_under_lease(pool: &PgPool, deps: &ConformanceDeps, node_id: &str, r
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use async_trait::async_trait;

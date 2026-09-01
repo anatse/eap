@@ -57,6 +57,7 @@ pub enum HandlerOutcome {
 /// wrapper is about to give up on, not react to it after the fact from
 /// outside. A handler can compare `attempt` against its own known
 /// `max_retries` (the same value it passed to this function) to tell.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub async fn run_with_dlq<F, Fut>(
     consumer: StreamConsumer,
     brokers: &str,
@@ -173,6 +174,7 @@ async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use rdkafka::message::Headers;

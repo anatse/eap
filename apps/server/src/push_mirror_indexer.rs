@@ -63,6 +63,7 @@ fn full_mirror_refspecs() -> Vec<RefSpec> {
     vec![RefSpec("+refs/heads/*:refs/heads/*".to_string()), RefSpec("+refs/tags/*:refs/tags/*".to_string())]
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     group_id: &str,

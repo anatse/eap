@@ -35,6 +35,7 @@ use std::sync::Arc;
 /// `localhost` — every hostname this codebase's own dev/demo tooling
 /// already insists on, per `web/vite.config.ts`'s own "must match the
 /// JWT `iss` claim exactly" note) and persists it there for next time.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Arc<rustls::ServerConfig> {
     let (cert_der, key_der) = match (std::fs::read(cert_path), std::fs::read(key_path)) {
         (Ok(cert_pem), Ok(key_pem)) => match (
@@ -61,6 +62,7 @@ pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Arc<rustls::Server
     Arc::new(server_config)
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 fn generate_and_persist(
     cert_path: &Path,
     key_path: &Path,

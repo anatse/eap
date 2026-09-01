@@ -75,6 +75,7 @@ pub fn spawn_consumer(brokers: &str, pool: PgPool, deps: ConformanceDeps, merge_
 /// its own identical split — an explicit `group_id` lets a test run
 /// several independent consumer instances against one broker without
 /// stealing each other's messages.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer_with_group_id(brokers: &str, group_id: &str, pool: PgPool, deps: ConformanceDeps, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -142,6 +143,7 @@ async fn handle(pool: &PgPool, deps: &ConformanceDeps, merge_requests: &dyn Merg
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use crate::architecture_conformance::CONFORMANCE_CHECK_CONTEXT;

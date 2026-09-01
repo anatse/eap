@@ -29,6 +29,7 @@ fn embedding_text(stable_id: Option<&str>, name: &str, kind: &str) -> String {
     )
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     db_pool: PgPool,
@@ -66,7 +67,7 @@ pub fn spawn_consumer(
                         &db_pool,
                         git_backend.as_ref(),
                         &*embedder,
-                        &*vector_index,
+                        &vector_index,
                         &payload,
                     )
                     .await
@@ -246,6 +247,7 @@ pub async fn backfill_all_repositories(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::embedding_text;
 

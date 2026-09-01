@@ -722,7 +722,8 @@ impl PgVectorIndex {
     /// Upserts the latest searchable representation of an MR. The model is
     /// part of the identity so re-embedding during a model migration never
     /// compares vectors from different spaces.
-    pub async fn upsert_merge_request_embedding(
+    #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
+pub async fn upsert_merge_request_embedding(
         &self,
         mr_id: Uuid,
         repo_id: RepoId,
@@ -790,7 +791,8 @@ impl PgVectorIndex {
     /// Stores the current projection of one OpenSpec requirement. The
     /// requirement row is content-addressed by the spec importer, while the
     /// model remains part of the vector identity for safe re-embedding.
-    pub async fn upsert_spec_requirement_embedding(
+    #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
+pub async fn upsert_spec_requirement_embedding(
         &self,
         requirement_id: Uuid,
         repo_id: RepoId,
@@ -865,7 +867,8 @@ impl PgVectorIndex {
     /// Stores the current architecture element projection. The internal
     /// element row id is stable across reimports when architecture.yaml
     /// carries a stable_id, and the model stays part of the vector identity.
-    pub async fn upsert_architecture_element_embedding(
+    #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
+pub async fn upsert_architecture_element_embedding(
         &self,
         element_id: Uuid,
         repo_id: RepoId,
@@ -935,7 +938,8 @@ impl PgVectorIndex {
     /// Stores an ADR-like decision record embedding. The source links remain
     /// ordinary platform facts, so a semantic hit can be followed to the
     /// exact commit or Merge Request that motivated the decision.
-    pub async fn upsert_decision_record_embedding(
+    #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
+pub async fn upsert_decision_record_embedding(
         &self,
         decision_id: Uuid,
         repo_id: RepoId,
@@ -980,7 +984,8 @@ impl PgVectorIndex {
         limit: i64,
     ) -> Result<Vec<SemanticDecisionRecordHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        let rows: Vec<(Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64)> = sqlx::query_as(
+        type DecisionRow = (Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64);
+        let rows: Vec<DecisionRow> = sqlx::query_as(
             "SELECT decision_id, title, body, commit_sha, mr_id, author_kind, created_at, (embedding <=> $3) AS distance \
              FROM decision_record_embedding WHERE repo_id = $1 AND model_id = $2 \
              ORDER BY embedding <=> $3 LIMIT $4",

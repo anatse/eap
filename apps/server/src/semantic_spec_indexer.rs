@@ -28,6 +28,7 @@ fn embedding_text(capability_key: &str, requirement_key: &str, name: &str, text:
     format!("passage: OpenSpec requirement {capability_key} {requirement_key} {name}\n{text}")
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     db_pool: PgPool,
@@ -53,7 +54,7 @@ pub fn spawn_consumer(
             let git_backend = git_backend.clone();
             let embedder = embedder.clone();
             let vector_index = vector_index.clone();
-            async move { index(&db_pool, git_backend.as_ref(), &*embedder, &*vector_index, &payload).await }
+            async move { index(&db_pool, git_backend.as_ref(), &*embedder, &vector_index, &payload).await }
         })
         .await;
     })
@@ -157,6 +158,7 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, po
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::embedding_text;
 

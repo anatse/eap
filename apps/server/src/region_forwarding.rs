@@ -146,6 +146,7 @@ async fn forward_to_primary(primary_base_url: &str, client: reqwest::Client, req
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

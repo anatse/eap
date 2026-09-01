@@ -20,6 +20,7 @@ fn embedding_text(mr: &MergeRequest) -> String {
     format!("passage: merge request {}\n{}", mr.title, mr.description)
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     git_backend: Arc<dyn GitBackend>,
@@ -45,7 +46,7 @@ pub fn spawn_consumer(
             let merge_requests = merge_requests.clone();
             let embedder = embedder.clone();
             let vector_index = vector_index.clone();
-            async move { index(&*git_backend, &*merge_requests, &*embedder, &*vector_index, &payload).await }
+            async move { index(&*git_backend, &*merge_requests, &*embedder, &vector_index, &payload).await }
         })
         .await;
     })
@@ -132,6 +133,7 @@ pub async fn backfill_all_merge_requests(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     #[test]
     fn mr_passage_contains_title_and_description() {

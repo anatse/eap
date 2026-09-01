@@ -75,6 +75,7 @@ pub struct IndexerDeps {
     pub task_tracker: Arc<dyn TaskTrackerConnector>,
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(brokers: &str, deps: IndexerDeps) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -243,6 +244,7 @@ async fn extract_and_resolve_task_references(deps: &IndexerDeps, repo_id: RepoId
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use common::RepoId;

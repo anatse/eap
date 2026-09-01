@@ -184,6 +184,7 @@ fn write_owner_only(path: &std::path::Path, contents: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

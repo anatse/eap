@@ -396,6 +396,7 @@ async fn publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid, conclusion:
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use metadata::PostgresCheckRunRepository;

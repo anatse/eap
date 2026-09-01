@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::panic)] // Files under tests/ are their own integration-test binary, entirely test code by Cargo's own convention -- see main.rs's own test-module comment for why this project's test setup panics loudly on its own precondition failures by design.
 //! P0-7 — the gitoxide (`gix`) read spike. Seeds the `ARCHITECTURE.md`
 //! §6 decision gate: how much of the git plumbing can `gix` take over
 //! in-process, versus the `git` binary (the launch-time primary for

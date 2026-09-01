@@ -136,7 +136,7 @@ async fn resolve_or_create_tag(state: &AppState, repo_id: RepoId, actor: &str, t
         }
     }
 
-    let zero = Oid::new(ZERO_OID).unwrap_or_else(|_| unreachable!("ZERO_OID is a constant, always valid hex"));
+    let zero = Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, zero, target_oid.clone()).await {
         return Err(match e {
             Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -214,7 +214,7 @@ pub async fn create_tag(State(state): State<AppState>, headers: HeaderMap, Path(
         }
     }
 
-    let zero = Oid::new(ZERO_OID).unwrap_or_else(|_| unreachable!("ZERO_OID is a constant, always valid hex"));
+    let zero = Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, zero, target.clone()).await {
         return match e {
             Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),

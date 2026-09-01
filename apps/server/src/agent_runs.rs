@@ -260,6 +260,8 @@ fn error_response(error: Error) -> Response {
     }
 }
 
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
 async fn authorize(
     state: &AppState,
     headers: &HeaderMap,

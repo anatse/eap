@@ -280,6 +280,7 @@ pub async fn import_gitlab_metadata(State(state): State<AppState>, headers: Head
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 pub(crate) mod tests {
     use super::*;
     use axum::extract::Query;

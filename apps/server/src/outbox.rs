@@ -138,6 +138,7 @@ pub fn spawn_relay(pool: PgPool, producer: EventProducer, interval: Duration) ->
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

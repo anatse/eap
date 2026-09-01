@@ -34,6 +34,7 @@ fn embedding_text(path: &str, content: &str) -> String {
     format!("passage: file {path}\n{content}")
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     git_backend: Arc<dyn GitBackend>,
@@ -275,6 +276,7 @@ async fn backfill_repository(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

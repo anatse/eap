@@ -283,7 +283,8 @@ impl ArchitectureStore {
             return Ok(None);
         };
 
-        let element_rows: Vec<(Uuid, String, String, Option<Uuid>, Option<String>)> =
+        type ElementRow = (Uuid, String, String, Option<Uuid>, Option<String>);
+        let element_rows: Vec<ElementRow> =
             sqlx::query_as("SELECT id, name, kind, parent_id, stable_id FROM arch_element WHERE repo_id = $1 ORDER BY name")
                 .bind(repo_id.as_uuid())
                 .fetch_all(&self.db_pool)

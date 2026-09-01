@@ -167,10 +167,7 @@ pub async fn create_branch(State(state): State<AppState>, headers: HeaderMap, Pa
         }
     }
 
-    let zero = match common::Oid::new(ZERO_OID) {
-        Ok(oid) => oid,
-        Err(_) => unreachable!("ZERO_OID is a constant, always valid hex"),
-    };
+    let zero = common::Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, zero, target.clone()).await {
         return match e {
             Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -228,10 +225,7 @@ pub async fn delete_branch(State(state): State<AppState>, headers: HeaderMap, Pa
         }
     }
 
-    let zero = match common::Oid::new(ZERO_OID) {
-        Ok(oid) => oid,
-        Err(_) => unreachable!("ZERO_OID is a constant, always valid hex"),
-    };
+    let zero = common::Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, current_target, zero).await {
         tracing::error!(error = %e, repo_id = %repo_id, branch = %name, "update_ref failed for delete_branch");
         return (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch").into_response();

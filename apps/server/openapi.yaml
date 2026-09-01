@@ -1999,6 +1999,57 @@ paths:
         "401": { description: Missing or invalid credentials. }
         "403": { description: Authenticated, but lacks read access. }
         "404": { description: Context pack not found. }
+  /repos/{id}/agent-runs/{run_id}/policy-approvals:
+    post:
+      operationId: approveAgentRunPolicy
+      summary: Record a human approval for an Agent Run's human_gate/escalate policy verdict.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { type: object, required: [policy_evaluation_id] } }
+      responses:
+        "200": { description: Recorded policy approval. }
+        "400": { description: Not a human_gate/escalate evaluation, or it predates approval hashing. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access, or the caller is an agent credential (only a human may approve). }
+        "404": { description: Agent run or policy evaluation not found. }
+        "409": { description: The Agent Run has already reached a terminal status. }
+  /repos/{id}/agent-runs/{run_id}/feedback:
+    get:
+      operationId: getAgentRunFeedback
+      summary: List human feedback events recorded against an agent run.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Feedback events, newest first. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+        "404": { description: Agent run not found. }
+  /repos/{id}/agent-runs/{run_id}/policy-evaluations:
+    get:
+      operationId: getAgentRunPolicyEvaluations
+      summary: List the risk-policy evaluations recorded against an agent run.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: run_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Policy evaluations, newest first. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
+        "404": { description: Agent run not found. }
   /pats:
     get:
       operationId: listPats

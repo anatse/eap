@@ -522,6 +522,7 @@ const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 /// NF-34: real backend selection from `AppConfig::blob_store_*`, matching
 /// `RegionRole::parse`'s own "free text, parsed once, an unrecognized
 /// value is a real loud startup failure" convention.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
     match cfg.blob_store_backend.as_str() {
         "s3" => storage::BlobStoreConfig::S3(storage::S3Config {
@@ -547,6 +548,7 @@ fn main() {
         .block_on(async_main(cfg));
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 async fn async_main(cfg: AppConfig) {
     // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
     // `validate_proposed_change`) panics ("Could not automatically
@@ -1506,6 +1508,7 @@ struct TracingGuards {
 /// continue yet; every trace here starts fresh at this process's own
 /// boundary. A real, scoped-but-deferred future addition, not an
 /// oversight.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 fn init_tracing(cfg: &AppConfig) -> TracingGuards {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithTonicConfig};
@@ -1575,6 +1578,19 @@ fn init_tracing(cfg: &AppConfig) -> TracingGuards {
 }
 
 #[cfg(test)]
+// This crate's own `[lints.clippy]` in `Cargo.toml` (`unwrap_used`,
+// `panic`, `indexing_slicing` -- all `deny`) enforce defensive error
+// handling in the real server, exactly where they belong. This project's
+// own test-writing convention (`self-ident.md`: "drove it ... real
+// Postgres/git", `IMPLEMENTATION_PRINCIPLES.md` §4) is that test setup
+// panics loudly on its own precondition failures by design -- a fixture
+// that cannot build what a test needs should fail fast and visibly, not
+// be defensively handled the way production code must be. Scoped to this
+// module rather than weakened in `Cargo.toml`, so production code keeps
+// the real deny -- the same "narrowly scoped #[allow] with a reason,
+// never a blanket crate-level one" rule from §4a, applied to a blanket
+// crate-level *deny* that reached into test code without meaning to.
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::events::RepositoryUpdated;
@@ -16249,7 +16265,7 @@ mod tests {
             .await
             .unwrap();
 
-        let passages = vec![
+        let passages = [
             "passage: file src/session.rs\nReject a stale authentication session while allowing a current session to continue.".to_string(),
             "passage: file src/billing.rs\nRender a monthly invoice as a downloadable PDF document.".to_string(),
         ];

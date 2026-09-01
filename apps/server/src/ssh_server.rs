@@ -44,6 +44,7 @@ use tokio::process::ChildStdin;
 
 /// Loads the persisted host key, or generates and persists a new one —
 /// see the module doc for why this must survive a restart.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn load_or_generate_host_key(path: &Path) -> PrivateKey {
     if let Ok(key) = PrivateKey::read_openssh_file(path) {
         return key;
@@ -59,6 +60,7 @@ pub fn load_or_generate_host_key(path: &Path) -> PrivateKey {
     key
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn build_config(host_key: PrivateKey) -> Arc<server::Config> {
     Arc::new(server::Config { keys: vec![host_key], ..Default::default() })
 }
@@ -146,6 +148,7 @@ impl server::Handler for SshSession {
     /// pass, exactly mirroring `git_http::handler`'s own gate order:
     /// authenticated, then resolvable, then authorized, then (for a
     /// write) leased.
+    #[allow(clippy::indexing_slicing)] // buf[..n]: n is Read::read's own return value into that exact buffer on both the stdout and stderr copy loops below, never a value from elsewhere.
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         let Some((service, raw_path)) = SshGitService::parse_exec_command(&command) else {

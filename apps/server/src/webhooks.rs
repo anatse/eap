@@ -537,6 +537,7 @@ pub async fn redeliver_delivery(
 /// the identical class of Kafka-rebalance flakiness found and fixed
 /// there applies here too (two of this module's own tests shared one
 /// hardcoded literal the same way).
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     db_pool: PgPool,

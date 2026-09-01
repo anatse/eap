@@ -120,6 +120,7 @@ pub async fn reconcile(pool: &PgPool, repo_id: Uuid, truth: &[(String, String)])
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

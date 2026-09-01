@@ -60,6 +60,7 @@ const MAX_RETRIES: u32 = 3;
 /// P1-12 exists to close everywhere. Now a malformed payload is
 /// classified [`HandlerOutcome::Poison`] and dead-lettered onto
 /// `policy-changed.dlq` instead of vanishing with only a log line.
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(brokers: &str, node_id: &str, authorizer: Arc<dyn Authorizer>) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)

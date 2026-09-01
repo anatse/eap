@@ -101,6 +101,7 @@ pub fn required_reviewers(rules: &[CodeownersRule], changed_paths: &[String]) ->
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

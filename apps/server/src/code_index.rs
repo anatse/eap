@@ -79,6 +79,7 @@ enum DecompressError {
 /// fixed-size chunk, so a real gzip bomb's own peak memory here is
 /// bounded by the limit itself, not by whatever the bomb claims to
 /// decompress to.
+#[allow(clippy::indexing_slicing)] // out.extend_from_slice(&buf[..n]): n is always <= buf.len() -- it is Read::read's own return value into that exact buffer, never a value from elsewhere.
 fn decompress_gzip_with_limit(compressed: &[u8]) -> Result<Vec<u8>, DecompressError> {
     let mut decoder = flate2::read::GzDecoder::new(compressed);
     let mut out = Vec::new();
@@ -196,6 +197,7 @@ pub async fn upload_code_index(State(state): State<AppState>, headers: HeaderMap
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
     use std::io::Write;

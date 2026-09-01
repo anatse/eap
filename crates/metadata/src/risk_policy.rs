@@ -143,7 +143,7 @@ pub fn observe_changed_paths(facts: &mut RiskFacts, paths: &[String]) {
 }
 
 fn path_has_segment(path: &str, segments: &[&str]) -> bool {
-    path.split('/').any(|part| segments.iter().any(|segment| part == *segment))
+    path.split('/').any(|part| segments.contains(&part))
 }
 
 /// Evaluate the platform's minimum risk.  The thresholds are intentionally
@@ -188,7 +188,6 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
     }
 
     let high = class == RiskClass::High;
-    let medium_or_high = class != RiskClass::Low;
     RiskDecision {
         policy_version: RISK_POLICY_VERSION.to_string(),
         risk_class: class,
@@ -197,19 +196,12 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
         allow: !high,
         human_gate_required: high,
         reasons,
+        // LOW and MEDIUM share one behavioral tier here (the module doc's
+        // own "LOW/MEDIUM may proceed" framing) -- only `high` forks tool
+        // access; `class` still forks `budget_profile` below, which is
+        // this decision's real three-way distinction.
         allowed_tools: if high {
             vec!["get_agent_run".to_string(), "get_context_pack".to_string()]
-        } else if medium_or_high {
-            vec![
-                "get_context_pack".to_string(),
-                "get_workspace_context".to_string(),
-                "propose_file_change".to_string(),
-                "commit_workspace_changes".to_string(),
-                "open_merge_request".to_string(),
-                "validate_proposed_change".to_string(),
-                "submit_review".to_string(),
-                "post_check_run".to_string(),
-            ]
         } else {
             vec![
                 "get_context_pack".to_string(),

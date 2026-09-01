@@ -742,7 +742,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         // not a conflict (§4.3) — checked before the CAS attempt below.
         if let Ok(current) = repo.find_reference(name) {
             if let Some(current_id) = current.try_id() {
-                if current_id.to_string() == new.as_str() {
+                if current_id == new.as_str() {
                     return Ok(());
                 }
             }

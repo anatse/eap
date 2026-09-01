@@ -1,3 +1,13 @@
+#![allow(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing)]
+// This crate is entirely local dev/CI tooling (lint gating, benchmarks,
+// report generation) invoked by `make`/a human at the command line, never
+// a service handling real traffic -- the same "no sensible Result-
+// returning caller to hand a failure to, fail fast and loud" category
+// `apps/server`'s own `fn main()`/bootstrap functions are scoped for, but
+// here it is genuinely the *whole* crate rather than a handful of named
+// functions: there is no production-handler/test-setup split to draw a
+// narrower line through, every file here is the same kind of one-shot
+// build-time tool.
 //! Workspace utility binary. Two subcommands:
 //! - `lint-deps` (P1-1, `ARCHITECTURE.md` §4.1): fails if `git` ever gains
 //!   a real dependency edge toward `auth`/`metadata`, or if

@@ -86,6 +86,7 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     node_id: &str,
@@ -325,9 +326,7 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
         let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone()) else {
             continue; // raced with a concurrent branch delete -- ordinary, not an error
         };
-        let Ok(empty_tree) = Oid::new(git::EMPTY_TREE_OID.to_string()) else {
-            unreachable!("EMPTY_TREE_OID is a hardcoded, always-valid constant");
-        };
+        let empty_tree = Oid::new(git::EMPTY_TREE_OID.to_string()).expect("EMPTY_TREE_OID is a hardcoded, always-valid constant");
         let diff = match git_backend.diff_tree(repo_id, empty_tree, tip.clone()).await {
             Ok(diff) => diff,
             Err(e) => {
@@ -344,6 +343,7 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
 

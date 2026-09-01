@@ -43,6 +43,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[allow(clippy::too_many_arguments)] // one composition-root call site (main.rs); a params-struct would just move the same field count into a second type the caller still fills in by hand.
 pub fn spawn_scheduler(
     pool: PgPool,
     git_backend: Arc<dyn GitBackend>,
@@ -157,29 +158,6 @@ fn is_in_backoff(mirror: &MirrorConfig, now: chrono::DateTime<chrono::Utc>, base
     delay > Duration::ZERO && now < last_attempt + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::retry_delay;
-    use std::time::Duration;
-
-    #[test]
-    fn failure_backoff_doubles_and_is_capped() {
-        let base = Duration::from_secs(10);
-        let max = Duration::from_secs(35);
-        assert_eq!(retry_delay(0, base, max), Duration::ZERO);
-        assert_eq!(retry_delay(1, base, max), Duration::from_secs(10));
-        assert_eq!(retry_delay(2, base, max), Duration::from_secs(20));
-        assert_eq!(retry_delay(3, base, max), Duration::from_secs(35));
-        assert_eq!(retry_delay(31, base, max), Duration::from_secs(35));
-    }
-
-    #[test]
-    fn zero_backoff_keeps_manual_sweeps_immediate() {
-        assert_eq!(retry_delay(4, Duration::ZERO, Duration::from_secs(10)), Duration::ZERO);
-        assert_eq!(retry_delay(4, Duration::from_secs(10), Duration::ZERO), Duration::ZERO);
-    }
-}
-
 pub async fn run_once_with_backoff(
     pool: &PgPool,
     git_backend: &dyn GitBackend,
@@ -223,5 +201,29 @@ pub async fn run_once_with_backoff(
                 tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to claim the mirror lease");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
+mod tests {
+    use super::retry_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn failure_backoff_doubles_and_is_capped() {
+        let base = Duration::from_secs(10);
+        let max = Duration::from_secs(35);
+        assert_eq!(retry_delay(0, base, max), Duration::ZERO);
+        assert_eq!(retry_delay(1, base, max), Duration::from_secs(10));
+        assert_eq!(retry_delay(2, base, max), Duration::from_secs(20));
+        assert_eq!(retry_delay(3, base, max), Duration::from_secs(35));
+        assert_eq!(retry_delay(31, base, max), Duration::from_secs(35));
+    }
+
+    #[test]
+    fn zero_backoff_keeps_manual_sweeps_immediate() {
+        assert_eq!(retry_delay(4, Duration::ZERO, Duration::from_secs(10)), Duration::ZERO);
+        assert_eq!(retry_delay(4, Duration::from_secs(10), Duration::ZERO), Duration::ZERO);
     }
 }
