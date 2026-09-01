@@ -103,4 +103,5 @@
     <include file="0089-agent-run-grant-cascade.sql" relativeToChangelogFile="true"/>
     <include file="0090-required-check-contexts.sql" relativeToChangelogFile="true"/>
     <include file="0091-mirror-failure-backoff.sql" relativeToChangelogFile="true"/>
+    <include file="0092-agent-workspace-merge-request.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
