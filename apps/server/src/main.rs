@@ -12563,6 +12563,176 @@ mod tests {
             assert_eq!(fetched_child["stacked_on"]["status"], "closed", "the child's own detail view must surface the parent's real (abandoned) status");
         }
 
+        /// Task 1.4 of `openspec/changes/cross-repo-change-set`
+        /// (REQ-AGENT-SDD-020): "one hop per repository" when a base
+        /// **change set** merges. `retarget_stacked_children` (proven
+        /// above, single-repo) takes `(parent_mr_id, new_target_repo_id,
+        /// new_target_branch)` with no same-repo restriction on the query
+        /// itself -- only `create_merge_request`'s own validation ties a
+        /// child's `target_repo_id` to its parent's `source_repo_id`,
+        /// which is a *Git* constraint (a branch cannot be targeted from a
+        /// different physical repository), not a same-repository
+        /// restriction on the mechanism. So a cross-repository change set
+        /// is not one new retargeting mechanism -- it is N independent
+        /// same-repository stacks, coordinated only at the workspace/
+        /// change-set level (1.1's own linkage, 1.2's open-side
+        /// orchestration), each retargeting through the exact mechanism
+        /// this test drives twice, once per repository, to prove it
+        /// really does generalize rather than assuming it from reading
+        /// the query. No new production code was needed for this task;
+        /// this test is task 1.4's actual deliverable.
+        #[tokio::test]
+        async fn a_change_sets_two_repositories_each_retarget_independently_when_their_own_base_merges() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("changeset-repo-a")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base
+").await;
+            branch_off_with_commit(&disk_a, "main", "base-a", "a1.txt", b"a1
+").await;
+            branch_off_with_commit(&disk_a, "base-a", "dependent-a", "a2.txt", b"a2
+").await;
+
+            let (repo_b, disk_b) = create_test_repo(&state, &unique("changeset-repo-b")).await;
+            init_branch_with_commit(&disk_b, "main", "f.txt", b"base
+").await;
+            branch_off_with_commit(&disk_b, "main", "base-b", "b1.txt", b"b1
+").await;
+            branch_off_with_commit(&disk_b, "base-b", "dependent-b", "b2.txt", b"b2
+").await;
+
+            let app = build_app(state);
+
+            async fn open_stack(app: &axum::Router, alice: &str, repo_id: RepoId, base_branch: &str, dependent_branch: &str) -> (String, String) {
+                let (_, base) = post_json_as(
+                    app,
+                    Some(alice),
+                    &format!("/repos/{repo_id}/merge-requests"),
+                    serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": base_branch, "target_branch": "main", "title": "base" }),
+                )
+                .await;
+                let base_id = base["id"].as_str().unwrap().to_string();
+                let (_, dependent) = post_json_as(
+                    app,
+                    Some(alice),
+                    &format!("/repos/{repo_id}/merge-requests"),
+                    serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": dependent_branch, "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_id }),
+                )
+                .await;
+                (base_id, dependent["id"].as_str().unwrap().to_string())
+            }
+
+            let (base_a_id, dependent_a_id) = open_stack(&app, &alice, repo_a, "base-a", "dependent-a").await;
+            let (base_b_id, dependent_b_id) = open_stack(&app, &alice, repo_b, "base-b", "dependent-b").await;
+
+            // Merge repo A's own base -- repo B's stack must be completely
+            // untouched by it (the two repositories' change-set members
+            // retarget independently, not as a single joint operation).
+            let (status, merged_a) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{base_a_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged_a}");
+
+            let (status, fetched_dependent_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{dependent_a_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_dependent_a["target_branch"], "main", "repo A's dependent must telescope onto its own base's real target");
+
+            let (status, fetched_dependent_b_untouched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_dependent_b_untouched["target_branch"], "base-b", "merging repo A's base must not retarget repo B's own, independent dependent");
+
+            // Now merge repo B's own base -- proves the second hop, in the
+            // second repository, on its own schedule (a real, independent
+            // Git merge, not a joint transaction).
+            let (status, merged_b) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{base_b_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged_b}");
+
+            let (status, fetched_dependent_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_dependent_b["target_branch"], "main", "repo B's dependent must telescope onto its own base's real target once its own base merges");
+        }
+
+        /// REQ-AGENT-SDD-020's third scenario, at the same two-repository
+        /// scale: a repository whose base was abandoned (closed, not
+        /// merged) is reported via its dependent's own real `stacked_on`
+        /// status, never silently retargeted -- while a *sibling*
+        /// repository in the same change set, whose base did merge,
+        /// telescopes normally. Proves the two repositories' outcomes
+        /// really are independent, not gated on each other.
+        #[tokio::test]
+        async fn a_change_sets_repository_whose_base_did_not_merge_is_reported_while_its_sibling_still_telescopes() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("changeset-repo-a")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base
+").await;
+            branch_off_with_commit(&disk_a, "main", "base-a", "a1.txt", b"a1
+").await;
+            branch_off_with_commit(&disk_a, "base-a", "dependent-a", "a2.txt", b"a2
+").await;
+
+            let (repo_b, disk_b) = create_test_repo(&state, &unique("changeset-repo-b")).await;
+            init_branch_with_commit(&disk_b, "main", "f.txt", b"base
+").await;
+            branch_off_with_commit(&disk_b, "main", "base-b", "b1.txt", b"b1
+").await;
+            branch_off_with_commit(&disk_b, "base-b", "dependent-b", "b2.txt", b"b2
+").await;
+
+            let app = build_app(state);
+
+            let (_, base_a) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "base-a", "target_branch": "main", "title": "base" }),
+            )
+            .await;
+            let base_a_id = base_a["id"].as_str().unwrap();
+            let (_, dependent_a) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "dependent-a", "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_a_id }),
+            )
+            .await;
+            let dependent_a_id = dependent_a["id"].as_str().unwrap();
+
+            let (_, base_b) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_b}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "base-b", "target_branch": "main", "title": "base" }),
+            )
+            .await;
+            let base_b_id = base_b["id"].as_str().unwrap();
+            let (_, dependent_b) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_b}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "dependent-b", "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_b_id }),
+            )
+            .await;
+            let dependent_b_id = dependent_b["id"].as_str().unwrap();
+
+            // Repo A's base merges; repo B's base is abandoned (closed).
+            let (status, merged_a) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{base_a_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged_a}");
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{base_b_id}/close")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, fetched_dependent_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{dependent_a_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_dependent_a["target_branch"], "main", "repo A's own base merged, so its dependent must telescope onto main");
+
+            let (status, fetched_dependent_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_dependent_b["target_branch"], "base-b", "repo B's base was abandoned, not merged -- its dependent must never be retargeted");
+            assert_eq!(fetched_dependent_b["stacked_on"]["status"], "closed", "repo B's dependent must surface its own base's real (abandoned) status, not a guess");
+        }
+
         /// The MCP-facing path (the actual "AI agents can keep going"
         /// motivation this backlog item names) gets the identical
         /// derivation as the REST route.
