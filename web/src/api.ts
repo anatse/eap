@@ -1906,6 +1906,35 @@ export interface SpecChangeSnapshotInfo {
   taken_at: string;
 }
 
+/// One coordinated agent workspace opened against a change (task 1.5,
+/// `openspec/changes/cross-repo-change-set`). There may be several for one
+/// change -- a retry, a different agent, reopened work.
+export interface SpecChangeWorkspaceInfo {
+  id: string;
+  workspace_key: string;
+  branch_prefix: string;
+  /// Branch-creation status only ("CREATING"/"READY"/"PARTIAL"/"FAILED").
+  status: string;
+  repositories: SpecChangeWorkspaceRepositoryInfo[];
+}
+
+export interface SpecChangeWorkspaceRepositoryInfo {
+  repo_id: string;
+  repository_change_id: string;
+  branch_name: string;
+  branch_status: string;
+  branch_error: string | null;
+  merge_request_id: string | null;
+  mr_status: string | null;
+  mr_error: string | null;
+  /// Read live from the merge request itself, never cached -- present only
+  /// once `merge_request_id` is set.
+  merge_request_target_repo_id: string | null;
+  merge_request_target_branch: string | null;
+  merge_request_status: string | null;
+  stacked_on_mr_id: string | null;
+}
+
 export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   proposal: string | null;
   deltas: SpecChangeDeltaInfo[];
@@ -1913,6 +1942,11 @@ export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   scope: string[];
   repository_changes: SpecRepositoryChangeInfo[];
   snapshots: SpecChangeSnapshotInfo[];
+  /// Deliberately carries no aggregate "ready" field: computing that live
+  /// from real merge-request/check state is a separate, not-yet-built
+  /// task (design.md decision Р4) -- the UI must not fabricate one from
+  /// this list itself.
+  workspaces: SpecChangeWorkspaceInfo[];
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --

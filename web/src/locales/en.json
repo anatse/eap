@@ -586,7 +586,11 @@
       "kind_missing_id": "missing id",
       "kind_misplaced_id": "misplaced id",
       "kind_malformed_id": "malformed id"
-    }
+    },
+    "workspaces": "Coordinated workspaces",
+    "workspaces_note": "Each workspace tracks one branch and, once opened, one merge request per implementation repository.",
+    "merge_request": "Merge request",
+    "no_merge_request_yet": "no merge request opened yet"
   },
   "role_bindings_panel": {
     "title": "Role bindings",

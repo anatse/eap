@@ -600,7 +600,11 @@
       "kind_missing_id": "id отсутствует",
       "kind_misplaced_id": "id не на своём месте",
       "kind_malformed_id": "id некорректного формата"
-    }
+    },
+    "workspaces": "Координированные рабочие пространства",
+    "workspaces_note": "Каждое рабочее пространство отслеживает по одной ветке и, после открытия, по одному merge request на каждый репозиторий-реализацию.",
+    "merge_request": "Merge request",
+    "no_merge_request_yet": "merge request ещё не открыт"
   },
   "role_bindings_panel": {
     "title": "Права доступа",

@@ -607,6 +607,47 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
           </ul>
         </div>
       )}
+
+      {detail.workspaces.length > 0 && (
+        <div>
+          <div className="mb-1 font-medium">{t("repo_spec_page.workspaces")}</div>
+          <p className="mb-2 text-muted-foreground">{t("repo_spec_page.workspaces_note")}</p>
+          <div className="flex flex-col gap-2">
+            {detail.workspaces.map((workspace) => (
+              <div key={workspace.id} className="rounded border p-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="font-mono text-[11px]">{workspace.workspace_key}</code>
+                  <Badge variant="outline" className="text-[10px]">{workspace.status}</Badge>
+                </div>
+                <ul className="mt-1.5 flex flex-col gap-1">
+                  {workspace.repositories.map((repo) => (
+                    <li key={repo.repo_id} className="flex flex-wrap items-center gap-2">
+                      <Link to={`/repos/${repo.repo_id}/tree`} className="font-mono text-primary hover:underline">
+                        {repo.branch_name}
+                      </Link>
+                      <Badge variant="outline" className="text-[10px]">{repo.branch_status}</Badge>
+                      {repo.branch_error && <span className="text-destructive">{repo.branch_error}</span>}
+                      {repo.merge_request_id ? (
+                        <>
+                          <Badge variant="outline" className="text-[10px]">{t("repo_spec_page.merge_request")}: {repo.mr_status}</Badge>
+                          {repo.merge_request_status && (
+                            <Link to={`/repos/${repo.merge_request_target_repo_id}/merge-requests/${repo.merge_request_id}`} className="text-primary hover:underline">
+                              {repo.merge_request_status} → {repo.merge_request_target_branch}
+                            </Link>
+                          )}
+                          {repo.mr_error && <span className="text-destructive">{repo.mr_error}</span>}
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">{t("repo_spec_page.no_merge_request_yet")}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -96,7 +96,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use common::{OrgId, RepoId};
+use common::{Error, OrgId, RepoId};
 use metadata::SystemRepositoryRole;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -226,6 +226,49 @@ pub struct SpecChangeResponse {
     pub scope: Vec<Uuid>,
     pub repository_changes: Vec<SpecRepositoryChangeResponse>,
     pub snapshots: Vec<SpecChangeSnapshotResponse>,
+    /// Task 1.5 of `openspec/changes/cross-repo-change-set`: every
+    /// coordinated agent workspace opened against this change (there may
+    /// be several — a retry, a different agent, reopened work), each with
+    /// its own per-repository branch and merge-request state. Deliberately
+    /// carries no aggregate "ready" field: computing that live from real
+    /// merge-request/check state, rather than storing or approximating it
+    /// here, is task 1.3's own scope (design.md decision Р4) — this route
+    /// exposes the facts a reader needs to judge readiness themselves
+    /// until that computation exists.
+    pub workspaces: Vec<SpecChangeWorkspaceResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeWorkspaceResponse {
+    pub id: Uuid,
+    pub workspace_key: String,
+    pub branch_prefix: String,
+    /// Branch-creation status only (`CREATING`/`READY`/`PARTIAL`/`FAILED`)
+    /// — the same status `agentgw::get_workspace` reports, unrelated to
+    /// merge-request/stack readiness.
+    pub status: String,
+    pub repositories: Vec<SpecChangeWorkspaceRepositoryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeWorkspaceRepositoryResponse {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub branch_name: String,
+    pub branch_status: String,
+    pub branch_error: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+    pub mr_status: Option<String>,
+    pub mr_error: Option<String>,
+    /// Present only once a merge request has actually been opened
+    /// (`merge_request_id.is_some()`) — the same target/status/stack
+    /// fields `MergeRequestResponse` itself carries, read fresh from
+    /// `merge_request` rather than cached, matching design.md Р4's "the
+    /// merge requests are the source of truth" rule.
+    pub merge_request_target_repo_id: Option<Uuid>,
+    pub merge_request_target_branch: Option<String>,
+    pub merge_request_status: Option<String>,
+    pub stacked_on_mr_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -315,7 +358,12 @@ fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotRespons
     SpecChangeSnapshotResponse { spec_change_id: s.spec_change_id, repo_id: s.repo_id.as_uuid(), base_sha: s.base_sha, taken_at: s.taken_at }
 }
 
-fn change_response(c: spec::StoredChange, repository_changes: Vec<spec::StoredRepositoryChange>, snapshots: Vec<spec::StoredChangeSnapshot>) -> SpecChangeResponse {
+fn change_response(
+    c: spec::StoredChange,
+    repository_changes: Vec<spec::StoredRepositoryChange>,
+    snapshots: Vec<spec::StoredChangeSnapshot>,
+    workspaces: Vec<SpecChangeWorkspaceResponse>,
+) -> SpecChangeResponse {
     let scope = repository_changes.iter().map(|change| change.repo_id.as_uuid()).collect();
     SpecChangeResponse {
         source_repo_id: c.source_repo_id.as_uuid(),
@@ -329,6 +377,7 @@ fn change_response(c: spec::StoredChange, repository_changes: Vec<spec::StoredRe
         scope,
         repository_changes: repository_changes.into_iter().map(repository_change_response).collect(),
         snapshots: snapshots.into_iter().map(snapshot_response).collect(),
+        workspaces,
     }
 }
 
@@ -580,11 +629,85 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
             };
-            Json(change_response(change, repository_changes, snapshots)).into_response()
+            let workspaces = match list_change_workspaces(&state.db_pool, system_id.as_uuid(), &slug).await {
+                Ok(rows) => rows,
+                Err(e) => return error_response(Error::Other(format!("failed to read coordinated workspaces: {e}"))),
+            };
+            Json(change_response(change, repository_changes, snapshots, workspaces)).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such spec change").into_response(),
         Err(e) => error_response(e),
     }
+}
+
+/// Reads every `agent_workspace` opened against `(system_id, slug)`, each
+/// with its per-repository branch and merge-request state.
+///
+/// **Named, deliberate duplication**, not an oversight: `agentgw`'s own
+/// `AgentGateway::read_workspace_output` reads the same two tables for the
+/// MCP-facing `get_workspace`/`get_workspace_context` tools, but as a
+/// private method on an MCP-request-scoped type it is not reusable from a
+/// plain REST handler without a real refactor (promoting that logic into a
+/// shared store both `agentgw` and `apps/server` depend on — the same
+/// shape `crates/spec`'s own `SpecStore` already is for the spec/change
+/// projections). That refactor is real and worth doing, but is not this
+/// task's own scope; recorded here rather than left silent so it is not
+/// mistaken for an oversight later (§4b's "an acknowledged gap is a known
+/// risk" applied to a small architectural duplication, not test coverage).
+async fn list_change_workspaces(pool: &sqlx::PgPool, system_id: Uuid, slug: &str) -> Result<Vec<SpecChangeWorkspaceResponse>, sqlx::Error> {
+    type WorkspaceRow = (Uuid, String, String, String);
+    let workspaces: Vec<WorkspaceRow> = sqlx::query_as(
+        "SELECT w.id, w.workspace_key, w.branch_prefix, w.status          FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id          WHERE c.system_id = $1 AND c.slug = $2 ORDER BY w.created_at",
+    )
+    .bind(system_id)
+    .bind(slug)
+    .fetch_all(pool)
+    .await?;
+
+    let mut result = Vec::with_capacity(workspaces.len());
+    for (id, workspace_key, branch_prefix, status) in workspaces {
+        type RepoRow = (Uuid, Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>);
+        let repo_rows: Vec<RepoRow> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, branch_name, status, error, merge_request_id, mr_status, mr_error              FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+
+        let mut repositories = Vec::with_capacity(repo_rows.len());
+        for (repo_id, repository_change_id, branch_name, branch_status, branch_error, merge_request_id, mr_status, mr_error) in repo_rows {
+            let mr_live = match merge_request_id {
+                Some(mr_id) => {
+                    type MrRow = (Uuid, String, String, Option<Uuid>);
+                    sqlx::query_as::<_, MrRow>("SELECT target_repo_id, target_branch, status, stacked_on_mr_id FROM merge_request WHERE id = $1")
+                        .bind(mr_id)
+                        .fetch_optional(pool)
+                        .await?
+                }
+                None => None,
+            };
+            let (merge_request_target_repo_id, merge_request_target_branch, merge_request_status, stacked_on_mr_id) = match mr_live {
+                Some((target_repo_id, target_branch, status, stacked_on)) => (Some(target_repo_id), Some(target_branch), Some(status), stacked_on),
+                None => (None, None, None, None),
+            };
+            repositories.push(SpecChangeWorkspaceRepositoryResponse {
+                repo_id,
+                repository_change_id,
+                branch_name,
+                branch_status,
+                branch_error,
+                merge_request_id,
+                mr_status,
+                mr_error,
+                merge_request_target_repo_id,
+                merge_request_target_branch,
+                merge_request_status,
+                stacked_on_mr_id,
+            });
+        }
+        result.push(SpecChangeWorkspaceResponse { id, workspace_key, branch_prefix, status, repositories });
+    }
+    Ok(result)
 }
 
 /// `POST /systems/{id}/spec/changes/{slug}/snapshot` — pin the current

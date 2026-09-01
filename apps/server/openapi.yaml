@@ -3206,9 +3206,13 @@ paths:
       description: >
         Returns the raw proposal, parsed requirement deltas and parsed
         checklist tasks, plus the repositories in scope, their execution
-        lifecycle and immutable baseline snapshots. For an archived change,
-        `slug` is the original active slug rather than the date-prefixed
-        archive directory name.
+        lifecycle, immutable baseline snapshots, and every coordinated
+        agent workspace opened against this change with its per-repository
+        branch and merge-request state (task 1.5). Carries no aggregate
+        "ready" field -- readiness is computed live from real
+        merge-request/check state (task 1.3), never stored. For an
+        archived change, `slug` is the original active slug rather than
+        the date-prefixed archive directory name.
       security:
         - bearerAuth: []
         - basicAuth: []

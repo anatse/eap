@@ -10033,6 +10033,135 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         }
 
+        /// Task 1.5 of `openspec/changes/cross-repo-change-set`: a real
+        /// spec change (imported from a real push, same as the sibling
+        /// test above) with a real coordinated workspace and a real,
+        /// stacked merge request against it, all read back over the
+        /// `GET /systems/{id}/spec/changes/{slug}` route this task
+        /// extends. The workspace/branch rows are inserted directly (no
+        /// REST route creates them yet -- that is 1.2's own scope,
+        /// `agentgw::create_workspace` is MCP-only today), but the merge
+        /// request itself is opened through the real
+        /// `MergeRequestRepository::create`, matching this file's own
+        /// "drive the real artifact" convention. No `ready` field is
+        /// asserted anywhere here -- task 1.3 hasn't computed one yet, and
+        /// this route deliberately does not fabricate it (design.md Р4).
+        #[tokio::test]
+        async fn a_changes_workspaces_and_their_merge_request_links_are_readable_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-workspaces")).await;
+            state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            const PROPOSAL: &str = "# Add release notes
+
+## Why
+Releases need operator-facing notes.
+";
+            const DELTA: &str = "## ADDED Requirements
+
+### Requirement: Releases expose notes
+<!-- id: REQ-REL-003 -->
+Every release MUST expose operator-facing notes.
+
+#### Scenario: Notes are visible
+- **WHEN** an operator opens a release
+- **THEN** the release notes are shown
+";
+            const TASKS: &str = "## Implementation
+
+- [ ] 1.1 Add the release-notes endpoint
+";
+
+            init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let scope_yaml = format!("repositories:\n  - repo_id: {}\n", repo_id.as_uuid());
+            let sha = push_second_commit_with_files(
+                &disk_path,
+                "main",
+                &[
+                    ("openspec/changes/add-release-notes/proposal.md", PROPOSAL),
+                    ("openspec/changes/add-release-notes/tasks.md", TASKS),
+                    ("openspec/changes/add-release-notes/specs/release/spec.md", DELTA),
+                    ("openspec/changes/add-release-notes/scope.yaml", &scope_yaml),
+                ],
+            )
+            .await;
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &sha).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            // Real spec_change/repository_change rows now exist from the
+            // import above; resolve the change's own id to attach a real
+            // workspace to it -- the REST response never exposes this raw
+            // id (slug is the identity), so this is the one place a test
+            // needs to reach past the API for pure fixture wiring.
+            let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'add-release-notes'")
+                .bind(system_id.as_uuid())
+                .fetch_optional(&state.db_pool)
+                .await
+                .unwrap()
+                .expect("spec_change row for add-release-notes must exist after a successful import");
+            let repository_change_id: Uuid =
+                sqlx::query_scalar("SELECT id FROM repository_change WHERE spec_change_id = $1 AND repo_id = $2").bind(spec_change_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+
+            let workspace_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by)                  VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')",
+            )
+            .bind(workspace_id)
+            .bind(system_id.as_uuid())
+            .bind(spec_change_id)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status)                  VALUES ($1, $2, $3, 'agent/workspace/add-release-notes/w1', 'CREATED')",
+            )
+            .bind(workspace_id)
+            .bind(repository_change_id)
+            .bind(repo_id.as_uuid())
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+            // A real merge request, opened through the real repository, then
+            // linked onto the workspace row the same way 1.2's own
+            // `open_change_set` will (task 1.1's own new columns).
+            let mr = state
+                .merge_requests
+                .create(Uuid::new_v4(), repo_id, "main", repo_id, "agent/workspace/add-release-notes/w1", "Add release notes", "", "alice", false, None)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE agent_workspace_repository SET merge_request_id = $3, mr_status = 'OPENED' WHERE workspace_id = $1 AND repo_id = $2")
+                .bind(workspace_id)
+                .bind(repo_id.as_uuid())
+                .bind(mr.id)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let app = build_app(state);
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/add-release-notes")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.get("workspaces").is_some(), "the extended response must carry a workspaces field: {body}");
+            let workspaces = body["workspaces"].as_array().expect("workspaces must be an array");
+            assert_eq!(workspaces.len(), 1);
+            assert_eq!(workspaces[0]["workspace_key"], "w1");
+            assert_eq!(workspaces[0]["status"], "READY");
+            let repositories = workspaces[0]["repositories"].as_array().expect("workspace repositories must be an array");
+            assert_eq!(repositories.len(), 1);
+            let workspace_repo = &repositories[0];
+            assert_eq!(workspace_repo["repo_id"], serde_json::json!(repo_id.as_uuid()));
+            assert_eq!(workspace_repo["branch_status"], "CREATED");
+            assert_eq!(workspace_repo["merge_request_id"], serde_json::json!(mr.id));
+            assert_eq!(workspace_repo["mr_status"], "OPENED");
+            assert_eq!(workspace_repo["merge_request_target_branch"], "main", "live merge-request state must be read fresh, not cached");
+            assert_eq!(workspace_repo["merge_request_status"], "open");
+            assert!(body["workspaces"][0]["ready"].is_null(), "task 1.3's aggregate readiness must not be fabricated here");
+        }
+
         /// The other half of 9b-1b's DoD: a broken change file records an
         /// import error without replacing either projection. The oversized
         /// tasks file is generated from the parser's published limit, so
