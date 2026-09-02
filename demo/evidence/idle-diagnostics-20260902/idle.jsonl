@@ -1,0 +1,48 @@
+{
+  "label": "idle",
+  "timestamp_ms": 1788376438995,
+  "pid": 2704821,
+  "cpu_ticks": 8622,
+  "rss_kib": 160568,
+  "threads": 93
+}
+{
+  "label": "idle",
+  "timestamp_ms": 1788376444008,
+  "pid": 2704821,
+  "cpu_ticks": 8631,
+  "rss_kib": 160612,
+  "threads": 93
+}
+{
+  "label": "idle",
+  "timestamp_ms": 1788376449026,
+  "pid": 2704821,
+  "cpu_ticks": 8639,
+  "rss_kib": 160612,
+  "threads": 93
+}
+{
+  "label": "idle",
+  "timestamp_ms": 1788376454042,
+  "pid": 2704821,
+  "cpu_ticks": 8647,
+  "rss_kib": 160612,
+  "threads": 93
+}
+{
+  "label": "idle",
+  "timestamp_ms": 1788376459057,
+  "pid": 2704821,
+  "cpu_ticks": 8654,
+  "rss_kib": 160612,
+  "threads": 93
+}
+{
+  "label": "idle",
+  "timestamp_ms": 1788376464072,
+  "pid": 2704821,
+  "cpu_ticks": 8661,
+  "rss_kib": 160612,
+  "threads": 93
+}
