@@ -94,7 +94,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use config::AppConfig;
+use config::{AppConfig, IntelligenceBackfillMode};
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
@@ -931,9 +931,10 @@ async fn async_main(cfg: AppConfig) {
     // simply never runs -- semantic search over already-indexed history
     // still works if any exists, but nothing new gets embedded.
     if cfg.intelligence_enabled {
+        tracing::info!(mode = ?cfg.intelligence_backfill_mode, "semantic index backfill mode selected");
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        if cfg.intelligence_backfill_enabled {
+        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
             spawn_index_backfill(backfill_gate.clone(), "semantic-file", semantic_file_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.git_backend.clone(),
@@ -948,7 +949,7 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        if cfg.intelligence_backfill_enabled {
+        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
             spawn_index_backfill(backfill_gate.clone(), "semantic-merge-request", semantic_mr_indexer::backfill_all_merge_requests(
                 state.metadata.clone(),
                 state.merge_requests.clone(),
@@ -958,7 +959,7 @@ async fn async_main(cfg: AppConfig) {
             ));
         }
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        if cfg.intelligence_backfill_enabled {
+        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
             spawn_index_backfill(backfill_gate.clone(), "semantic-specification", semantic_spec_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
@@ -973,7 +974,7 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        if cfg.intelligence_backfill_enabled {
+        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
             spawn_index_backfill(backfill_gate.clone(), "semantic-architecture", semantic_architecture_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
@@ -986,7 +987,7 @@ async fn async_main(cfg: AppConfig) {
                 state.vector_index.clone(),
             ));
         } else {
-            tracing::info!("semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_ENABLED=false)");
+            tracing::info!(mode = "off", "semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_MODE=off)");
         }
     } else {
         tracing::info!("intelligence layer disabled (APP_INTELLIGENCE_ENABLED=false): semantic_indexer consumer not started, embedding model will not load");

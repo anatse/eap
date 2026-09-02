@@ -18,6 +18,25 @@ fn default_embedding_intra_threads() -> usize {
     std::thread::available_parallelism().map(|parallelism| parallelism.get().min(4)).unwrap_or(1)
 }
 
+/// Controls which historical intelligence projections are rebuilt during
+/// startup. `missing` is intentionally the safe default: it preserves
+/// recovery of absent projections while avoiding an operator-surprising full
+/// replay on every ordinary restart. Freshness/coverage checks that make the
+/// distinction between `missing` and `full` exact are added by task 3.2.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IntelligenceBackfillMode {
+    Off,
+    Missing,
+    Full,
+}
+
+impl Default for IntelligenceBackfillMode {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     /// Address the HTTP server binds to, e.g. "0.0.0.0:8080".
@@ -242,11 +261,13 @@ pub struct AppConfig {
     /// on its own first use (`build_state`'s `LazyEmbedder`), same as
     /// today; this flag only stops the *automatic* background path.
     pub intelligence_enabled: bool,
-    /// Whether startup should replay existing semantic rows/files. Keeping
-    /// this separate from `intelligence_enabled` lets a memory-constrained
-    /// node serve semantic search and index new events without launching a
-    /// potentially large historical replay at boot.
-    pub intelligence_backfill_enabled: bool,
+    /// Startup replay policy for existing semantic rows/files. Keeping this
+    /// separate from `intelligence_enabled` lets a memory-constrained node
+    /// serve semantic search and index new events without launching a
+    /// potentially large historical replay at boot. Accepted values are
+    /// `off`, `missing`, and `full`; Figment rejects any other value during
+    /// startup rather than silently selecting an unsafe mode.
+    pub intelligence_backfill_mode: IntelligenceBackfillMode,
     /// Maximum number of repository/index backfills allowed to run at once.
     /// Backfills share the Tantivy writers and the ONNX embedder; a default
     /// of one prevents several whole-repository scans from multiplying their
@@ -369,7 +390,7 @@ impl Default for AppConfig {
             primary_base_url: None,
             strict_org_scoping: true,
             intelligence_enabled: true,
-            intelligence_backfill_enabled: true,
+            intelligence_backfill_mode: IntelligenceBackfillMode::default(),
             index_backfill_concurrency: 1,
             tokio_worker_threads: default_tokio_worker_threads(),
             embedding_intra_threads: default_embedding_intra_threads(),
@@ -451,7 +472,7 @@ mod tests {
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
-        assert!(cfg.intelligence_backfill_enabled);
+        assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Missing);
         assert_eq!(cfg.index_backfill_concurrency, 1);
         assert!(cfg.tokio_worker_threads >= 1);
         assert!(cfg.embedding_intra_threads >= 1);
@@ -479,7 +500,7 @@ mod tests {
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
-            jail.set_env("APP_INTELLIGENCE_BACKFILL_ENABLED", "false");
+            jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "off");
             jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
             jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
             jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
@@ -495,7 +516,7 @@ mod tests {
             assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
-            assert!(!cfg.intelligence_backfill_enabled);
+            assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off);
             assert_eq!(cfg.index_backfill_concurrency, 3);
             assert_eq!(cfg.tokio_worker_threads, 6);
             assert_eq!(cfg.embedding_intra_threads, 2);
@@ -515,6 +536,17 @@ mod tests {
             jail.set_env("APP_CODE_SEARCH_BATCH_BYTES", "1048576");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.code_search_batch_bytes, 1024 * 1024);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn invalid_backfill_mode_is_rejected() {
+        #[allow(clippy::result_large_err)]
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "sometimes");
+            let error = AppConfig::load().expect_err("unknown backfill mode must fail startup validation");
+            assert!(error.to_string().contains("sometimes"));
             Ok(())
         });
     }
