@@ -1,0 +1,8 @@
+{
+  "label": "before-warmup",
+  "timestamp_ms": 1788376402821,
+  "pid": 2704821,
+  "cpu_ticks": 1056,
+  "rss_kib": 147180,
+  "threads": 97
+}

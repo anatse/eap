@@ -382,3 +382,23 @@ touches a non-demo dev session's own state). Jenkins data lives in the
 `demo_jenkins_data` volume — `podman volume rm demo_jenkins_data` for a
 truly fresh instance (a stale one just keeps accumulating demo jobs,
 harmlessly).
+
+
+## Idle-resource diagnostics
+
+Task 4.2 has a separate black-box diagnostic scenario. It records a
+pre-warm-up `/proc` snapshot, waits for every backfill selected by
+`APP_INTELLIGENCE_BACKFILL_MODE` to emit its real `index backfill finished`
+event, then measures the same server PID for a 30-second request-free window.
+The result is a release-style gate: CPU is reported as a percentage of one
+logical CPU, RSS is reported in KiB, and thread growth is reported explicitly.
+There is no automatic restart and a missing log or a breached budget fails the
+scenario. The output folder contains `before-warmup.json`, `warmup-final.json`,
+`idle.csv`, `idle.jsonl` and `result.json`.
+
+```sh
+SERVER_PID_FILE=demo/server.pid \
+  SERVER_LOG=demo/server.log \
+  AGENT_ARTIFACT_DIR=demo/evidence/idle-diagnostics \
+  sh ./demo/scenario_idle_diagnostics.sh
+```

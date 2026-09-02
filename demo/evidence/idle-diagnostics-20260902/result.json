@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-02T19:14:24Z",
+  "status": "passed",
+  "pid": 2704821,
+  "backfill_mode": "off",
+  "warmup": {
+    "status": "observed",
+    "before": {
+      "label": "before-warmup",
+      "timestamp_ms": 1788376402821,
+      "pid": 2704821,
+      "cpu_ticks": 1056,
+      "rss_kib": 147180,
+      "threads": 97
+    },
+    "after": {
+      "label": "warmup-final",
+      "timestamp_ms": 1788376433975,
+      "pid": 2704821,
+      "cpu_ticks": 8613,
+      "rss_kib": 160548,
+      "threads": 93
+    }
+  },
+  "idle": {
+    "duration_seconds": 30,
+    "samples": 6,
+    "start": {
+      "label": "warmup-final",
+      "timestamp_ms": 1788376433975,
+      "pid": 2704821,
+      "cpu_ticks": 8613,
+      "rss_kib": 160548,
+      "threads": 93
+    },
+    "final": {
+      "label": "idle",
+      "timestamp_ms": 1788376464072,
+      "pid": 2704821,
+      "cpu_ticks": 8661,
+      "rss_kib": 160612,
+      "threads": 93
+    },
+    "rss_growth_kib": 64,
+    "cpu_percent_one_logical_cpu": 1.5948,
+    "thread_growth": 0
+  },
+  "budgets": {
+    "rss_growth_kib": 262144,
+    "cpu_percent_one_logical_cpu": 2,
+    "thread_growth": 2
+  },
+  "violations": [],
+  "evidence": {
+    "before_warmup": "before-warmup.json",
+    "warmup_final": "warmup-final.json",
+    "samples": "idle.csv"
+  }
+}
