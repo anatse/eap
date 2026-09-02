@@ -591,6 +591,7 @@ async fn async_main(cfg: AppConfig) {
     let event_producer = EventProducer::new(&cfg.kafka_brokers)
         .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
+    tracing::info!(kafka_producer_clients = EventProducer::process_publisher_count(), "Kafka publisher initialized");
 
     let keycloak = Arc::new(
         KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url, &cfg.keycloak_expected_audience)
