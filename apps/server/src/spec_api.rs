@@ -452,9 +452,11 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         Err(response) => return response,
     };
 
-    let stored = match state.spec.get_specs(repo_id).await {
+    // Task 1.6: an implementation repository resolves to its System's own
+    // specification, so an agent never has to know where the specs live.
+    let stored = match state.spec.resolve_specs_for(repo_id).await {
         Ok(Some(stored)) => stored,
-        Ok(None) => return (StatusCode::NOT_FOUND, "this repository has never declared an openspec/specs/ tree").into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "neither this repository nor its System has declared an openspec/specs/ tree").into_response(),
         Err(e) => return error_response(e),
     };
 
@@ -493,6 +495,11 @@ pub async fn get_spec_status(State(state): State<AppState>, headers: HeaderMap, 
         Err(response) => return response,
     };
 
+    // Deliberately *not* resolved to the System's specification repository
+    // the way the read routes are (task 1.6): this route answers "did this
+    // repository's own last push parse", which is a question about this
+    // repository. Answering it from another repository's import health would
+    // report a status this one does not have.
     let stored = match state.spec.get_specs(repo_id).await {
         Ok(stored) => stored,
         Err(e) => return error_response(e),
@@ -570,9 +577,11 @@ pub async fn get_spec_capability(State(state): State<AppState>, headers: HeaderM
         Err(response) => return response,
     };
 
-    let stored = match state.spec.get_specs(repo_id).await {
+    // Task 1.6: an implementation repository resolves to its System's own
+    // specification, so an agent never has to know where the specs live.
+    let stored = match state.spec.resolve_specs_for(repo_id).await {
         Ok(Some(stored)) => stored,
-        Ok(None) => return (StatusCode::NOT_FOUND, "this repository has never declared an openspec/specs/ tree").into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "neither this repository nor its System has declared an openspec/specs/ tree").into_response(),
         Err(e) => return error_response(e),
     };
 
@@ -600,9 +609,11 @@ pub async fn get_spec_requirement(State(state): State<AppState>, headers: Header
         Err(response) => return response,
     };
 
-    let stored = match state.spec.get_specs(repo_id).await {
+    // Task 1.6: an implementation repository resolves to its System's own
+    // specification, so an agent never has to know where the specs live.
+    let stored = match state.spec.resolve_specs_for(repo_id).await {
         Ok(Some(stored)) => stored,
-        Ok(None) => return (StatusCode::NOT_FOUND, "this repository has never declared an openspec/specs/ tree").into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "neither this repository nor its System has declared an openspec/specs/ tree").into_response(),
         Err(e) => return error_response(e),
     };
 

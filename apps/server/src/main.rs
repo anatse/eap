@@ -10480,6 +10480,70 @@ Every release MUST expose operator-facing notes.
             assert_eq!(first_again.merge_commit_oid, first_merge_commit, "the already-merged repository must not have been merged a second time");
         }
 
+        /// Task 1.6 (**REQ-AGENT-SDD-021**): an implementation repository
+        /// reaches its System's specification without knowing where it is
+        /// stored; a repository outside any System is unchanged and never
+        /// gets a System-level answer invented for it; and a repository
+        /// implementing several Systems is refused rather than guessed.
+        #[tokio::test]
+        async fn an_implementation_repository_resolves_its_systems_specification() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+
+            // The System's SPEC repository, carrying a real projection built
+            // by a real push.
+            let (spec_repo, spec_disk) = create_test_repo(&state, &unique("resolve-spec")).await;
+            state.system_repositories.add(system_id, spec_repo, metadata::SystemRepositoryRole::Spec).await.unwrap();
+            init_branch_with_commit(&spec_disk, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+            let sha = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), spec_repo, "main").await.unwrap();
+            let deps = spec_import_deps(&state);
+            let outcome = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &"0".repeat(40), sha.as_str()).await).await;
+            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
+
+            // An implementation repository with no specs of its own.
+            let (impl_repo, _) = create_test_repo(&state, &unique("resolve-impl")).await;
+            state.system_repositories.add(system_id, impl_repo, metadata::SystemRepositoryRole::Implementation).await.unwrap();
+
+            // A repository in no System at all.
+            let (lone_repo, _) = create_test_repo(&state, &unique("resolve-lone")).await;
+
+            let app = build_app(state.clone());
+
+            // Scenario 1: asking the *implementation* repository answers from
+            // the System's specification, without the caller naming it.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "an implementation repository must reach its System's specification: {body}");
+            assert_eq!(body["scope"], "SYSTEM", "{body}");
+            assert_eq!(body["system_id"], serde_json::json!(system_id.as_uuid()));
+            assert_eq!(body["capabilities"][0]["key"], "release", "{body}");
+
+            // The same resolution reaches a single requirement by its stable id.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec/requirements/REQ-REL-001")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["id"], "REQ-REL-001", "{body}");
+
+            // Scenario 3: a repository in no System answers only from its own
+            // (absent) projection -- no System-level answer is invented.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{lone_repo}/spec")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "a repository outside any System must not be given someone else's specification: {body}");
+
+            // A repository's *own* projection still wins over its System's --
+            // declaring openspec/specs/ is a statement, not something the
+            // System silently overrides.
+            let (status, own) = get_json_as(&app, Some(&alice), &format!("/repos/{spec_repo}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{own}");
+            assert_eq!(own["capabilities"][0]["key"], "release", "{own}");
+
+            // D12: the same repository may implement several Systems. Their
+            // specifications differ, so the ambiguity is refused, not guessed.
+            let second_system = create_system_with_reader(&state, "alice").await;
+            state.system_repositories.add(second_system, impl_repo, metadata::SystemRepositoryRole::Implementation).await.unwrap();
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a repository implementing several Systems must be refused, not guessed at: {body}");
+        }
+
         /// The other half of 9b-1b's DoD: a broken change file records an
         /// import error without replacing either projection. The oversized
         /// tasks file is generated from the parser's published limit, so

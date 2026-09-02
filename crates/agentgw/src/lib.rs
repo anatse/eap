@@ -4182,12 +4182,15 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "list_capabilities", None).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
         let stored = self
             .spec
-            .get_specs(repo_id)
+            .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| McpError::internal_error(format!("failed to read the spec projection: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("this repository has no projected OpenSpec tree", None))?;
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
         let capabilities = stored
             .capabilities
             .into_iter()
@@ -4213,12 +4216,15 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "get_requirement", None).await?;
+        // Task 1.6: an implementation repository resolves to its System's own
+        // specification, so an agent never has to know where the specs live.
+        // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
         let stored = self
             .spec
-            .get_specs(repo_id)
+            .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| McpError::internal_error(format!("failed to read the spec projection: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("this repository has no projected OpenSpec tree", None))?;
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
         let found = stored.capabilities.iter().find_map(|capability| {
             capability
                 .requirements

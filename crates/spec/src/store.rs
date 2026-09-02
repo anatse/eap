@@ -539,6 +539,66 @@ impl SpecStore {
     /// back empty in that case, reflecting the schema honestly rather
     /// than hiding the distinction one layer down (`ArchitectureStore::
     /// get_model`'s own precedent).
+    /// The projection that answers for `repo_id` — its own when it has one,
+    /// otherwise its System's specification repository (task 1.6 of
+    /// `openspec/changes/cross-repo-change-set`, **REQ-AGENT-SDD-021**).
+    ///
+    /// An agent working in an implementation repository must be able to
+    /// reach its System's requirements without knowing where they are
+    /// stored. Resolution order, and why each step is what it is:
+    ///
+    /// 1. **The repository's own projection wins.** A repository that
+    ///    declares its own `openspec/specs/` is making a statement, and
+    ///    answering with the System's specification instead would silently
+    ///    override it.
+    /// 2. Otherwise the repository's System — the one it implements — has
+    ///    its `role = 'SPEC'` repository answer for it.
+    /// 3. A repository in **no** System keeps returning `None`. A
+    ///    System-level answer is never invented where there is no System.
+    ///
+    /// A repository implementing **several** Systems (**D12**: a shared
+    /// library wired into many) is a real ambiguity and is refused rather
+    /// than guessed — those Systems have different specifications, and
+    /// picking one silently is precisely the arbitrariness this codebase
+    /// removes wherever it finds it.
+    ///
+    /// Lives here rather than in either caller because `apps/server`'s REST
+    /// routes and `crates/agentgw`'s MCP tools must resolve identically: a
+    /// second copy is how one of them quietly starts answering a different
+    /// question.
+    pub async fn resolve_specs_for(&self, repo_id: RepoId) -> Result<Option<StoredSpecs>> {
+        if let Some(own) = self.get_specs(repo_id).await? {
+            return Ok(Some(own));
+        }
+
+        let systems: Vec<Uuid> = sqlx::query_scalar("SELECT system_id FROM system_repository WHERE repo_id = $1 AND role <> 'SPEC' ORDER BY system_id")
+            .bind(repo_id.as_uuid())
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to resolve this repository's Systems: {e}")))?;
+        let system_id = match systems.as_slice() {
+            [] => return Ok(None),
+            [only] => *only,
+            several => {
+                return Err(Error::Conflict(format!(
+                    "repository {repo_id} implements {} Systems ({}), which have different specifications -- name the System you mean instead of having one guessed",
+                    several.len(),
+                    several.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
+                )))
+            }
+        };
+
+        let spec_repo: Option<Uuid> = sqlx::query_scalar("SELECT repo_id FROM system_repository WHERE system_id = $1 AND role = 'SPEC'")
+            .bind(system_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to resolve the System's specification repository: {e}")))?;
+        match spec_repo {
+            Some(spec_repo_id) => self.get_specs(RepoId::new(spec_repo_id)).await,
+            None => Ok(None),
+        }
+    }
+
     pub async fn get_specs(&self, repo_id: RepoId) -> Result<Option<StoredSpecs>> {
         let Some((system_id, scope, source_sha, last_good_sha, parse_error)) = sqlx::query_as::<_, (Option<Uuid>, String, String, Option<String>, Option<String>)>(
             "SELECT system_id, scope, source_sha, last_good_sha, parse_error FROM spec_source WHERE repo_id = $1",
