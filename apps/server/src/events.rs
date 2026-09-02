@@ -258,17 +258,27 @@ impl EventProducer {
     /// dropping every event with no error if we depended on it. Idempotent:
     /// "already exists" from a concurrent creator is not an error.
     pub async fn new(brokers: &str) -> Result<Self, String> {
-        let producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", brokers)
-            .set("message.timeout.ms", "5000")
-            .create()
-            .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
+        let brokers = brokers.to_owned();
+        let publisher = PROCESS_PUBLISHER
+            .get_or_try_init(|| {
+                let brokers = brokers.clone();
+                async move {
+                    let producer: FutureProducer = ClientConfig::new()
+                        .set("bootstrap.servers", &brokers)
+                        .set("message.timeout.ms", "5000")
+                        .create()
+                        .map_err(|e| format!("failed to construct Kafka producer: {e}"))?;
+                    PROCESS_PUBLISHER_CLIENTS_CREATED.fetch_add(1, Ordering::Relaxed);
 
-        for topic in ALL_DOMAIN_EVENT_TOPICS {
-            Self::ensure_topic_exists(brokers, topic).await?;
-        }
+                    for topic in ALL_DOMAIN_EVENT_TOPICS {
+                        Self::ensure_topic_exists(&brokers, topic).await?;
+                    }
 
-        Ok(PROCESS_PUBLISHER.get_or_init(|| Self { producer }).clone())
+                    Ok::<Self, String>(Self { producer })
+                }
+            })
+            .await?;
+        Ok(publisher.clone())
     }
 
     /// Returns the number of producer clients constructed for the process publisher.
