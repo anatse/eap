@@ -31,6 +31,49 @@ pub enum IntelligenceBackfillMode {
     Full,
 }
 
+const MAX_OUTBOX_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+/// Operator-controlled relay timing. The minimum is the shortest fallback
+/// sleep after a drain, the maximum is the upper bound the event-driven relay
+/// may use while idle, and the delivery budget is the promised upper bound
+/// for a newly committed outbox row. Keeping these values in configuration
+/// lets dev, pilot and production choose a measured profile without baking a
+/// broker/latency assumption into the binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxTimingConfig {
+    pub min_idle_interval_ms: u64,
+    pub max_idle_interval_ms: u64,
+    pub max_delivery_delay_ms: u64,
+}
+
+impl OutboxTimingConfig {
+    pub fn validate(self) -> Result<(), String> {
+        if self.min_idle_interval_ms == 0 {
+            return Err("APP_OUTBOX_MIN_IDLE_INTERVAL_MS must be at least 1 ms".to_string());
+        }
+        if self.max_idle_interval_ms < self.min_idle_interval_ms {
+            return Err(format!(
+                "APP_OUTBOX_MAX_IDLE_INTERVAL_MS ({}) must be greater than or equal to APP_OUTBOX_MIN_IDLE_INTERVAL_MS ({})",
+                self.max_idle_interval_ms, self.min_idle_interval_ms
+            ));
+        }
+        if self.max_idle_interval_ms > MAX_OUTBOX_INTERVAL_MS {
+            return Err(format!(
+                "APP_OUTBOX_MAX_IDLE_INTERVAL_MS must not exceed {MAX_OUTBOX_INTERVAL_MS} ms"
+            ));
+        }
+        if self.max_delivery_delay_ms == 0 {
+            return Err("APP_OUTBOX_MAX_DELIVERY_DELAY_MS must be at least 1 ms".to_string());
+        }
+        if self.max_delivery_delay_ms > MAX_OUTBOX_INTERVAL_MS {
+            return Err(format!(
+                "APP_OUTBOX_MAX_DELIVERY_DELAY_MS must not exceed {MAX_OUTBOX_INTERVAL_MS} ms"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for IntelligenceBackfillMode {
     fn default() -> Self {
         Self::Missing
@@ -268,6 +311,14 @@ pub struct AppConfig {
     /// `off`, `missing`, and `full`; Figment rejects any other value during
     /// startup rather than silently selecting an unsafe mode.
     pub intelligence_backfill_mode: IntelligenceBackfillMode,
+    /// Minimum fallback sleep used by the outbox relay while it is idle.
+    /// `APP_OUTBOX_MIN_IDLE_INTERVAL_MS` is deliberately configurable so a
+    /// pilot can choose its latency/empty-query tradeoff.
+    pub outbox_min_idle_interval_ms: u64,
+    /// Maximum idle fallback interval available to the event-driven relay.
+    pub outbox_max_idle_interval_ms: u64,
+    /// Maximum permitted delivery delay for a newly committed outbox row.
+    pub outbox_max_delivery_delay_ms: u64,
     /// Maximum number of repository/index backfills allowed to run at once.
     /// Backfills share the Tantivy writers and the ONNX embedder; a default
     /// of one prevents several whole-repository scans from multiplying their
@@ -391,6 +442,9 @@ impl Default for AppConfig {
             strict_org_scoping: true,
             intelligence_enabled: true,
             intelligence_backfill_mode: IntelligenceBackfillMode::default(),
+            outbox_min_idle_interval_ms: 250,
+            outbox_max_idle_interval_ms: 5_000,
+            outbox_max_delivery_delay_ms: 2_000,
             index_backfill_concurrency: 1,
             tokio_worker_threads: default_tokio_worker_threads(),
             embedding_intra_threads: default_embedding_intra_threads(),
@@ -421,6 +475,15 @@ impl AppConfig {
             .merge(Env::prefixed("APP_"))
             .extract()
             .map_err(Box::new)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        OutboxTimingConfig {
+            min_idle_interval_ms: self.outbox_min_idle_interval_ms,
+            max_idle_interval_ms: self.outbox_max_idle_interval_ms,
+            max_delivery_delay_ms: self.outbox_max_delivery_delay_ms,
+        }
+        .validate()
     }
 }
 
@@ -473,6 +536,9 @@ mod tests {
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
         assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Missing);
+        assert_eq!(cfg.outbox_min_idle_interval_ms, 250);
+        assert_eq!(cfg.outbox_max_idle_interval_ms, 5_000);
+        assert_eq!(cfg.outbox_max_delivery_delay_ms, 2_000);
         assert_eq!(cfg.index_backfill_concurrency, 1);
         assert!(cfg.tokio_worker_threads >= 1);
         assert!(cfg.embedding_intra_threads >= 1);
@@ -501,6 +567,9 @@ mod tests {
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
             jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "off");
+            jail.set_env("APP_OUTBOX_MIN_IDLE_INTERVAL_MS", "100");
+            jail.set_env("APP_OUTBOX_MAX_IDLE_INTERVAL_MS", "1500");
+            jail.set_env("APP_OUTBOX_MAX_DELIVERY_DELAY_MS", "800");
             jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
             jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
             jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
@@ -517,6 +586,9 @@ mod tests {
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
             assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off);
+            assert_eq!(cfg.outbox_min_idle_interval_ms, 100);
+            assert_eq!(cfg.outbox_max_idle_interval_ms, 1500);
+            assert_eq!(cfg.outbox_max_delivery_delay_ms, 800);
             assert_eq!(cfg.index_backfill_concurrency, 3);
             assert_eq!(cfg.tokio_worker_threads, 6);
             assert_eq!(cfg.embedding_intra_threads, 2);
@@ -549,5 +621,14 @@ mod tests {
             assert!(error.to_string().contains("sometimes"));
             Ok(())
         });
+    }
+
+    #[test]
+    fn invalid_outbox_timing_is_rejected_before_startup() {
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 0, max_idle_interval_ms: 1, max_delivery_delay_ms: 1 }.validate().is_err());
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 1000, max_idle_interval_ms: 999, max_delivery_delay_ms: 1 }.validate().is_err());
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: MAX_OUTBOX_INTERVAL_MS + 1, max_delivery_delay_ms: 1 }.validate().is_err());
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: 1, max_delivery_delay_ms: 0 }.validate().is_err());
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: 1, max_delivery_delay_ms: MAX_OUTBOX_INTERVAL_MS + 1 }.validate().is_err());
     }
 }

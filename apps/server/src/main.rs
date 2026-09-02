@@ -540,6 +540,7 @@ fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
 
 fn main() {
     let cfg = AppConfig::load().expect("failed to load config");
+    cfg.validate().expect("invalid outbox timing configuration");
     let worker_threads = cfg.tokio_worker_threads.max(1);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
@@ -740,7 +741,11 @@ async fn async_main(cfg: AppConfig) {
     // process; not tied to the axum server's lifetime beyond the process
     // itself (a bare background task, matching the log_consumer binary's
     // own "runs until the process exits" shape).
-    outbox::spawn_relay(state.db_pool.clone(), state.event_producer.clone(), std::time::Duration::from_millis(500));
+    outbox::spawn_relay(
+        state.db_pool.clone(),
+        state.event_producer.clone(),
+        std::time::Duration::from_millis(cfg.outbox_min_idle_interval_ms),
+    );
     // P1-6: the other end of `notify_policy_changed` — every other node's
     // binding/move/rename writes land here as `Authorizer::invalidate`
     // calls on this process's own cache. One consumer per process, same
