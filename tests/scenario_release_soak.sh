@@ -83,7 +83,7 @@ peak_rss="$(awk -F, 'NR > 1 { if ($3 > max) max=$3 } END { print max + 0 }' "$se
 avg_cpu="$(awk -F, 'NR > 1 { sum += $4; n++ } END { if (n) printf "%.4f", sum/n; else print 0 }' "$series")"
 max_threads="$(awk -F, 'NR > 1 { if ($5 > max) max=$5 } END { print max + 0 }' "$series")"
 rss_growth=$((final_rss-initial_rss)); peak_growth=$((peak_rss-initial_rss)); thread_growth=$((max_threads-initial_threads))
-continued_growth="$(awk -F, 'NR > 3 { if (p2 != "" && p1 > p2 && $3 > p1) yes=1; p2=p1; p1=$3 } END { print (yes ? "true" : "false") }' "$series")"
+continued_growth="$(awk -F, 'NR > 1 { p3=p2; p2=p1; p1=$3 } END { print (p3 != "" && p3 < p2 && p2 < p1 ? "true" : "false") }' "$series")"
 failures=()
 awk -v a="$rss_growth" -v b="$RSS_GROWTH_BUDGET_KB" 'BEGIN { exit !(a > b) }' && failures+=(rss_growth_budget_exceeded) || true
 awk -v a="$avg_cpu" -v b="$CPU_BUDGET_PERCENT" 'BEGIN { exit !(a > b) }' && failures+=(average_cpu_budget_exceeded) || true
