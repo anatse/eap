@@ -93,7 +93,7 @@ log_has_finished() {
   # JSON logs are read from the current run's suffix only.  A pre-existing
   # completed line is not evidence that this invocation observed warm-up.
   tail -c +$((BEFORE_LOG_BYTES + 1)) "$SERVER_LOG" 2>/dev/null \
-    | jq -R -s --arg name "$name" '[splits("\n")[] | select(length > 0) | fromjson? | select(.message == "index backfill finished" and .backfill == $name)] | length > 0' \
+    | jq -R -s --arg name "$name" '[split("\n")[] | select(length > 0) | fromjson? | select(.message == "index backfill finished" and .backfill == $name)] | length > 0' \
     | grep -q true
 }
 
