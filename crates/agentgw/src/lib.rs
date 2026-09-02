@@ -1667,7 +1667,7 @@ impl AgentGateway {
             // Keep clone diagnostics in the bounded Job log. Hiding both
             // streams made a real failed validation indistinguishable from
             // an opaque Kubernetes failure in the agent/UI history.
-            "set -eu; git -c http.sslVerify=false clone --quiet {authenticated_clone_url} /tmp/workspace; cd /tmp/workspace; git -c http.sslVerify=false checkout --quiet {sha}; {}",
+            "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {authenticated_clone_url}; git -c http.sslVerify=false fetch --quiet --depth=1 origin {sha}; git checkout --quiet --detach {sha}; {}",
             shell_join(command)
         );
 
