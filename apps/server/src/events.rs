@@ -26,7 +26,8 @@ use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::ClientConfig;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::OnceCell;
 use std::time::Duration;
 
 pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
@@ -240,7 +241,12 @@ pub struct EventProducer {
 /// shares rdkafka's underlying producer and its polling thread; constructing
 /// a new `FutureProducer` for every DLQ consumer would create one permanent
 /// polling thread per consumer even while the process is idle.
-static PROCESS_PUBLISHER: OnceLock<EventProducer> = OnceLock::new();
+static PROCESS_PUBLISHER: OnceCell<EventProducer> = OnceCell::const_new();
+
+/// Diagnostic count of producer clients constructed for the process-lifetime publisher.
+/// A successful process publisher initialization increments this exactly once; retries,
+/// consumer restarts, DLQ sends, and clones do not create another client.
+static PROCESS_PUBLISHER_CLIENTS_CREATED: AtomicUsize = AtomicUsize::new(0);
 
 impl EventProducer {
     /// Constructs the producer and **explicitly provisions the topic** —
@@ -263,6 +269,12 @@ impl EventProducer {
         }
 
         Ok(PROCESS_PUBLISHER.get_or_init(|| Self { producer }).clone())
+    }
+
+    /// Returns the number of producer clients constructed for the process publisher.
+    /// This is intentionally a diagnostic value, not a count of cheap `EventProducer` clones.
+    pub fn process_publisher_count() -> usize {
+        PROCESS_PUBLISHER_CLIENTS_CREATED.load(Ordering::Relaxed)
     }
 
     /// Returns the process publisher used by consumers' DLQ paths. The
