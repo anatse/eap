@@ -464,6 +464,7 @@ async fn build_state(
         mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
         agent_run_budget_config: agentgw::AgentRunBudgetConfig::default(),
+        agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig::default(),
         authorizer,
         keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
@@ -686,6 +687,10 @@ async fn async_main(cfg: AppConfig) {
         cfg.agent_run_budget_high_actions,
     )
     .unwrap_or_else(|error| panic!("invalid Agent Run action-budget configuration: {error}"));
+    state.agent_run_path_policy_config = agentgw::AgentRunPathPolicyConfig::new(
+        cfg.agent_run_allowed_path_globs.split(',').map(str::trim).map(str::to_string).collect(),
+    )
+    .unwrap_or_else(|error| panic!("invalid Agent Run allowed-path configuration: {error}"));
     // The state builder is shared by a large test fixture set and keeps a
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the
@@ -1030,7 +1035,8 @@ async fn async_main(cfg: AppConfig) {
             state.mcp_gateway_enabled.clone(),
         )
         .with_rate_limit_config(state.mcp_rate_limit_config)
-        .with_agent_run_budget_config(state.agent_run_budget_config),
+        .with_agent_run_budget_config(state.agent_run_budget_config)
+        .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone()),
     );
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
@@ -1390,7 +1396,8 @@ fn build_app(state: AppState) -> Router {
                 state.mcp_gateway_enabled.clone(),
             )
             .with_rate_limit_config(state.mcp_rate_limit_config)
-            .with_agent_run_budget_config(state.agent_run_budget_config)),
+            .with_agent_run_budget_config(state.agent_run_budget_config)
+            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())),
         )
         .route(
             "/{*path}",
