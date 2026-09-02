@@ -65,6 +65,12 @@ impl OutboxTimingConfig {
         if self.max_delivery_delay_ms == 0 {
             return Err("APP_OUTBOX_MAX_DELIVERY_DELAY_MS must be at least 1 ms".to_string());
         }
+        if self.max_delivery_delay_ms < self.min_idle_interval_ms {
+            return Err(format!(
+                "APP_OUTBOX_MAX_DELIVERY_DELAY_MS ({}) must be greater than or equal to APP_OUTBOX_MIN_IDLE_INTERVAL_MS ({})",
+                self.max_delivery_delay_ms, self.min_idle_interval_ms
+            ));
+        }
         if self.max_delivery_delay_ms > MAX_OUTBOX_INTERVAL_MS {
             return Err(format!(
                 "APP_OUTBOX_MAX_DELIVERY_DELAY_MS must not exceed {MAX_OUTBOX_INTERVAL_MS} ms"
@@ -629,6 +635,7 @@ mod tests {
         assert!(OutboxTimingConfig { min_idle_interval_ms: 1000, max_idle_interval_ms: 999, max_delivery_delay_ms: 1 }.validate().is_err());
         assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: MAX_OUTBOX_INTERVAL_MS + 1, max_delivery_delay_ms: 1 }.validate().is_err());
         assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: 1, max_delivery_delay_ms: 0 }.validate().is_err());
+        assert!(OutboxTimingConfig { min_idle_interval_ms: 100, max_idle_interval_ms: 100, max_delivery_delay_ms: 99 }.validate().is_err());
         assert!(OutboxTimingConfig { min_idle_interval_ms: 1, max_idle_interval_ms: 1, max_delivery_delay_ms: MAX_OUTBOX_INTERVAL_MS + 1 }.validate().is_err());
     }
 }

@@ -41,10 +41,13 @@
 //! only caller) has no reason to know `record_event`'s own generic
 //! shape.
 
+use crate::config::OutboxTimingConfig;
 use crate::events::EventProducer;
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
+
+const OUTBOX_NOTIFY_CHANNEL: &str = "platform_outbox";
 
 /// NF-17: writes one generic `outbox` row. Takes `executor: impl
 /// PgExecutor` (not a bare `&PgPool`) specifically so a caller that's
@@ -60,13 +63,23 @@ pub async fn record_event<'e, E>(executor: E, repo_id: Uuid, topic: &str, key: &
 where
     E: sqlx::PgExecutor<'e>,
 {
-    sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
-        .bind(repo_id)
-        .bind(topic)
-        .bind(key)
-        .bind(payload)
-        .execute(executor)
-        .await?;
+    // PostgreSQL delivers NOTIFY only after the surrounding transaction
+    // commits. Keeping the insert and notification in one statement means a
+    // rolled-back event cannot wake the relay for a row that never existed.
+    sqlx::query(
+        "WITH inserted AS (\
+            INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)\
+            RETURNING 1\
+        ) SELECT pg_notify($5, $6) FROM inserted",
+    )
+    .bind(repo_id)
+    .bind(topic)
+    .bind(key)
+    .bind(payload)
+    .bind(OUTBOX_NOTIFY_CHANNEL)
+    .bind(repo_id.to_string())
+    .execute(executor)
+    .await?;
     Ok(())
 }
 
@@ -122,17 +135,67 @@ pub async fn drain_once(pool: &PgPool, producer: &EventProducer, limit: i64) -> 
     Ok(sent)
 }
 
-/// Spawns the background relay loop, polling every `interval` for the
-/// life of the process. `main()` starts exactly one of these; most tests
-/// call [`drain_once`] directly instead, so assertions aren't racing a
-/// background poll's timing.
-pub fn spawn_relay(pool: PgPool, producer: EventProducer, interval: Duration) -> tokio::task::JoinHandle<()> {
+/// Spawns the background relay loop. A committed outbox row wakes the relay
+/// through PostgreSQL LISTEN/NOTIFY; the bounded exponential fallback keeps
+/// delivery live after a lost notification or listener reconnect. `main()`
+/// starts exactly one of these; most tests call [`drain_once`] directly.
+pub fn spawn_relay(pool: PgPool, producer: EventProducer, timing: OutboxTimingConfig) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            if let Err(e) = drain_once(&pool, &producer, 100).await {
-                tracing::error!(error = %e, "outbox relay: drain failed");
+        let min_interval = Duration::from_millis(timing.min_idle_interval_ms);
+        let max_interval = Duration::from_millis(timing.max_idle_interval_ms.min(timing.max_delivery_delay_ms));
+        let mut idle_interval = min_interval;
+        let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
+            Ok(mut listener) => {
+                if let Err(error) = listener.listen(OUTBOX_NOTIFY_CHANNEL).await {
+                    tracing::warn!(%error, "outbox relay: LISTEN setup failed; using fallback drain");
+                    None
+                } else {
+                    Some(listener)
+                }
             }
-            tokio::time::sleep(interval).await;
+            Err(error) => {
+                tracing::warn!(%error, "outbox relay: listener connection failed; using fallback drain");
+                None
+            }
+        };
+        loop {
+            let mut listener_lost = false;
+            if let Some(active_listener) = listener.as_mut() {
+                tokio::select! {
+                    notification = active_listener.recv() => {
+                        if let Err(error) = notification {
+                            tracing::warn!(%error, "outbox relay: LISTEN connection lost; reconnecting");
+                            listener_lost = true;
+                        }
+                    }
+                    _ = tokio::time::sleep(idle_interval) => {}
+                }
+            } else {
+                tokio::time::sleep(idle_interval).await;
+            }
+
+            if listener_lost {
+                listener = None;
+            }
+            match drain_once(&pool, &producer, 100).await {
+                Ok(sent) if sent > 0 => idle_interval = min_interval,
+                Ok(_) => idle_interval = idle_interval.saturating_mul(2).min(max_interval),
+                Err(error) => {
+                    tracing::error!(%error, "outbox relay: drain failed");
+                    idle_interval = idle_interval.saturating_mul(2).min(max_interval);
+                }
+            }
+
+            if listener.is_none() {
+                match sqlx::postgres::PgListener::connect_with(&pool).await {
+                    Ok(mut next) => {
+                        if next.listen(OUTBOX_NOTIFY_CHANNEL).await.is_ok() {
+                            listener = Some(next);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
         }
     })
 }
