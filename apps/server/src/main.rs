@@ -17709,6 +17709,332 @@ Every release MUST expose operator-facing notes.
     /// and the Merge Gate itself use) refuses to merge it until a real
     /// `mark_ready` call flips that flag -- not a convention this test
     /// merely trusts, a real rejection it drives.
+    /// Seeds a bare repository with `main` plus one extra branch, so a
+    /// coordinated workspace's own branch really exists in Git before a
+    /// merge request is opened against it.
+    async fn seed_bare_repo_with_branch(bare_repo_path: &std::path::Path, extra_branch: &str) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let dir = work_dir.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], dir).await;
+        run_git(&["config", "user.email", "test@example.com"], dir).await;
+        run_git(&["config", "user.name", "Test"], dir).await;
+        std::fs::write(work_dir.path().join("seed.txt"), b"seed\n").unwrap();
+        run_git(&["add", "seed.txt"], dir).await;
+        run_git(&["commit", "-m", "seed"], dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
+        run_git(&["checkout", "-b", extra_branch], dir).await;
+        std::fs::write(work_dir.path().join("work.txt"), b"work\n").unwrap();
+        run_git(&["add", "work.txt"], dir).await;
+        run_git(&["commit", "-m", "work"], dir).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), extra_branch], dir).await;
+    }
+
+    /// Builds the real fixture task 1.2's own tool needs: a System, two
+    /// implementation repositories each carrying a real workspace branch, a
+    /// real spec change scoping both, and a coordinated workspace with one
+    /// `CREATED` branch row per repository. Returns
+    /// `(system_id, workspace_id, [(repo_id, repository_change_id); 2])`.
+    async fn change_set_fixture(state: &AppState, subject: &str, branch_name: &str) -> (Uuid, Uuid, Vec<(RepoId, Uuid)>) {
+        let system_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(system_id, None, "Change Set System", common::OrgSlug::new(format!("cs_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+        bind_and_invalidate(state, system_id, subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+
+        let mut repos = Vec::new();
+        for index in 0..2 {
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            state
+                .metadata
+                .create_repository(repo_id, common::RepoPath::new(format!("cs-repo-{index}-{}", Uuid::new_v4().simple())).unwrap(), Some(system_id.as_uuid()), "/tmp/unused")
+                .await
+                .unwrap();
+            seed_bare_repo_with_branch(&state.storage.repo_dir(repo_id), branch_name).await;
+            repos.push(repo_id);
+        }
+
+        // `spec_change.repo_id` is a real FK into `spec_source`, so the SPEC
+        // repository's own projection row has to exist first.
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+            .bind(repos[0].as_uuid())
+            .bind(system_id.as_uuid())
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'add-notes', 'deadbeef')")
+            .bind(spec_change_id)
+            .bind(system_id.as_uuid())
+            .bind(repos[0].as_uuid())
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+        let workspace_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, $4, 'agent/workspace', 'READY', $5)",
+        )
+        .bind(workspace_id)
+        .bind(system_id.as_uuid())
+        .bind(spec_change_id)
+        .bind(format!("w-{}", Uuid::new_v4().simple()))
+        .bind(subject)
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        let mut members = Vec::new();
+        for repo_id in &repos {
+            let repository_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'READY')")
+                .bind(repository_change_id)
+                .bind(spec_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status) VALUES ($1, $2, $3, $4, 'CREATED')",
+            )
+            .bind(workspace_id)
+            .bind(repository_change_id)
+            .bind(repo_id.as_uuid())
+            .bind(branch_name)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+            members.push((*repo_id, repository_change_id));
+        }
+        (system_id.as_uuid(), workspace_id, members)
+    }
+
+    /// Task 1.2 / REQ-AGENT-SDD-018's first two scenarios: one merge request
+    /// per implementation repository, each reachable from its own
+    /// `repository_change`, and a repeat call that returns the same set
+    /// rather than opening a second merge request anywhere.
+    #[tokio::test]
+    async fn mcp_open_change_set_opens_one_merge_request_per_repository_and_is_idempotent() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let subject = "cs-agent";
+        let (system_id, workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/add-notes/w1").await;
+        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_change_set",
+            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
+        )
+        .await;
+        let structured = &opened["result"]["structuredContent"];
+        assert_eq!(structured["status"], serde_json::json!("READY"), "every repository opened, so the set is READY: {opened}");
+        assert_eq!(structured["system_id"], serde_json::json!(system_id));
+        let repositories = structured["repositories"].as_array().unwrap_or_else(|| panic!("expected repositories, got {opened}"));
+        assert_eq!(repositories.len(), 2);
+
+        let mut first_ids = Vec::new();
+        for entry in repositories {
+            assert_eq!(entry["mr_status"], serde_json::json!("OPENED"), "{opened}");
+            let mr_id = entry["merge_request_id"].as_str().expect("each repository must record its own merge request").to_string();
+            // REQ-AGENT-SDD-018: reachable from its own repository_change.
+            let expected = members.iter().find(|(repo, _)| repo.as_uuid().to_string() == entry["repo_id"].as_str().unwrap()).unwrap().1;
+            assert_eq!(entry["repository_change_id"], serde_json::json!(expected));
+            first_ids.push(mr_id);
+        }
+        assert_ne!(first_ids[0], first_ids[1], "the two repositories must get two distinct merge requests");
+
+        // Idempotent: the same call again returns exactly the same set.
+        let session_id = mcp_initialize(&app).await;
+        let again = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_change_set",
+            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
+        )
+        .await;
+        let repeated: Vec<String> = again["result"]["structuredContent"]["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["merge_request_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(repeated, first_ids, "a repeat call must return the same merge requests: {again}");
+
+        // Scoped to this fixture's own repositories: the ephemeral database
+        // is shared by every test in this binary, so a global count would be
+        // measuring other tests' merge requests too.
+        let fixture_repos: Vec<Uuid> = members.iter().map(|(repo, _)| repo.as_uuid()).collect();
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE target_repo_id = ANY($1)")
+            .bind(&fixture_repos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 2, "a repeat call must not have opened a second merge request anywhere");
+    }
+
+    /// REQ-AGENT-SDD-018's third scenario: opening succeeds in one
+    /// repository and fails in another, and the set reports `PARTIAL` with
+    /// each repository's own outcome rather than a success that isn't true.
+    #[tokio::test]
+    async fn mcp_open_change_set_reports_partial_when_one_repository_cannot_open() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let subject = "cs-agent-partial";
+        let (_system_id, workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/add-notes/w1").await;
+
+        // The second repository's branch never got created -- the real state
+        // `create_workspace` records when one repository fails, and the exact
+        // precondition a merge request there cannot satisfy.
+        sqlx::query("UPDATE agent_workspace_repository SET status = 'FAILED', error = 'no baseline' WHERE workspace_id = $1 AND repo_id = $2")
+            .bind(workspace_id)
+            .bind(members[1].0.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_change_set",
+            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
+        )
+        .await;
+        let structured = &opened["result"]["structuredContent"];
+        assert_eq!(structured["status"], serde_json::json!("PARTIAL"), "one repository failed, so the set must not claim success: {opened}");
+
+        let repositories = structured["repositories"].as_array().unwrap();
+        let succeeded = repositories.iter().find(|entry| entry["repo_id"].as_str().unwrap() == members[0].0.as_uuid().to_string()).unwrap();
+        let failed = repositories.iter().find(|entry| entry["repo_id"].as_str().unwrap() == members[1].0.as_uuid().to_string()).unwrap();
+        assert_eq!(succeeded["mr_status"], serde_json::json!("OPENED"), "the healthy repository still opened: {opened}");
+        assert!(succeeded["merge_request_id"].as_str().is_some());
+        assert_eq!(failed["mr_status"], serde_json::json!("FAILED"));
+        assert!(failed["merge_request_id"].is_null(), "a failed repository must record no merge request: {opened}");
+        assert!(
+            failed["mr_error"].as_str().unwrap_or_default().contains("branch was never created"),
+            "the failure must say why, not just that it failed: {opened}"
+        );
+
+        let fixture_repos: Vec<Uuid> = members.iter().map(|(repo, _)| repo.as_uuid()).collect();
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE target_repo_id = ANY($1)")
+            .bind(&fixture_repos)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "the failing repository must not have left a merge request behind");
+    }
+
+    /// The open side of REQ-AGENT-SDD-020: a dependent set stacks on a base
+    /// set one repository at a time, each on that repository's own base
+    /// merge request -- which is what makes 1.4's already-proven
+    /// per-repository retargeting apply to a whole set.
+    #[tokio::test]
+    async fn mcp_open_change_set_stacks_each_repository_on_its_own_base_merge_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let subject = "cs-agent-stack";
+        let (_system_id, base_workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/base/w1").await;
+
+        // A second workspace over the same change and repositories, with its
+        // own branch -- the dependent set.
+        let dependent_workspace_id = Uuid::new_v4();
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM agent_workspace WHERE id = $1").bind(base_workspace_id).fetch_one(&pool).await.unwrap();
+        let system_uuid: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(base_workspace_id).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'dependent', 'agent/workspace', 'READY', $4)")
+            .bind(dependent_workspace_id)
+            .bind(system_uuid)
+            .bind(spec_change_id)
+            .bind(subject)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (repo_id, repository_change_id) in &members {
+            // A real dependent branch, forked from the base branch so the
+            // stack is a real Git stack, not just two rows.
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            let bare = state.storage.repo_dir(*repo_id);
+            run_git(&["clone", bare.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            run_git(&["checkout", "-b", "agent/workspace/dependent/w1", "origin/agent/workspace/base/w1"], dir).await;
+            std::fs::write(work_dir.path().join("dependent.txt"), b"dependent\n").unwrap();
+            run_git(&["add", "dependent.txt"], dir).await;
+            run_git(&["commit", "-m", "dependent"], dir).await;
+            run_git(&["push", "origin", "agent/workspace/dependent/w1"], dir).await;
+
+            sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status) VALUES ($1, $2, $3, 'agent/workspace/dependent/w1', 'CREATED')")
+                .bind(dependent_workspace_id)
+                .bind(repository_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let base = mcp_call_tool(&app, &session_id, Some(&bearer), "open_change_set", serde_json::json!({ "workspace_id": base_workspace_id, "title": "Base set" })).await;
+        assert_eq!(base["result"]["structuredContent"]["status"], serde_json::json!("READY"), "{base}");
+
+        let session_id = mcp_initialize(&app).await;
+        let dependent = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_change_set",
+            serde_json::json!({ "workspace_id": dependent_workspace_id, "stacked_on_workspace_id": base_workspace_id, "title": "Dependent set" }),
+        )
+        .await;
+        assert_eq!(dependent["result"]["structuredContent"]["status"], serde_json::json!("READY"), "{dependent}");
+
+        // Each dependent merge request must target *its own repository's*
+        // base branch, and be stacked on that repository's own base MR --
+        // never on another repository's.
+        for entry in dependent["result"]["structuredContent"]["repositories"].as_array().unwrap() {
+            let repo_uuid = Uuid::parse_str(entry["repo_id"].as_str().unwrap()).unwrap();
+            let mr_id = Uuid::parse_str(entry["merge_request_id"].as_str().unwrap()).unwrap();
+            type MrRow = (String, Option<Uuid>);
+            let (target_branch, stacked_on): MrRow =
+                sqlx::query_as("SELECT target_branch, stacked_on_mr_id FROM merge_request WHERE id = $1").bind(mr_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(target_branch, "agent/workspace/base/w1", "a dependent must target its own repository's base branch: {dependent}");
+            let base_mr_here: Uuid = sqlx::query_scalar("SELECT merge_request_id FROM agent_workspace_repository WHERE workspace_id = $1 AND repo_id = $2")
+                .bind(base_workspace_id)
+                .bind(repo_uuid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(stacked_on, Some(base_mr_here), "each dependent must stack on its own repository's base merge request, not another's");
+        }
+    }
+
     #[tokio::test]
     async fn mcp_open_merge_request_tool_defaults_to_an_unmergeable_draft() {
         let repo_root = tempfile::tempdir().unwrap();

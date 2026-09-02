@@ -1227,6 +1227,35 @@ impl AgentGateway {
         Ok(())
     }
 
+    /// A change set is a **System-level** operation, so its Agent Run is
+    /// validated against the System rather than one repository:
+    /// `agent_run.repo_id` names a single repository by its own schema, and
+    /// a set spans several, so [`AgentGateway::validate_agent_run`]'s own
+    /// per-repository check would reject every repository in the set but
+    /// one. The grant binding -- an Agent Run grant may only ever be used
+    /// with the run it is bound to -- is repository-independent and is
+    /// enforced here unchanged, because that one is a real security gate
+    /// rather than a scoping question.
+    async fn validate_agent_run_for_system(&self, system_id: Uuid, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
+        if let Some(bound_run_id) = bound_run_id {
+            if agent_run_id != Some(bound_run_id) {
+                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
+            }
+        }
+        let Some(agent_run_id) = agent_run_id else { return Ok(()) };
+        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
+        if run.system_id != Some(system_id) {
+            return Err(McpError::invalid_request("agent_run_id is not scoped to this System", None));
+        }
+        if run.subject != subject {
+            return Err(McpError::invalid_request("agent_run_id belongs to another subject", None));
+        }
+        if run.status.is_terminal() {
+            return Err(McpError::invalid_request("agent_run_id is already terminal", None));
+        }
+        Ok(())
+    }
+
     fn validate_bound_run(bound_run_id: Option<Uuid>, requested_run_id: Uuid) -> Result<(), McpError> {
         if let Some(bound_run_id) = bound_run_id {
             if bound_run_id != requested_run_id {
@@ -3020,6 +3049,67 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenChangeSetParams {
+    pub workspace_id: Uuid,
+    /// Stack this whole set on top of another coordinated workspace's own
+    /// merge requests, one repository at a time. Must belong to the same
+    /// System. A repository the base set has no merge request in fails on
+    /// its own, without affecting the rest of the set.
+    #[serde(default)]
+    pub stacked_on_workspace_id: Option<Uuid>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Defaults to `true` for the same reason `open_merge_request` does --
+    /// see that tool's own note on propose-not-merge.
+    #[serde(default = "default_true")]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct OpenChangeSetOutput {
+    pub workspace_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    /// `READY` when every repository has an open merge request, `FAILED`
+    /// when none does, `PARTIAL` otherwise. Computed on every read from the
+    /// per-repository rows below, never stored.
+    pub status: String,
+    pub repositories: Vec<ChangeSetRepositoryOutput>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeSetRepositoryOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub branch_name: String,
+    pub merge_request_id: Option<Uuid>,
+    pub mr_status: Option<String>,
+    pub mr_error: Option<String>,
+}
+
+/// One repository's merge-request opening, as [`AgentGateway::open_one_merge_request`]
+/// takes it. A struct rather than a long argument list because both callers
+/// build it from quite different sources (a tool's own params, versus one
+/// row of a coordinated workspace).
+struct OpenMergeRequestSpec<'a> {
+    repo_id: RepoId,
+    source_branch: &'a str,
+    /// `None` means the repository's own default branch.
+    target_branch: Option<&'a str>,
+    stacked_on_mr_id: Option<Uuid>,
+    title: &'a str,
+    description: &'a str,
+    is_draft: bool,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct OpenMergeRequestOutput {
     pub id: Uuid,
@@ -4601,6 +4691,207 @@ impl AgentGateway {
         Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
     }
 
+    /// Task 1.2 of `openspec/changes/cross-repo-change-set`
+    /// (REQ-AGENT-SDD-018): opens one merge request per implementation
+    /// repository of a coordinated workspace, as one named set.
+    ///
+    /// **A cross-repository set is N independent same-repository merge
+    /// requests**, not one merge request spanning repositories -- Git has no
+    /// cross-repository transaction, and a branch cannot be targeted from a
+    /// different physical repository. This tool is the coordination, not a
+    /// new kind of merge request: each repository's own opening goes through
+    /// [`AgentGateway::open_one_merge_request`], the exact path
+    /// `open_merge_request` uses, so the set can never become a way around
+    /// that path's own checks.
+    ///
+    /// **Partial failure stays visible** (the same discipline
+    /// `create_workspace` already applies to branches): one repository
+    /// failing never aborts the others, each records its own `mr_status`
+    /// and `mr_error`, and the set reports `PARTIAL` rather than a
+    /// success that isn't true.
+    ///
+    /// **Idempotent by the row that already exists** (`design.md` Р1): the
+    /// workspace's own `(workspace_id, repo_id)` row is the key, so a repeat
+    /// call returns the merge requests already recorded and never opens a
+    /// second one anywhere.
+    #[tool(name = "open_change_set", description = "Open one merge request per implementation repository of a coordinated workspace, as one set")]
+    async fn open_change_set(
+        &self,
+        Parameters(params): Parameters<OpenChangeSetParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<OpenChangeSetOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if params.title.is_empty() {
+            return Err(McpError::invalid_request("title must not be empty", None));
+        }
+
+        type WorkspaceIdentity = (Uuid, String);
+        let (system_id, slug): WorkspaceIdentity =
+            sqlx::query_as("SELECT w.system_id, c.slug FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id WHERE w.id = $1")
+                .bind(params.workspace_id)
+                .fetch_optional(&self.db_pool)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+                .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Write, "open_change_set").await?;
+
+        self.validate_agent_run_for_system(system_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, &claims.subject, "open_change_set", &[], false, false, false).await?;
+        }
+
+        // A base set must belong to the same System: stacking across Systems
+        // is meaningless coordination and would let a caller with standing on
+        // one System name merge requests in another.
+        let base_merge_requests: HashMap<Uuid, Uuid> = match params.stacked_on_workspace_id {
+            Some(base_id) => {
+                let base_system: Option<Uuid> = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1")
+                    .bind(base_id)
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the base workspace: {e}"), None))?;
+                match base_system {
+                    None => return Err(McpError::invalid_request(format!("no workspace {base_id} exists to stack on"), None)),
+                    Some(other) if other != system_id => {
+                        return Err(McpError::invalid_request(format!("workspace {base_id} belongs to a different System and cannot be a base for this set"), None))
+                    }
+                    Some(_) => {}
+                }
+                sqlx::query_as::<_, (Uuid, Uuid)>("SELECT repo_id, merge_request_id FROM agent_workspace_repository WHERE workspace_id = $1 AND merge_request_id IS NOT NULL")
+                    .bind(base_id)
+                    .fetch_all(&self.db_pool)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to read the base set's merge requests: {e}"), None))?
+                    .into_iter()
+                    .collect()
+            }
+            None => HashMap::new(),
+        };
+
+        type MemberRow = (Uuid, Uuid, String, String, Option<Uuid>);
+        let members: Vec<MemberRow> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, branch_name, status, merge_request_id \
+             FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id",
+        )
+        .bind(params.workspace_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to read workspace repositories: {e}"), None))?;
+        if members.is_empty() {
+            return Err(McpError::invalid_request("this workspace has no repositories to open merge requests in", None));
+        }
+
+        for (repo_id_raw, _repository_change_id, branch_name, branch_status, existing_mr) in &members {
+            // Idempotent: this workspace already recorded a merge request for
+            // this repository, so return it rather than opening a second.
+            if existing_mr.is_some() {
+                continue;
+            }
+            let repo_id = RepoId::new(*repo_id_raw);
+            if branch_status != "CREATED" {
+                self.record_change_set_failure(params.workspace_id, repo_id, &format!("no merge request opened: this repository's workspace branch was never created (branch status {branch_status})")).await?;
+                continue;
+            }
+            let stacked_on_mr_id = match params.stacked_on_workspace_id {
+                Some(base_id) => match base_merge_requests.get(repo_id_raw) {
+                    Some(mr_id) => Some(*mr_id),
+                    None => {
+                        self.record_change_set_failure(params.workspace_id, repo_id, &format!("no merge request opened: base workspace {base_id} has no merge request in this repository to stack on")).await?;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            if let Err(error) = self.authorize_tool(&claims, repo_id, Action::Write, "open_change_set", None).await {
+                self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string()).await?;
+                continue;
+            }
+            let meta = ProvenanceMeta {
+                model_id: params.model_id.clone(),
+                session_id: Self::session_id_header(&parts),
+                prompt_hash: params.prompt_hash.clone(),
+                agent_run_id: params.agent_run_id,
+                ..Default::default()
+            };
+            let spec = OpenMergeRequestSpec {
+                repo_id,
+                source_branch: branch_name,
+                target_branch: None,
+                stacked_on_mr_id,
+                title: &params.title,
+                description: &params.description,
+                is_draft: params.is_draft,
+            };
+            match self.open_one_merge_request(&claims, kind, "open_change_set", spec, meta).await {
+                Ok(mr) => {
+                    sqlx::query("UPDATE agent_workspace_repository SET merge_request_id = $3, mr_status = 'OPENED', mr_error = NULL, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2")
+                        .bind(params.workspace_id)
+                        .bind(repo_id.as_uuid())
+                        .bind(mr.id)
+                        .execute(&self.db_pool)
+                        .await
+                        .map_err(|e| McpError::internal_error(format!("merge request {} was opened but could not be recorded: {e}", mr.id), None))?;
+                }
+                Err(error) => self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string()).await?,
+            }
+        }
+
+        self.read_change_set_output(params.workspace_id, system_id, slug).await.map(Json)
+    }
+
+    async fn record_change_set_failure(&self, workspace_id: Uuid, repo_id: RepoId, error: &str) -> Result<(), McpError> {
+        sqlx::query("UPDATE agent_workspace_repository SET mr_status = 'FAILED', mr_error = $3, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2")
+            .bind(workspace_id)
+            .bind(repo_id.as_uuid())
+            .bind(error)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to record a change-set failure: {e}"), None))?;
+        Ok(())
+    }
+
+    /// The set's own status is **computed here, never stored** (`design.md`
+    /// Р4): `agent_workspace.status` means branch creation, a different
+    /// lifecycle entirely (Р3), and a second stored status would be one more
+    /// thing able to disagree with the merge requests themselves.
+    async fn read_change_set_output(&self, workspace_id: Uuid, system_id: Uuid, slug: String) -> Result<OpenChangeSetOutput, McpError> {
+        type MemberRow = (Uuid, Uuid, String, Option<Uuid>, Option<String>, Option<String>);
+        let rows: Vec<MemberRow> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, branch_name, merge_request_id, mr_status, mr_error \
+             FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to read the change set: {e}"), None))?;
+
+        let statuses: Vec<&str> = rows.iter().map(|row| row.4.as_deref().unwrap_or("PENDING")).collect();
+        let status = if statuses.iter().all(|value| *value == "OPENED") {
+            "READY"
+        } else if statuses.iter().all(|value| *value == "FAILED") {
+            "FAILED"
+        } else {
+            "PARTIAL"
+        };
+        Ok(OpenChangeSetOutput {
+            workspace_id,
+            system_id,
+            slug,
+            status: status.to_string(),
+            repositories: rows
+                .into_iter()
+                .map(|(repo_id, repository_change_id, branch_name, merge_request_id, mr_status, mr_error)| ChangeSetRepositoryOutput {
+                    repo_id,
+                    repository_change_id,
+                    branch_name,
+                    merge_request_id,
+                    mr_status,
+                    mr_error,
+                })
+                .collect(),
+        })
+    }
+
     async fn create_or_resume_workspace_branch(&self, claims: &Claims, workspace_id: Uuid, repo_id: RepoId, branch_name: &str, baseline_sha: Option<&str>) -> Result<(), McpError> {
         self.authorize_tool(claims, repo_id, Action::Write, "create_workspace", None).await?;
         let Some(baseline_sha) = baseline_sha else { return Err(McpError::invalid_request(format!("repository {repo_id} has no immutable snapshot baseline"), None)); };
@@ -5541,29 +5832,78 @@ impl AgentGateway {
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
         }
-        let target_branch = if let Some(parent_id) = params.stacked_on_mr_id {
+        let meta = ProvenanceMeta {
+            model_id: params.model_id.clone(),
+            session_id: Self::session_id_header(&parts),
+            prompt_hash: params.prompt_hash.clone(),
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            agent_run_id: params.agent_run_id,
+            ..Default::default()
+        };
+        let mr = self
+            .open_one_merge_request(
+                &claims,
+                kind,
+                "open_merge_request",
+                OpenMergeRequestSpec {
+                    repo_id,
+                    source_branch: &params.source_branch,
+                    target_branch: (!params.target_branch.is_empty()).then_some(params.target_branch.as_str()),
+                    stacked_on_mr_id: params.stacked_on_mr_id,
+                    title: &params.title,
+                    description: &params.description,
+                    is_draft: params.is_draft,
+                },
+                meta,
+            )
+            .await?;
+
+        Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+    }
+
+    /// Opens one repository's merge request: target-branch derivation, the
+    /// real branch-existence check, the `merge_request` insert, the outbox
+    /// event and the provenance record.
+    ///
+    /// **Shared deliberately between `open_merge_request` and
+    /// `open_change_set` rather than duplicated.** A second copy is exactly
+    /// how a guard added to one path silently goes missing from the other,
+    /// and an agent able to reach the weaker path would have bypassed it --
+    /// the set path must never be a way around the single-repository path's
+    /// own checks.
+    async fn open_one_merge_request(
+        &self,
+        claims: &Claims,
+        kind: auth::pat::TokenKind,
+        tool: &str,
+        spec: OpenMergeRequestSpec<'_>,
+        mut meta: ProvenanceMeta,
+    ) -> Result<MergeRequest, McpError> {
+        let repo_id = spec.repo_id;
+        let target_branch = if let Some(parent_id) = spec.stacked_on_mr_id {
             let parent = self.owned_mr(repo_id, parent_id).await?;
             if parent.status != MergeRequestStatus::Open {
                 return Err(McpError::invalid_request(format!("cannot stack on merge request {parent_id}: not open (status: {})", parent.status.as_str()), None));
             }
             parent.source_branch
-        } else if params.target_branch.is_empty() {
+        } else if let Some(branch) = spec.target_branch {
+            branch.to_string()
+        } else {
             match self.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) => branch,
                 Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
                 Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
             }
-        } else {
-            params.target_branch
         };
-        if params.source_branch == target_branch {
+        if spec.source_branch == target_branch {
             return Err(McpError::invalid_request("source and target cannot be the same branch", None));
         }
         // Same real existence check the REST route makes (`resolve_branch_tip`)
         // -- an MR referencing a branch that doesn't actually exist is a
         // caller mistake worth rejecting now, not a broken MR discovered later.
         let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
-        for (label, branch) in [("source_branch", &params.source_branch), ("target_branch", &target_branch)] {
+        for (label, branch) in [("source_branch", spec.source_branch), ("target_branch", target_branch.as_str())] {
             let ref_name = format!("refs/heads/{branch}");
             if !refs.iter().any(|r| r.name == ref_name) {
                 return Err(McpError::invalid_request(format!("{label} {branch:?} does not exist in this repository"), None));
@@ -5577,12 +5917,12 @@ impl AgentGateway {
                 repo_id,
                 &target_branch,
                 repo_id,
-                &params.source_branch,
-                &params.title,
-                &params.description,
+                spec.source_branch,
+                spec.title,
+                spec.description,
                 &claims.subject,
-                params.is_draft,
-                params.stacked_on_mr_id,
+                spec.is_draft,
+                spec.stacked_on_mr_id,
             )
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
@@ -5612,19 +5952,10 @@ impl AgentGateway {
             tracing::error!(error = %e, mr_id = %mr.id, "agent opened merge request but failed to record its outbox event");
         }
 
-        let meta = ProvenanceMeta {
-            model_id: params.model_id.clone(),
-            session_id: Self::session_id_header(&parts),
-            prompt_hash: params.prompt_hash.clone(),
-            repository_change_id: params.repository_change_id,
-            agent_task_id: params.agent_task_id,
-            agent_run_id: params.agent_run_id,
-            merge_request_id: Some(mr.id),
-            ..Default::default()
-        };
-        self.record_provenance(repo_id, &claims.subject, kind, "open_merge_request", &mr.id.to_string(), None, &meta).await;
+        meta.merge_request_id = Some(mr.id);
+        self.record_provenance(repo_id, &claims.subject, kind, tool, &mr.id.to_string(), None, &meta).await;
 
-        Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+        Ok(mr)
     }
 
     /// NF-22. `Action::Read` only — fetching one MR's details needs no
