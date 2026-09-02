@@ -123,6 +123,10 @@ pub struct AppState {
     /// Pilot Track PT-6: operator-provided maximum policy-evaluated actions
     /// per Agent Run, selected by the run's immutable risk class.
     pub agent_run_budget_config: agentgw::AgentRunBudgetConfig,
+    /// Operator-provided path globs for low/medium-risk Agent Runs. This is
+    /// configurable because the repository is a monorepo and production
+    /// deployments may use a different source layout.
+    pub agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig,
     /// Verifies Keycloak-issued JWTs on the git HTTP route (P0-6).
     pub identity_provider: Arc<dyn IdentityProvider>,
     /// Answers "may this identity do this to this resource" (P1-5,

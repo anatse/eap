@@ -440,6 +440,7 @@ mod path_glob_scope_tests {
     fn supports_repository_style_recursive_and_extension_globs() {
         assert!(path_glob_matches("src/lib.rs", "src/**"));
         assert!(path_glob_matches("src/deep/lib.rs", "src/**"));
+        assert!(path_glob_matches("apps/server/src/lib.rs", "**/src/**"));
         assert!(path_glob_matches("src/lib.rs", "*.rs"));
         assert!(!path_glob_matches("src/lib.py", "*.rs"));
     }
@@ -492,6 +493,31 @@ impl Default for RateLimitConfig {
     fn default() -> Self {
         // Safe production defaults: 30-call burst, then one call per ~50s.
         Self { burst: 30.0, refill_per_sec: 0.02 }
+    }
+}
+
+/// Operator-controlled repository path policy for low/medium-risk Agent
+/// Runs. The policy is kept in the gateway rather than embedded in the risk
+/// classifier so monorepositories can describe their real source layout
+/// without changing the classifier or rebuilding the product.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRunPathPolicyConfig {
+    pub allowed_path_globs: Vec<String>,
+}
+
+impl AgentRunPathPolicyConfig {
+    pub fn new(globs: Vec<String>) -> Result<Self, String> {
+        let allowed_path_globs = globs.into_iter().map(|glob| glob.trim().to_string()).filter(|glob| !glob.is_empty()).collect::<Vec<_>>();
+        if allowed_path_globs.is_empty() {
+            return Err("Agent Run allowed path globs must contain at least one non-empty pattern".to_string());
+        }
+        Ok(Self { allowed_path_globs })
+    }
+}
+
+impl Default for AgentRunPathPolicyConfig {
+    fn default() -> Self {
+        Self { allowed_path_globs: vec!["**/src/**".to_string(), "**/tests/**".to_string()] }
     }
 }
 
@@ -707,6 +733,7 @@ pub struct AgentGateway {
     rate_limits: Arc<Mutex<HashMap<String, TokenBucket>>>,
     rate_limit_config: RateLimitConfig,
     agent_run_budget_config: AgentRunBudgetConfig,
+    agent_run_path_policy_config: AgentRunPathPolicyConfig,
 }
 
 impl AgentGateway {
@@ -771,6 +798,7 @@ impl AgentGateway {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             rate_limit_config: RateLimitConfig::default(),
             agent_run_budget_config: AgentRunBudgetConfig::default(),
+            agent_run_path_policy_config: AgentRunPathPolicyConfig::default(),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -789,6 +817,20 @@ impl AgentGateway {
     pub fn with_agent_run_budget_config(mut self, config: AgentRunBudgetConfig) -> Self {
         self.agent_run_budget_config = config;
         self
+    }
+
+    /// Applies the operator-controlled low/medium-risk path allowlist. High
+    /// risk decisions keep the classifier's empty path set and remain gated.
+    pub fn with_agent_run_path_policy_config(mut self, config: AgentRunPathPolicyConfig) -> Self {
+        self.agent_run_path_policy_config = config;
+        self
+    }
+
+    fn apply_agent_run_path_policy(&self, mut decision: RiskDecision) -> RiskDecision {
+        if decision.risk_class != metadata::RiskClass::High {
+            decision.allowed_path_globs = self.agent_run_path_policy_config.allowed_path_globs.clone();
+        }
+        decision
     }
 
     /// NF-21: flips the kill-switch — `false` refuses every subsequent
@@ -1301,7 +1343,7 @@ impl AgentGateway {
         facts.contains_deletion |= contains_deletion;
         facts.contains_binary |= contains_binary;
         facts.changes_permission_mode |= changes_permission_mode;
-        let decision = metadata::evaluate_risk(&facts);
+        let decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&facts));
 
         let (initial_verdict, initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
@@ -6367,7 +6409,7 @@ impl AgentGateway {
             required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
             ..RiskFacts::default()
         };
-        let risk_decision = metadata::evaluate_risk(&risk_facts);
+        let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts));
         let run_id = Uuid::new_v4();
         let new_run = metadata::NewAgentRun {
             id: run_id, repo_id, system_id: params.system_id,
