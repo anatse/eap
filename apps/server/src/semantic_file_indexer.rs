@@ -11,7 +11,7 @@ use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
 use git::{ChangeKind, GitBackend};
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::{Embedder, PgVectorIndex, PROJECTION_FILES};
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
@@ -97,6 +97,7 @@ async fn delete(vector_index: &PgVectorIndex, payload: &[u8]) -> HandlerOutcome 
 
 async fn flush(
     repo_id: RepoId,
+    source_sha: &str,
     embedder: &dyn Embedder,
     vector_index: &PgVectorIndex,
     batch: &mut Vec<(String, String, String)>,
@@ -110,7 +111,7 @@ async fn flush(
         return Err(common::Error::Other(format!("embedder returned {} vectors for {} files", embeddings.len(), batch.len())));
     }
     for ((path, blob_oid, _), embedding) in batch.iter().zip(embeddings.iter()) {
-        vector_index.upsert_file_embedding(repo_id, path, blob_oid, embedder.model_id(), embedding).await?;
+        vector_index.upsert_file_embedding(repo_id, path, source_sha, blob_oid, embedder.model_id(), embedding).await?;
     }
     let count = batch.len();
     batch.clear();
@@ -186,13 +187,13 @@ pub(crate) async fn index(
         batch_bytes += content.len();
         batch.push((change.path, change.new_oid.map(|oid| oid.to_string()).unwrap_or_default(), content));
         if batch_bytes >= MAX_BATCH_BYTES {
-            if let Err(e) = flush(repo_id, embedder, vector_index, &mut batch).await {
+            if let Err(e) = flush(repo_id, &event.new, embedder, vector_index, &mut batch).await {
                 return HandlerOutcome::Retry(format!("failed to index semantic files: {e}"));
             }
             batch_bytes = 0;
         }
     }
-    match flush(repo_id, embedder, vector_index, &mut batch).await {
+    match flush(repo_id, &event.new, embedder, vector_index, &mut batch).await {
         Ok(_) => HandlerOutcome::Handled,
         Err(e) => HandlerOutcome::Retry(format!("failed to index semantic files: {e}")),
     }
@@ -261,17 +262,24 @@ async fn backfill_repository(
             if excluded(&path, bytes.len()) {
                 continue;
             }
+            let blob_oid = entry.oid.to_string();
+            if vector_index
+                .projection_is_current(PROJECTION_FILES, repo_id, &path, Some(tip.as_str()), Some(&blob_oid), embedder.model_id())
+                .await?
+            {
+                continue;
+            }
             let Ok(content) = String::from_utf8(bytes) else { continue };
             batch_bytes += content.len();
-            batch.push((path, entry.oid.to_string(), content));
+            batch.push((path, blob_oid, content));
             if batch_bytes >= MAX_BATCH_BYTES {
-                total += flush(repo_id, embedder, vector_index, &mut batch).await?;
+                total += flush(repo_id, tip.as_str(), embedder, vector_index, &mut batch).await?;
                 batch_bytes = 0;
             }
         }
     }
 
-    total += flush(repo_id, embedder, vector_index, &mut batch).await?;
+    total += flush(repo_id, tip.as_str(), embedder, vector_index, &mut batch).await?;
     Ok(total)
 }
 

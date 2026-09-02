@@ -7,7 +7,7 @@ use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
 use common::{Oid, RepoId};
 use git::GitBackend;
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::{Embedder, PgVectorIndex, PROJECTION_ARCHITECTURE_ELEMENTS};
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use sqlx::PgPool;
@@ -123,7 +123,17 @@ async fn index_repository(
             "architecture projection did not reach pushed revision {expected_sha}"
         )));
     }
-    for batch in rows.chunks(EMBEDDING_BATCH_SIZE) {
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !vector_index
+            .projection_is_current(PROJECTION_ARCHITECTURE_ELEMENTS, repo_id, &row.0.to_string(), Some(&row.4), None, embedder.model_id())
+            .await?
+        {
+            pending.push(row);
+        }
+    }
+    let pending_count = pending.len();
+    for batch in pending.chunks(EMBEDDING_BATCH_SIZE) {
         let passages: Vec<String> = batch
             .iter()
             .map(|(_, stable_id, name, kind, _)| embedding_text(stable_id.as_deref(), name, kind))
@@ -152,7 +162,7 @@ async fn index_repository(
                 .await?;
         }
     }
-    Ok(rows.len())
+    Ok(pending_count)
 }
 
 pub(crate) async fn index(
