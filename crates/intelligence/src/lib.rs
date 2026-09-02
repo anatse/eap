@@ -648,15 +648,96 @@ pub struct PgVectorIndex {
     db_pool: PgPool,
 }
 
+/// The identity of the embedding algorithm and input contract.  Changing
+/// passage construction or dimensions must change this value so `missing`
+/// backfill cannot mistake an old vector for current coverage.
+pub const SEMANTIC_PROJECTION_SCHEMA_VERSION: &str = "v1";
+
+pub const PROJECTION_COMMITS: &str = "commits";
+pub const PROJECTION_FILES: &str = "files";
+pub const PROJECTION_MERGE_REQUESTS: &str = "merge_requests";
+pub const PROJECTION_SPEC_REQUIREMENTS: &str = "spec_requirements";
+pub const PROJECTION_ARCHITECTURE_ELEMENTS: &str = "architecture_elements";
+pub const PROJECTION_DECISIONS: &str = "decisions";
+
 impl PgVectorIndex {
     pub fn new(db_pool: PgPool) -> Self {
         Self { db_pool }
     }
 
+    /// Returns whether one semantic entity has the exact source identity
+    /// requested by the current embedder and passage schema.  This is the
+    /// durable decision used by `missing` startup backfill; the vector row
+    /// itself is deliberately not treated as proof of freshness.
+    pub async fn projection_is_current(
+        &self,
+        projection: &str,
+        repo_id: RepoId,
+        entity_key: &str,
+        source_sha: Option<&str>,
+        source_blob_oid: Option<&str>,
+        model_id: &str,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM semantic_projection_coverage
+                WHERE projection = $1 AND repo_id = $2 AND entity_key = $3
+                  AND source_sha IS NOT DISTINCT FROM $4
+                  AND source_blob_oid IS NOT DISTINCT FROM $5
+                  AND model_id = $6 AND schema_version = $7
+            )",
+        )
+        .bind(projection)
+        .bind(repo_id.as_uuid())
+        .bind(entity_key)
+        .bind(source_sha)
+        .bind(source_blob_oid)
+        .bind(model_id)
+        .bind(SEMANTIC_PROJECTION_SCHEMA_VERSION)
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to check semantic projection coverage: {e}")))
+    }
+
+    /// Records coverage only after the embedding upsert succeeded.  The
+    /// upsert is idempotent on the same identity, so retries cannot create
+    /// duplicate coverage rows.
+    pub async fn record_projection_coverage(
+        &self,
+        projection: &str,
+        repo_id: RepoId,
+        entity_key: &str,
+        source_sha: Option<&str>,
+        source_blob_oid: Option<&str>,
+        model_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO semantic_projection_coverage
+                (projection, repo_id, entity_key, source_sha, source_blob_oid, model_id, schema_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (projection, repo_id, entity_key, model_id) DO UPDATE
+               SET source_sha = EXCLUDED.source_sha,
+                   source_blob_oid = EXCLUDED.source_blob_oid,
+                   schema_version = EXCLUDED.schema_version,
+                   covered_at = now()",
+        )
+        .bind(projection)
+        .bind(repo_id.as_uuid())
+        .bind(entity_key)
+        .bind(source_sha)
+        .bind(source_blob_oid)
+        .bind(model_id)
+        .bind(SEMANTIC_PROJECTION_SCHEMA_VERSION)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record semantic projection coverage: {e}")))?;
+        Ok(())
+    }
+
     /// Stores the embedding for the current content of one path. Replaying
     /// a push is safe: `(repo, path, model)` is the file-content identity,
     /// while `blob_oid` tells readers which exact content was embedded.
-    pub async fn upsert_file_embedding(&self, repo_id: RepoId, path: &str, blob_oid: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
+    pub async fn upsert_file_embedding(&self, repo_id: RepoId, path: &str, source_sha: &str, blob_oid: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
         let vector = pgvector::Vector::from(embedding.to_vec());
         sqlx::query(
             "INSERT INTO file_embedding (repo_id, path, blob_oid, model_id, embedding) VALUES ($1, $2, $3, $4, $5) \
@@ -670,7 +751,7 @@ impl PgVectorIndex {
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a file embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_FILES, repo_id, path, Some(source_sha), Some(blob_oid), model_id).await
     }
 
     /// Removes all model versions of a path after a Git deletion.
@@ -750,7 +831,7 @@ pub async fn upsert_merge_request_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a Merge Request embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_MERGE_REQUESTS, repo_id, &mr_id.to_string(), source_sha, None, model_id).await
     }
 
     /// Semantic nearest-neighbor search over MR title and description,
@@ -823,7 +904,7 @@ pub async fn upsert_spec_requirement_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store an OpenSpec requirement embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_SPEC_REQUIREMENTS, repo_id, &requirement_id.to_string(), Some(source_sha), None, model_id).await
     }
 
     /// Finds OpenSpec requirements by meaning in one repository. ACL
@@ -897,7 +978,7 @@ pub async fn upsert_architecture_element_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store an architecture element embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_ARCHITECTURE_ELEMENTS, repo_id, &element_id.to_string(), Some(source_sha), None, model_id).await
     }
 
     /// Finds architecture model elements by meaning in one repository.
@@ -972,7 +1053,7 @@ pub async fn upsert_decision_record_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a decision record embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_DECISIONS, repo_id, &decision_id.to_string(), commit_sha, None, model_id).await
     }
 
     /// Finds ADR-like decisions by meaning in one repository.
@@ -1029,7 +1110,7 @@ impl VectorIndex for PgVectorIndex {
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a commit embedding: {e}")))?;
-        Ok(())
+        self.record_projection_coverage(PROJECTION_COMMITS, repo_id, sha, Some(sha), None, model_id).await
     }
 
     async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
@@ -1545,6 +1626,26 @@ mod tests {
             let cross = index.search_commits(repo_id, "model-a", &model_b_vector, 10).await.unwrap();
             assert_eq!(cross.len(), 1, "model-a's own vector space must still only contain model-a's row, got {cross:?}");
             assert_eq!(cross[0].sha, "shared-sha");
+        }
+
+        /// OpenSpec task 3.2: coverage is an explicit freshness record, not
+        /// merely the presence of a vector row.  A restart may skip only the
+        /// exact source/blob/model/schema identity that was recorded after a
+        /// successful embedding.
+        #[tokio::test]
+        async fn semantic_projection_coverage_requires_the_exact_source_blob_and_model() {
+            let pool = test_support::ephemeral_db_pool().await;
+            let repo_id = make_repo(&pool).await;
+            let index = PgVectorIndex::new(pool);
+
+            index
+                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .await
+                .unwrap();
+            assert!(index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a").await.unwrap());
+            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-b"), Some("blob-a"), "model-a").await.unwrap());
+            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-b"), "model-a").await.unwrap());
+            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-b").await.unwrap());
         }
     }
 }

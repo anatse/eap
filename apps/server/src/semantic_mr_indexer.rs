@@ -6,7 +6,7 @@
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, MergeRequestOpened, MergeRequestUpdated};
 use git::GitBackend;
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::{Embedder, PgVectorIndex, PROJECTION_MERGE_REQUESTS};
 use metadata::{MergeRequest, MergeRequestRepository, MetadataRepository};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
@@ -66,6 +66,12 @@ async fn index_one(
         .into_iter()
         .find(|reference| reference.name == format!("refs/heads/{}", mr.source_branch))
         .map(|reference| reference.target.to_string());
+    if vector_index
+        .projection_is_current(PROJECTION_MERGE_REQUESTS, mr.target_repo_id, &mr.id.to_string(), source_sha.as_deref(), None, embedder.model_id())
+        .await?
+    {
+        return Ok(());
+    }
     let embeddings = embedder.embed(&[embedding_text(&mr)]).await?;
     let embedding = embeddings
         .into_iter()

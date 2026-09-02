@@ -3,7 +3,7 @@
 //! Git blobs, so writes are indexed synchronously by the MCP tool and this
 //! module backfills rows after a restart.
 
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::{Embedder, PgVectorIndex, PROJECTION_DECISIONS};
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -47,8 +47,19 @@ pub async fn backfill_all(
         }
     };
 
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !vector_index
+            .projection_is_current(PROJECTION_DECISIONS, common::RepoId::new(row.1), &row.0.to_string(), row.4.as_deref(), None, embedder.model_id())
+            .await
+            .unwrap_or(false)
+        {
+            pending.push(row);
+        }
+    }
+
     let mut indexed = 0;
-    for batch in rows.chunks(EMBEDDING_BATCH_SIZE) {
+    for batch in pending.chunks(EMBEDDING_BATCH_SIZE) {
         let passages: Vec<String> = batch
             .iter()
             .map(|(_, _, title, body, _, _, _, _)| embedding_text(title, body))

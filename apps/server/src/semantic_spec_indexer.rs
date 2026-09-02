@@ -9,7 +9,7 @@ use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
 use common::RepoId;
 use git::GitBackend;
-use intelligence::{Embedder, PgVectorIndex};
+use intelligence::{Embedder, PgVectorIndex, PROJECTION_SPEC_REQUIREMENTS};
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use sqlx::PgPool;
@@ -91,7 +91,17 @@ async fn index_repository(pool: &PgPool, embedder: &dyn Embedder, vector_index: 
         return Err(common::Error::Other(format!("OpenSpec projection did not reach pushed revision {expected_sha}")));
     }
 
-    for batch in rows.chunks(EMBEDDING_BATCH_SIZE) {
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !vector_index
+            .projection_is_current(PROJECTION_SPEC_REQUIREMENTS, repo_id, &row.0.to_string(), Some(&row.5), None, embedder.model_id())
+            .await?
+        {
+            pending.push(row);
+        }
+    }
+    let pending_count = pending.len();
+    for batch in pending.chunks(EMBEDDING_BATCH_SIZE) {
         let passages: Vec<String> = batch.iter().map(|(_, capability, key, name, text, _)| embedding_text(capability, key, name, text)).collect();
         let embeddings = embedder.embed(&passages).await?;
         if embeddings.len() != batch.len() {
@@ -103,7 +113,7 @@ async fn index_repository(pool: &PgPool, embedder: &dyn Embedder, vector_index: 
                 .await?;
         }
     }
-    Ok(rows.len())
+    Ok(pending_count)
 }
 
 pub(crate) async fn index(pool: &PgPool, git_backend: &dyn GitBackend, embedder: &dyn Embedder, vector_index: &PgVectorIndex, payload: &[u8]) -> HandlerOutcome {

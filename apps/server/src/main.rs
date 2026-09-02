@@ -16970,8 +16970,8 @@ Every release MUST expose operator-facing notes.
         ];
         let query = "query: deny sign in with an old session but allow the current one".to_string();
         let embeddings = state.embedder.embed(&[query, passages[0].clone(), passages[1].clone()]).await.unwrap();
-        state.vector_index.upsert_file_embedding(repo_id, "src/session.rs", "a".repeat(40).as_str(), state.embedder.model_id(), &embeddings[1]).await.unwrap();
-        state.vector_index.upsert_file_embedding(repo_id, "src/billing.rs", "b".repeat(40).as_str(), state.embedder.model_id(), &embeddings[2]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/session.rs", "source-a", "a".repeat(40).as_str(), state.embedder.model_id(), &embeddings[1]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/billing.rs", "source-b", "b".repeat(40).as_str(), state.embedder.model_id(), &embeddings[2]).await.unwrap();
 
         let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-files-agent", "test agent token", None).await.unwrap();
         let bearer = format!("Bearer {}", agent_token.token);
