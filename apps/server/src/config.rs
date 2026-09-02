@@ -546,7 +546,7 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "sometimes");
             let error = AppConfig::load().expect_err("unknown backfill mode must fail startup validation");
-            assert!(error.to_string().contains("intelligence_backfill_mode"));
+            assert!(error.to_string().contains("sometimes"));
             Ok(())
         });
     }
