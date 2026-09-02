@@ -12,6 +12,7 @@ BINARY=${SERVER_BINARY:-$ROOT_DIR/target/release/server}
 DATABASE_URL_VALUE=${DATABASE_URL:-postgres://platform:platform@127.0.0.1:5432/platform}
 ARTIFACT_DIR=${AGENT_ARTIFACT_DIR:-$ROOT_DIR/demo/evidence/backfill-modes-$(date +%Y%m%d-%H%M%S)}
 PORT_BASE=${BACKFILL_DEMO_PORT_BASE:-18080}
+SEARCH_INDEX_DIR=${APP_SEARCH_INDEX_DIR:-$ARTIFACT_DIR/search-index}
 
 mkdir -p "$ARTIFACT_DIR"
 
@@ -42,7 +43,8 @@ wait_for_backfills() {
 run_mode() {
   mode=$1
   port=$2
-  prefix=$ARTIFACT_DIR/$mode
+  label=$3
+  prefix=$ARTIFACT_DIR/$label
   echo "== starting APP_INTELLIGENCE_BACKFILL_MODE=$mode on :$port =="
   APP_DATABASE_URL="$DATABASE_URL_VALUE" \
   APP_BIND_ADDR="127.0.0.1:$port" \
@@ -50,6 +52,7 @@ run_mode() {
   APP_TLS_ENABLED=false \
   APP_INTELLIGENCE_ENABLED=true \
   APP_INTELLIGENCE_BACKFILL_MODE="$mode" \
+  APP_SEARCH_INDEX_DIR="$SEARCH_INDEX_DIR" \
   APP_REPO_ROOT="$ROOT_DIR/demo/data/repos" \
   APP_SSH_HOST_KEY_PATH="$ROOT_DIR/demo/data/ssh_host_key" \
   APP_VALIDATION_IMAGE_ALLOWLIST="docker.io/alpine/git:latest" \
@@ -82,10 +85,10 @@ run_mode() {
   echo "evidence: $prefix-report.json"
 }
 
-run_mode missing "$PORT_BASE"
-run_mode missing "$((PORT_BASE + 1))"
-run_mode full "$((PORT_BASE + 2))"
-run_mode off "$((PORT_BASE + 3))"
+run_mode missing "$PORT_BASE" first-missing
+run_mode missing "$((PORT_BASE + 1))" repeat-missing
+run_mode full "$((PORT_BASE + 2))" explicit-full
+run_mode off "$((PORT_BASE + 3))" disabled-off
 
 cat >"$ARTIFACT_DIR/README.txt" <<EOF
 Backfill mode acceptance evidence
