@@ -699,7 +699,16 @@ async fn list_change_workspaces(state: &AppState, system_id: Uuid, slug: &str) -
     for (id, workspace_key, branch_prefix, status) in workspaces {
         type RepoRow = (Uuid, Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>);
         let repo_rows: Vec<RepoRow> = sqlx::query_as(
-            "SELECT repo_id, repository_change_id, branch_name, status, error, merge_request_id, mr_status, mr_error              FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id",
+            // Ordered by the position `scope.yaml` declared (migration
+            // `0093`), not by repository id: a coordinated merge walks this
+            // list and stops at the first failure, so the order an author
+            // wrote is visible behaviour rather than an implementation
+            // detail. `repo_id` stays the tiebreaker so the order is total
+            // and stable for rows projected before `0093`.
+            "SELECT awr.repo_id, awr.repository_change_id, awr.branch_name, awr.status, awr.error, awr.merge_request_id, awr.mr_status, awr.mr_error \
+             FROM agent_workspace_repository awr \
+             JOIN repository_change rc ON rc.id = awr.repository_change_id \
+             WHERE awr.workspace_id = $1 ORDER BY rc.position, awr.repo_id",
         )
         .bind(id)
         .fetch_all(pool)
@@ -756,6 +765,121 @@ async fn list_change_workspaces(state: &AppState, system_id: Uuid, slug: &str) -
 /// Each still-open merge request is judged by
 /// [`crate::merge_requests::evaluate_merge_gate_for`] — the same gate the
 /// real merge path runs, not a second opinion about it.
+/// `POST /systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge`
+/// — task 1.7 of `openspec/changes/cross-repo-change-set`
+/// (**REQ-AGENT-SDD-022**): merges a change set as one operation.
+///
+/// **This is coordination, not atomicity, and the distinction is stated
+/// rather than glossed over.** Each repository is an independent Git
+/// merge; there is no transaction spanning them and this route never
+/// pretends otherwise. It proceeds repository by repository, stops at the
+/// first one it cannot merge, and reports exactly what landed and what did
+/// not. A partly merged set is reported as partly merged and can be
+/// resumed by calling this again — resumption falls out of reading merged
+/// state live (design.md Р13) rather than from any stored progress marker.
+///
+/// **Refuses before touching anything when the set is not ready.** If any
+/// unmerged repository is blocked, closed or has no merge request at all,
+/// nothing is merged and the blocking repositories are named — merging
+/// "as far as we can get" into a set that provably cannot complete only
+/// makes the half-landed state larger and harder to reason about.
+pub async fn merge_change_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, slug, workspace_id)): Path<(Uuid, String, Uuid)>,
+) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authorize_system_write(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let workspaces = match list_change_workspaces(&state, system_id.as_uuid(), &slug).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(Error::Other(format!("failed to read coordinated workspaces: {e}"))),
+    };
+    let Some(workspace) = workspaces.into_iter().find(|workspace| workspace.id == workspace_id) else {
+        return (StatusCode::NOT_FOUND, format!("no workspace {workspace_id} belongs to change {slug:?}")).into_response();
+    };
+
+    // Scenario 1: an unready set is refused before any repository is
+    // merged, naming what blocks it. `OPEN` is the only outstanding state
+    // that may proceed -- it means "mergeable, just not merged yet".
+    let blocking: Vec<&SpecChangeOutstandingRepositoryResponse> = workspace.outstanding.iter().filter(|entry| entry.state != "OPEN").collect();
+    if !blocking.is_empty() {
+        let detail = blocking
+            .iter()
+            .map(|entry| format!("{} ({}): {}", entry.repo_id, entry.state, entry.reasons.join("; ")))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return error_response(Error::Conflict(format!("this change set is not ready to merge: {detail}")));
+    }
+
+    let mut merged = Vec::new();
+    let mut failed: Option<MergeChangeSetFailureResponse> = None;
+    for repository in &workspace.repositories {
+        // Resumable: a repository already merged is skipped, not merged
+        // again. Read live, so a merge performed outside this operation
+        // counts exactly the same as one performed by it.
+        if repository.merge_request_status.as_deref() == Some("merged") {
+            continue;
+        }
+        let Some(mr_id) = repository.merge_request_id else { continue };
+        let repo_id = RepoId::new(repository.repo_id);
+        let outcome = match state.merge_requests.get(mr_id).await {
+            Ok(mr) => crate::merge_requests::merge_one(&state, &claims, repo_id, &mr).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(()) => merged.push(repository.repo_id),
+            Err(e) => {
+                // Scenario 2: stop here. The remaining repositories are
+                // deliberately left untouched -- continuing past a failure
+                // would enlarge a set that already cannot complete.
+                failed = Some(MergeChangeSetFailureResponse { repo_id: repository.repo_id, merge_request_id: mr_id, reason: e.to_string() });
+                break;
+            }
+        }
+    }
+
+    // Recomputed from the merge requests themselves, never assembled from
+    // what this call happens to have done (design.md Р13) -- a set merged
+    // half by this call and half elsewhere must read identically.
+    let refreshed = match list_change_workspaces(&state, system_id.as_uuid(), &slug).await {
+        Ok(rows) => rows.into_iter().find(|w| w.id == workspace_id),
+        Err(e) => return error_response(Error::Other(format!("failed to re-read the change set: {e}"))),
+    };
+    let (readiness, outstanding) = match refreshed {
+        Some(workspace) => (workspace.readiness, workspace.outstanding),
+        None => (String::from("BLOCKED"), Vec::new()),
+    };
+
+    let status = if failed.is_some() { StatusCode::CONFLICT } else { StatusCode::OK };
+    (status, Json(MergeChangeSetResponse { workspace_id, merged, failed, readiness, outstanding })).into_response()
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeChangeSetResponse {
+    pub workspace_id: Uuid,
+    /// Repositories this call merged, in the order it merged them.
+    pub merged: Vec<Uuid>,
+    /// The repository the operation stopped at, if any — present exactly
+    /// when the set did not fully land.
+    pub failed: Option<MergeChangeSetFailureResponse>,
+    /// The set's readiness *after* this call, recomputed from the merge
+    /// requests. A partly merged set reads `PARTIALLY_MERGED` here and is
+    /// never reported as `MERGED` (**REQ-AGENT-SDD-022**).
+    pub readiness: String,
+    pub outstanding: Vec<SpecChangeOutstandingRepositoryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeChangeSetFailureResponse {
+    pub repo_id: Uuid,
+    pub merge_request_id: Uuid,
+    pub reason: String,
+}
+
 async fn change_set_readiness(
     state: &AppState,
     repositories: &[SpecChangeWorkspaceRepositoryResponse],

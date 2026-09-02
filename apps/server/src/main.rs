@@ -1264,6 +1264,7 @@ fn build_app(state: AppState) -> Router {
         .route("/systems/{id}/spec/changes", get(spec_api::get_spec_changes))
         .route("/systems/{id}/spec/changes/{slug}", get(spec_api::get_spec_change))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
+        .route("/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", post(spec_api::merge_change_set))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
         .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
@@ -1763,6 +1764,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
@@ -10302,6 +10304,180 @@ Every release MUST expose operator-facing notes.
             let outstanding = workspace["outstanding"].as_array().unwrap();
             assert_eq!(outstanding.len(), 1, "the merged repository must drop out of the outstanding list: {workspace}");
             assert_eq!(outstanding[0]["repo_id"], serde_json::json!(repos[1].0.as_uuid()));
+        }
+
+        /// Task 1.7 (**REQ-AGENT-SDD-022**), all four scenarios against a
+        /// real two-repository change set: an unready set is refused
+        /// without merging anything; the operation stops at the first
+        /// repository it cannot merge; a partly merged set resumes rather
+        /// than restarting; and it is never reported as complete while a
+        /// repository is outstanding.
+        #[tokio::test]
+        async fn merging_a_change_set_stops_at_the_first_failure_and_resumes_without_remerging() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+
+            // Three repositories on purpose: with only two, the failing one
+            // is last and "stops at the first failure" cannot be told apart
+            // from "ran out of repositories" -- the third is what makes the
+            // stop observable.
+            let mut repos = Vec::new();
+            for index in 0..3 {
+                let (repo_id, disk_path) = create_test_repo(&state, &unique(&format!("merge-set-repo-{index}"))).await;
+                init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+                let work = tempfile::tempdir().unwrap();
+                let dir = work.path().to_str().unwrap();
+                run_git(&["clone", disk_path.to_str().unwrap(), "."], dir).await;
+                run_git(&["config", "user.email", "test@example.com"], dir).await;
+                run_git(&["config", "user.name", "Test"], dir).await;
+                run_git(&["checkout", "-b", "agent/workspace/notes/w1"], dir).await;
+                std::fs::write(work.path().join("w.txt"), b"w\n").unwrap();
+                run_git(&["add", "w.txt"], dir).await;
+                run_git(&["commit", "-m", "workspace change"], dir).await;
+                run_git(&["push", "origin", "agent/workspace/notes/w1"], dir).await;
+                repos.push((repo_id, disk_path));
+            }
+            state.system_repositories.add(system_id, repos[0].0, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+                .bind(repos[0].0.as_uuid())
+                .bind(system_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'notes', 'deadbeef')")
+                .bind(spec_change_id)
+                .bind(system_id.as_uuid())
+                .bind(repos[0].0.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let workspace_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')")
+                .bind(workspace_id)
+                .bind(system_id.as_uuid())
+                .bind(spec_change_id)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let mut merge_request_ids = Vec::new();
+            for (position, (repo_id, _)) in repos.iter().enumerate() {
+                let repository_change_id = Uuid::new_v4();
+                // Explicit positions: the merge walks `scope.yaml` order
+                // (migration 0093), so this test's own "first"/"second" mean
+                // the same thing the route means, rather than depending on
+                // how two random UUIDs happen to sort.
+                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status, position) VALUES ($1, $2, $3, 'READY', $4)")
+                    .bind(repository_change_id)
+                    .bind(spec_change_id)
+                    .bind(repo_id.as_uuid())
+                    .bind(i32::try_from(position).unwrap())
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+                let mr = state
+                    .merge_requests
+                    .create(Uuid::new_v4(), *repo_id, "main", *repo_id, "agent/workspace/notes/w1", "Notes", "", "alice", false, None)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status, merge_request_id, mr_status) VALUES ($1, $2, $3, 'agent/workspace/notes/w1', 'CREATED', $4, 'OPENED')")
+                    .bind(workspace_id)
+                    .bind(repository_change_id)
+                    .bind(repo_id.as_uuid())
+                    .bind(mr.id)
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+                merge_request_ids.push(mr.id);
+            }
+
+            let merge_uri = format!("/systems/{system_id}/spec/changes/notes/workspaces/{workspace_id}/merge");
+            let app = build_app(state.clone());
+
+            // Scenario 1: a failing required check in the *second*
+            // repository makes the set unready. The operation must refuse
+            // outright, name what blocks it, and merge nothing at all --
+            // including the first repository, which on its own is fine.
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repos[1].0, "main", false, false, 0, 0, &["ci/build".to_string()], &[])
+                .await
+                .unwrap();
+            let blocked_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[1].0, "agent/workspace/notes/w1").await.unwrap();
+            state
+                .check_runs
+                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Failure), serde_json::json!({}), None, &[])
+                .await
+                .unwrap();
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
+            assert_eq!(status, StatusCode::CONFLICT, "an unready set must be refused: {body}");
+            let first_after_refusal = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
+            assert_eq!(first_after_refusal.status.as_str(), "open", "a refused set must not have merged its healthy repository: {body}");
+
+            // Scenario 2 + 4: clear the check so the set is ready, then make
+            // the *second* repository unmergeable at the Git level only (its
+            // target branch moves under it, so the ref compare-and-swap in
+            // merge_one fails). The operation must merge the first, stop at
+            // the second, and report the set as partly merged -- never
+            // complete.
+            state
+                .check_runs
+                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Success), serde_json::json!({}), None, &[])
+                .await
+                .unwrap();
+            // A conflicting commit on the second repository's own main.
+            let conflict_work = tempfile::tempdir().unwrap();
+            let conflict_dir = conflict_work.path().to_str().unwrap();
+            run_git(&["clone", repos[1].1.to_str().unwrap(), "."], conflict_dir).await;
+            run_git(&["config", "user.email", "test@example.com"], conflict_dir).await;
+            run_git(&["config", "user.name", "Test"], conflict_dir).await;
+            std::fs::write(conflict_work.path().join("w.txt"), b"conflicting\n").unwrap();
+            run_git(&["add", "w.txt"], conflict_dir).await;
+            run_git(&["commit", "-m", "conflicting change on main"], conflict_dir).await;
+            run_git(&["push", "origin", "main"], conflict_dir).await;
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
+            assert_eq!(status, StatusCode::CONFLICT, "the set could not fully land: {body}");
+            assert_eq!(body["merged"].as_array().unwrap().len(), 1, "exactly the first repository must have merged: {body}");
+            assert_eq!(body["merged"][0], serde_json::json!(repos[0].0.as_uuid()));
+            assert_eq!(body["failed"]["repo_id"], serde_json::json!(repos[1].0.as_uuid()), "{body}");
+            assert_eq!(body["readiness"], "PARTIALLY_MERGED", "a partly merged set must never report itself complete: {body}");
+            assert_eq!(body["outstanding"].as_array().unwrap().len(), 2, "both unmerged repositories must be named: {body}");
+
+            let first = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
+            let second = state.merge_requests.get(merge_request_ids[1]).await.unwrap();
+            let third = state.merge_requests.get(merge_request_ids[2]).await.unwrap();
+            assert_eq!(first.status.as_str(), "merged");
+            assert_eq!(second.status.as_str(), "open", "the repository the operation stopped at must be untouched");
+            // The point of the third repository: it sits *after* the failure
+            // in scope order and is perfectly mergeable, so if the operation
+            // had carried on past the failure it would have merged. It must
+            // not have been attempted at all.
+            assert_eq!(third.status.as_str(), "open", "the operation must stop at the first failure, not carry on to later repositories");
+            let first_merge_commit = first.merge_commit_oid.clone();
+
+            // Scenario 3: resolve the conflict, then run the same call
+            // again. It must skip the already-merged repository -- not
+            // merge it a second time -- and finish the set.
+            run_git(&["rm", "w.txt"], conflict_dir).await;
+            run_git(&["commit", "-m", "make room for the workspace change"], conflict_dir).await;
+            run_git(&["push", "origin", "main"], conflict_dir).await;
+
+            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
+            assert_eq!(status, StatusCode::OK, "the resumed set must complete: {body}");
+            assert_eq!(body["merged"].as_array().unwrap().len(), 2, "a resumed call must merge what was left -- and only that: {body}");
+            assert_eq!(body["merged"][0], serde_json::json!(repos[1].0.as_uuid()));
+            assert_eq!(body["merged"][1], serde_json::json!(repos[2].0.as_uuid()));
+            assert_eq!(body["readiness"], "MERGED", "{body}");
+            assert!(body["outstanding"].as_array().unwrap().is_empty(), "{body}");
+
+            let first_again = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
+            assert_eq!(first_again.merge_commit_oid, first_merge_commit, "the already-merged repository must not have been merged a second time");
         }
 
         /// The other half of 9b-1b's DoD: a broken change file records an

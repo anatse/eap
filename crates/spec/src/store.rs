@@ -775,15 +775,23 @@ impl SpecStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to remove repositories no longer in change {:?} scope: {e}", change.slug)))?;
-            for repo_id in repository_ids {
+            for (position, repo_id) in repository_ids.iter().enumerate() {
+                // `position` is declared content -- it is the order
+                // `scope.yaml` lists this repository in, and re-declaring the
+                // scope in a different order must move it. `status` is
+                // emphatically *not* updated here: it is agent-advanced
+                // execution state that a reimport must never reset (**D19**),
+                // which is exactly why this is a targeted `DO UPDATE SET
+                // position` rather than a wholesale upsert.
                 sqlx::query(
-                    "INSERT INTO repository_change (id, spec_change_id, repo_id, status) \
-                     VALUES ($1, $2, $3, 'PLANNED') \
-                     ON CONFLICT (spec_change_id, repo_id) DO NOTHING",
+                    "INSERT INTO repository_change (id, spec_change_id, repo_id, status, position) \
+                     VALUES ($1, $2, $3, 'PLANNED', $4) \
+                     ON CONFLICT (spec_change_id, repo_id) DO UPDATE SET position = EXCLUDED.position",
                 )
                 .bind(Uuid::new_v4())
                 .bind(change_id)
                 .bind(repo_id)
+                .bind(i32::try_from(position).unwrap_or(i32::MAX))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to reconcile repository {repo_id} in change {:?} scope: {e}", change.slug)))?;

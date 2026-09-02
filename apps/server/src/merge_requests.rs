@@ -588,40 +588,53 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
         Ok(mr) => mr,
         Err(e) => return error_response(e),
     };
+
+    match merge_one(&state, &claims, target_repo_id, &mr).await {
+        Ok(merged) => (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// Merges one merge request, end to end: the Merge Gate, the real Git
+/// merge (including the conflict check and the compare-and-swap ref
+/// update), the durability pipeline every direct push also produces, the
+/// `merge_request` row update, provenance, and the retargeting of anything
+/// stacked on it.
+///
+/// **Shared deliberately between the single merge route and a coordinated
+/// change-set merge (task 1.7 of `openspec/changes/cross-repo-change-set`)
+/// rather than duplicated.** This is the same reasoning as
+/// `evaluate_merge_gate_for`, at its highest stakes: a second merge path
+/// that skipped the gate, the conflict check or the ref CAS would not be a
+/// drifting copy, it would be a hole -- and the set path is precisely the
+/// one an agent can reach.
+pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_repo_id: RepoId, mr: &MergeRequest) -> Result<MergeRequest, Error> {
+    let mr_id = mr.id;
     // Fail fast, with a message naming *why*, before doing any git work --
     // the final `merge_into` call re-checks this same precondition
     // atomically at the database layer (see this module's own doc for the
     // narrow race that check exists to bound).
     if mr.status != MergeRequestStatus::Open {
-        return error_response(Error::Conflict(format!("merge request {mr_id} is not open")));
+        return Err(Error::Conflict(format!("merge request {mr_id} is not open")));
     }
     if mr.is_draft {
-        return error_response(Error::Conflict(format!("merge request {mr_id} is still a draft")));
+        return Err(Error::Conflict(format!("merge request {mr_id} is still a draft")));
     }
 
     // P2-9's Merge Gate: approvals + checks, before any git work at all.
     // A real merge conflict (the gate's third dimension) is checked
     // further down, by the merge attempt itself -- see merge_gate's own
     // module doc for why this isn't a separate dry run.
-    let gate_decision = match evaluate_merge_gate_for(&state, &mr).await {
-        Ok(decision) => decision,
-        Err(e) => return error_response(e),
-    };
+    let gate_decision = evaluate_merge_gate_for(state, mr).await?;
     if !gate_decision.allowed {
-        return error_response(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
+        return Err(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
     }
 
     let target_ref_name = format!("refs/heads/{}", mr.target_branch);
-    let target_tip = match resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await {
-        Ok(oid) => oid,
-        Err(e) => return error_response(e),
-    };
+    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await?;
 
     let source_tip = if mr.source_repo_id == target_repo_id {
-        match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
-            Ok(oid) => oid,
-            Err(e) => return error_response(e),
-        }
+        resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?
     } else {
         // §4.6's cross-fork case: the source's tip is not resolvable in
         // the target's own object store via alternates alone (those only
@@ -629,39 +642,32 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
         // for real first.
         let source_ref_name = format!("refs/heads/{}", mr.source_branch);
         let dest_ref = format!("refs/mr-source/{mr_id}");
-        match state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
-            Ok(oid) => oid,
-            Err(e) => return error_response(e),
-        }
+        state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await?
     };
 
-    let base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
-        Ok(base) => base,
-        Err(e) => return error_response(Error::Conflict(format!("{} and {} share no common ancestor: {e}", mr.target_branch, mr.source_branch))),
-    };
+    let base = state
+        .git_backend
+        .merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None)
+        .await
+        .map_err(|e| Error::Conflict(format!("{} and {} share no common ancestor: {e}", mr.target_branch, mr.source_branch)))?;
 
-    let merge_result = match state.git_backend.merge_trees(target_repo_id, base, target_tip.clone(), source_tip.clone(), MergeStrategy::Ort).await {
-        Ok(result) => result,
-        Err(e) => return error_response(e),
-    };
+    let merge_result = state.git_backend.merge_trees(target_repo_id, base, target_tip.clone(), source_tip.clone(), MergeStrategy::Ort).await?;
     if !merge_result.conflicts.is_empty() {
-        return error_response(Error::Conflict(format!("merge conflict in: {}", merge_result.conflicts.join(", "))));
+        return Err(Error::Conflict(format!("merge conflict in: {}", merge_result.conflicts.join(", "))));
     }
 
     let author = Signature { name: claims.display_name().to_string(), email: format!("{}@platform.local", claims.subject) };
     let message = format!("Merge '{}' into {}\n\n{}", mr.source_branch, mr.target_branch, mr.title);
-    let new_commit = match state
+    let new_commit = state
         .git_backend
         .create_commit(target_repo_id, merge_result.tree, &[target_tip.clone(), source_tip.clone()], author, &message)
-        .await
-    {
-        Ok(oid) => oid,
-        Err(e) => return error_response(e),
-    };
+        .await?;
 
-    if let Err(e) = state.git_backend.update_ref(target_repo_id, &target_ref_name, target_tip.clone(), new_commit.clone()).await {
-        return error_response(Error::Conflict(format!("{} moved concurrently, please retry: {e}", mr.target_branch)));
-    }
+    state
+        .git_backend
+        .update_ref(target_repo_id, &target_ref_name, target_tip.clone(), new_commit.clone())
+        .await
+        .map_err(|e| Error::Conflict(format!("{} moved concurrently, please retry: {e}", mr.target_branch)))?;
 
     // The same durability + read-model pipeline a real `git push`'s
     // `post-receive`/`reference-transaction` hooks produce -- so this
@@ -682,7 +688,7 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
         Ok(merged) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
-            publish_mr_updated(&state, &merged).await;
+            publish_mr_updated(state, &merged).await;
             // Stacking: telescope every open child stacked on this MR
             // onto its own real target. Log-and-continue on failure, same
             // posture as the outbox/refs-mirror side effects above this
@@ -692,18 +698,18 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
                 Ok(children) => {
                     for child in &children {
                         tracing::info!(actor = %claims.subject, parent_mr_id = %mr_id, child_mr_id = %child.id, new_target_branch = %child.target_branch, "stacked merge request retargeted after its parent merged");
-                        publish_mr_updated(&state, child).await;
+                        publish_mr_updated(state, child).await;
                     }
                 }
                 Err(e) => tracing::error!(error = %e, parent_mr_id = %mr_id, "merge request merged but failed to retarget its stacked children"),
             }
-            (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
+            Ok(merged)
         }
         Err(e) => {
             // See this module's doc comment: the git-level merge already
             // landed by this point. Not rolled back.
             tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge landed on the target branch but the merge request row could not be updated to reflect it");
-            error_response(e)
+            Err(e)
         }
     }
 }

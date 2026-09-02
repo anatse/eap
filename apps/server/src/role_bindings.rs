@@ -75,6 +75,12 @@ pub(crate) fn error_response(e: Error) -> axum::response::Response {
     match e {
         Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
         Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        // A conflict is a real, actionable answer ("the merge gate blocked
+        // this", "the set is not ready"), not an internal failure. Without
+        // this arm it fell through to a bare 500 that told the caller
+        // nothing -- the same gap `orgs::error_response` carried until it
+        // surfaced there too.
+        Error::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
         Error::Forbidden(_) => authn::forbidden(e),
         other => {
             tracing::error!(error = %other, "role-binding API request failed");

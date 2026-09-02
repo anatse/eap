@@ -2050,6 +2050,32 @@ paths:
         "401": { description: Missing or invalid credentials. }
         "403": { description: Authenticated, but lacks read access. }
         "404": { description: Agent run not found. }
+  /systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge:
+    post:
+      operationId: mergeChangeSet
+      summary: Merge a coordinated change set, repository by repository (task 1.7).
+      description: >
+        Merges every repository in one coordinated workspace as a single
+        operation, stopping at the first repository it cannot merge and
+        reporting what landed and what did not. This is coordination, not
+        atomicity - each repository is an independent Git merge and no
+        transaction spans them. A set that is not ready is refused before
+        anything is merged, naming the blocking repositories. A partly
+        merged set is reported as PARTIALLY_MERGED, never MERGED, and the
+        same call resumes it by skipping repositories already merged.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: workspace_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Every repository in the set merged. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks write access to the System. }
+        "404": { description: No such System, change, or workspace. }
+        "409": { description: The set is not ready to merge, or the operation stopped at a repository it could not merge. }
   /pats:
     get:
       operationId: listPats
