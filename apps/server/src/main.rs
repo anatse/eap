@@ -107,7 +107,7 @@ use metadata::{
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use std::future::Future;
-use state::AppState;
+use state::{AppState, BackfillProgress, BackfillRegistry};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
@@ -207,23 +207,75 @@ impl intelligence::Embedder for LazyEmbedder {
 /// together multiplies their temporary Git/Tantivy/ONNX allocations. The
 /// semaphore keeps that bound meaningful while retaining an explicit operator
 /// escape hatch for larger nodes.
-fn spawn_index_backfill<F>(gate: Arc<tokio::sync::Semaphore>, name: &'static str, backfill: F)
+fn spawn_index_backfill<F>(
+    gate: Arc<tokio::sync::Semaphore>,
+    registry: BackfillRegistry,
+    name: &'static str,
+    reason: &'static str,
+    mode: &'static str,
+    backfill: F,
+)
 where
     F: Future<Output = usize> + Send + 'static,
 {
     tokio::spawn(async move {
+        {
+            let mut entries = registry.write().await;
+            entries.insert(name.to_string(), BackfillProgress {
+                name: name.to_string(),
+                reason: reason.to_string(),
+                mode: mode.to_string(),
+                stage: "queued".to_string(),
+                processed: 0,
+                skipped: 0,
+                failed: 0,
+                error: None,
+                started_at: None,
+                finished_at: None,
+            });
+        }
         let permit = match gate.acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => {
+                let mut entries = registry.write().await;
+                if let Some(entry) = entries.get_mut(name) {
+                    entry.stage = "failed".to_string();
+                    entry.failed = 1;
+                    entry.error = Some("backfill gate closed".to_string());
+                    entry.finished_at = Some(chrono::Utc::now());
+                }
                 tracing::warn!(backfill = name, "index backfill gate was closed before the replay started");
                 return;
             }
         };
+        {
+            let mut entries = registry.write().await;
+            if let Some(entry) = entries.get_mut(name) {
+                entry.stage = "running".to_string();
+                entry.started_at = Some(chrono::Utc::now());
+            }
+        }
         tracing::info!(backfill = name, "index backfill started");
         let indexed = backfill.await;
+        {
+            let mut entries = registry.write().await;
+            if let Some(entry) = entries.get_mut(name) {
+                entry.stage = "finished".to_string();
+                entry.processed = indexed;
+                entry.finished_at = Some(chrono::Utc::now());
+            }
+        }
         tracing::info!(backfill = name, indexed, "index backfill finished");
         drop(permit);
     });
+}
+
+fn backfill_mode_name(mode: IntelligenceBackfillMode) -> &'static str {
+    match mode {
+        IntelligenceBackfillMode::Off => "off",
+        IntelligenceBackfillMode::Missing => "missing",
+        IntelligenceBackfillMode::Full => "full",
+    }
 }
 
 /// Wires the five target trait crates' concrete implementations into an
@@ -432,8 +484,10 @@ async fn build_state(
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
+    let backfill_registry = state::new_backfill_registry();
 
     AppState {
+        backfill_registry,
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
         // no-ops for any repo that isn't a fork (no marker file, no
         // fallback attempted), so this composition root never needs to
@@ -923,7 +977,7 @@ async fn async_main(cfg: AppConfig) {
     // serving `/healthz`/every other route.
     code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone(), state.code_search_batch_bytes);
     let backfill_gate = Arc::new(tokio::sync::Semaphore::new(cfg.index_backfill_concurrency.max(1)));
-    spawn_index_backfill(backfill_gate.clone(), "code-search", code_search_indexer::backfill_all_repositories(
+    spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "code-search", "startup", "full", code_search_indexer::backfill_all_repositories(
         state.metadata.clone(),
         state.git_backend.clone(),
         state.file_content_index.clone(),
@@ -945,7 +999,7 @@ async fn async_main(cfg: AppConfig) {
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-file", semantic_file_indexer::backfill_all_repositories(
+            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-file", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_file_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.git_backend.clone(),
                 state.embedder.clone(),
@@ -960,7 +1014,7 @@ async fn async_main(cfg: AppConfig) {
             state.vector_index.clone(),
         );
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-merge-request", semantic_mr_indexer::backfill_all_merge_requests(
+            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-merge-request", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_mr_indexer::backfill_all_merge_requests(
                 state.metadata.clone(),
                 state.merge_requests.clone(),
                 state.git_backend.clone(),
@@ -970,7 +1024,7 @@ async fn async_main(cfg: AppConfig) {
         }
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-specification", semantic_spec_indexer::backfill_all_repositories(
+            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-specification", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_spec_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
                 state.embedder.clone(),
@@ -985,13 +1039,13 @@ async fn async_main(cfg: AppConfig) {
             state.vector_index.clone(),
         );
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-architecture", semantic_architecture_indexer::backfill_all_repositories(
+            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-architecture", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_architecture_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
                 state.embedder.clone(),
                 state.vector_index.clone(),
             ));
-            spawn_index_backfill(backfill_gate, "semantic-decision", semantic_decision_indexer::backfill_all(
+            spawn_index_backfill(backfill_gate, state.backfill_registry.clone(), "semantic-decision", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_decision_indexer::backfill_all(
                 state.db_pool.clone(),
                 state.embedder.clone(),
                 state.vector_index.clone(),
@@ -1124,6 +1178,8 @@ fn build_app(state: AppState) -> Router {
     let region_forwarding_client = reqwest::Client::new();
     Router::new()
         .route("/healthz", get(healthz))
+        // OpenSpec task 3.3: operational read API for startup replay state.
+        .route("/ops/backfills", get(list_backfills))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
         // NF-33: import via mirror-then-detach (`repos::import_repo`) --
@@ -1502,6 +1558,15 @@ fn build_internal_app(state: AppState) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// Returns the latest state of every backfill started by this process.  The
+/// endpoint is intentionally small and read-only: durable freshness belongs
+/// to `semantic_projection_coverage`, while this view answers what the
+/// current node is doing right now.
+async fn list_backfills(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Vec<BackfillProgress>> {
+    let entries = state.backfill_registry.read().await;
+    axum::Json(entries.values().cloned().collect())
 }
 
 /// Holds the OTLP providers alive for the process's whole lifetime — see
