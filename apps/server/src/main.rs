@@ -745,7 +745,11 @@ async fn async_main(cfg: AppConfig) {
     outbox::spawn_relay(
         state.db_pool.clone(),
         state.event_producer.clone(),
-        std::time::Duration::from_millis(cfg.outbox_min_idle_interval_ms),
+        config::OutboxTimingConfig {
+            min_idle_interval_ms: cfg.outbox_min_idle_interval_ms,
+            max_idle_interval_ms: cfg.outbox_max_idle_interval_ms,
+            max_delivery_delay_ms: cfg.outbox_max_delivery_delay_ms,
+        },
     );
     // P1-6: the other end of `notify_policy_changed` — every other node's
     // binding/move/rename writes land here as `Authorizer::invalidate`
