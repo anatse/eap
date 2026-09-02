@@ -296,4 +296,59 @@ mod tests {
         assert_eq!(mr_count, 0, "an uncommitted MR insert must not persist");
         assert_eq!(outbox_count, 0, "an uncommitted MR insert's own outbox row must not persist either");
     }
+
+    /// Task 2.3's real Postgres acceptance proof: with a five-second fallback
+    /// interval, a committed row must still be delivered promptly because
+    /// the transaction's NOTIFY wakes the relay.  A fixed 500ms poller cannot
+    /// satisfy this test's configured behavior contract; the fallback is
+    /// intentionally much longer than the observed notification budget.
+    #[tokio::test]
+    async fn committed_row_wakes_relay_before_the_fallback_interval() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        let producer = EventProducer::new("127.0.0.1:9092").await.unwrap();
+        let relay = spawn_relay(
+            pool.clone(),
+            producer,
+            crate::config::OutboxTimingConfig {
+                min_idle_interval_ms: 5000,
+                max_idle_interval_ms: 5000,
+                max_delivery_delay_ms: 5000,
+            },
+        );
+
+        // Give the listener connection time to finish LISTEN before the
+        // transaction commits; the relay's fallback remains five seconds.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let inserted_at = std::time::Instant::now();
+        record_event(
+            &pool,
+            repo_id,
+            crate::events::REPOSITORY_UPDATED_TOPIC,
+            &repo_id.to_string(),
+            &serde_json::json!({"repo": repo_id.to_string()}),
+        )
+        .await
+        .unwrap();
+
+        let deadline = inserted_at + Duration::from_secs(2);
+        let sent_at = loop {
+            let sent_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT sent_at FROM outbox WHERE repo_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(repo_id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten();
+            if sent_at.is_some() {
+                break sent_at;
+            }
+            assert!(std::time::Instant::now() < deadline, "relay did not deliver the notification-woken row within two seconds");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(sent_at.is_some());
+        assert!(inserted_at.elapsed() < Duration::from_secs(2));
+        relay.abort();
+    }
 }
