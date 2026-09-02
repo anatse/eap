@@ -505,6 +505,39 @@ async fn record_provenance_outcome(db_pool: &sqlx::PgPool, mr_id: Uuid, outcome:
     }
 }
 
+/// Gathers the Merge Gate's real inputs for one merge request — required
+/// check state at the source tip, the effective branch-protection rule for
+/// the target, and this MR's own reviews — and returns the gate's decision.
+///
+/// **Shared deliberately between the merge path and change-set readiness
+/// (task 1.3 of `openspec/changes/cross-repo-change-set`) rather than
+/// duplicated.** A second copy of "may this merge?" is exactly how a set's
+/// answer drifts from the real gate's, and the drift that matters is the
+/// dangerous direction: a set reporting itself ready while the gate would
+/// refuse every one of its merge requests. `has_conflict` is `false` here
+/// for the same reason it is on the merge path — see `merge_gate`'s own
+/// module doc.
+pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest) -> Result<merge_gate::GateDecision, Error> {
+    let source_tip_for_gate = resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?;
+    let checks = state.check_runs.list_check_runs(mr.source_repo_id, &source_tip_for_gate).await?;
+    // `list_effective_rules`, not `list_rules`: an org-level default's own
+    // `required_approvals`/`required_human_approvals` govern the Merge
+    // Gate here too, unless this repo declares its own rule for the
+    // identical pattern (backlog item 6).
+    let rules = state.branch_protection.list_effective_rules(mr.target_repo_id).await?;
+    let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
+    let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
+    let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
+    let check_state = merge_gate::aggregate_required_check_state(&checks, required_check_contexts, Utc::now());
+    let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
+    let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
+    let reviews = state.mr_reviews.list_reviews(mr.id).await?;
+    let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
+    let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
+
+    Ok(merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false))
+}
+
 pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
@@ -570,36 +603,10 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
     // A real merge conflict (the gate's third dimension) is checked
     // further down, by the merge attempt itself -- see merge_gate's own
     // module doc for why this isn't a separate dry run.
-    let source_tip_for_gate = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
-        Ok(oid) => oid,
+    let gate_decision = match evaluate_merge_gate_for(&state, &mr).await {
+        Ok(decision) => decision,
         Err(e) => return error_response(e),
     };
-    let checks = match state.check_runs.list_check_runs(mr.source_repo_id, &source_tip_for_gate).await {
-        Ok(checks) => checks,
-        Err(e) => return error_response(e),
-    };
-    // `list_effective_rules`, not `list_rules`: an org-level default's own
-    // `required_approvals`/`required_human_approvals` govern the Merge
-    // Gate here too, unless this repo declares its own rule for the
-    // identical pattern (backlog item 6).
-    let rules = match state.branch_protection.list_effective_rules(target_repo_id).await {
-        Ok(rules) => rules,
-        Err(e) => return error_response(e),
-    };
-    let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
-    let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
-    let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
-    let check_state = merge_gate::aggregate_required_check_state(&checks, required_check_contexts, Utc::now());
-    let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
-    let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
-    let reviews = match state.mr_reviews.list_reviews(mr.id).await {
-        Ok(reviews) => reviews,
-        Err(e) => return error_response(e),
-    };
-    let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
-    let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
-
-    let gate_decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
     if !gate_decision.allowed {
         return error_response(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
     }

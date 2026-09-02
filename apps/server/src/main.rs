@@ -10162,6 +10162,148 @@ Every release MUST expose operator-facing notes.
             assert!(body["workspaces"][0]["ready"].is_null(), "task 1.3's aggregate readiness must not be fabricated here");
         }
 
+        /// Task 1.3 (**REQ-AGENT-SDD-019**), all three scenarios against a
+        /// real two-repository change set: one repository blocks the set and
+        /// is named; a failing required check is reported against its own
+        /// repository with the gate's own reason while the sibling is
+        /// unaffected; and a merge performed outside the set operation shows
+        /// up on the very next read, because nothing about readiness is
+        /// stored.
+        #[tokio::test]
+        async fn change_set_readiness_is_computed_from_the_merge_requests_themselves() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_with_reader(&state, "alice").await;
+
+            // Two real repositories, each with a real workspace branch.
+            let mut repos = Vec::new();
+            for index in 0..2 {
+                let (repo_id, disk_path) = create_test_repo(&state, &unique(&format!("readiness-repo-{index}"))).await;
+                init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+                // A real branch forked from main. `branch_off_with_commit`
+                // lives in a sibling test module and is not reachable here,
+                // so this drives the same real `git` the same way.
+                let work = tempfile::tempdir().unwrap();
+                let dir = work.path().to_str().unwrap();
+                run_git(&["clone", disk_path.to_str().unwrap(), "."], dir).await;
+                run_git(&["config", "user.email", "test@example.com"], dir).await;
+                run_git(&["config", "user.name", "Test"], dir).await;
+                run_git(&["checkout", "-b", "agent/workspace/notes/w1"], dir).await;
+                std::fs::write(work.path().join("w.txt"), b"w\n").unwrap();
+                run_git(&["add", "w.txt"], dir).await;
+                run_git(&["commit", "-m", "workspace change"], dir).await;
+                run_git(&["push", "origin", "agent/workspace/notes/w1"], dir).await;
+                repos.push((repo_id, disk_path));
+            }
+            state.system_repositories.add(system_id, repos[0].0, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
+                .bind(repos[0].0.as_uuid())
+                .bind(system_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'notes', 'deadbeef')")
+                .bind(spec_change_id)
+                .bind(system_id.as_uuid())
+                .bind(repos[0].0.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let workspace_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')")
+                .bind(workspace_id)
+                .bind(system_id.as_uuid())
+                .bind(spec_change_id)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let mut merge_request_ids = Vec::new();
+            for (repo_id, _) in &repos {
+                let repository_change_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'READY')")
+                    .bind(repository_change_id)
+                    .bind(spec_change_id)
+                    .bind(repo_id.as_uuid())
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+                let mr = state
+                    .merge_requests
+                    .create(Uuid::new_v4(), *repo_id, "main", *repo_id, "agent/workspace/notes/w1", "Notes", "", "alice", false, None)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status, merge_request_id, mr_status) VALUES ($1, $2, $3, 'agent/workspace/notes/w1', 'CREATED', $4, 'OPENED')")
+                    .bind(workspace_id)
+                    .bind(repository_change_id)
+                    .bind(repo_id.as_uuid())
+                    .bind(mr.id)
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+                merge_request_ids.push(mr.id);
+            }
+
+            let app = build_app(state.clone());
+            let read_workspace = |app: axum::Router, alice: String| async move {
+                let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/notes")).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body["workspaces"][0].clone()
+            };
+
+            // Both merge requests are open and nothing blocks them: the set is
+            // READY, and every repository is still named as outstanding --
+            // "ready to merge" is not "merged".
+            let workspace = read_workspace(app.clone(), alice.clone()).await;
+            assert_eq!(workspace["readiness"], "READY", "{workspace}");
+            let outstanding = workspace["outstanding"].as_array().unwrap();
+            assert_eq!(outstanding.len(), 2, "a set that has merged nothing must name both repositories: {workspace}");
+            assert!(outstanding.iter().all(|entry| entry["state"] == "OPEN"), "{workspace}");
+
+            // Scenario 2: a required check fails in the *second* repository
+            // only. Its own gate blocks it, with the gate's own reason; the
+            // first repository is untouched.
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repos[1].0, "main", false, false, 0, 0, &["ci/build".to_string()], &[])
+                .await
+                .unwrap();
+            let blocked_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[1].0, "agent/workspace/notes/w1").await.unwrap();
+            state
+                .check_runs
+                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Failure), serde_json::json!({}), None, &[])
+                .await
+                .unwrap();
+
+            let workspace = read_workspace(app.clone(), alice.clone()).await;
+            assert_eq!(workspace["readiness"], "BLOCKED", "one failing required check must block the whole set: {workspace}");
+            let outstanding = workspace["outstanding"].as_array().unwrap();
+            let blocked = outstanding.iter().find(|entry| entry["repo_id"] == serde_json::json!(repos[1].0.as_uuid())).unwrap();
+            assert_eq!(blocked["state"], "BLOCKED");
+            assert!(
+                blocked["reasons"].as_array().unwrap().iter().any(|reason| reason.as_str().unwrap_or_default().contains("required check is failing")),
+                "the blocked repository must carry the gate's own reason, not a generic one: {workspace}"
+            );
+            let healthy = outstanding.iter().find(|entry| entry["repo_id"] == serde_json::json!(repos[0].0.as_uuid())).unwrap();
+            assert_eq!(healthy["state"], "OPEN", "the sibling repository's own state must be unchanged by the other's failing check: {workspace}");
+
+            // Scenario 3: merge the first repository's merge request directly,
+            // entirely outside any set operation. Readiness must reflect it on
+            // the very next read -- nothing here is stored, so there is no
+            // stale status able to outvote the merge requests themselves.
+            let source_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[0].0, "agent/workspace/notes/w1").await.unwrap();
+            state.merge_requests.merge_into(merge_request_ids[0], source_tip).await.unwrap();
+
+            let workspace = read_workspace(app.clone(), alice.clone()).await;
+            assert_eq!(workspace["readiness"], "PARTIALLY_MERGED", "a set with one repository merged outside it must never report itself complete: {workspace}");
+            let outstanding = workspace["outstanding"].as_array().unwrap();
+            assert_eq!(outstanding.len(), 1, "the merged repository must drop out of the outstanding list: {workspace}");
+            assert_eq!(outstanding[0]["repo_id"], serde_json::json!(repos[1].0.as_uuid()));
+        }
+
         /// The other half of 9b-1b's DoD: a broken change file records an
         /// import error without replacing either projection. The oversized
         /// tasks file is generated from the parser's published limit, so

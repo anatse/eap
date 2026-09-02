@@ -247,7 +247,37 @@ pub struct SpecChangeWorkspaceResponse {
     /// — the same status `agentgw::get_workspace` reports, unrelated to
     /// merge-request/stack readiness.
     pub status: String,
+    /// Task 1.3 (**REQ-AGENT-SDD-019**): whether this set can be merged,
+    /// computed on every read from the merge requests themselves and the
+    /// real Merge Gate — never stored, never derived from
+    /// `repository_change.status`, which is a *declared* planning intent
+    /// and may legitimately disagree with what actually happened.
+    ///
+    /// `MERGED` (every repository merged), `PARTIALLY_MERGED` (some did,
+    /// some did not — the set must be resumed, never reported complete),
+    /// `BLOCKED` (at least one repository has no merge request, or one the
+    /// Merge Gate refuses), or `READY` (every repository has an open merge
+    /// request its own gate allows).
+    pub readiness: String,
+    /// Every repository that has **not merged yet**, named rather than
+    /// merely counted — an unready set must say *which* repository is
+    /// outstanding, or the reader cannot act on it. A repository whose
+    /// merge request is open and passes its gate is listed too, as `OPEN`:
+    /// "ready to merge" is not "merged".
+    pub outstanding: Vec<SpecChangeOutstandingRepositoryResponse>,
     pub repositories: Vec<SpecChangeWorkspaceRepositoryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeOutstandingRepositoryResponse {
+    pub repo_id: Uuid,
+    /// `OPEN` (mergeable, not yet merged), `BLOCKED`, `CLOSED`, or
+    /// `NO_MERGE_REQUEST`.
+    pub state: String,
+    /// The Merge Gate's own reasons, verbatim — including the failing
+    /// check's context — so a blocked repository explains itself instead
+    /// of merely reporting that it is blocked.
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -629,7 +659,7 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
             };
-            let workspaces = match list_change_workspaces(&state.db_pool, system_id.as_uuid(), &slug).await {
+            let workspaces = match list_change_workspaces(&state, system_id.as_uuid(), &slug).await {
                 Ok(rows) => rows,
                 Err(e) => return error_response(Error::Other(format!("failed to read coordinated workspaces: {e}"))),
             };
@@ -654,7 +684,8 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
 /// task's own scope; recorded here rather than left silent so it is not
 /// mistaken for an oversight later (§4b's "an acknowledged gap is a known
 /// risk" applied to a small architectural duplication, not test coverage).
-async fn list_change_workspaces(pool: &sqlx::PgPool, system_id: Uuid, slug: &str) -> Result<Vec<SpecChangeWorkspaceResponse>, sqlx::Error> {
+async fn list_change_workspaces(state: &AppState, system_id: Uuid, slug: &str) -> Result<Vec<SpecChangeWorkspaceResponse>, sqlx::Error> {
+    let pool = &state.db_pool;
     type WorkspaceRow = (Uuid, String, String, String);
     let workspaces: Vec<WorkspaceRow> = sqlx::query_as(
         "SELECT w.id, w.workspace_key, w.branch_prefix, w.status          FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id          WHERE c.system_id = $1 AND c.slug = $2 ORDER BY w.created_at",
@@ -705,9 +736,82 @@ async fn list_change_workspaces(pool: &sqlx::PgPool, system_id: Uuid, slug: &str
                 stacked_on_mr_id,
             });
         }
-        result.push(SpecChangeWorkspaceResponse { id, workspace_key, branch_prefix, status, repositories });
+        let (readiness, outstanding) = change_set_readiness(state, &repositories).await;
+        result.push(SpecChangeWorkspaceResponse { id, workspace_key, branch_prefix, status, readiness, outstanding, repositories });
     }
     Ok(result)
+}
+
+/// Task 1.3 (**REQ-AGENT-SDD-019**): a set's readiness, computed from the
+/// merge requests themselves.
+///
+/// **Nothing here is stored, and no stored status is consulted.** That is
+/// the whole requirement: a merge request merged outside this platform's own
+/// set operation has to show up on the very next read, and
+/// `repository_change.status` — a *declared* planning lifecycle — must never
+/// be able to outvote what the merge requests actually say. The moment this
+/// answer is cached anywhere, the third scenario of REQ-AGENT-SDD-019 stops
+/// holding.
+///
+/// Each still-open merge request is judged by
+/// [`crate::merge_requests::evaluate_merge_gate_for`] — the same gate the
+/// real merge path runs, not a second opinion about it.
+async fn change_set_readiness(
+    state: &AppState,
+    repositories: &[SpecChangeWorkspaceRepositoryResponse],
+) -> (String, Vec<SpecChangeOutstandingRepositoryResponse>) {
+    let mut outstanding = Vec::new();
+    let mut merged = 0usize;
+    for repository in repositories {
+        let Some(mr_id) = repository.merge_request_id else {
+            outstanding.push(SpecChangeOutstandingRepositoryResponse {
+                repo_id: repository.repo_id,
+                state: "NO_MERGE_REQUEST".to_string(),
+                reasons: vec!["no merge request has been opened for this repository yet".to_string()],
+            });
+            continue;
+        };
+        match repository.merge_request_status.as_deref() {
+            Some("merged") => merged += 1,
+            Some("closed") => outstanding.push(SpecChangeOutstandingRepositoryResponse {
+                repo_id: repository.repo_id,
+                state: "CLOSED".to_string(),
+                reasons: vec!["this repository's merge request was closed without merging".to_string()],
+            }),
+            _ => {
+                // Open: ask the real Merge Gate, and report its own reasons.
+                // An open merge request the gate *allows* is still listed --
+                // "ready to merge" is not "merged", and REQ-AGENT-SDD-019
+                // requires an unready set to name the repository that is
+                // still outstanding, not only the ones that are broken.
+                let (state_label, reasons) = match state.merge_requests.get(mr_id).await {
+                    Ok(mr) => match crate::merge_requests::evaluate_merge_gate_for(state, &mr).await {
+                        Ok(decision) if decision.allowed => ("OPEN", vec!["this repository's merge request is open and its merge gate allows it, but it has not been merged yet".to_string()]),
+                        Ok(decision) => ("BLOCKED", decision.reasons),
+                        Err(e) => ("BLOCKED", vec![format!("the merge gate could not be evaluated: {e}")]),
+                    },
+                    Err(e) => ("BLOCKED", vec![format!("this repository's merge request could not be read: {e}")]),
+                };
+                outstanding.push(SpecChangeOutstandingRepositoryResponse { repo_id: repository.repo_id, state: state_label.to_string(), reasons });
+            }
+        }
+    }
+
+    let readiness = if repositories.is_empty() {
+        "BLOCKED"
+    } else if outstanding.is_empty() {
+        "MERGED"
+    } else if merged > 0 {
+        // Deliberately takes precedence over BLOCKED: "some of this set has
+        // already landed" is the fact a reader most needs, and
+        // REQ-AGENT-SDD-022 forbids ever reporting such a set as complete.
+        "PARTIALLY_MERGED"
+    } else if outstanding.iter().all(|repository| repository.state == "OPEN") {
+        "READY"
+    } else {
+        "BLOCKED"
+    };
+    (readiness.to_string(), outstanding)
 }
 
 /// `POST /systems/{id}/spec/changes/{slug}/snapshot` — pin the current

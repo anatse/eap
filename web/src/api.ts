@@ -1915,7 +1915,23 @@ export interface SpecChangeWorkspaceInfo {
   branch_prefix: string;
   /// Branch-creation status only ("CREATING"/"READY"/"PARTIAL"/"FAILED").
   status: string;
+  /// Whether this set can be merged, computed on every read from the merge
+  /// requests and the real Merge Gate — never stored:
+  /// "MERGED" | "PARTIALLY_MERGED" | "BLOCKED" | "READY".
+  readiness: string;
+  /// The repositories keeping the set from being merged, named rather than
+  /// counted.
+  outstanding: SpecChangeOutstandingRepositoryInfo[];
   repositories: SpecChangeWorkspaceRepositoryInfo[];
+}
+
+export interface SpecChangeOutstandingRepositoryInfo {
+  repo_id: string;
+  /// "NO_MERGE_REQUEST" | "CLOSED" | "BLOCKED".
+  state: string;
+  /// The Merge Gate's own reasons, verbatim, including a failing check's
+  /// context.
+  reasons: string[];
 }
 
 export interface SpecChangeWorkspaceRepositoryInfo {
