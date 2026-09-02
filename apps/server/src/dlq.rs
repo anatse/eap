@@ -11,8 +11,8 @@
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{ClientConfig, Message};
+use crate::events::EventProducer;
 use std::future::Future;
 use std::time::Duration;
 
@@ -71,11 +71,9 @@ pub async fn run_with_dlq<F, Fut>(
     ensure_topic_exists(brokers, &dlq_topic)
         .await
         .unwrap_or_else(|e| panic!("failed to provision DLQ topic {dlq_topic}: {e}"));
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("message.timeout.ms", "5000")
-        .create()
-        .unwrap_or_else(|e| panic!("failed to construct DLQ producer for {brokers}: {e}"));
+    let publisher = EventProducer::process_publisher(brokers)
+        .await
+        .unwrap_or_else(|e| panic!("failed to acquire process-lifetime DLQ publisher for {brokers}: {e}"));
 
     loop {
         let message = match consumer.recv().await {
@@ -94,33 +92,34 @@ pub async fn run_with_dlq<F, Fut>(
         let original_offset = message.offset();
 
         let mut attempt = 0u32;
-        loop {
+        let committed = loop {
             match handler(source_topic.clone(), payload.clone(), attempt).await {
-                HandlerOutcome::Handled => break,
+                HandlerOutcome::Handled => break true,
                 HandlerOutcome::Poison(reason) => {
-                    dead_letter(&producer, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
-                    break;
+                    break dead_letter(&publisher, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
                 }
                 HandlerOutcome::Retry(reason) => {
                     if attempt >= max_retries {
-                        dead_letter(&producer, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), &source_topic, original_offset).await;
-                        break;
+                        break dead_letter(&publisher, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), &source_topic, original_offset).await;
                     }
                     attempt += 1;
                     tracing::warn!(attempt, max_retries, reason = %reason, "retrying message handler");
                     tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
                 }
             }
-        }
+        };
 
-        // Committed unconditionally once the inner loop above exits —
-        // whether that was a genuine `Handled` or a dead-letter, the
-        // partition must advance either way, which is the entire point:
-        // a poison message that can never succeed must not be retried
-        // forever, and once it's safely on the DLQ topic there's nothing
-        // left to gain by leaving the original offset uncommitted.
-        if let Err(e) = consumer.commit_message(&message, CommitMode::Sync) {
-            tracing::error!(error = %e, dlq_topic = %dlq_topic, "failed to commit offset after handling a message");
+        // A successful handler or a confirmed DLQ publish is safe to
+        // acknowledge. If Kafka rejected the DLQ publish, leave the source
+        // offset uncommitted so a restart/rebalance can retry the message;
+        // acknowledging here would violate at-least-once delivery and lose
+        // the only copy of a poison message.
+        if committed {
+            if let Err(e) = consumer.commit_message(&message, CommitMode::Sync) {
+                tracing::error!(error = %e, dlq_topic = %dlq_topic, "failed to commit offset after handling a message");
+            }
+        } else {
+            tracing::warn!(dlq_topic = %dlq_topic, "source offset was not committed because DLQ publish failed");
         }
     }
 }
@@ -133,19 +132,22 @@ pub async fn run_with_dlq<F, Fut>(
 /// dead letters from more than one source topic (a multi-topic consumer
 /// sharing one DLQ, e.g. the audit consumer), so a reason/offset pair
 /// alone wouldn't say which original topic it came from.
-async fn dead_letter(producer: &FutureProducer, dlq_topic: &str, payload: &[u8], reason: &str, source_topic: &str, original_offset: i64) {
+async fn dead_letter(publisher: &EventProducer, dlq_topic: &str, payload: &[u8], reason: &str, source_topic: &str, original_offset: i64) -> bool {
     tracing::error!(dlq_topic = %dlq_topic, reason = %reason, source_topic, original_offset, "dead-lettering message");
     let offset_str = original_offset.to_string();
     let headers = rdkafka::message::OwnedHeaders::new()
         .insert(rdkafka::message::Header { key: "dlq-reason", value: Some(reason) })
         .insert(rdkafka::message::Header { key: "dlq-original-offset", value: Some(&offset_str) })
         .insert(rdkafka::message::Header { key: "dlq-source-topic", value: Some(source_topic) });
-    let record: FutureRecord<'_, (), [u8]> = FutureRecord::to(dlq_topic).payload(payload).headers(headers);
-    if let Err((e, _)) = producer.send(record, Duration::from_secs(5)).await {
-        tracing::error!(
-            error = %e, dlq_topic = %dlq_topic,
-            "failed to publish to the DLQ -- this message is now unrecoverably lost, the residual gap of at-least-once delivery"
-        );
+    match publisher.publish_dlq(dlq_topic, payload, headers).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                error = %e, dlq_topic = %dlq_topic,
+                "failed to publish to the DLQ -- source offset remains uncommitted for retry"
+            );
+            false
+        }
     }
 }
 
@@ -178,7 +180,7 @@ async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use rdkafka::message::Headers;
-    use rdkafka::producer::FutureProducer;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
@@ -326,6 +328,75 @@ mod tests {
         })
         .await
         .expect("offset-check task panicked")
+    }
+
+    /// Two independent consumers must be able to dead-letter different
+    /// poison messages concurrently. Both wrappers acquire the same
+    /// process-lifetime publisher, but retain their own DLQ topic and source
+    /// consumer group; this is the regression that would have been hidden by
+    /// testing only one consumer at a time.
+    #[tokio::test]
+    async fn two_independent_consumers_use_separate_dlqs_and_advance_offsets() {
+        let topic_a = format!("dlq-independent-a-{}", Uuid::new_v4());
+        let topic_b = format!("dlq-independent-b-{}", Uuid::new_v4());
+        let dlq_a = format!("{topic_a}.dlq");
+        let dlq_b = format!("{topic_b}.dlq");
+        let group_a = format!("dlq-independent-group-a-{}", Uuid::new_v4());
+        let group_b = format!("dlq-independent-group-b-{}", Uuid::new_v4());
+        ensure_topic_exists(BROKERS, &topic_a).await.unwrap();
+        ensure_topic_exists(BROKERS, &topic_b).await.unwrap();
+
+        let consumer_a = test_consumer(&topic_a, &group_a);
+        let consumer_b = test_consumer(&topic_b, &group_b);
+        tokio::spawn({
+            let dlq_a = dlq_a.clone();
+            async move {
+                run_with_dlq(consumer_a, BROKERS, dlq_a, 0, |_topic, _payload, _attempt| async {
+                    HandlerOutcome::Poison("consumer A poison".to_string())
+                })
+                .await;
+            }
+        });
+        tokio::spawn({
+            let dlq_b = dlq_b.clone();
+            async move {
+                run_with_dlq(consumer_b, BROKERS, dlq_b, 0, |_topic, _payload, _attempt| async {
+                    HandlerOutcome::Poison("consumer B poison".to_string())
+                })
+                .await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let producer = test_producer();
+        publish(&producer, &topic_a, b"poison-a").await;
+        publish(&producer, &topic_b, b"poison-b").await;
+
+        let dlq_consumer_a = test_consumer(&dlq_a, &format!("dlq-independent-check-a-{}", Uuid::new_v4()));
+        let dlq_consumer_b = test_consumer(&dlq_b, &format!("dlq-independent-check-b-{}", Uuid::new_v4()));
+        let msg_a = tokio::time::timeout(Duration::from_secs(15), dlq_consumer_a.recv())
+            .await
+            .expect("timed out waiting for consumer A DLQ")
+            .expect("consumer A DLQ receive failed");
+        let msg_b = tokio::time::timeout(Duration::from_secs(15), dlq_consumer_b.recv())
+            .await
+            .expect("timed out waiting for consumer B DLQ")
+            .expect("consumer B DLQ receive failed");
+        assert_eq!(msg_a.payload(), Some(b"poison-a".as_slice()));
+        assert_eq!(msg_b.payload(), Some(b"poison-b".as_slice()));
+        let source_a = msg_a.headers().unwrap().iter().find(|header| header.key == "dlq-source-topic").and_then(|header| header.value).unwrap();
+        let source_b = msg_b.headers().unwrap().iter().find(|header| header.key == "dlq-source-topic").and_then(|header| header.value).unwrap();
+        assert_eq!(std::str::from_utf8(source_a).unwrap(), topic_a);
+        assert_eq!(std::str::from_utf8(source_b).unwrap(), topic_b);
+
+        for _ in 0..50 {
+            if committed_offset(&topic_a, &group_a, 0).await >= 1 && committed_offset(&topic_b, &group_b, 0).await >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(committed_offset(&topic_a, &group_a, 0).await >= 1, "consumer A source offset was not committed after DLQ success");
+        assert!(committed_offset(&topic_b, &group_b, 0).await >= 1, "consumer B source offset was not committed after DLQ success");
     }
 
     /// A transient (`Retry`) failure is retried up to the bound, then
