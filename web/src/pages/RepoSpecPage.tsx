@@ -608,16 +608,21 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
         </div>
       )}
 
-      {detail.workspaces.length > 0 && (
+      {(detail.workspaces?.length ?? 0) > 0 && (
         <div>
           <div className="mb-1 font-medium">{t("repo_spec_page.workspaces")}</div>
           <p className="mb-2 text-muted-foreground">{t("repo_spec_page.workspaces_note")}</p>
           <div className="flex flex-col gap-2">
-            {detail.workspaces.map((workspace) => (
+            {(detail.workspaces ?? []).map((workspace) => (
               <div key={workspace.id} className="rounded border p-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <code className="font-mono text-[11px]">{workspace.workspace_key}</code>
                   <Badge variant="outline" className="text-[10px]">{workspace.status}</Badge>
+                  {workspace.readiness && (
+                    <Badge variant={workspace.readiness === "MERGED" ? "default" : "outline"} className="text-[10px]">
+                      {t("repo_spec_page.readiness")}: {workspace.readiness}
+                    </Badge>
+                  )}
                 </div>
                 <ul className="mt-1.5 flex flex-col gap-1">
                   {workspace.repositories.map((repo) => (
@@ -643,6 +648,19 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
                     </li>
                   ))}
                 </ul>
+                {workspace.outstanding && workspace.outstanding.length > 0 && (
+                  <ul className="mt-1.5 flex flex-col gap-1 border-t pt-1.5">
+                    {workspace.outstanding.map((entry) => (
+                      <li key={entry.repo_id} className="flex flex-wrap items-start gap-2">
+                        <Link to={`/repos/${entry.repo_id}/tree`} className="font-mono text-primary hover:underline">
+                          {entry.repo_id.slice(0, 8)}…
+                        </Link>
+                        <Badge variant="outline" className="text-[10px]">{entry.state}</Badge>
+                        {entry.reasons.length > 0 && <span className="text-muted-foreground">{entry.reasons.join("; ")}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             ))}
           </div>

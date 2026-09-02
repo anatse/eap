@@ -1917,11 +1917,13 @@ export interface SpecChangeWorkspaceInfo {
   status: string;
   /// Whether this set can be merged, computed on every read from the merge
   /// requests and the real Merge Gate — never stored:
-  /// "MERGED" | "PARTIALLY_MERGED" | "BLOCKED" | "READY".
-  readiness: string;
+  /// "MERGED" | "PARTIALLY_MERGED" | "BLOCKED" | "READY". Optional for the
+  /// same rolling-deployment reason as `workspaces` itself: a server built
+  /// before task 1.3 returns a workspace with no readiness at all.
+  readiness?: string;
   /// The repositories keeping the set from being merged, named rather than
   /// counted.
-  outstanding: SpecChangeOutstandingRepositoryInfo[];
+  outstanding?: SpecChangeOutstandingRepositoryInfo[];
   repositories: SpecChangeWorkspaceRepositoryInfo[];
 }
 
@@ -1958,11 +1960,11 @@ export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   scope: string[];
   repository_changes: SpecRepositoryChangeInfo[];
   snapshots: SpecChangeSnapshotInfo[];
-  /// Deliberately carries no aggregate "ready" field: computing that live
-  /// from real merge-request/check state is a separate, not-yet-built
-  /// task (design.md decision Р4) -- the UI must not fabricate one from
-  /// this list itself.
-  workspaces: SpecChangeWorkspaceInfo[];
+  /// Optional for rolling deployments: an older server predates task 1.5
+  /// and returns the original shape without this field at all (the exact
+  /// scenario a stale-but-still-running backend hits) -- the UI must
+  /// degrade to "no workspaces known" rather than crash.
+  workspaces?: SpecChangeWorkspaceInfo[];
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
