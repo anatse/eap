@@ -22,9 +22,11 @@
 //! completeness test — no new audit-side code needed per event.
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::message::OwnedHeaders;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::ClientConfig;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
@@ -234,6 +236,12 @@ pub struct EventProducer {
     producer: FutureProducer,
 }
 
+/// The one publisher owned by this server process. `FutureProducer::clone`
+/// shares rdkafka's underlying producer and its polling thread; constructing
+/// a new `FutureProducer` for every DLQ consumer would create one permanent
+/// polling thread per consumer even while the process is idle.
+static PROCESS_PUBLISHER: OnceLock<EventProducer> = OnceLock::new();
+
 impl EventProducer {
     /// Constructs the producer and **explicitly provisions the topic** —
     /// discovered for real (not hypothetically) on a genuinely fresh
@@ -254,7 +262,18 @@ impl EventProducer {
             Self::ensure_topic_exists(brokers, topic).await?;
         }
 
-        Ok(Self { producer })
+        Ok(PROCESS_PUBLISHER.get_or_init(|| Self { producer }).clone())
+    }
+
+    /// Returns the process publisher used by consumers' DLQ paths. The
+    /// normal boot path has already called [`Self::new`]; the lazy fallback
+    /// keeps isolated consumer tests honest without creating a second
+    /// publisher when the first consumer starts before application wiring.
+    pub async fn process_publisher(brokers: &str) -> Result<Self, String> {
+        if let Some(publisher) = PROCESS_PUBLISHER.get() {
+            return Ok(publisher.clone());
+        }
+        Self::new(brokers).await
     }
 
     async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
@@ -298,6 +317,16 @@ impl EventProducer {
     /// `publish_whatever_happened` method needed in this struct at all.
     pub async fn publish(&self, topic: &str, key: &str, payload: &[u8]) -> Result<(), String> {
         self.producer.send(FutureRecord::to(topic).key(key).payload(payload), Duration::from_secs(5)).await.map_err(|(e, _)| e.to_string())?;
+        Ok(())
+    }
+
+    /// Publishes a dead-letter record through the same process-lifetime
+    /// publisher as domain events. DLQ records intentionally have no Kafka
+    /// key, while their diagnostic headers remain attached to the original
+    /// payload.
+    pub async fn publish_dlq(&self, topic: &str, payload: &[u8], headers: OwnedHeaders) -> Result<(), String> {
+        let record: FutureRecord<'_, (), [u8]> = FutureRecord::to(topic).payload(payload).headers(headers);
+        self.producer.send(record, Duration::from_secs(5)).await.map_err(|(e, _)| e.to_string())?;
         Ok(())
     }
 

@@ -11,8 +11,8 @@
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{ClientConfig, Message};
+use crate::events::EventProducer;
 use std::future::Future;
 use std::time::Duration;
 
@@ -71,11 +71,9 @@ pub async fn run_with_dlq<F, Fut>(
     ensure_topic_exists(brokers, &dlq_topic)
         .await
         .unwrap_or_else(|e| panic!("failed to provision DLQ topic {dlq_topic}: {e}"));
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("message.timeout.ms", "5000")
-        .create()
-        .unwrap_or_else(|e| panic!("failed to construct DLQ producer for {brokers}: {e}"));
+    let publisher = EventProducer::process_publisher(brokers)
+        .await
+        .unwrap_or_else(|e| panic!("failed to acquire process-lifetime DLQ publisher for {brokers}: {e}"));
 
     loop {
         let message = match consumer.recv().await {
@@ -98,12 +96,12 @@ pub async fn run_with_dlq<F, Fut>(
             match handler(source_topic.clone(), payload.clone(), attempt).await {
                 HandlerOutcome::Handled => break,
                 HandlerOutcome::Poison(reason) => {
-                    dead_letter(&producer, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
+                    dead_letter(&publisher, &dlq_topic, &payload, &reason, &source_topic, original_offset).await;
                     break;
                 }
                 HandlerOutcome::Retry(reason) => {
                     if attempt >= max_retries {
-                        dead_letter(&producer, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), &source_topic, original_offset).await;
+                        dead_letter(&publisher, &dlq_topic, &payload, &format!("exhausted {max_retries} retries, last error: {reason}"), &source_topic, original_offset).await;
                         break;
                     }
                     attempt += 1;
@@ -133,15 +131,14 @@ pub async fn run_with_dlq<F, Fut>(
 /// dead letters from more than one source topic (a multi-topic consumer
 /// sharing one DLQ, e.g. the audit consumer), so a reason/offset pair
 /// alone wouldn't say which original topic it came from.
-async fn dead_letter(producer: &FutureProducer, dlq_topic: &str, payload: &[u8], reason: &str, source_topic: &str, original_offset: i64) {
+async fn dead_letter(publisher: &EventProducer, dlq_topic: &str, payload: &[u8], reason: &str, source_topic: &str, original_offset: i64) {
     tracing::error!(dlq_topic = %dlq_topic, reason = %reason, source_topic, original_offset, "dead-lettering message");
     let offset_str = original_offset.to_string();
     let headers = rdkafka::message::OwnedHeaders::new()
         .insert(rdkafka::message::Header { key: "dlq-reason", value: Some(reason) })
         .insert(rdkafka::message::Header { key: "dlq-original-offset", value: Some(&offset_str) })
         .insert(rdkafka::message::Header { key: "dlq-source-topic", value: Some(source_topic) });
-    let record: FutureRecord<'_, (), [u8]> = FutureRecord::to(dlq_topic).payload(payload).headers(headers);
-    if let Err((e, _)) = producer.send(record, Duration::from_secs(5)).await {
+    if let Err(e) = publisher.publish_dlq(dlq_topic, payload, headers).await {
         tracing::error!(
             error = %e, dlq_topic = %dlq_topic,
             "failed to publish to the DLQ -- this message is now unrecoverably lost, the residual gap of at-least-once delivery"
@@ -178,7 +175,7 @@ async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use rdkafka::message::Headers;
-    use rdkafka::producer::FutureProducer;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
