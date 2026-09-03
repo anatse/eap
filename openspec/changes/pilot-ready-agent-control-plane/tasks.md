@@ -25,7 +25,7 @@
     source-linked factual metric rules
   - [x] 1.2.3 Mark unavailable control metrics `unavailable`, prohibit
     estimates and platform-specific claims, and add comparison checks
-- [ ] 1.3 Record the real external agent harness and model attribution rules
+- [x] 1.3 Record the real external agent harness and model attribution rules
 
 ## Agent Run and authorization
 
@@ -47,7 +47,7 @@
 - [ ] 3.4 Distinguish authoritative requirements from semantic retrieval results
 - [ ] 3.5 Expose Context Pack retrieval through MCP and its manifest hash through
   Agent Run and audit views
-- [ ] 3.6 Aggregate readable repositories for a multi-repository change into one
+- [x] 3.6 Aggregate readable repositories for a multi-repository change into one
   immutable, ACL-filtered Context Pack manifest while preserving per-repository
   identity and SHA and omitting unauthorized scopes without metadata leakage
 
