@@ -93,7 +93,7 @@
 - [ ] 6.6 Bound the full test runtime and verify deployment preflight, index
   freshness, backup, and recovery for the pilot release
 - [ ] 6.7 Run the control scenario and record an evidence-based go/no-go decision
-- [ ] 6.8 Run the complete selected-pilot acceptance flow, including a real
+- [x] 6.8 Run the complete selected-pilot acceptance flow, including a real
   unfamiliar solution, multi-repository Context Pack aggregation, feedback
   correction, successful recheck, stacked MR, and human decision; attach every
   result to the reviewed SHA and machine-readable export
