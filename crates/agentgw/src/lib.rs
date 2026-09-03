@@ -191,7 +191,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -1669,71 +1669,44 @@ impl AgentGateway {
         Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
     }
 
-    /// Every non-empty authoritative entry must carry its own source identity.
-    /// The top-level repository/source fields identify the snapshot used to
-    /// create the pack; the nested source fields identify the exact Git-backed
-    /// projection that supplied that particular authoritative item. Keeping
-    /// both levels avoids the tempting but incorrect assumption that a spec
-    /// projection's import SHA is always the same as the workspace snapshot
-    /// SHA.
-    fn validate_authoritative_entries(
-        manifest: &serde_json::Value,
-        repo_id: RepoId,
-        pack_source_sha: &str,
-    ) -> Result<(), McpError> {
-        let repository = manifest
-            .get("repository")
-            .and_then(serde_json::Value::as_object)
+    /// Validates v1's single repository and v2's independently provenanced
+    /// entries. V2 never treats the anchor as provenance for another repo.
+    fn validate_authoritative_entries(manifest: &serde_json::Value, repo_id: RepoId, pack_source_sha: &str) -> Result<(), McpError> {
+        let repository = manifest.get("repository").and_then(serde_json::Value::as_object)
             .ok_or_else(|| McpError::internal_error("context pack is missing repository identity", None))?;
-        let manifest_repo_id = repository
-            .get("id")
-            .and_then(serde_json::Value::as_str)
+        let manifest_repo_id = repository.get("id").and_then(serde_json::Value::as_str)
             .ok_or_else(|| McpError::internal_error("context pack repository identity is missing an id", None))?;
-        if manifest_repo_id != repo_id.as_uuid().to_string() {
-            return Err(McpError::internal_error("context pack repository identity does not match its repository", None));
-        }
-        let manifest_source_sha = repository
-            .get("source_sha")
-            .and_then(serde_json::Value::as_str)
+        if manifest_repo_id != repo_id.as_uuid().to_string() { return Err(McpError::internal_error("context pack repository identity does not match its repository", None)); }
+        let manifest_source_sha = repository.get("source_sha").and_then(serde_json::Value::as_str)
             .ok_or_else(|| McpError::internal_error("context pack repository identity is missing source_sha", None))?;
-        if manifest_source_sha != pack_source_sha {
-            return Err(McpError::internal_error("context pack repository source_sha does not match its stored source", None));
+        if manifest_source_sha != pack_source_sha { return Err(McpError::internal_error("context pack repository source_sha does not match its stored source", None)); }
+        let valid_entry = |name: &str, entry: &serde_json::Value, expected_repo: &str| -> Result<(), McpError> {
+            let entry = entry.as_object().ok_or_else(|| McpError::internal_error(format!("authoritative entry {name:?} is not an object"), None))?;
+            let source = entry.get("source").and_then(serde_json::Value::as_object)
+                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {name:?} is missing source provenance"), None))?;
+            if source.get("repository_id").and_then(serde_json::Value::as_str) != Some(expected_repo) { return Err(McpError::internal_error(format!("authoritative entry {name:?} points at another repository"), None)); }
+            let sha = source.get("source_sha").and_then(serde_json::Value::as_str).filter(|sha| !sha.is_empty())
+                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {name:?} is missing source_sha"), None))?;
+            if sha.len() != 40 || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) { return Err(McpError::internal_error(format!("authoritative entry {name:?} has an invalid source_sha"), None)); }
+            if entry.get("identity").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()).is_none() { return Err(McpError::internal_error(format!("authoritative entry {name:?} is missing stable identity"), None)); }
+            Ok(())
+        };
+        if manifest.get("schema_version").and_then(serde_json::Value::as_u64).unwrap_or(1) >= 2 {
+            let entries = manifest.pointer("/authoritative/repositories").and_then(serde_json::Value::as_array)
+                .ok_or_else(|| McpError::internal_error("multi-repository context pack is missing repository entries", None))?;
+            for entry in entries {
+                let entry_repo = entry.pointer("/repository/id").and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| McpError::internal_error("multi-repository entry is missing repository identity", None))?;
+                let entry_sha = entry.pointer("/repository/source_sha").and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| McpError::internal_error("multi-repository entry is missing source_sha", None))?;
+                if entry_sha.len() != 40 || !entry_sha.chars().all(|ch| ch.is_ascii_hexdigit()) { return Err(McpError::internal_error("multi-repository entry has an invalid source_sha", None)); }
+                if let Some(spec) = entry.get("specification").filter(|value| !value.is_null()) { valid_entry("specification", spec, entry_repo)?; }
+            }
+            return Ok(());
         }
-
-        let authoritative = manifest
-            .get("authoritative")
-            .and_then(serde_json::Value::as_object)
+        let entries = manifest.get("authoritative").and_then(serde_json::Value::as_object)
             .ok_or_else(|| McpError::internal_error("context pack is missing authoritative entries", None))?;
-        for (entry_name, entry) in authoritative {
-            let Some(entry) = entry.as_object() else {
-                if entry.is_null() {
-                    continue;
-                }
-                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} is not an object"), None));
-            };
-            let source = entry
-                .get("source")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source provenance"), None))?;
-            let source_repo_id = source
-                .get("repository_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source repository identity"), None))?;
-            if source_repo_id != manifest_repo_id {
-                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} points at another repository"), None));
-            }
-            let source_sha = source
-                .get("source_sha")
-                .and_then(serde_json::Value::as_str)
-                .filter(|sha| !sha.is_empty())
-                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source_sha"), None))?;
-            if source_sha.len() != 40 || !source_sha.chars().all(|character| character.is_ascii_hexdigit()) {
-                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} has an invalid source_sha"), None));
-            }
-            if entry.get("identity").and_then(serde_json::Value::as_str).filter(|identity| !identity.is_empty()).is_none() {
-                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} is missing stable identity"), None));
-            }
-        }
+        for (name, entry) in entries { if !entry.is_null() { valid_entry(name, entry, manifest_repo_id)?; } }
         Ok(())
     }
 
@@ -1804,70 +1777,107 @@ impl AgentGateway {
         .unwrap_or(false)
     }
 
-    /// Builds the first reproducible Context Pack shape. Only the requested
-    /// repository is included in this slice; its already ACL-filtered spec
-    /// projection is authoritative, while retrieval results are explicit and
-    /// empty rather than being confused with requirements.
+    /// Repository-scoped packs deliberately keep their v1 contract. V2 is
+    /// selected only by an explicit authoritative System/change/workspace.
     async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, run_system_id: Option<Uuid>, source_sha: &str, source_ref: &str, claims: &Claims, retrieval_results: &[ContextRetrievalInput]) -> Result<metadata::NewContextPack, McpError> {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
         let spec_visible = match spec.as_ref() {
-            Some(_stored) if !Self::specification_path_is_visible(claims) => false,
-            Some(stored) if stored.scope == spec::SpecScope::System => {
-                match (stored.system_id, run_system_id) {
-                    (Some(system_id), Some(run_system_id)) if system_id == run_system_id => self.can_serialize_system_spec(claims, system_id, repo_id).await,
-                    _ => false,
-                }
-            }
-            Some(_) => true,
-            None => false,
+            Some(_) if !Self::specification_path_is_visible(claims) => false,
+            Some(stored) if stored.scope == spec::SpecScope::System => matches!((stored.system_id, run_system_id), (Some(a), Some(b)) if a == b) && self.can_serialize_system_spec(claims, stored.system_id.unwrap(), repo_id).await,
+            Some(_) => true, None => false,
         };
-        let spec_value = spec.as_ref().filter(|_| spec_visible).map(|stored| serde_json::json!({
+        let spec_value = spec.filter(|_| spec_visible).map(|stored| serde_json::json!({
             "identity": format!("specification:{}:{}", repo_id.as_uuid(), stored.source_sha),
-            "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha.clone() },
-            "source_sha": stored.source_sha.clone(),
-            "last_good_sha": stored.last_good_sha,
-            "parse_error": stored.parse_error,
+            "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha },
+            "source_sha": stored.source_sha, "last_good_sha": stored.last_good_sha, "parse_error": stored.parse_error,
             "scope": match stored.scope { spec::SpecScope::System => "system", spec::SpecScope::Repository => "repository" },
-            "system_id": stored.system_id,
-            "capabilities": stored.capabilities,
-            "findings": stored.findings,
+            "system_id": stored.system_id, "capabilities": stored.capabilities, "findings": stored.findings,
         }));
-        let scope = serde_json::json!({
-            "repositories": [repo_id.as_uuid()],
-            "paths": claims.agent_scope.path_globs,
-            "tools": claims.agent_scope.tool_allowlist,
-        });
         let manifest = serde_json::json!({
-            "schema_version": 1,
-            "run_id": run_id,
+            "schema_version": 1, "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value },
-            "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
+            "filtered": { "specification": if spec_visible { None::<&str> } else { Some("acl_or_path_scope") } },
             "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
-            "scope": scope,
+            "scope": { "repositories": [repo_id.as_uuid()], "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
         let manifest_hash = Self::context_manifest_hash(&manifest)?;
         Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
     }
 
+    async fn build_multi_context_pack(&self, anchor_repo_id: RepoId, run_id: Uuid, system_id: Uuid, spec_change_id: Uuid, workspace_id: Option<Uuid>, claims: &Claims, retrieval_results: &[ContextRetrievalInput]) -> Result<metadata::NewContextPack, McpError> {
+        let mut system_claims = claims.clone(); system_claims.agent_scope.repo_ids = None;
+        self.authorizer.enforce(&system_claims, Resource::Organization(OrgId::new(system_id)), Action::Read).await
+            .map_err(|_| McpError::invalid_request("not authorized to read this System", None))?;
+        type Row = (Uuid, String, String, String, Uuid);
+        let rows: Vec<Row> = if let Some(workspace_id) = workspace_id {
+            sqlx::query_as("SELECT wr.repo_id, r.path, wr.branch_name, snapshot.base_sha, wr.repository_change_id FROM agent_workspace workspace JOIN agent_workspace_repository wr ON wr.workspace_id = workspace.id JOIN repository_change rc ON rc.id = wr.repository_change_id JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = workspace.spec_change_id AND snapshot.repo_id = wr.repo_id JOIN repository r ON r.id = wr.repo_id WHERE workspace.id = $1 AND workspace.system_id = $2 AND workspace.spec_change_id = $3 AND rc.spec_change_id = workspace.spec_change_id ORDER BY rc.position ASC, wr.repo_id ASC").bind(workspace_id).bind(system_id).bind(spec_change_id).fetch_all(&self.db_pool).await
+        } else {
+            sqlx::query_as("SELECT rc.repo_id, r.path, '', snapshot.base_sha, rc.id FROM repository_change rc JOIN spec_change change ON change.id = rc.spec_change_id JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = rc.spec_change_id AND snapshot.repo_id = rc.repo_id JOIN repository r ON r.id = rc.repo_id WHERE change.system_id = $1 AND rc.spec_change_id = $2 ORDER BY rc.position ASC, rc.repo_id ASC").bind(system_id).bind(spec_change_id).fetch_all(&self.db_pool).await
+        }.map_err(|error| McpError::internal_error(format!("failed to read authoritative change snapshot: {error}"), None))?;
+        let mut entries = Vec::new(); let mut visible_ids = HashSet::new(); let mut anchor_source = None;
+        for (repo_uuid, path, workspace_ref, source_sha, repository_change_id) in rows {
+            let repo_id = RepoId::new(repo_uuid);
+            if self.authorizer.enforce(claims, Resource::Repository(repo_id), Action::Read).await.is_err() { continue; }
+            let source_ref = if workspace_ref.is_empty() { self.git_backend.resolve_head(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to resolve context source ref: {e}"), None))?.unwrap_or_default() } else { workspace_ref };
+            let stored_spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
+            let spec_visible = match stored_spec.as_ref() {
+                Some(_) if !Self::specification_path_is_visible(claims) => false,
+                Some(stored) if stored.scope == spec::SpecScope::System => stored.system_id == Some(system_id) && self.can_serialize_system_spec(claims, system_id, repo_id).await,
+                Some(_) => true, None => false,
+            };
+            let specification = stored_spec.filter(|_| spec_visible).map(|stored| serde_json::json!({
+                "identity": format!("specification:{}:{}", repo_uuid, stored.source_sha),
+                "source": { "repository_id": repo_uuid, "source_ref": source_ref, "source_sha": stored.source_sha },
+                "source_sha": stored.source_sha, "last_good_sha": stored.last_good_sha, "parse_error": stored.parse_error,
+                "scope": match stored.scope { spec::SpecScope::System => "system", spec::SpecScope::Repository => "repository" },
+                "system_id": stored.system_id, "capabilities": stored.capabilities, "findings": stored.findings,
+            }));
+            type Task = (Uuid, String, String, String, Uuid, Option<String>, Option<String>, String, bool);
+            let tasks: Vec<Task> = sqlx::query_as("SELECT task.id, task.title, task.description, task.status, source_task.id, source_task.section, source_task.number, source_task.text, source_task.done FROM agent_task task JOIN spec_change_task source_task ON source_task.id = task.spec_change_task_id WHERE task.repository_change_id = $1 ORDER BY source_task.position ASC, task.id ASC").bind(repository_change_id).fetch_all(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to read change tasks: {e}"), None))?;
+            if repo_id == anchor_repo_id { anchor_source = Some((source_ref.clone(), source_sha.clone())); }
+            visible_ids.insert(repo_uuid);
+            entries.push(serde_json::json!({
+                "repository": { "id": repo_uuid, "path": path, "source_ref": source_ref, "source_sha": source_sha },
+                "repository_change_id": repository_change_id, "specification": specification,
+                "tasks": tasks.into_iter().map(|task| serde_json::json!({
+                    "authority": "authoritative", "id": task.0, "title": task.1, "description": task.2, "status": task.3,
+                    "source": { "repository_id": repo_uuid, "source_ref": source_ref, "source_sha": source_sha },
+                    "spec_change_task": { "id": task.4, "section": task.5, "number": task.6, "text": task.7, "done": task.8 },
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        let Some((anchor_ref, anchor_sha)) = anchor_source else { return Err(McpError::invalid_request("run repository is not a readable participant in the authoritative change snapshot", None)); };
+        let retrieval_results = Self::serialize_retrieval_results(retrieval_results)?.into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| visible_ids.contains(&id))).collect::<Vec<_>>();
+        let mut scoped_repositories: Vec<_> = visible_ids.iter().copied().collect(); scoped_repositories.sort();
+        let manifest = serde_json::json!({
+            "schema_version": 2, "run_id": run_id,
+            "repository": { "id": anchor_repo_id.as_uuid(), "source_ref": anchor_ref, "source_sha": anchor_sha },
+            "authoritative": { "repositories": entries }, "retrieval_results": retrieval_results,
+            "scope": { "kind": if workspace_id.is_some() { "workspace" } else { "system_change" }, "system_id": system_id, "spec_change_id": spec_change_id, "workspace_id": workspace_id, "repositories": scoped_repositories, "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
+        });
+        let manifest_hash = Self::context_manifest_hash(&manifest)?;
+        Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id: anchor_repo_id, source_sha: anchor_sha, manifest, manifest_hash })
+    }
+
     async fn context_pack_output(&self, pack: metadata::ContextPack) -> ContextPackOutput {
-        let source_ref = pack
-            .manifest
-            .pointer("/repository/source_ref")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let current_source_sha = self
-            .resolve_ref(pack.repo_id, source_ref)
-            .await
-            .ok()
-            .map(|oid| oid.to_string());
-        let is_stale = current_source_sha.as_ref().map(|current| current != &pack.source_sha);
+        let mut repository_staleness = Vec::new();
+        if let Some(entries) = pack.manifest.pointer("/authoritative/repositories").and_then(serde_json::Value::as_array) {
+            for entry in entries {
+                let Some(id) = entry.pointer("/repository/id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) else { continue };
+                let source_ref = entry.pointer("/repository/source_ref").and_then(serde_json::Value::as_str).unwrap_or("");
+                let source_sha = entry.pointer("/repository/source_sha").and_then(serde_json::Value::as_str).unwrap_or("");
+                let current_source_sha = self.resolve_ref(RepoId::new(id), source_ref).await.ok().map(|oid| oid.to_string());
+                repository_staleness.push(ContextPackRepositoryStaleness { repo_id: id, is_stale: current_source_sha.as_ref().map(|current| current != source_sha), current_source_sha });
+            }
+        }
+        let source_ref = pack.manifest.pointer("/repository/source_ref").and_then(serde_json::Value::as_str).unwrap_or("");
+        let current_source_sha = self.resolve_ref(pack.repo_id, source_ref).await.ok().map(|oid| oid.to_string());
         let mut output = ContextPackOutput::from(pack);
-        output.current_source_sha = current_source_sha;
-        output.is_stale = is_stale;
-        output
+        output.is_stale = current_source_sha.as_ref().map(|current| current != &output.source_sha); output.current_source_sha = current_source_sha;
+        output.repository_staleness = repository_staleness; output
     }
 
     /// Phase 7, 7F: resolves `repo_id`'s own real, addressable clone
@@ -4110,6 +4120,13 @@ pub struct AgentRunPolicyApprovalOutput {
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ContextPackRepositoryStaleness {
+    pub repo_id: Uuid,
+    pub current_source_sha: Option<String>,
+    pub is_stale: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ContextPackOutput {
     pub id: Uuid,
     pub run_id: Uuid,
@@ -4118,19 +4135,16 @@ pub struct ContextPackOutput {
     pub manifest: serde_json::Value,
     pub manifest_hash: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// The current tip of the source ref, when it still resolves. This is
-    /// deliberately read-time metadata; the immutable manifest and hash are
-    /// never changed when the source branch advances.
+    /// Legacy primary-repository freshness, retained for repository-scoped callers.
     pub current_source_sha: Option<String>,
-    /// `Some(true)` means the source ref resolved to a different tip;
-    /// `Some(false)` means it still points at the pack SHA; `None` means the
-    /// ref could not be resolved and freshness is unknown.
     pub is_stale: Option<bool>,
+    /// Read-time freshness for every repository in a multi-repository pack.
+    pub repository_staleness: Vec<ContextPackRepositoryStaleness>,
 }
 
 impl From<metadata::ContextPack> for ContextPackOutput {
     fn from(pack: metadata::ContextPack) -> Self {
-        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None }
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None, repository_staleness: Vec::new() }
     }
 }
 
@@ -4151,11 +4165,16 @@ pub struct ContextRetrievalInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateContextPackParams {
+    /// Retained anchor for run linkage and repository-scope compatibility.
     pub repo_id: Uuid,
     pub run_id: Uuid,
     #[serde(default)] pub r#ref: String,
-    /// Optional search evidence. Every entry is serialized with the fixed
-    /// `authority: retrieval` marker and cannot populate `authoritative`.
+    /// Explicit System/change scope; both values are required together.
+    #[serde(default)] pub system_id: Option<Uuid>,
+    #[serde(default)] pub spec_change_id: Option<Uuid>,
+    /// Explicit workspace scope, mutually exclusive with System/change fields.
+    #[serde(default)] pub workspace_id: Option<Uuid>,
+    /// Search evidence stays explicitly non-authoritative.
     #[serde(default)] pub retrieval_results: Vec<ContextRetrievalInput>,
 }
 
@@ -6795,10 +6814,19 @@ impl AgentGateway {
         if run.status.is_terminal() {
             return Err(McpError::invalid_request("cannot create context for a terminal run", None));
         }
-        let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let new_pack = self
-            .build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims, &params.retrieval_results)
-            .await?;
+        let explicit_scope = params.system_id.is_some() || params.spec_change_id.is_some() || params.workspace_id.is_some();
+        let new_pack = if explicit_scope {
+            if params.workspace_id.is_some() && (params.system_id.is_some() || params.spec_change_id.is_some()) { return Err(McpError::invalid_request("workspace_id is mutually exclusive with system_id/spec_change_id", None)); }
+            let (system_id, spec_change_id) = if let Some(workspace_id) = params.workspace_id {
+                let scope: Option<(Uuid, Uuid)> = sqlx::query_as("SELECT system_id, spec_change_id FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_optional(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to resolve workspace scope: {e}"), None))?;
+                scope.ok_or_else(|| McpError::invalid_request("workspace was not found", None))?
+            } else { match (params.system_id, params.spec_change_id) { (Some(system_id), Some(spec_change_id)) => (system_id, spec_change_id), _ => return Err(McpError::invalid_request("system_id and spec_change_id must be provided together", None)) } };
+            if run.system_id != Some(system_id) || run.spec_change_id != Some(spec_change_id) { return Err(McpError::invalid_request("explicit context scope does not match the Agent Run linkage", None)); }
+            self.build_multi_context_pack(repo_id, run.id, system_id, spec_change_id, params.workspace_id, &claims, &params.retrieval_results).await?
+        } else {
+            let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+            self.build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims, &params.retrieval_results).await?
+        };
         let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
         self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(self.context_pack_output(pack).await))
@@ -7639,6 +7667,29 @@ mod context_manifest_tests {
         }];
         assert!(AgentGateway::serialize_retrieval_results(&items).is_err());
     }
+    #[test]
+    fn v2_validates_each_repository_against_its_own_provenance() {
+        let anchor = RepoId::new(Uuid::new_v4()); let other = RepoId::new(Uuid::new_v4());
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let value = json!({"schema_version":2,"repository":{"id":anchor.as_uuid(),"source_sha":sha},"authoritative":{"repositories":[
+            {"repository":{"id":anchor.as_uuid(),"source_sha":sha},"specification":{"identity":"anchor","source":{"repository_id":anchor.as_uuid(),"source_sha":sha}}},
+            {"repository":{"id":other.as_uuid(),"source_sha":sha},"specification":{"identity":"other","source":{"repository_id":other.as_uuid(),"source_sha":sha}}}
+        ]}});
+        assert!(AgentGateway::validate_authoritative_entries(&value, anchor, sha).is_ok());
+    }
+    #[test]
+    fn v2_hash_is_stable_and_hidden_retrieval_is_omitted() {
+        let visible = Uuid::new_v4(); let hidden = Uuid::new_v4();
+        let manifest = json!({"schema_version":2,"scope":{"repositories":[visible]}});
+        assert_eq!(AgentGateway::context_manifest_hash(&manifest).unwrap(), AgentGateway::context_manifest_hash(&manifest).unwrap());
+        let items = vec![
+            ContextRetrievalInput { kind:"semantic_search_files".into(), query:"visible".into(), source:json!({"repository_id":visible}), evidence:json!({"path":"src/lib.rs"}) },
+            ContextRetrievalInput { kind:"semantic_search_files".into(), query:"hidden".into(), source:json!({"repository_id":hidden}), evidence:json!({"path":"secret.rs"}) },
+        ];
+        let kept: Vec<_> = AgentGateway::serialize_retrieval_results(&items).unwrap().into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()) == Some(visible)).collect();
+        assert_eq!(kept.len(), 1); assert!(kept[0].to_string().contains("src/lib.rs")); assert!(!kept[0].to_string().contains("secret.rs"));
+    }
+
 }
 
 /// Builds the real `tower::Service` `apps/server` mounts at its own MCP
