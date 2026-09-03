@@ -36,6 +36,91 @@ workflow and handoff.
 - generate a Pilot Scorecard with security, traceability, time, human effort,
   iteration, usage, cost, and outcome evidence.
 
+## Selected real pilot change
+
+The pilot selection is the coordinator-confirmed `coordinate-three-services`
+OpenSpec change (`6418e14e-6859-46ec-b6a6-5ef181674609`) in System fixture
+`ef663392-39f3-4f0d-a084-589385b6fb53`. The implementation scope is exactly:
+
+| Repository | Pilot responsibility |
+| --- | --- |
+| `66112c0a-5ab5-4abc-a7f1-936c4023d38b` | Target-service release contract and implementation |
+| `6016799b-8f98-4bb6-b42e-7ea4a989fffe` | Dependent-service adaptation to the target contract |
+| `48574981-4ec1-49f6-8ba3-707f760712c9` | Infrastructure, architecture binding, and cross-service verification |
+
+Each repository retains an immutable snapshot baseline, repository-change
+lifecycle, workspace branch, ref-update history, checks, and Merge Request.
+The pilot must not collapse these into a shared write scope.
+
+### Agent ownership and dependency flow
+
+- Agent Run A receives authority only for the target-service repository and its
+  adopted task.
+- Agent Run B receives authority only for the dependent-service repository and
+  its adopted task.
+- The infrastructure/test repository remains an independently snapshotted
+  verification boundary. A coordinator may read its architecture and test
+  results, but neither implementation run receives implicit write access to it.
+- The dependent-service work consumes the target-service contract. That
+  dependency must be visible in the coordinated workspace and MR evidence.
+- After the independently reviewable implementation MRs exist, the pilot opens
+  at least one child MR stacked on an open parent MR in the same repository.
+  Cross-repository dependency order remains change-set evidence; it must not be
+  misrepresented as a same-repository MR stack.
+
+### Executable acceptance flow
+
+1. Resolve the adopted requirement and three repository-change rows from their
+   immutable snapshots.
+2. Create separate Context Packs and grants for Agent Runs A and B, with no
+   protected data from the other implementation scope.
+3. Produce distinct commits and MRs while both run windows overlap.
+4. Deliver review or failed-check feedback to the originating run, commit a
+   compare-and-swap correction, and record a successful recheck at the new SHA.
+5. Open and expose the required parent/child MR stack, including its Merge Gate
+   blockers and human decision points.
+6. Deny an out-of-scope repository or path operation without returning
+   protected content, then prove that terminal grant revocation rejects the
+   next operation.
+7. Export the requirement, snapshots, run/task/grant links, commits, MRs,
+   feedback, checks, policy decisions, and final outcome for the scorecard.
+
+## Recorded selection evidence
+
+On 2026-09-03 the coordinator ran this real three-repository fixture and
+recorded 41 checks with zero failures. The retained facts cover dependency and
+architecture projections, three-repository scope and snapshots, workspace
+recovery, two independent repository-scoped Agent Runs, overlapping distinct
+commits and MRs, an out-of-scope denial, and grant revocation. The coordinator
+retains the artifact set at
+`demo/evidence/phase9-multirepo-coordinator-20260903/`; an external
+repository-scoped run is not expected to read that local directory.
+
+These facts are authoritative baseline evidence for selecting the pilot. They
+do not by themselves claim completion of the real-agent unfamiliar-solution,
+review/check correction, stacked-MR, multi-repository Context Pack, control-run,
+or scorecard acceptance phases.
+
+## Context Pack limitation and follow-up
+
+Context Pack v1 currently materializes one repository. In particular, Context
+Pack `aae6a3fc-3703-4cc1-8f57-659a0ba825ea` is pinned to main repository
+`8099b55b-9f5d-4c55-ae57-0f109ca80a3c` at
+`b9836c9f7aa6867cbe9e9c313c8daeaf89fece7d`; it does not aggregate the three
+fixture repositories.
+
+Before final pilot acceptance, the platform must implement ACL-filtered
+multi-repository Context Pack aggregation with a stable repository identity and
+source SHA for every readable entry. Until then, the coordinator must route
+narrow per-repository facts to each run and label them as such.
+
+## Scope boundary
+
+This change modifies the control-plane OpenSpec documentation in the main
+repository only. The selected fixture belongs to a separate System and is the
+execution target, not an implementation scope expansion of this adopted change.
+No application source is part of task 1.1.
+
 ## Ecosystem position
 
 This change does not build another model, IDE, or universal orchestrator.
@@ -46,8 +131,8 @@ CI, review, policy, and human decisions.
 
 ## Pilot boundary
 
-The first pilot covers one real change across three repositories, two real
-external agent runs, parallel or stacked merge requests, one failed-check and
-fix loop, one denied out-of-scope action, and a final human decision. Provider
-parity, autonomous self-merge, a model marketplace, and a universal
-orchestrator are out of scope.
+The first pilot covers the selected change across exactly three repositories,
+two real external agent runs, independently reviewable and stacked merge
+requests, one failed-check and fix loop, one denied out-of-scope action, and a
+final human decision. Provider parity, autonomous self-merge, a model
+marketplace, and a universal orchestrator are out of scope.

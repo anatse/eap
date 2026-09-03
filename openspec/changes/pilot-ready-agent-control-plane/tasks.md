@@ -2,8 +2,22 @@
 
 ## Pilot contract
 
-- [ ] 1.1 Select one real three-repository pilot change and write its OpenSpec
+- [x] 1.1 Select one real three-repository pilot change and write its OpenSpec
   scenarios before implementation
+  - [x] 1.1.1 Pin System fixture
+    `ef663392-39f3-4f0d-a084-589385b6fb53`, change
+    `coordinate-three-services`
+    (`6418e14e-6859-46ec-b6a6-5ef181674609`), and the three recorded
+    implementation repository identities
+  - [x] 1.1.2 Assign independent target-service, dependent-service, and
+    infrastructure/test boundaries without broadening either Agent Run grant
+  - [x] 1.1.3 Define executable Context Pack, two-agent, feedback/correction,
+    stacked-MR, denial, revocation, and evidence acceptance scenarios
+  - [x] 1.1.4 Record the coordinator's 2026-09-03 baseline result of 41 checks
+    with zero failures without treating inaccessible local artifacts as current
+    run evidence
+  - [x] 1.1.5 Record that Context Pack v1 is single-repository and require
+    ACL-filtered multi-repository aggregation as follow-up implementation
 - [ ] 1.2 Define the standard-Git control run and Pilot Scorecard metrics
 - [ ] 1.3 Record the real external agent harness and model attribution rules
 
@@ -27,6 +41,9 @@
 - [ ] 3.4 Distinguish authoritative requirements from semantic retrieval results
 - [ ] 3.5 Expose Context Pack retrieval through MCP and its manifest hash through
   Agent Run and audit views
+- [ ] 3.6 Aggregate readable repositories for a multi-repository change into one
+  immutable, ACL-filtered Context Pack manifest while preserving per-repository
+  identity and SHA and omitting unauthorized scopes without metadata leakage
 
 ## Iteration and feedback
 
@@ -37,6 +54,10 @@
   comments, checks, annotations, and Merge Gate blockers
 - [x] 4.4 Route idempotent feedback events to the originating run
 - [x] 4.5 Verify a failed-check, correction-commit, and successful-recheck loop
+- [ ] 4.6 Execute that loop on the selected pilot repositories and prove that
+  feedback and recheck evidence are pinned to the corrected MR head SHA
+- [ ] 4.7 Open at least one same-repository child MR stacked on an open parent
+  and expose the stack and its Merge Gate blockers in the selected pilot
 
 ## Policy and requirement evidence
 
@@ -57,6 +78,8 @@
   using Maestro for file-based workflow and handoff, without embedding the
   solution in the demo script
 - [x] 6.2 Run two separately scoped agents over one three-repository change
+  (the 2026-09-03 coordinator fixture proves two distinct repository-scoped
+  runs with overlapping commits and MRs)
 - [x] 6.3 Capture one out-of-scope denial without returning protected data
 - [ ] 6.4 Produce the Pilot Scorecard and a machine-readable evidence export
 - [ ] 6.5 Execute ACL leak, stale context, policy tampering, grant revocation,
@@ -64,6 +87,10 @@
 - [ ] 6.6 Bound the full test runtime and verify deployment preflight, index
   freshness, backup, and recovery for the pilot release
 - [ ] 6.7 Run the control scenario and record an evidence-based go/no-go decision
+- [ ] 6.8 Run the complete selected-pilot acceptance flow, including a real
+  unfamiliar solution, multi-repository Context Pack aggregation, feedback
+  correction, successful recheck, stacked MR, and human decision; attach every
+  result to the reviewed SHA and machine-readable export
 
 ## Adoption after the pilot
 
