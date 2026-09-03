@@ -23,6 +23,7 @@ import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
 import { RepoAccessPage } from "@/pages/RepoAccessPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
 import { AgentGrantsPage } from "@/pages/AgentGrantsPage";
+import { McpSetupPage } from "@/pages/McpSetupPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -129,6 +130,7 @@ function App() {
         <Route path="/cluster" element={<ClusterPage />} />
         <Route path="/ssh-keys" element={<SshKeysPage />} />
         <Route path="/agent-grants" element={<AgentGrantsPage />} />
+        <Route path="/mcp-setup" element={<McpSetupPage />} />
       </Routes>
     </main>
   );
