@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-03T17:59:46Z",
+  "base_url": "https://127.0.0.1:8080",
+  "artifact_dir": "demo/evidence/pt6-pilot-release-preflight-20260903",
+  "bounds": {
+    "parallel_workspace_seconds": 600,
+    "serialized_workspace_seconds": 900
+  },
+  "checks": {
+    "preflight": {
+      "exit_code": 0,
+      "log": "preflight.log"
+    },
+    "backup_clean_restore": {
+      "exit_code": 0,
+      "log": "corrected-targeted-release-tests.log"
+    },
+    "backup_quarantine_restore": {
+      "exit_code": 0,
+      "log": "corrected-targeted-release-tests.log"
+    },
+    "commit_index_freshness": {
+      "exit_code": 0,
+      "lag_ms": 30,
+      "log": "corrected-targeted-release-tests.log"
+    },
+    "workspace_parallel": {
+      "exit_code": 124,
+      "log": "workspace-test-podman.log"
+    },
+    "workspace_serialized": {
+      "exit_code": 124,
+      "log": "workspace-test-serialized.log"
+    }
+  },
+  "status": "failed",
+  "interpretation": "Targeted pilot release checks passed. Both complete workspace modes hit their configured wall-clock bounds; the parallel run also showed high RSS under contention. Task 6.6 remains in progress."
+}
