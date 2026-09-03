@@ -1577,41 +1577,6 @@ impl AgentGateway {
         Ok(())
     }
 
-    #[cfg(test)]
-    mod context_manifest_tests {
-        use super::AgentGateway;
-        use common::RepoId;
-        use serde_json::json;
-        use uuid::Uuid;
-
-        fn manifest(repo_id: RepoId) -> serde_json::Value {
-            let source_sha = "0123456789abcdef0123456789abcdef01234567";
-            json!({
-                "repository": { "id": repo_id.as_uuid(), "source_sha": source_sha },
-                "authoritative": {
-                    "specification": {
-                        "identity": format!("specification:{repo_id}:{source_sha}"),
-                        "source": { "repository_id": repo_id.as_uuid(), "source_sha": source_sha }
-                    }
-                }
-            })
-        }
-
-        #[test]
-        fn accepts_authoritative_entries_with_their_own_repository_and_sha() {
-            let repo_id = RepoId::new(Uuid::new_v4());
-            assert!(AgentGateway::validate_authoritative_entries(&manifest(repo_id), repo_id, "0123456789abcdef0123456789abcdef01234567").is_ok());
-        }
-
-        #[test]
-        fn rejects_authoritative_entries_from_another_repository() {
-            let repo_id = RepoId::new(Uuid::new_v4());
-            let mut value = manifest(repo_id);
-            value["authoritative"]["specification"]["source"]["repository_id"] = json!(Uuid::new_v4());
-            assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, "0123456789abcdef0123456789abcdef01234567").is_err());
-        }
-    }
-
     /// Builds the first reproducible Context Pack shape. Only the requested
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
@@ -7196,6 +7161,41 @@ impl AgentGateway {
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         Ok(Json(task.into()))
+    }
+}
+
+#[cfg(test)]
+mod context_manifest_tests {
+    use super::AgentGateway;
+    use common::RepoId;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn manifest(repo_id: RepoId) -> serde_json::Value {
+        let source_sha = "0123456789abcdef0123456789abcdef01234567";
+        json!({
+            "repository": { "id": repo_id.as_uuid(), "source_sha": source_sha },
+            "authoritative": {
+                "specification": {
+                    "identity": format!("specification:{repo_id}:{source_sha}"),
+                    "source": { "repository_id": repo_id.as_uuid(), "source_sha": source_sha }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn accepts_authoritative_entries_with_their_own_repository_and_sha() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        assert!(AgentGateway::validate_authoritative_entries(&manifest(repo_id), repo_id, "0123456789abcdef0123456789abcdef01234567").is_ok());
+    }
+
+    #[test]
+    fn rejects_authoritative_entries_from_another_repository() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let mut value = manifest(repo_id);
+        value["authoritative"]["specification"]["source"]["repository_id"] = json!(Uuid::new_v4());
+        assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, "0123456789abcdef0123456789abcdef01234567").is_err());
     }
 }
 
