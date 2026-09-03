@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/server",
     "apps/xtask",
+    "crates/adapter-contracts",
     "crates/agentgw",
     "crates/architecture",
     "crates/auth",
@@ -29,6 +30,7 @@ rust-version = "1.97"
 # Shared dependency versions live here so crates reference them with
 # `foo = { workspace = true }` and versions stay consistent across the workspace.
 [workspace.dependencies]
+adapter-contracts = { path = "crates/adapter-contracts" }
 agentgw = { path = "crates/agentgw" }
 architecture = { path = "crates/architecture" }
 auth = { path = "crates/auth" }
