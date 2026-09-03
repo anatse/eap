@@ -39,6 +39,10 @@ pub struct AgentRunResponse {
     pub model_id: Option<String>,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
+    /// Hash of the immutable Context Pack manifest attached to this run.
+    /// Repeated on run reads so the UI and auditors can pin the exact
+    /// context without fetching the full manifest first.
+    pub context_pack_manifest_hash: Option<String>,
     pub grant_id: Option<Uuid>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -107,6 +111,7 @@ impl From<AgentRun> for AgentRunResponse {
             model_id: run.model_id,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
+            context_pack_manifest_hash: None,
             grant_id: run.grant_id,
             started_at: run.started_at,
             finished_at: run.finished_at,
@@ -133,11 +138,19 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to read Agent Run policy decision: {error}")))?;
+    let context_pack_manifest_hash: Option<String> = sqlx::query_scalar(
+        "SELECT manifest_hash FROM context_pack WHERE run_id = $1",
+    )
+    .bind(run.id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read Agent Run Context Pack hash: {error}")))?;
     let mut response = AgentRunResponse::from(run);
     if let Some((id, risk_class)) = policy {
         response.policy_decision_id = Some(id);
         response.risk_class = Some(risk_class);
     }
+    response.context_pack_manifest_hash = context_pack_manifest_hash;
     Ok(response)
 }
 
