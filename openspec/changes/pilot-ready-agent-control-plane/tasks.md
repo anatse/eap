@@ -80,7 +80,7 @@
 
 ## Real pilot and release gate
 
-- [ ] 6.1 Integrate one real Codex, Claude Code, or GigaCode harness, optionally
+- [x] 6.1 Integrate one real Codex, Claude Code, or GigaCode harness, optionally
   using Maestro for file-based workflow and handoff, without embedding the
   solution in the demo script
 - [x] 6.2 Run two separately scoped agents over one three-repository change
@@ -100,8 +100,7 @@
 
 ## Adoption after the pilot
 
-- [ ] 7.1 Define the smallest required adapter for the pilot company's existing
+- [x] 7.1 Define the smallest required adapter for the pilot company's existing
   Git provider
-- [ ] 7.2 Add provider and agent-harness adapter contracts without coupling the
+- [x] 7.2 Add provider and agent-harness adapter contracts without coupling the
   Agent Run domain model to one vendor
-
