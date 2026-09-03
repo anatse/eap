@@ -1,0 +1,11 @@
+{
+  "agent": "1",
+  "repo_id": "bd7e36a4-364e-45f7-b935-8a0aef5633bc",
+  "repository_change_id": "66aaa2b8-7aea-4d01-b1b0-1887291a2146",
+  "agent_task_id": "5c2265a9-2e43-4ac1-8bc0-5e2da24aca90",
+  "agent_run_id": "994733f6-4cc4-49d2-8e8d-6e6b38181efc",
+  "branch": "agent/crc/roll-out-release-contract/crc-base-1788440571308491",
+  "commit": "1e7ad484a42f6ef663bf957f8ea16ffde9c3212f",
+  "start_ms": 1788440573528,
+  "end_ms": 1788440573985
+}

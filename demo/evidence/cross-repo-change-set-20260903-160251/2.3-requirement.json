@@ -1,0 +1,1 @@
+{"requirement":{"capability_key":"release","id":"REQ-REL-CRC-BASE-001","is_stable":true,"name":"Services publish release metadata","scenarios":[{"name":"Metadata is available","text":"- **WHEN** a release is deployed\n- **THEN** release metadata can be read"}],"text":"Every service MUST publish release metadata."}}
