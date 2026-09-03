@@ -60,9 +60,9 @@
   comments, checks, annotations, and Merge Gate blockers
 - [x] 4.4 Route idempotent feedback events to the originating run
 - [x] 4.5 Verify a failed-check, correction-commit, and successful-recheck loop
-- [ ] 4.6 Execute that loop on the selected pilot repositories and prove that
+- [x] 4.6 Execute that loop on the selected pilot repositories and prove that
   feedback and recheck evidence are pinned to the corrected MR head SHA
-- [ ] 4.7 Open at least one same-repository child MR stacked on an open parent
+- [x] 4.7 Open at least one same-repository child MR stacked on an open parent
   and expose the stack and its Merge Gate blockers in the selected pilot
 
 ## Policy and requirement evidence
