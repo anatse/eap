@@ -1587,11 +1587,19 @@ impl AgentGateway {
         .fetch_optional(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to read Agent Run policy decision: {error}"), None))?;
+        let context_pack_manifest_hash: Option<String> = sqlx::query_scalar(
+            "SELECT manifest_hash FROM context_pack WHERE run_id = $1",
+        )
+        .bind(run.id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run Context Pack hash: {error}"), None))?;
         let mut output = AgentRunOutput::from(run);
         if let Some((id, risk_class)) = policy {
             output.policy_decision_id = Some(id);
             output.risk_class = Some(risk_class);
         }
+        output.context_pack_manifest_hash = context_pack_manifest_hash;
         output.timeline = self.agent_run_timeline(output.id).await?;
         Ok(output)
     }
@@ -3838,6 +3846,10 @@ pub struct AgentRunOutput {
     pub model_id: Option<String>,
     pub status: String,
     pub context_pack_id: Option<Uuid>,
+    /// Hash of the immutable Context Pack manifest attached to this run.
+    /// It is safe to repeat on reads because it is not a credential and
+    /// lets an agent/auditor pin the exact context used for the run.
+    pub context_pack_manifest_hash: Option<String>,
     pub grant_id: Option<Uuid>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -3889,7 +3901,9 @@ impl From<AgentRun> for AgentRunOutput {
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, status: run.status.as_str().to_string(),
-            context_pack_id: run.context_pack_id, grant_id: run.grant_id,
+            context_pack_id: run.context_pack_id,
+            context_pack_manifest_hash: None,
+            grant_id: run.grant_id,
             started_at: run.started_at, finished_at: run.finished_at,
             input_tokens: run.input_tokens, output_tokens: run.output_tokens,
             reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,

@@ -456,6 +456,9 @@ export interface AgentRunInfo {
   model_id?: string;
   status: "created" | "running" | "waiting_feedback" | "waiting_human" | "completed" | "failed" | "cancelled" | "timed_out";
   context_pack_id?: string;
+  /// Hash of the immutable Context Pack manifest attached to this run.
+  /// It lets the UI and auditors pin the exact context used by the agent.
+  context_pack_manifest_hash?: string;
   grant_id?: string;
   started_at?: string;
   finished_at?: string;

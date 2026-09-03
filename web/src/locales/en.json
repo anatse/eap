@@ -395,6 +395,7 @@
     "agent_run": "Agent run",
     "open_run_activity": "Show run actions",
     "context_pack": "Run context",
+    "context_pack_hash": "Manifest hash",
     "context_pack_hint": "The immutable manifest with source SHA and hash is available through the API.",
   "run_without_summary": "No outcome summary has been added yet.",
   "run_started": "Created: {{date}}",
