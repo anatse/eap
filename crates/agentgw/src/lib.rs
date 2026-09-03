@@ -1870,22 +1870,16 @@ impl AgentGateway {
 
         let job_name = format!("agent-validate-{}", Uuid::new_v4().simple());
         let authenticated_clone_url = inject_credential(clone_url, pat_token);
-        // A single shell script: clone, check out the exact commit
-        // (never a mutable branch tip -- what actually gets validated
-        // must be the same sha the caller resolved, even if the branch
-        // moves before the Job schedules), then the caller's own
-        // command. `/tmp/workspace`, not `/workspace` -- found live: an
+        // The generated script performs a bounded fetch of the one resolved
+        // immutable SHA and checks out FETCH_HEAD. It never walks the default
+        // branch or advertises/fetches every ref, which keeps repositories
+        // with many branches from turning validation bootstrap into a full
+        // clone. `/tmp/workspace`, not `/workspace` -- found live: an
         // arbitrary caller-supplied `image` almost never has `/` itself
         // writable by a non-root UID (mode 0755, root-owned, on
         // virtually every base image), but `/tmp` is conventionally
         // world-writable (mode 1777) everywhere.
-        let script = format!(
-            // Keep clone diagnostics in the bounded Job log. Hiding both
-            // streams made a real failed validation indistinguishable from
-            // an opaque Kubernetes failure in the agent/UI history.
-            "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {authenticated_clone_url}; git -c http.sslVerify=false fetch --quiet --depth=1 origin {sha}; git checkout --quiet --detach {sha}; {}",
-            shell_join(command)
-        );
+        let script = validation_checkout_script(&authenticated_clone_url, sha, command);
 
         let mut container_spec = serde_json::json!({
             "name": "validate",
@@ -2019,8 +2013,32 @@ pub struct AgentToolInfo {
 /// standard POSIX way (`'\''`), so a command containing spaces or shell
 /// metacharacters is passed through as literal arguments rather than
 /// re-interpreted by the wrapping `sh -c`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn shell_join(command: &[String]) -> String {
-    command.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
+    command.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
+}
+
+/// Builds the validation container's bootstrap command. The repository URL
+/// and requested commit are shell-quoted independently from the caller's
+/// command, and the fetch is deliberately limited to the requested immutable
+/// SHA plus its parent so commands such as `git diff --check HEAD^ HEAD` work
+/// without fetching the repository's full ref set.
+fn validation_checkout_script(authenticated_clone_url: &str, sha: &str, command: &[String]) -> String {
+    let clone_url = shell_quote(authenticated_clone_url);
+    let sha = shell_quote(sha);
+    format!(
+        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}; {}",
+        shell_join(command)
+    )
+}
+
+/// Stable UI destination for a validation result after its Kubernetes Job is
+/// deleted. This is intentionally a platform route, not an ephemeral Job URL.
+pub fn validation_target_url(repo_id: RepoId, sha: &common::Oid) -> String {
+    format!("/repos/{repo_id}/commits/{sha}")
 }
 
 /// Injects a `git:<token>` Basic-auth credential into a `http(s)://`
@@ -2092,6 +2110,30 @@ fn validation_outcome_to_check(outcome: &str) -> (CheckStatus, CheckConclusion) 
 #[cfg(test)]
 mod validation_outcome_to_check_tests {
     use super::*;
+
+    #[test]
+    fn checkout_fetches_only_the_requested_sha_with_parent_and_uses_fetch_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let command = vec!["git".to_string(), "diff".to_string(), "--check".to_string(), "HEAD^".to_string(), "HEAD".to_string()];
+        let script = validation_checkout_script("https://git:token@example.test/repo.git", sha, &command);
+
+        assert!(script.contains("git init --quiet"));
+        assert!(script.contains(&format!("git -c http.sslVerify=false fetch --quiet --depth=2 origin '{sha}'")));
+        assert!(script.contains("git checkout --quiet --detach FETCH_HEAD"));
+        assert!(script.contains(&format!("test \"$(git rev-parse HEAD)\" = '{sha}'")));
+        assert!(!script.contains("git clone"));
+        assert!(!script.contains("--all"));
+    }
+
+    #[test]
+    fn validation_result_uses_the_stable_commit_route() {
+        let repo_id = RepoId::new(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+        let sha = common::Oid::new("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(
+            validation_target_url(repo_id, &sha),
+            "/repos/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/commits/0123456789abcdef0123456789abcdef01234567"
+        );
+    }
 
     #[test]
     fn validation_outcomes_map_onto_check_conclusions_exhaustively() {
@@ -5782,7 +5824,8 @@ impl AgentGateway {
             Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
             Err(_) => serde_json::json!({ "outcome": outcome }),
         };
-        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, None, &[]).await {
+        let target_url = validation_target_url(repo_id, &sha);
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, Some(&target_url), &[]).await {
             tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
         }
 
