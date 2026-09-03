@@ -1502,6 +1502,13 @@ impl AgentGateway {
         Ok(output)
     }
 
+    fn context_manifest_hash(manifest: &serde_json::Value) -> Result<String, McpError> {
+        let bytes = serde_json::to_vec(manifest).map_err(|e| McpError::internal_error(format!("failed to serialize context manifest: {e}"), None))?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    }
+
     /// Builds the first reproducible Context Pack shape. Only the requested
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
@@ -1532,10 +1539,7 @@ impl AgentGateway {
             "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
-        let bytes = serde_json::to_vec(&manifest).map_err(|e| McpError::internal_error(format!("failed to serialize context manifest: {e}"), None))?;
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let manifest_hash = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let manifest_hash = Self::context_manifest_hash(&manifest)?;
         Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
     }
 
@@ -6354,6 +6358,10 @@ impl AgentGateway {
             return Err(McpError::invalid_request("context pack is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, pack.run_id)?;
+        let expected_hash = Self::context_manifest_hash(&pack.manifest)?;
+        if expected_hash != pack.manifest_hash {
+            return Err(McpError::internal_error("context pack manifest hash mismatch", None));
+        }
         Ok(Json(self.context_pack_output(pack).await))
     }
 
