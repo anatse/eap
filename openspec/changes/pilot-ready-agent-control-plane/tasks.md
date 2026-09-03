@@ -18,7 +18,13 @@
     run evidence
   - [x] 1.1.5 Record that Context Pack v1 is single-repository and require
     ACL-filtered multi-repository aggregation as follow-up implementation
-- [ ] 1.2 Define the standard-Git control run and Pilot Scorecard metrics
+- [x] 1.2 Define the standard-Git control run and Pilot Scorecard metrics
+  - [x] 1.2.1 Require the same change input, three baselines, human roles, and
+    acceptance criteria for the standard-Git control
+  - [x] 1.2.2 Add the versioned machine-readable scorecard schema and
+    source-linked factual metric rules
+  - [x] 1.2.3 Mark unavailable control metrics `unavailable`, prohibit
+    estimates and platform-specific claims, and add comparison checks
 - [ ] 1.3 Record the real external agent harness and model attribution rules
 
 ## Agent Run and authorization

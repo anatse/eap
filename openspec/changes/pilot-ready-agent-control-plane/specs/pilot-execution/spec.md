@@ -132,3 +132,50 @@ acceptance evidence that has not yet been produced.
   multi-repository context, correction-loop, stacked-MR, control-run, or
   scorecard gates
 <!-- verify: context=pilot/final-acceptance-evidence -->
+
+### Requirement: Standard-Git control and Pilot Scorecard are comparable and factual
+<!-- id: REQ-PILOT-006 -->
+The pilot MUST define a reproducible standard-Git control for the selected
+three-repository change and serialize both arms with the versioned
+`pilot-scorecard.schema.json` schema. The control MUST use the same change
+input, repository identities and immutable baseline SHAs, external-agent
+harness/model configuration, human coordinator and approver roles, time window,
+and final acceptance criteria as the platform arm.
+
+A scorecard metric is factual only when its source evidence, observed timestamp,
+and applicable revision are retained. A metric that cannot be derived from
+retained evidence MUST be the literal `"unavailable"`; it MUST NOT be
+estimated, inferred from another arm, represented as zero, or populated by a
+proxy. Standard-Git control evidence MUST NOT claim platform Agent Run, grant,
+policy decision, Context Pack, workspace, or platform-feedback facts.
+
+#### Scenario: The control preserves experimental parity
+- **WHEN** the coordinator starts the standard-Git control
+- **THEN** the control manifest records the same
+  `coordinate-three-services` input, all three repository identities, and
+  each immutable baseline SHA as the platform manifest
+- **AND** it records the same agent harness/model configuration, human roles,
+  start/end window, and acceptance checklist
+- **AND** its evidence is limited to standard Git branch, commit, merge-request,
+  CI, review, audit, and agent-harness records
+<!-- verify: context=pilot/control-parity-manifest; command=git diff --check -->
+
+#### Scenario: The scorecard does not invent unavailable control evidence
+- **WHEN** the control scorecard is exported
+- **THEN** it validates against `pilot-scorecard.schema.json`
+- **AND** every unavailable security, traceability, time, human-effort,
+  clarification, iteration, first-pass, denial, revocation, usage, cost, or
+  outcome field is `"unavailable"`
+- **AND** the 2026-09-03 platform baseline of 41 passed and zero failed checks
+  is not recorded as a control result
+<!-- verify: context=pilot/control-scorecard-schema; command=git diff --check -->
+
+#### Scenario: Control and platform acceptance are compared without false equivalence
+- **WHEN** the coordinator evaluates the two scorecards
+- **THEN** the same final acceptance checklist is applied to both arms
+- **AND** each result links the reviewed repository revision and source evidence
+- **AND** only the platform arm may report platform-specific policy, grant,
+  Context Pack, workspace, or routed-feedback facts
+- **AND** a missing, failed, stale, or `"unavailable"` required metric is
+  visible in the go/no-go decision rather than silently filled
+<!-- verify: context=pilot/control-comparison-acceptance; command=git diff --check -->
