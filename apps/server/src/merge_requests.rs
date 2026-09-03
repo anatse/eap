@@ -213,6 +213,13 @@ pub struct MergeRequestDetailResponse {
     pub mr: MergeRequestResponse,
     pub stacked_on: Option<StackedMrSummaryResponse>,
     pub children: Vec<StackedMrSummaryResponse>,
+    /// `openspec/changes/mr-mergeability-status`, REQ-CR-001: computed
+    /// live by `evaluate_mergeability_for` on every read of this route,
+    /// never stored. Not on `list_merge_requests`' bare
+    /// `MergeRequestResponse` — the same N+1 reasoning as `stacked_on`/
+    /// `children` above, plus a real three-way merge per row would make
+    /// the list route pay Р1's git cost on every row instead of one.
+    pub mergeability: MergeabilityDecision,
 }
 
 fn stacked_summary(mr: &MergeRequest) -> StackedMrSummaryResponse {
@@ -443,7 +450,13 @@ pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap
         Ok(rows) => rows.iter().map(stacked_summary).collect(),
         Err(e) => return error_response(e),
     };
-    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children }).into_response()
+    // REQ-CR-001: live on every read, never stored -- see
+    // `evaluate_mergeability_for`'s own doc.
+    let mergeability = match evaluate_mergeability_for(&state, &mr).await {
+        Ok(decision) => decision,
+        Err(e) => return error_response(e),
+    };
+    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children, mergeability }).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -538,6 +551,113 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
     Ok(merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false))
 }
 
+/// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006. Whether
+/// this merge request would actually merge cleanly right now, computed
+/// live from the real `merge_base` + `merge_trees` dry-run
+/// (`git merge-tree --write-tree`, no checkout, no index) every time this
+/// is called — never stored, never cached. The same principle as
+/// `evaluate_merge_gate_for` and `cross-repo-change-set`'s change-set
+/// readiness (that change's design.md P13): a saved status is never
+/// authoritative over the live request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MergeabilityStatus {
+    Mergeable,
+    Conflict,
+    /// The status was not computed at all — a draft, a not-open merge
+    /// request, or a real git-level failure resolving either branch. Never
+    /// used to mean "conflict" or "clean"; a caller that needs to know
+    /// which of those is true must ask about an open, non-draft request.
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MergeabilityDecision {
+    pub status: MergeabilityStatus,
+    /// Non-empty only when `status == Conflict`.
+    pub conflicting_paths: Vec<String>,
+    /// Set only when this merge request is stacked on another that has
+    /// not merged yet (REQ-CR-006) — checked *before* any git work, since
+    /// it is both the cheaper check and the more specific reason: a
+    /// merge blocked on its own base is blocked regardless of whether the
+    /// branches would otherwise merge cleanly.
+    pub blocked_by_base: Option<BlockedByBase>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockedByBase {
+    pub merge_request_id: Uuid,
+    pub status: &'static str,
+}
+
+/// Gathers the real inputs for "would this merge request merge right now"
+/// — the ordering rule first (design.md P6: cheap, and the more specific
+/// reason when it applies), then the real three-way merge. `Ok` is the
+/// normal outcome even when the answer is `Conflict` or blocked-by-base;
+/// `Err` is reserved for a genuine infrastructure failure (git backend
+/// unreachable), matching `evaluate_merge_gate_for`'s own shape.
+///
+/// **Shared between the read path (`GET .../{mr_id}`), the merge path
+/// (`merge_one`) and the MCP surface** rather than duplicated — a second
+/// copy of "will this merge?" is exactly the kind of drift
+/// `evaluate_merge_gate_for`'s own doc comment warns about, and the
+/// drift that matters is a UI showing green while the real merge refuses.
+/// The order rule alone (design.md P6 of `mr-mergeability-status`),
+/// shared between the read path and `merge_one` so the reason a merge is
+/// blocked on its base is computed exactly once, not matched twice --
+/// `None` when `mr` isn't stacked, or its base has already merged.
+async fn resolve_stack_block(state: &AppState, mr: &MergeRequest) -> Option<BlockedByBase> {
+    let base_mr_id = mr.stacked_on_mr_id?;
+    match state.merge_requests.get(base_mr_id).await {
+        Ok(base_mr) if base_mr.status != MergeRequestStatus::Merged => Some(BlockedByBase { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
+        // Either already merged, or the base row is gone (FK is ON DELETE
+        // SET NULL, so this can only happen for a stale in-memory `mr`
+        // read before a concurrent change) -- defensive, not a hard
+        // error: treat a lookup failure as "not blocked" rather than fail
+        // a read over it.
+        _ => None,
+    }
+}
+
+pub(crate) async fn evaluate_mergeability_for(state: &AppState, mr: &MergeRequest) -> Result<MergeabilityDecision, Error> {
+    if mr.status != MergeRequestStatus::Open || mr.is_draft {
+        return Ok(MergeabilityDecision::default());
+    }
+
+    if let Some(blocked_by_base) = resolve_stack_block(state, mr).await {
+        return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, conflicting_paths: Vec::new(), blocked_by_base: Some(blocked_by_base) });
+    }
+
+    let target_tip = match resolve_branch_tip(state.git_backend.as_ref(), mr.target_repo_id, &mr.target_branch).await {
+        Ok(tip) => tip,
+        Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
+    };
+    let source_tip = if mr.source_repo_id == mr.target_repo_id {
+        match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
+            Ok(tip) => tip,
+            Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
+        }
+    } else {
+        let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+        let dest_ref = format!("refs/mr-source/{}", mr.id);
+        match state.git_backend.import_ref(mr.target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
+            Ok(tip) => tip,
+            Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
+        }
+    };
+    let base = match state.git_backend.merge_base(mr.target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
+        Ok(base) => base,
+        Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
+    };
+    let merge_result = state.git_backend.merge_trees(mr.target_repo_id, base, target_tip, source_tip, MergeStrategy::Ort).await?;
+    if merge_result.conflicts.is_empty() {
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Mergeable, conflicting_paths: Vec::new(), blocked_by_base: None })
+    } else {
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Conflict, conflicting_paths: merge_result.conflicts, blocked_by_base: None })
+    }
+}
+
 pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
@@ -591,15 +711,67 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
 
     match merge_one(&state, &claims, target_repo_id, &mr).await {
         Ok(merged) => (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response(),
-        Err(e) => error_response(e),
+        Err(MergeFailure::Error(e)) => error_response(e),
+        Err(failure @ MergeFailure::Conflict { .. }) => (StatusCode::CONFLICT, Json(MergeFailureResponse::from(&failure))).into_response(),
+        Err(failure @ MergeFailure::BlockedByBase { .. }) => (StatusCode::CONFLICT, Json(MergeFailureResponse::from(&failure))).into_response(),
     }
 }
 
-/// Merges one merge request, end to end: the Merge Gate, the real Git
-/// merge (including the conflict check and the compare-and-swap ref
-/// update), the durability pipeline every direct push also produces, the
-/// `merge_request` row update, provenance, and the retargeting of anything
-/// stacked on it.
+/// `openspec/changes/mr-mergeability-status`, REQ-CR-004/006: a failed
+/// merge attempt that carries a reason richer than text, so REST/MCP can
+/// show it structurally instead of a caller parsing an error message back
+/// apart. `Display` (below) preserves today's plain-text shape for the
+/// one caller (`merge_change_set`) that only wants `.to_string()`.
+pub(crate) enum MergeFailure {
+    /// Not open, still a draft, gate-blocked, or a genuine infrastructure
+    /// failure -- unchanged from before this shape existed.
+    Error(Error),
+    /// A real three-way merge conflict, live-computed the moment this
+    /// merge was attempted -- REQ-CR-004's own race case included.
+    Conflict { conflicting_paths: Vec<String> },
+    /// REQ-CR-006: stacked on a merge request that has not merged yet.
+    BlockedByBase { base_mr_id: Uuid, base_status: &'static str },
+}
+
+impl From<Error> for MergeFailure {
+    fn from(e: Error) -> Self {
+        MergeFailure::Error(e)
+    }
+}
+
+impl std::fmt::Display for MergeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MergeFailure::Error(e) => write!(f, "{e}"),
+            MergeFailure::Conflict { conflicting_paths } => write!(f, "merge conflict in: {}", conflicting_paths.join(", ")),
+            MergeFailure::BlockedByBase { base_mr_id, base_status } => write!(f, "blocked: base merge request {base_mr_id} is not merged (status: {base_status})"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeFailureResponse {
+    pub reason: String,
+    pub conflicting_paths: Vec<String>,
+    pub blocked_by_base_mr_id: Option<Uuid>,
+}
+
+impl From<&MergeFailure> for MergeFailureResponse {
+    fn from(failure: &MergeFailure) -> Self {
+        let (conflicting_paths, blocked_by_base_mr_id) = match failure {
+            MergeFailure::Conflict { conflicting_paths } => (conflicting_paths.clone(), None),
+            MergeFailure::BlockedByBase { base_mr_id, .. } => (Vec::new(), Some(*base_mr_id)),
+            MergeFailure::Error(_) => (Vec::new(), None),
+        };
+        MergeFailureResponse { reason: failure.to_string(), conflicting_paths, blocked_by_base_mr_id }
+    }
+}
+
+/// Merges one merge request, end to end: the order rule, the Merge Gate,
+/// the real Git merge (including the conflict check and the
+/// compare-and-swap ref update), the durability pipeline every direct
+/// push also produces, the `merge_request` row update, provenance, and
+/// the retargeting of anything stacked on it.
 ///
 /// **Shared deliberately between the single merge route and a coordinated
 /// change-set merge (task 1.7 of `openspec/changes/cross-repo-change-set`)
@@ -608,17 +780,25 @@ pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderM
 /// that skipped the gate, the conflict check or the ref CAS would not be a
 /// drifting copy, it would be a hole -- and the set path is precisely the
 /// one an agent can reach.
-pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_repo_id: RepoId, mr: &MergeRequest) -> Result<MergeRequest, Error> {
+pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_repo_id: RepoId, mr: &MergeRequest) -> Result<MergeRequest, MergeFailure> {
     let mr_id = mr.id;
     // Fail fast, with a message naming *why*, before doing any git work --
     // the final `merge_into` call re-checks this same precondition
     // atomically at the database layer (see this module's own doc for the
     // narrow race that check exists to bound).
     if mr.status != MergeRequestStatus::Open {
-        return Err(Error::Conflict(format!("merge request {mr_id} is not open")));
+        return Err(Error::Conflict(format!("merge request {mr_id} is not open")).into());
     }
     if mr.is_draft {
-        return Err(Error::Conflict(format!("merge request {mr_id} is still a draft")));
+        return Err(Error::Conflict(format!("merge request {mr_id} is still a draft")).into());
+    }
+
+    // REQ-CR-006 (design.md P6 of `mr-mergeability-status`): the order
+    // rule, checked before any git work -- cheaper, and the more specific
+    // reason when it applies, regardless of whether the branches would
+    // otherwise merge cleanly.
+    if let Some(blocked_by_base) = resolve_stack_block(state, mr).await {
+        return Err(MergeFailure::BlockedByBase { base_mr_id: blocked_by_base.merge_request_id, base_status: blocked_by_base.status });
     }
 
     // P2-9's Merge Gate: approvals + checks, before any git work at all.
@@ -627,7 +807,7 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
     // module doc for why this isn't a separate dry run.
     let gate_decision = evaluate_merge_gate_for(state, mr).await?;
     if !gate_decision.allowed {
-        return Err(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))));
+        return Err(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))).into());
     }
 
     let target_ref_name = format!("refs/heads/{}", mr.target_branch);
@@ -651,9 +831,14 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
         .await
         .map_err(|e| Error::Conflict(format!("{} and {} share no common ancestor: {e}", mr.target_branch, mr.source_branch)))?;
 
+    // REQ-CR-004's own race case: a read moments ago may have reported
+    // `MERGEABLE` (`evaluate_mergeability_for`, called by the read path)
+    // and the target since moved -- this is the real, live recomputation,
+    // and its conflict list is what actually gets reported, not a stale
+    // one carried over from that earlier read.
     let merge_result = state.git_backend.merge_trees(target_repo_id, base, target_tip.clone(), source_tip.clone(), MergeStrategy::Ort).await?;
     if !merge_result.conflicts.is_empty() {
-        return Err(Error::Conflict(format!("merge conflict in: {}", merge_result.conflicts.join(", "))));
+        return Err(MergeFailure::Conflict { conflicting_paths: merge_result.conflicts });
     }
 
     let author = Signature { name: claims.display_name().to_string(), email: format!("{}@platform.local", claims.subject) };
@@ -709,7 +894,7 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
             // See this module's doc comment: the git-level merge already
             // landed by this point. Not rolled back.
             tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge landed on the target branch but the merge request row could not be updated to reflect it");
-            Err(e)
+            Err(e.into())
         }
     }
 }

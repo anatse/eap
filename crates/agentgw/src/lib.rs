@@ -1001,6 +1001,64 @@ impl AgentGateway {
         Ok((target_tip, source_tip))
     }
 
+    /// `openspec/changes/mr-mergeability-status` (REQ-CR-001/002/005/006).
+    /// This crate cannot call `apps/server::merge_requests::evaluate_mergeability_for`
+    /// (wrong dependency direction, same reason `mr_diff_tips` above
+    /// mirrors `resolve_mr_diff_tips` instead of calling it) -- so this
+    /// mirrors that function's interpretation of the one real shared
+    /// primitive both sides call, `GitBackend::merge_trees`, the same way
+    /// `MergeRequestDetail` already mirrors `MergeRequestResponse`
+    /// field-for-field (NF-22's own precedent). Live on every call,
+    /// nothing cached — REQ-CR-001's own rule, not a second one.
+    async fn evaluate_mergeability(&self, mr: &MergeRequest) -> Result<MergeabilityInfo, McpError> {
+        if mr.status != MergeRequestStatus::Open || mr.is_draft {
+            return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), blocked_by_base: None });
+        }
+        if let Some(base_mr_id) = mr.stacked_on_mr_id {
+            if let Ok(base_mr) = self.merge_requests.get(base_mr_id).await {
+                if base_mr.status != MergeRequestStatus::Merged {
+                    return Ok(MergeabilityInfo {
+                        status: "UNKNOWN",
+                        conflicting_paths: Vec::new(),
+                        blocked_by_base: Some(BlockedByBaseInfo { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
+                    });
+                }
+            }
+        }
+        let unknown = || MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), blocked_by_base: None };
+        let target_tip = match self.resolve_branch_tip(mr.target_repo_id, &mr.target_branch).await {
+            Ok(tip) => tip,
+            Err(_) => return Ok(unknown()),
+        };
+        let source_tip = if mr.source_repo_id == mr.target_repo_id {
+            match self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await {
+                Ok(tip) => tip,
+                Err(_) => return Ok(unknown()),
+            }
+        } else {
+            let source_ref_name = format!("refs/heads/{}", mr.source_branch);
+            let dest_ref = format!("refs/mr-source/{}", mr.id);
+            match self.git_backend.import_ref(mr.target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
+                Ok(tip) => tip,
+                Err(_) => return Ok(unknown()),
+            }
+        };
+        let base = match self.git_backend.merge_base(mr.target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
+            Ok(base) => base,
+            Err(_) => return Ok(unknown()),
+        };
+        let merge_result = self
+            .git_backend
+            .merge_trees(mr.target_repo_id, base, target_tip, source_tip, git::MergeStrategy::Ort)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate mergeability: {e}"), None))?;
+        if merge_result.conflicts.is_empty() {
+            Ok(MergeabilityInfo { status: "MERGEABLE", conflicting_paths: Vec::new(), blocked_by_base: None })
+        } else {
+            Ok(MergeabilityInfo { status: "CONFLICT", conflicting_paths: merge_result.conflicts, blocked_by_base: None })
+        }
+    }
+
     /// Resolves the caller's identity from the HTTP request's own
     /// `Authorization: Bearer <PAT>` header — the same PAT mechanism
     /// every other HTTPS-facing caller in this platform already uses,
@@ -3139,6 +3197,36 @@ pub struct MergeRequestDetail {
     /// `get_merge_request` again; REST's richer nested `stacked_on`/
     /// `children` shape is the human-UI-facing one.
     pub stacked_on_mr_id: Option<Uuid>,
+    /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/005. `None`
+    /// on every nested reference (this same type doubles as `stacked_on`/
+    /// `children` in `GetMergeRequestFeedbackOutput`) -- only the merge
+    /// request actually requested pays the real `merge_trees` cost, the
+    /// same N+1 boundary REST draws around its own `mergeability` field.
+    pub mergeability: Option<MergeabilityInfo>,
+}
+
+/// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006 --
+/// mirrors `apps/server::merge_requests::MergeabilityDecision`
+/// field-for-field (see [`AgentGateway::evaluate_mergeability`]'s own doc
+/// for why this crate can't call that function directly). `status` is
+/// one of `"MERGEABLE"`, `"CONFLICT"`, `"UNKNOWN"` -- the same strings
+/// REST's `MergeabilityStatus` serializes to.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeabilityInfo {
+    pub status: &'static str,
+    pub conflicting_paths: Vec<String>,
+    pub blocked_by_base: Option<BlockedByBaseInfo>,
+}
+
+/// Field-for-field mirror of `apps/server::merge_requests::BlockedByBase`
+/// -- caught by `mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest`
+/// (`mr-mergeability-status`, REQ-CR-005) diverging on shape (a bare
+/// `blocked_by_base_mr_id` first, before this struct existed) rather than
+/// just content.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct BlockedByBaseInfo {
+    pub merge_request_id: Uuid,
+    pub status: &'static str,
 }
 
 impl From<MergeRequest> for MergeRequestDetail {
@@ -3160,6 +3248,7 @@ impl From<MergeRequest> for MergeRequestDetail {
             merged_at: mr.merged_at,
             closed_at: mr.closed_at,
             stacked_on_mr_id: mr.stacked_on_mr_id,
+            mergeability: None,
         }
     }
 }
@@ -3185,9 +3274,11 @@ pub struct MergeGateFeedback {
     pub approved_approvals: i32,
     pub required_human_approvals: i32,
     pub approved_human_approvals: i32,
-    /// Merge conflicts are checked during the actual merge transaction in
-    /// the server; this read contract makes that boundary explicit instead
-    /// of claiming that a metadata-only read proved conflict freedom.
+    /// `openspec/changes/mr-mergeability-status`, REQ-CR-005: the real,
+    /// live-computed status (`"MERGEABLE"` / `"CONFLICT"` / `"UNKNOWN"`),
+    /// not a placeholder -- the actual merge transaction still re-checks
+    /// live (REQ-CR-004's own race case), so this is "as of this read",
+    /// never a promise the merge itself skips its own verification.
     pub merge_conflict_check: &'static str,
 }
 
@@ -5974,15 +6065,19 @@ impl AgentGateway {
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
-        Ok(Json(MergeRequestDetail::from(mr)))
+        let mergeability = self.evaluate_mergeability(&mr).await?;
+        let mut detail = MergeRequestDetail::from(mr);
+        detail.mergeability = Some(mergeability);
+        Ok(Json(detail))
     }
 
     /// Returns the complete read-side feedback needed for one agent
     /// iteration. All data is resolved from the MR's current source tip:
     /// comments and checks are therefore not accidentally mixed across
     /// correction commits. Gate blockers mirror the server's approval/check
-    /// rules; merge conflicts remain explicitly unevaluated because the
-    /// server discovers those only inside the merge transaction.
+    /// rules, and now (`openspec/changes/mr-mergeability-status`) a real,
+    /// live-computed mergeability check too -- conflict and
+    /// stacked-on-an-unmerged-base both join the same blocker list.
     #[tool(name = "get_merge_request_feedback", description = "Read one Merge Request's current stack, reviews, comments, checks, annotations, and Merge Gate blockers for the next agent iteration")]
     async fn get_merge_request_feedback(
         &self,
@@ -6097,8 +6192,28 @@ impl AgentGateway {
             ));
         }
 
+        // REQ-CR-001/004/005/006: the real, live-computed status --
+        // replaces the former "not_evaluated_until_merge" placeholder now
+        // that evaluate_mergeability exists, and its own blockers join
+        // the same list the approval/check blockers already build so
+        // `allowed` reflects the complete picture. Computed once, reused
+        // for the flat gate summary and mr's own nested field, rather
+        // than a second `merge_trees` call for the same fact.
+        let mergeability = self.evaluate_mergeability(&mr).await?;
+        let merge_conflict_check = mergeability.status;
+        match mergeability.status {
+            "CONFLICT" => blockers.push(format!("merge conflict in: {}", mergeability.conflicting_paths.join(", "))),
+            _ => {
+                if let Some(blocked_by_base) = &mergeability.blocked_by_base {
+                    blockers.push(format!("blocked: base merge request {} is not merged (status: {})", blocked_by_base.merge_request_id, blocked_by_base.status));
+                }
+            }
+        }
+        let mut mr_detail = MergeRequestDetail::from(mr);
+        mr_detail.mergeability = Some(mergeability);
+
         Ok(Json(GetMergeRequestFeedbackOutput {
-            mr: MergeRequestDetail::from(mr),
+            mr: mr_detail,
             source_tip: source_tip.to_string(),
             stacked_on,
             children,
@@ -6113,7 +6228,7 @@ impl AgentGateway {
                 approved_approvals,
                 required_human_approvals,
                 approved_human_approvals,
-                merge_conflict_check: "not_evaluated_until_merge",
+                merge_conflict_check,
             },
         }))
     }

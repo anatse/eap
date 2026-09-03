@@ -12,6 +12,7 @@ import {
   listReviews,
   markMergeRequestReady,
   mergeMergeRequest,
+  MergeFailureError,
   submitReview,
   type CheckRunInfo,
   type CommitComment,
@@ -48,6 +49,16 @@ type Tab = (typeof TABS)[number];
 
 function firstLine(message: string): string {
   return message.split("\n")[0];
+}
+
+/// `MergeFailureError` (REQ-CR-004/006) carries the real conflicting
+/// paths, not just a message -- shown here rather than dropped, the same
+/// reason the error was structured in the first place.
+function formatActionError(t: (key: string, opts?: Record<string, unknown>) => string, e: unknown): string {
+  if (e instanceof MergeFailureError && e.conflictingPaths.length > 0) {
+    return t("mr_detail_page.merge_conflict_paths", { defaultValue: "{{reason}} ({{paths}})", reason: e.message, paths: e.conflictingPaths.join(", ") });
+  }
+  return String(e);
 }
 
 function statusLabel(t: (key: string) => string, status: string): string {
@@ -130,7 +141,7 @@ export function MergeRequestDetailPage() {
       setComments(commentsData);
       setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
     } catch (e) {
-      setActionError(String(e));
+      setActionError(formatActionError(t, e));
     } finally {
       setActionPending(false);
     }
@@ -227,6 +238,18 @@ export function MergeRequestDetailPage() {
             <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"} className="shrink-0">
               {statusLabel(t, mr.status)}
             </Badge>
+            {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "MERGEABLE" && (
+              <Badge variant="outline" className="shrink-0 gap-1 text-green-700 dark:text-green-400">
+                <CheckCircle2 className="size-3.5" />
+                {t("mr_detail_page.mergeability_mergeable", { defaultValue: "Mergeable" })}
+              </Badge>
+            )}
+            {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "CONFLICT" && (
+              <Badge variant="destructive" className="shrink-0 gap-1">
+                <XCircle className="size-3.5" />
+                {t("mr_detail_page.mergeability_conflict_badge", { defaultValue: "Conflicts" })}
+              </Badge>
+            )}
           </div>
 
           {mr.children.length > 0 && (
@@ -257,6 +280,31 @@ export function MergeRequestDetailPage() {
             </Alert>
           )}
 
+          {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "CONFLICT" && (
+            <Alert variant="destructive" className="mb-4">
+              <AlertCircle className="size-4" />
+              <AlertTitle>{t("mr_detail_page.mergeability_conflict_title", { defaultValue: "This request has merge conflicts" })}</AlertTitle>
+              <AlertDescription>
+                <ul className="mt-1 list-disc pl-4 font-mono text-xs">
+                  {mr.mergeability.conflicting_paths.map((path) => (
+                    <li key={path}>{path}</li>
+                  ))}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          )}
+          {mr.status === "open" && !mr.is_draft && mr.mergeability.blocked_by_base && (
+            <Alert className="mb-4">
+              <AlertCircle className="size-4" />
+              <AlertTitle>
+                {t("mr_detail_page.mergeability_blocked_title", {
+                  defaultValue: "Waiting on its base merge request (status: {{status}})",
+                  status: mr.mergeability.blocked_by_base.status,
+                })}
+              </AlertTitle>
+            </Alert>
+          )}
+
           {mr.status === "open" && (
             <div className="mb-4 flex gap-2">
               {mr.is_draft && (
@@ -264,7 +312,11 @@ export function MergeRequestDetailPage() {
                   {t("mr_detail_page.mark_ready")}
                 </Button>
               )}
-              <Button size="sm" disabled={actionPending || mr.is_draft} onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}>
+              <Button
+                size="sm"
+                disabled={actionPending || mr.is_draft || mr.mergeability.status === "CONFLICT" || mr.mergeability.blocked_by_base !== null}
+                onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}
+              >
                 <GitMerge className="size-3.5" />
                 {t("mr_detail_page.merge")}
               </Button>
