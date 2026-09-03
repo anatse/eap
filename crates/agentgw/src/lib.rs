@@ -1547,7 +1547,7 @@ impl AgentGateway {
                 event_type: "policy_evaluation".to_string(), action: Some(action), resource_ref: Some(id.to_string()),
                 outcome: None, subject: None, token_kind: None, repository_change_id: None, agent_task_id: None,
                 commit_sha: None, merge_request_id: None, sha: None, context: None, conclusion: None,
-                risk_class: Some(risk_class), verdict: Some(verdict), reason, title: None, body: None, created_at,
+                risk_class: Some(risk_class), verdict: Some(verdict), reason: Some(reason), title: None, body: None, created_at,
             });
         }
 
