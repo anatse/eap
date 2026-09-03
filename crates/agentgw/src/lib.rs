@@ -1509,6 +1509,109 @@ impl AgentGateway {
         Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>())
     }
 
+    /// Every non-empty authoritative entry must carry its own source identity.
+    /// The top-level repository/source fields identify the snapshot used to
+    /// create the pack; the nested source fields identify the exact Git-backed
+    /// projection that supplied that particular authoritative item. Keeping
+    /// both levels avoids the tempting but incorrect assumption that a spec
+    /// projection's import SHA is always the same as the workspace snapshot
+    /// SHA.
+    fn validate_authoritative_entries(
+        manifest: &serde_json::Value,
+        repo_id: RepoId,
+        pack_source_sha: &str,
+    ) -> Result<(), McpError> {
+        let repository = manifest
+            .get("repository")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| McpError::internal_error("context pack is missing repository identity", None))?;
+        let manifest_repo_id = repository
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::internal_error("context pack repository identity is missing an id", None))?;
+        if manifest_repo_id != repo_id.as_uuid().to_string() {
+            return Err(McpError::internal_error("context pack repository identity does not match its repository", None));
+        }
+        let manifest_source_sha = repository
+            .get("source_sha")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::internal_error("context pack repository identity is missing source_sha", None))?;
+        if manifest_source_sha != pack_source_sha {
+            return Err(McpError::internal_error("context pack repository source_sha does not match its stored source", None));
+        }
+
+        let authoritative = manifest
+            .get("authoritative")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| McpError::internal_error("context pack is missing authoritative entries", None))?;
+        for (entry_name, entry) in authoritative {
+            let Some(entry) = entry.as_object() else {
+                if entry.is_null() {
+                    continue;
+                }
+                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} is not an object"), None));
+            };
+            let source = entry
+                .get("source")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source provenance"), None))?;
+            let source_repo_id = source
+                .get("repository_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source repository identity"), None))?;
+            if source_repo_id != manifest_repo_id {
+                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} points at another repository"), None));
+            }
+            let source_sha = source
+                .get("source_sha")
+                .and_then(serde_json::Value::as_str)
+                .filter(|sha| !sha.is_empty())
+                .ok_or_else(|| McpError::internal_error(format!("authoritative entry {entry_name:?} is missing source_sha"), None))?;
+            if source_sha.len() != 40 || !source_sha.chars().all(|character| character.is_ascii_hexdigit()) {
+                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} has an invalid source_sha"), None));
+            }
+            if entry.get("identity").and_then(serde_json::Value::as_str).filter(|identity| !identity.is_empty()).is_none() {
+                return Err(McpError::internal_error(format!("authoritative entry {entry_name:?} is missing stable identity"), None));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod context_manifest_tests {
+        use super::AgentGateway;
+        use common::RepoId;
+        use serde_json::json;
+        use uuid::Uuid;
+
+        fn manifest(repo_id: RepoId) -> serde_json::Value {
+            let source_sha = "0123456789abcdef0123456789abcdef01234567";
+            json!({
+                "repository": { "id": repo_id.as_uuid(), "source_sha": source_sha },
+                "authoritative": {
+                    "specification": {
+                        "identity": format!("specification:{repo_id}:{source_sha}"),
+                        "source": { "repository_id": repo_id.as_uuid(), "source_sha": source_sha }
+                    }
+                }
+            })
+        }
+
+        #[test]
+        fn accepts_authoritative_entries_with_their_own_repository_and_sha() {
+            let repo_id = RepoId::new(Uuid::new_v4());
+            assert!(AgentGateway::validate_authoritative_entries(&manifest(repo_id), repo_id, "0123456789abcdef0123456789abcdef01234567").is_ok());
+        }
+
+        #[test]
+        fn rejects_authoritative_entries_from_another_repository() {
+            let repo_id = RepoId::new(Uuid::new_v4());
+            let mut value = manifest(repo_id);
+            value["authoritative"]["specification"]["source"]["repository_id"] = json!(Uuid::new_v4());
+            assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, "0123456789abcdef0123456789abcdef01234567").is_err());
+        }
+    }
+
     /// Builds the first reproducible Context Pack shape. Only the requested
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
@@ -1517,7 +1620,9 @@ impl AgentGateway {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
         let spec_value = spec.as_ref().map(|stored| serde_json::json!({
-            "source_sha": stored.source_sha,
+            "identity": format!("specification:{}:{}", repo_id.as_uuid(), stored.source_sha),
+            "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha.clone() },
+            "source_sha": stored.source_sha.clone(),
             "last_good_sha": stored.last_good_sha,
             "parse_error": stored.parse_error,
             "scope": match stored.scope { spec::SpecScope::System => "system", spec::SpecScope::Repository => "repository" },
@@ -6362,6 +6467,7 @@ impl AgentGateway {
         if expected_hash != pack.manifest_hash {
             return Err(McpError::internal_error("context pack manifest hash mismatch", None));
         }
+        Self::validate_authoritative_entries(&pack.manifest, repo_id, &pack.source_sha)?;
         Ok(Json(self.context_pack_output(pack).await))
     }
 
