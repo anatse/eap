@@ -83,12 +83,15 @@ the overlapping execution windows.
 
 ### Real external harness adapter
 
-`run-external-agent.sh` is the integration point for a real Claude Code
-process. It creates an Agent Run from the supplied OpenSpec task, starts it,
+`run-external-agent.sh` is the integration point for a real Codex or Claude
+Code process. It creates an Agent Run from the supplied OpenSpec task, starts it,
 creates an immutable Context Pack, gives Claude a temporary MCP configuration
 with the run-scoped grant, passes an optional review/CI feedback file, and
-records the final run state. The prompt is an input file; the adapter contains
-no repository-specific solution or pre-authored file payloads.
+records the final run state. By default it uses a stdio bridge, which proxies
+the typed MCP calls to the platform's Streamable HTTP endpoint; set
+`AGENT_MCP_TRANSPORT=http` for a client with reliable remote-tool discovery.
+The prompt is an input file; the adapter contains no repository-specific
+solution or pre-authored file payloads.
 
 The adapter is intentionally separate from `scenario_agent_showcase.sh`: the
 showcase remains deterministic evidence for the platform primitives, while
@@ -107,8 +110,11 @@ For wiring checks without spending an external model request, set
 `AGENT_DRY_RUN=true`. To resume a review cycle, provide
 `AGENT_FEEDBACK_FILE=/path/to/feedback.md`; its contents are appended to the
 external prompt, while the grant and all artifacts remain run-scoped. The
-default harness is Claude Code; selecting another provider is an explicit
-adapter extension, not an assumption hidden in the demo.
+default harness is Codex CLI; set `AGENT_HARNESS=claude` to use Claude Code.
+Selecting another provider is an explicit adapter extension, not an assumption
+hidden in the demo. For this stand's
+self-signed certificate only, set `AGENT_ALLOW_INSECURE_TLS=true`; production
+must use a trusted certificate and leave it unset.
 
 `run-agent-demo.sh` starts with `preflight-agent-demo.sh` and saves its
 result as `preflight.log` in the evidence directory. The preflight checks the

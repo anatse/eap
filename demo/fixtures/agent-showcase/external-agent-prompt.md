@@ -10,3 +10,7 @@ validate it with the platform's supported checks, and report any blocker.
 Do not invent repository state, bypass the MCP grant, or write a solution into
 this prompt. If reviewer or CI feedback is supplied by the adapter, address it
 and leave a traceable follow-up commit in the same run workspace.
+
+Claude Code may lazy-load MCP tools. If the platform tools are not visible at
+startup, use `ToolSearch` to discover the `enterprise_git_platform` MCP tools,
+then call the read tools needed to inspect the Context Pack and task.
