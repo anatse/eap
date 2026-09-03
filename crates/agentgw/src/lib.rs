@@ -1482,10 +1482,103 @@ impl AgentGateway {
         }
     }
 
-    /// Hydrate the immutable policy decision that belongs to a durable run.
-    /// `AgentRun` is intentionally kept as the lifecycle record, while the
-    /// decision has its own append-only table; every MCP read must still expose
-    /// the relationship instead of silently returning empty policy fields.
+    /// Build the ordered, server-observed timeline for a run. The underlying
+    /// append-only tables remain the source of truth; this projection gives an
+    /// agent or auditor one explanation of what happened, including artifact
+    /// and feedback identifiers, without reconstructing SQL joins themselves.
+    async fn agent_run_timeline(&self, run_id: Uuid) -> Result<Vec<AgentRunTimelineEntry>, McpError> {
+        let mut entries = Vec::new();
+
+        type ProvenanceRow = (String, String, Option<String>, chrono::DateTime<chrono::Utc>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<Uuid>, Option<String>);
+        let provenance: Vec<ProvenanceRow> = sqlx::query_as(
+            "SELECT action, resource_ref, outcome, created_at, subject, repository_change_id,
+                    agent_task_id, commit_sha, merge_request_id, token_kind
+             FROM agent_provenance
+             WHERE agent_run_id = $1
+             ORDER BY created_at ASC, resource_ref ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run provenance: {error}"), None))?;
+        for (action, resource_ref, outcome, created_at, subject, repository_change_id, agent_task_id, commit_sha, merge_request_id, token_kind) in provenance {
+            entries.push(AgentRunTimelineEntry {
+                event_type: "action".to_string(), action: Some(action), resource_ref: Some(resource_ref), outcome,
+                subject, token_kind, repository_change_id, agent_task_id, commit_sha, merge_request_id,
+                sha: None, context: None, conclusion: None, risk_class: None, verdict: None, reason: None,
+                title: None, body: None, created_at,
+            });
+        }
+
+        type FeedbackRow = (String, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>);
+        let feedback: Vec<FeedbackRow> = sqlx::query_as(
+            "SELECT topic, event_key, merge_request_id, sha, context, conclusion, created_at
+             FROM agent_run_feedback_event
+             WHERE agent_run_id = $1
+             ORDER BY created_at ASC, id ASC
+             LIMIT 200",
+        )
+        .bind(run_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run feedback: {error}"), None))?;
+        for (topic, event_key, merge_request_id, sha, context, conclusion, created_at) in feedback {
+            entries.push(AgentRunTimelineEntry {
+                event_type: "feedback".to_string(), action: Some(topic), resource_ref: Some(event_key),
+                outcome: None, subject: None, token_kind: None, repository_change_id: None, agent_task_id: None,
+                commit_sha: None, merge_request_id, sha, context, conclusion, risk_class: None, verdict: None, reason: None,
+                title: None, body: None, created_at,
+            });
+        }
+
+        type PolicyRow = (Uuid, String, String, String, String, chrono::DateTime<chrono::Utc>);
+        let policies: Vec<PolicyRow> = sqlx::query_as(
+            "SELECT id, action, verdict, risk_class, reason, created_at
+             FROM agent_run_policy_evaluation
+             WHERE agent_run_id = $1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run policy evaluations: {error}"), None))?;
+        for (id, action, verdict, risk_class, reason, created_at) in policies {
+            entries.push(AgentRunTimelineEntry {
+                event_type: "policy_evaluation".to_string(), action: Some(action), resource_ref: Some(id.to_string()),
+                outcome: None, subject: None, token_kind: None, repository_change_id: None, agent_task_id: None,
+                commit_sha: None, merge_request_id: None, sha: None, context: None, conclusion: None,
+                risk_class: Some(risk_class), verdict: Some(verdict), reason: Some(reason), title: None, body: None, created_at,
+            });
+        }
+
+        type ApprovalRow = (Uuid, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>);
+        let approvals: Vec<ApprovalRow> = sqlx::query_as(
+            "SELECT id, action, risk_class, approved_by, reason, created_at
+             FROM agent_run_policy_approval
+             WHERE agent_run_id = $1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run human decisions: {error}"), None))?;
+        for (id, action, risk_class, approved_by, reason, created_at) in approvals {
+            entries.push(AgentRunTimelineEntry {
+                event_type: "human_decision".to_string(), action: Some(action), resource_ref: Some(id.to_string()),
+                outcome: Some("approved".to_string()), subject: Some(approved_by), token_kind: Some("human".to_string()),
+                repository_change_id: None, agent_task_id: None, commit_sha: None, merge_request_id: None,
+                sha: None, context: None, conclusion: None, risk_class: Some(risk_class), verdict: Some("allow".to_string()),
+                reason, title: None, body: None, created_at,
+            });
+        }
+
+        entries.sort_by_key(|entry| (entry.created_at, entry.event_type.clone(), entry.resource_ref.clone()));
+        Ok(entries)
+    }
+
+    /// Hydrate the immutable policy decision and the complete timeline that
+    /// belong to a durable run. `AgentRun` remains the lifecycle record while
+    /// each append-only artifact table retains its own facts.
     async fn agent_run_output(&self, run: AgentRun) -> Result<AgentRunOutput, McpError> {
         let policy: Option<(Uuid, String)> = sqlx::query_as(
             "SELECT id, risk_class FROM agent_run_policy_decision WHERE agent_run_id = $1",
@@ -1499,6 +1592,7 @@ impl AgentGateway {
             output.policy_decision_id = Some(id);
             output.risk_class = Some(risk_class);
         }
+        output.timeline = self.agent_run_timeline(output.id).await?;
         Ok(output)
     }
 
@@ -3607,6 +3701,31 @@ pub struct AgentRunOutput {
     pub policy_decision_id: Option<Uuid>,
     pub risk_class: Option<String>,
     pub grant_token: Option<String>,
+    /// Ordered, server-observed facts attached to this run.
+    pub timeline: Vec<AgentRunTimelineEntry>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunTimelineEntry {
+    pub event_type: String,
+    pub action: Option<String>,
+    pub resource_ref: Option<String>,
+    pub outcome: Option<String>,
+    pub subject: Option<String>,
+    pub token_kind: Option<String>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+    pub commit_sha: Option<String>,
+    pub merge_request_id: Option<Uuid>,
+    pub sha: Option<String>,
+    pub context: Option<String>,
+    pub conclusion: Option<String>,
+    pub risk_class: Option<String>,
+    pub verdict: Option<String>,
+    pub reason: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<AgentRun> for AgentRunOutput {
@@ -3624,6 +3743,7 @@ impl From<AgentRun> for AgentRunOutput {
             outcome: run.outcome, summary: run.summary, created_at: run.created_at,
             updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
             grant_token: None,
+            timeline: Vec::new(),
         }
     }
 }
