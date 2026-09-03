@@ -213,7 +213,12 @@ export interface Mergeability {
 export interface MergeRequestDetail extends MergeRequestInfo {
   stacked_on: StackedMrSummary | null;
   children: StackedMrSummary[];
-  mergeability: Mergeability;
+  /// Optional for the same reason `cross-repo-change-set`'s `workspaces`/
+  /// `readiness`/`outstanding` are: a rolling deployment can serve this
+  /// page from a frontend build newer than the backend it's talking to,
+  /// and `mergeability` is one of the fields that arrived after `stacked_on`/
+  /// `children` did.
+  mergeability?: Mergeability;
 }
 
 /// `POST .../merge`'s 409 body when the refusal is structured

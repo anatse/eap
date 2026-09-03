@@ -238,13 +238,13 @@ export function MergeRequestDetailPage() {
             <Badge variant={STATUS_VARIANT[mr.status] ?? "outline"} className="shrink-0">
               {statusLabel(t, mr.status)}
             </Badge>
-            {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "MERGEABLE" && (
+            {mr.status === "open" && !mr.is_draft && mr.mergeability?.status === "MERGEABLE" && (
               <Badge variant="outline" className="shrink-0 gap-1 text-green-700 dark:text-green-400">
                 <CheckCircle2 className="size-3.5" />
                 {t("mr_detail_page.mergeability_mergeable", { defaultValue: "Mergeable" })}
               </Badge>
             )}
-            {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "CONFLICT" && (
+            {mr.status === "open" && !mr.is_draft && mr.mergeability?.status === "CONFLICT" && (
               <Badge variant="destructive" className="shrink-0 gap-1">
                 <XCircle className="size-3.5" />
                 {t("mr_detail_page.mergeability_conflict_badge", { defaultValue: "Conflicts" })}
@@ -280,7 +280,7 @@ export function MergeRequestDetailPage() {
             </Alert>
           )}
 
-          {mr.status === "open" && !mr.is_draft && mr.mergeability.status === "CONFLICT" && (
+          {mr.status === "open" && !mr.is_draft && mr.mergeability?.status === "CONFLICT" && (
             <Alert variant="destructive" className="mb-4">
               <AlertCircle className="size-4" />
               <AlertTitle>{t("mr_detail_page.mergeability_conflict_title", { defaultValue: "This request has merge conflicts" })}</AlertTitle>
@@ -293,7 +293,7 @@ export function MergeRequestDetailPage() {
               </AlertDescription>
             </Alert>
           )}
-          {mr.status === "open" && !mr.is_draft && mr.mergeability.blocked_by_base && (
+          {mr.status === "open" && !mr.is_draft && mr.mergeability?.blocked_by_base && (
             <Alert className="mb-4">
               <AlertCircle className="size-4" />
               <AlertTitle>
@@ -314,7 +314,7 @@ export function MergeRequestDetailPage() {
               )}
               <Button
                 size="sm"
-                disabled={actionPending || mr.is_draft || mr.mergeability.status === "CONFLICT" || mr.mergeability.blocked_by_base !== null}
+                disabled={actionPending || mr.is_draft || mr.mergeability?.status === "CONFLICT" || !!mr.mergeability?.blocked_by_base}
                 onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}
               >
                 <GitMerge className="size-3.5" />
