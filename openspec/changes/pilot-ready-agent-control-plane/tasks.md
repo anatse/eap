@@ -31,7 +31,7 @@
 
 - [x] 2.1 Add Agent Run persistence, lifecycle transitions, REST/MCP contracts,
   and parent/child run relationships
-- [ ] 2.2 Link runs to System, spec change, task, Context Pack, grant, actions,
+- [x] 2.2 Link runs to System, spec change, task, Context Pack, grant, actions,
   commits, merge requests, checks, human decisions, usage, and outcome
 - [x] 2.3 Derive and issue run-scoped repository/path/tool grants
 - [x] 2.4 Revoke the run grant on completion, cancellation, timeout, or explicit
@@ -41,11 +41,11 @@
 
 ## Reproducible context
 
-- [ ] 3.1 Define and persist the immutable Context Pack manifest
-- [ ] 3.2 Pin authoritative entries to repository identity and source SHA
-- [ ] 3.3 Apply System and repository ACL filtering before serialization
-- [ ] 3.4 Distinguish authoritative requirements from semantic retrieval results
-- [ ] 3.5 Expose Context Pack retrieval through MCP and its manifest hash through
+- [x] 3.1 Define and persist the immutable Context Pack manifest
+- [x] 3.2 Pin authoritative entries to repository identity and source SHA
+- [x] 3.3 Apply System and repository ACL filtering before serialization
+- [x] 3.4 Distinguish authoritative requirements from semantic retrieval results
+- [x] 3.5 Expose Context Pack retrieval through MCP and its manifest hash through
   Agent Run and audit views
 - [x] 3.6 Aggregate readable repositories for a multi-repository change into one
   immutable, ACL-filtered Context Pack manifest while preserving per-repository
@@ -69,7 +69,7 @@
 
 - [x] 5.1 Implement deterministic LOW/MEDIUM/HIGH risk classification from
   platform-observed facts
-- [ ] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
+- [x] 5.2 Map risk policy to allowed tools, paths, sandbox, budget, checks, and
   human gates (action/path, human approval and per-Run action-budget
   enforcement are implemented; the immutable sandbox profile now selects the
   validation runtime and gated profiles fail closed without Kata)
