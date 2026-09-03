@@ -319,7 +319,7 @@ function AgentRunTimeline({
   repoId: string;
 }) {
   const items: TimelineItem[] = [
-    { kind: "run", at: run.created_at },
+    { kind: "run" as const, at: run.created_at },
     ...entries
       .filter((entry) => entry.agent_run_id === run.id)
       .map((entry) => ({ kind: "action" as const, at: entry.created_at, entry })),
