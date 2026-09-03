@@ -196,12 +196,53 @@ export interface StackedMrSummary {
   target_branch: string;
 }
 
+/// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006 --
+/// computed live on every read of `GET .../{mrId}`, never cached.
+/// `status` is `"MERGEABLE"`, `"CONFLICT"`, or `"UNKNOWN"` (unknown for a
+/// draft, a not-open request, or a real git-level failure resolving
+/// either branch -- never used to mean clean or conflicting).
+export interface Mergeability {
+  status: "MERGEABLE" | "CONFLICT" | "UNKNOWN";
+  conflicting_paths: string[];
+  blocked_by_base: { merge_request_id: string; status: string } | null;
+}
+
 /// `GET /repos/{id}/merge-requests/{mrId}`'s own real response shape --
 /// the flat `MergeRequestInfo` plus, when relevant, the parent this MR is
 /// stacked on and the MRs stacked on top of it.
 export interface MergeRequestDetail extends MergeRequestInfo {
   stacked_on: StackedMrSummary | null;
   children: StackedMrSummary[];
+  /// Optional for the same reason `cross-repo-change-set`'s `workspaces`/
+  /// `readiness`/`outstanding` are: a rolling deployment can serve this
+  /// page from a frontend build newer than the backend it's talking to,
+  /// and `mergeability` is one of the fields that arrived after `stacked_on`/
+  /// `children` did.
+  mergeability?: Mergeability;
+}
+
+/// `POST .../merge`'s 409 body when the refusal is structured
+/// (REQ-CR-004/006) rather than a generic error -- a real conflict or a
+/// stacked merge request whose base has not merged yet.
+export interface MergeFailureBody {
+  reason: string;
+  conflicting_paths: string[];
+  blocked_by_base_mr_id: string | null;
+}
+
+/// Thrown by `mergeMergeRequest` on a 409 whose body parsed as
+/// `MergeFailureBody` -- callers that only want a message can still read
+/// `.message`; callers that want to show conflicting files or the
+/// blocking base MR read `.conflictingPaths`/`.blockedByBaseMrId`.
+export class MergeFailureError extends Error {
+  conflictingPaths: string[];
+  blockedByBaseMrId: string | null;
+  constructor(body: MergeFailureBody) {
+    super(body.reason);
+    this.name = "MergeFailureError";
+    this.conflictingPaths = body.conflicting_paths;
+    this.blockedByBaseMrId = body.blocked_by_base_mr_id;
+  }
 }
 
 export interface MrReviewInfo {
@@ -1342,9 +1383,21 @@ export async function markMergeRequestReady(repoId: string, mrId: string): Promi
   return (await res.json()) as MergeRequestInfo;
 }
 
-/// `POST /repos/{id}/merge-requests/{mrId}/merge`.
+/// `POST /repos/{id}/merge-requests/{mrId}/merge`. A 409 with a
+/// `conflicting_paths`/`blocked_by_base_mr_id` body (REQ-CR-004/006)
+/// throws `MergeFailureError` instead of the generic HTTP-status message
+/// `expectOk` would otherwise produce, so a caller can show the real
+/// files or the blocking merge request rather than just "request failed".
 export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+  if (res.status === 409) {
+    const text = await res.text().catch(() => "");
+    const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
+    if (body && Array.isArray(body.conflicting_paths)) {
+      throw new MergeFailureError(body);
+    }
+    throw new Error(`POST merge -> HTTP 409${text ? `: ${text}` : ""}`);
+  }
   await expectOk(res, "POST merge");
   return (await res.json()) as MergeRequestInfo;
 }

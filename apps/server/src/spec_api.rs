@@ -839,7 +839,7 @@ pub async fn merge_change_set(
         let repo_id = RepoId::new(repository.repo_id);
         let outcome = match state.merge_requests.get(mr_id).await {
             Ok(mr) => crate::merge_requests::merge_one(&state, &claims, repo_id, &mr).await.map(|_| ()),
-            Err(e) => Err(e),
+            Err(e) => Err(crate::merge_requests::MergeFailure::from(e)),
         };
         match outcome {
             Ok(()) => merged.push(repository.repo_id),

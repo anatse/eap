@@ -11185,9 +11185,17 @@ Every release MUST expose operator-facing notes.
             // round-trip can still assert plain equality against `created`.
             assert_eq!(fetched["stacked_on"], serde_json::Value::Null, "an unstacked MR has no parent");
             assert_eq!(fetched["children"], serde_json::json!([]), "a freshly created MR has no children");
+            // `mergeability` (REQ-CR-001): a draft never pays the real
+            // `merge_trees` cost -- `UNKNOWN`, not `MERGEABLE`/`CONFLICT`.
+            assert_eq!(
+                fetched["mergeability"],
+                serde_json::json!({ "status": "UNKNOWN", "conflicting_paths": [], "blocked_by_base": null }),
+                "a draft's mergeability must not be computed"
+            );
             let fetched = fetched.as_object_mut().unwrap();
             fetched.remove("stacked_on");
             fetched.remove("children");
+            fetched.remove("mergeability");
             assert_eq!(serde_json::Value::Object(fetched.clone()), created);
 
             let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
@@ -11497,12 +11505,211 @@ Every release MUST expose operator-facing notes.
             .await;
             let mr_id = created["id"].as_str().unwrap();
 
+            // REQ-CR-001 (`mr-mergeability-status`): the read path reports
+            // the same conflict before the merge is even attempted.
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "CONFLICT", "{before}");
+            assert_eq!(before["mergeability"]["conflicting_paths"], serde_json::json!(["f.txt"]), "{before}");
+
             let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            // REQ-CR-004: the failure names the real files structurally,
+            // not only a text message.
+            assert_eq!(body["conflicting_paths"], serde_json::json!(["f.txt"]), "{body}");
+            assert!(body["reason"].as_str().unwrap().contains("f.txt"), "{body}");
 
             let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(fetched["status"], "open", "a real conflict must leave the MR open, not silently transition it");
+        }
+
+        /// `openspec/changes/mr-mergeability-status`, REQ-CR-002/006: a
+        /// stacked merge request cannot be merged before its own base is
+        /// merged, and a multi-level stack (D on C on B) is bounded by
+        /// checking only the immediate base -- proven by asserting D is
+        /// blocked citing C specifically, even while B (C's own base,
+        /// two levels down) is also still unmerged.
+        #[tokio::test]
+        async fn a_stacked_merge_request_refuses_to_merge_before_its_own_base_and_only_names_its_immediate_base() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-order-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
+            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
+            branch_off_with_commit(&disk_path, "feature-c", "feature-d", "d.txt", b"d\n").await;
+            let app = build_app(state);
+
+            async fn open_mr(app: &axum::Router, alice: &str, repo_id: RepoId, source_branch: &str, title: &str, stacked_on_mr_id: Option<&str>) -> String {
+                let mut body = serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": source_branch, "target_branch": "main", "title": title });
+                if let Some(parent) = stacked_on_mr_id {
+                    body["stacked_on_mr_id"] = serde_json::json!(parent);
+                }
+                let (status, created) = post_json_as(app, Some(alice), &format!("/repos/{repo_id}/merge-requests"), body).await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                created["id"].as_str().unwrap().to_string()
+            }
+
+            let mr_b = open_mr(&app, &alice, repo_id, "feature-b", "B", None).await;
+            let mr_c = open_mr(&app, &alice, repo_id, "feature-c", "C", Some(&mr_b)).await;
+            let mr_d = open_mr(&app, &alice, repo_id, "feature-d", "D", Some(&mr_c)).await;
+
+            // C: blocked on B, read and at merge time.
+            let (status, c_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(c_detail["mergeability"]["status"], "UNKNOWN", "{c_detail}");
+            assert_eq!(c_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_b), "{c_detail}");
+            assert_eq!(c_detail["mergeability"]["blocked_by_base"]["status"], "open", "{c_detail}");
+            let (status, c_merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{c_merge_body}");
+            assert_eq!(c_merge_body["blocked_by_base_mr_id"], serde_json::json!(mr_b), "{c_merge_body}");
+            assert_eq!(c_merge_body["conflicting_paths"], serde_json::json!([]), "an order refusal must not also claim a content conflict: {c_merge_body}");
+
+            // D: blocked on C specifically -- not B, even though B is the
+            // one this test happens to merge first below. The multi-level
+            // claim (design.md P6) is that D never needs to know B exists.
+            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(d_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_c), "{d_detail}");
+
+            // Merge B for real. C (its direct child) telescopes onto B's
+            // own real target (`main`) -- the existing retargeting
+            // mechanism, unmodified by this change.
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_b}/merge")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            // D is still blocked -- citing C, which has not merged yet,
+            // never B, which just did.
+            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(d_detail["mergeability"]["status"], "UNKNOWN", "{d_detail}");
+            assert_eq!(d_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_c), "{d_detail}");
+            let (status, d_merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{d_merge_body}");
+
+            // C is no longer blocked (its base B merged) and its content
+            // does not conflict with the real `main` it was retargeted
+            // onto -- it merges normally.
+            let (status, c_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(c_detail["target_branch"], "main", "{c_detail}");
+            assert_eq!(c_detail["mergeability"]["status"], "MERGEABLE", "{c_detail}");
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}/merge")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            // D, in turn, telescopes onto C's own real target and now
+            // merges too -- the same one-hop mechanism, one level up.
+            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(d_detail["target_branch"], "main", "{d_detail}");
+            assert_eq!(d_detail["mergeability"]["status"], "MERGEABLE", "{d_detail}");
+            assert!(d_detail["mergeability"]["blocked_by_base"].is_null(), "{d_detail}");
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}/merge")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/004: a
+        /// clean merge reads `MERGEABLE`, and the race REQ-CR-004
+        /// explicitly accepts -- a read reports clean, the target moves
+        /// underneath it before the button is pressed -- is caught for
+        /// real at merge time, not silently merged over.
+        #[tokio::test]
+        async fn a_clean_merge_reads_mergeable_and_a_conflict_introduced_after_the_read_is_caught_live_at_merge_time() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("race-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            // Read: clean, no conflict yet.
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "MERGEABLE", "{before}");
+
+            // The race: a real push lands on `main`, on the very file the
+            // feature branch also touches, *after* the read above.
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), b"raced\n").unwrap();
+            run_git(&["commit", "-am", "raced push"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+            // ...and the feature branch itself now also disagrees with
+            // that pushed content on the same file -- a real conflict, not
+            // just a fast-forward.
+            let feature_work_dir = tempfile::tempdir().unwrap();
+            let feature_dir = feature_work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "feature", disk_path.to_str().unwrap(), "."], feature_dir).await;
+            run_git(&["config", "user.email", "test@example.com"], feature_dir).await;
+            run_git(&["config", "user.name", "Test"], feature_dir).await;
+            std::fs::write(feature_work_dir.path().join("f.txt"), b"feature-side\n").unwrap();
+            run_git(&["commit", "-am", "feature-side conflicting edit"], feature_dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "feature"], feature_dir).await;
+
+            let (status, merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a stale MERGEABLE read must not let a real conflict merge: {merge_body}");
+            assert_eq!(merge_body["conflicting_paths"], serde_json::json!(["f.txt"]), "the race case must still name the real conflicting file: {merge_body}");
+        }
+
+        /// `openspec/changes/mr-mergeability-status`, REQ-CR-005: MCP and
+        /// REST report the same live-computed fact, over real MCP -- not
+        /// the former hardcoded `"not_evaluated_until_merge"`.
+        #[tokio::test]
+        async fn mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mcp-mergeability-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "f.txt", b"feature version\n").await;
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), b"main version\n").unwrap();
+            run_git(&["commit", "-am", "diverge main"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            let pool = state.db_pool.clone();
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let agent_token = auth::pat::create_agent(&pool, "mergeability-agent", "test agent token", None).await.unwrap();
+            let bearer = format!("Bearer {}", agent_token.token);
+            let session_id = mcp_initialize(&app).await;
+            let feedback = mcp_call_tool(&app, &session_id, Some(&bearer), "get_merge_request_feedback", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+            let content = &feedback["result"]["structuredContent"];
+            assert_eq!(content["merge_gate"]["merge_conflict_check"], "CONFLICT", "{feedback}");
+            assert_eq!(content["merge_gate"]["allowed"], false, "a real conflict must join the gate's own blockers: {feedback}");
+            assert_eq!(content["mr"]["mergeability"]["status"], "CONFLICT", "{feedback}");
+            assert_eq!(content["mr"]["mergeability"]["conflicting_paths"], serde_json::json!(["f.txt"]), "{feedback}");
+
+            let (status, rest) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(rest["mergeability"], content["mr"]["mergeability"], "REST and MCP must report the identical fact: {rest} vs {feedback}");
         }
 
         #[tokio::test]

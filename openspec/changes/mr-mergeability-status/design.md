@@ -70,9 +70,26 @@ CONFLICT» возможна (ветка сдвинулась между чтен
 
 **Решение:** `merge_conflict_check` в `crates/agentgw`'s `MergeRequestDetail`
 перестаёт быть константой `"not_evaluated_until_merge"` и берёт значение из
-`evaluate_mergeability_for`, вызываемой тем же REST-путём (не второй копией
-git-логики в MCP-слое). Список конфликтующих путей добавляется отдельным
-полем, а не втискивается в существующую строку.
+живого вычисления mergeability. Список конфликтующих путей добавляется
+отдельным полем, а не втискивается в существующую строку.
+
+**Уточнение по итогам реализации.** Формулировка выше говорила «вызываемой
+тем же REST-путём» — это неверно и было исправлено при реализации, а не
+задумано так изначально. `crates/agentgw` не может звать
+`apps/server::merge_requests::evaluate_mergeability_for` напрямую: `apps/server`
+зависит от `agentgw`, а не наоборот. Это тот же ограничение, что уже
+задокументировано у `mr_diff_tips` в `agentgw` («this crate can't call it,
+so this mirrors its logic directly instead») и у `MergeRequestDetail` самого
+(«NF-22: mirrors `MergeRequestResponse` field-for-field») — не новое
+исключение, а тот же приём, применённый ещё раз. `AgentGateway::evaluate_mergeability`
+— зеркало интерпретации, вызывающее тот же единственный настоящий
+примитив (`GitBackend::merge_trees`), а не вторая реализация правила
+слияния. Расхождение формы (сначала `blocked_by_base_mr_id` плоским полем в
+MCP против вложенного `blocked_by_base { merge_request_id, status }` в REST)
+поймано именно тестом на паритет REST/MCP
+(`mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest`,
+задача 1.6) и исправлено до вложенной формы, идентичной REST — ровно то,
+для чего этот тест писался.
 
 ## Р6. Слияние по порядку — отдельная проверка от mergeability, но в той же функции
 
