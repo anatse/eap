@@ -29,6 +29,7 @@
 #   AGENT_HARNESS_NAME             default: external-claude-code
 #   AGENT_SOURCE_REF               default: master
 #   AGENT_FEEDBACK_FILE            reviewer/CI feedback appended to the prompt
+#   AGENT_ALLOW_INSECURE_TLS       set to true only for a self-signed dev stand
 #   AGENT_ARTIFACT_DIR             default: demo/evidence/external-agent-<stamp>
 #   AGENT_WORKDIR                  default: a private temporary directory
 #   AGENT_DRY_RUN                  set to true to validate wiring without API call
@@ -235,10 +236,17 @@ fi
 
 echo "Starting external Claude Code process"
 set +e
-"$HARNESS_COMMAND" --bare --print --verbose --no-session-persistence \
+if [ "${AGENT_ALLOW_INSECURE_TLS:-false}" = "true" ]; then
+  NODE_TLS_REJECT_UNAUTHORIZED=0 "$HARNESS_COMMAND" --print --verbose --no-session-persistence \
+    --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
+    --model "$MODEL" --permission-mode dontAsk --add-dir "$WORKDIR" \
+    <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+else
+  "$HARNESS_COMMAND" --print --verbose --no-session-persistence \
   --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
   --model "$MODEL" --permission-mode dontAsk --add-dir "$WORKDIR" \
   <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+fi
 HARNESS_EXIT=$?
 set -e
 

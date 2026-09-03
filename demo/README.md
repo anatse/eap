@@ -108,7 +108,9 @@ For wiring checks without spending an external model request, set
 `AGENT_FEEDBACK_FILE=/path/to/feedback.md`; its contents are appended to the
 external prompt, while the grant and all artifacts remain run-scoped. The
 default harness is Claude Code; selecting another provider is an explicit
-adapter extension, not an assumption hidden in the demo.
+adapter extension, not an assumption hidden in the demo. For this stand's
+self-signed certificate only, set `AGENT_ALLOW_INSECURE_TLS=true`; production
+must use a trusted certificate and leave it unset.
 
 `run-agent-demo.sh` starts with `preflight-agent-demo.sh` and saves its
 result as `preflight.log` in the evidence directory. The preflight checks the
