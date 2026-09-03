@@ -396,15 +396,15 @@
     "open_run_activity": "Показать действия запуска",
     "context_pack": "Контекст запуска",
     "context_pack_hint": "Неизменяемый манифест с source SHA и хэшем доступен через API.",
-  "run_without_summary": "Описание результата ещё не добавлено.",
-  "run_started": "Создано: {{date}}",
-  "timeline_title": "Хронология запуска",
-  "timeline_events": "Событий: {{count}}",
-  "timeline_unavailable": "Проверки и обратная связь пока недоступны.",
-  "timeline_run_created": "Запуск создан",
-  "timeline_run_finished": "Запуск завершён",
-  "timeline_feedback": "Получена обратная связь",
-  "timeline_policy": "Проверка политики: {{verdict}} · риск {{risk}}",
+    "run_without_summary": "Описание результата ещё не добавлено.",
+    "run_started": "Создано: {{date}}",
+    "timeline_title": "Хронология запуска",
+    "timeline_events": "Событий: {{count}}",
+    "timeline_unavailable": "Проверки и обратная связь пока недоступны.",
+    "timeline_run_created": "Запуск создан",
+    "timeline_run_finished": "Запуск завершён",
+    "timeline_feedback": "Получена обратная связь",
+    "timeline_policy": "Проверка политики: {{verdict}} · риск {{risk}}",
     "statuses": {
       "created": "создан",
       "running": "в работе",
@@ -706,5 +706,9 @@
       "cancel": "Отмена",
       "confirm": "Убрать"
     }
+  },
+  "check_runs_panel": {
+    "view_in_jenkins": "Открыть в Jenkins",
+    "view_result": "Открыть результат проверки"
   }
 }

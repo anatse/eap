@@ -74,7 +74,7 @@
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events;
 use crate::merge_requests::resolve_branch_tip;
-use agentgw::{AgentGateway, ProvenanceMeta};
+use agentgw::{validation_target_url, AgentGateway, ProvenanceMeta};
 use auth::pat::TokenKind;
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
@@ -249,7 +249,8 @@ fn parse_mr_id(topic: &str, payload: &[u8]) -> Result<Option<Uuid>, HandlerOutco
 }
 
 async fn post_failure_check_run(check_runs: &dyn CheckRunRepository, repo_id: RepoId, sha: &Oid, message: &str) {
-    if let Err(e) = check_runs.upsert_check_run(repo_id, sha, VERIFY_CHECK_CONTEXT, CheckStatus::Completed, Some(CheckConclusion::Failure), serde_json::json!({ "error": message }), None, &[]).await {
+    let target_url = validation_target_url(repo_id, sha);
+    if let Err(e) = check_runs.upsert_check_run(repo_id, sha, VERIFY_CHECK_CONTEXT, CheckStatus::Completed, Some(CheckConclusion::Failure), serde_json::json!({ "error": message }), Some(&target_url), &[]).await {
         tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "NF-24: failed to record the agent/validate failure check run");
     }
 }

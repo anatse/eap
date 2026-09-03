@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { CheckCircle2, CircleDot, ExternalLink, Loader2, XCircle } from "lucide-react";
 import type { CheckRunInfo } from "@/api";
 import { Card } from "@/components/ui/card";
@@ -30,6 +31,17 @@ function hasDetails(v: unknown): boolean {
 /// `details_json` has no fixed shape (`report_check_run`'s own doc: a
 /// reporter's free-form JSON), so this stays defensive rather than
 /// assuming the field exists or is a string.
+export function isJenkinsTarget(targetUrl: string): boolean {
+  try {
+    const url = new URL(targetUrl, "https://platform.invalid");
+    const hostname = url.hostname.toLowerCase();
+    const pathname = url.pathname.toLowerCase();
+    return hostname.includes("jenkins") || pathname.includes("/jenkins") || pathname.split("/").includes("job");
+  } catch {
+    return false;
+  }
+}
+
 function getSummary(v: unknown): string | undefined {
   if (v !== null && typeof v === "object" && "summary" in v) {
     const s = (v as { summary: unknown }).summary;
@@ -47,6 +59,7 @@ function getSummary(v: unknown): string | undefined {
 /// `expandedCheck` is owned internally now rather than lifted to each
 /// caller, since neither real call site needs to observe it.
 export function CheckRunsPanel({ checkRuns }: { checkRuns: CheckRunInfo[] | null }) {
+  const { t } = useTranslation();
   const [expandedCheck, setExpandedCheck] = useState<string | null>(null);
 
   if (checkRuns === null) {
@@ -88,7 +101,7 @@ export function CheckRunsPanel({ checkRuns }: { checkRuns: CheckRunInfo[] | null
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 text-xs text-muted-foreground underline hover:text-foreground"
                     >
-                      View in Jenkins
+                      {isJenkinsTarget(run.target_url) ? t("check_runs_panel.view_in_jenkins") : t("check_runs_panel.view_result")}
                       <ExternalLink className="size-3" />
                     </a>
                   )}
