@@ -1680,6 +1680,37 @@ impl AgentGateway {
         })
     }
 
+
+    /// Retrieval is evidence supplied by an agent after a separate semantic
+    /// or code search. Keep it in a different manifest lane and stamp the
+    /// authority explicitly so a consumer can never mistake a nearest
+    /// neighbour for a requirement. The source is intentionally opaque JSON:
+    /// file search has a blob OID, specification search has a requirement and
+    /// projection SHA, while code-reference search has its own identity.
+    fn serialize_retrieval_results(items: &[ContextRetrievalInput]) -> Result<Vec<serde_json::Value>, McpError> {
+        items
+            .iter()
+            .map(|item| {
+                if item.kind.trim().is_empty() {
+                    return Err(McpError::invalid_request("retrieval result kind must not be empty", None));
+                }
+                if item.query.trim().is_empty() {
+                    return Err(McpError::invalid_request("retrieval result query must not be empty", None));
+                }
+                if !item.source.is_object() {
+                    return Err(McpError::invalid_request("retrieval result source must be an object", None));
+                }
+                Ok(serde_json::json!({
+                    "authority": "retrieval",
+                    "kind": item.kind,
+                    "query": item.query,
+                    "source": item.source,
+                    "evidence": item.evidence,
+                }))
+            })
+            .collect()
+    }
+
     /// System ACL is an additional narrowing check for a system-level
     /// projection. Repository-scoped grants intentionally contain no
     /// `Organization` scope, so temporarily removing only that attenuation
@@ -1711,7 +1742,7 @@ impl AgentGateway {
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
     /// empty rather than being confused with requirements.
-    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, run_system_id: Option<Uuid>, source_sha: &str, source_ref: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
+    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, run_system_id: Option<Uuid>, source_sha: &str, source_ref: &str, claims: &Claims, retrieval_results: &[ContextRetrievalInput]) -> Result<metadata::NewContextPack, McpError> {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
         let spec_visible = match spec.as_ref() {
@@ -1747,7 +1778,7 @@ impl AgentGateway {
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value },
             "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
-            "retrieval_results": [],
+            "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
             "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
@@ -3957,10 +3988,28 @@ impl From<metadata::ContextPack> for ContextPackOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ContextRetrievalInput {
+    /// The originating tool or retrieval family, e.g.
+    /// `semantic_search_specifications` or `find_code_references`.
+    pub kind: String,
+    /// The natural-language query that produced the result.
+    pub query: String,
+    /// Tool-specific source identity. It is retained as evidence, never
+    /// promoted into the authoritative section.
+    pub source: serde_json::Value,
+    /// The returned hit or compact evidence associated with the source.
+    #[serde(default)]
+    pub evidence: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateContextPackParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
     #[serde(default)] pub r#ref: String,
+    /// Optional search evidence. Every entry is serialized with the fixed
+    /// `authority: retrieval` marker and cannot populate `authoritative`.
+    #[serde(default)] pub retrieval_results: Vec<ContextRetrievalInput>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -6575,7 +6624,9 @@ impl AgentGateway {
             return Err(McpError::invalid_request("cannot create context for a terminal run", None));
         }
         let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let new_pack = self.build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims).await?;
+        let new_pack = self
+            .build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims, &params.retrieval_results)
+            .await?;
         let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
         self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(self.context_pack_output(pack).await))
@@ -7334,7 +7385,7 @@ impl AgentGateway {
 
 #[cfg(test)]
 mod context_manifest_tests {
-    use super::AgentGateway;
+    use super::{AgentGateway, ContextRetrievalInput};
     use auth::{Claims, pat::AgentScope};
     use common::RepoId;
     use serde_json::json;
@@ -7389,6 +7440,32 @@ mod context_manifest_tests {
             AgentScope { path_globs: Some(vec!["openspec/**".to_string()]), ..AgentScope::default() },
         );
         assert!(AgentGateway::specification_path_is_visible(&claims));
+    }
+
+    #[test]
+    fn retrieval_evidence_is_explicitly_non_authoritative() {
+        let items = vec![ContextRetrievalInput {
+            kind: "semantic_search_specifications".to_string(),
+            query: "safe retry policy".to_string(),
+            source: json!({ "repository_id": Uuid::new_v4(), "source_sha": "a".repeat(40) }),
+            evidence: json!({ "requirement_key": "REQ-1", "distance": 0.12 }),
+        }];
+        let output = AgentGateway::serialize_retrieval_results(&items).unwrap();
+        assert_eq!(output[0]["authority"], "retrieval");
+        assert_eq!(output[0]["query"], "safe retry policy");
+        assert_eq!(output[0]["evidence"]["requirement_key"], "REQ-1");
+        assert!(output[0].get("authoritative").is_none());
+    }
+
+    #[test]
+    fn malformed_retrieval_evidence_is_rejected() {
+        let items = vec![ContextRetrievalInput {
+            kind: "semantic_search_files".to_string(),
+            query: " ".to_string(),
+            source: json!({ "blob_oid": "deadbeef" }),
+            evidence: serde_json::Value::Null,
+        }];
+        assert!(AgentGateway::serialize_retrieval_results(&items).is_err());
     }
 }
 
