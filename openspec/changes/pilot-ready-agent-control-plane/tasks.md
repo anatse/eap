@@ -88,11 +88,11 @@
   runs with overlapping commits and MRs)
 - [x] 6.3 Capture one out-of-scope denial without returning protected data
 - [ ] 6.4 Produce the Pilot Scorecard and a machine-readable evidence export
-- [ ] 6.5 Execute ACL leak, stale context, policy tampering, grant revocation,
+- [x] 6.5 Execute ACL leak, stale context, policy tampering, grant revocation,
   CAS conflict, required-check, and human-only approval tests
 - [ ] 6.6 Bound the full test runtime and verify deployment preflight, index
   freshness, backup, and recovery for the pilot release
-- [x] 6.7 Run the control scenario and record an evidence-based go/no-go decision
+- [ ] 6.7 Run the control scenario and record an evidence-based go/no-go decision
 - [x] 6.8 Run the complete selected-pilot acceptance flow, including a real
   unfamiliar solution, multi-repository Context Pack aggregation, feedback
   correction, successful recheck, stacked MR, and human decision; attach every
