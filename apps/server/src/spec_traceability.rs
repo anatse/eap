@@ -75,11 +75,25 @@ struct ChangeFacts {
 
 fn scenario_evidence_state(check: Option<&CheckRun>) -> &'static str {
     match check {
-        Some(run) if run.status == CheckStatus::Completed && run.conclusion == Some(CheckConclusion::Success) => "passed",
+        Some(run)
+            if run.status == CheckStatus::Completed
+                && run.conclusion == Some(CheckConclusion::Success) =>
+        {
+            "passed"
+        }
         Some(run) if run.status == CheckStatus::Completed => "failed",
         Some(_) => "pending",
         None => "missing",
     }
+}
+
+/// A scenario verification is a Merge Gate blocker whenever its named check
+/// is not a successful result for the revision being checked. The check stays
+/// visible as an ordinary advisory result when branch protection does not
+/// require `spec/traceability`; once that context is required, publishing a
+/// failure is what makes the existing Merge Gate enforce the evidence.
+fn scenario_evidence_blocks_merge_gate(evidence: &[ScenarioEvidence]) -> bool {
+    evidence.iter().any(|item| item.state != "passed")
 }
 
 fn build_scenario_evidence(
@@ -88,7 +102,9 @@ fn build_scenario_evidence(
     verification: &spec::ScenarioVerification,
     checks: &[CheckRun],
 ) -> ScenarioEvidence {
-    let check = checks.iter().find(|run| run.context == verification.context);
+    let check = checks
+        .iter()
+        .find(|run| run.context == verification.context);
     ScenarioEvidence {
         requirement: requirement.to_string(),
         scenario: scenario.to_string(),
@@ -96,7 +112,10 @@ fn build_scenario_evidence(
         command: verification.command.clone(),
         state: scenario_evidence_state(check).to_string(),
         check_status: check.map(|run| run.status.as_str().to_string()),
-        check_conclusion: check.and_then(|run| run.conclusion.map(|conclusion| conclusion.as_str().to_string())),
+        check_conclusion: check.and_then(|run| {
+            run.conclusion
+                .map(|conclusion| conclusion.as_str().to_string())
+        }),
     }
 }
 
@@ -224,9 +243,16 @@ pub async fn run_and_publish(
         .map_err(|e| common::Error::Other(format!("failed to load scenario verification contracts for spec change {slug:?}: {e}")))?;
         let mut scenario_evidence = Vec::new();
         for (requirement, scenario, text) in scenario_rows {
-            let (Some(scenario), Some(text)) = (scenario, text) else { continue };
+            let (Some(scenario), Some(text)) = (scenario, text) else {
+                continue;
+            };
             for verification in spec::scenario_verifications(&text) {
-                scenario_evidence.push(build_scenario_evidence(&requirement, &scenario, &verification, &checks));
+                scenario_evidence.push(build_scenario_evidence(
+                    &requirement,
+                    &scenario,
+                    &verification,
+                    &checks,
+                ));
             }
         }
 
@@ -325,10 +351,12 @@ pub async fn run_and_publish(
         }
     }
 
+    let scenario_evidence_blocks_merge_gate =
+        scenario_evidence_blocks_merge_gate(&scenario_evidence);
     let details = serde_json::json!({
         "check": "spec-traceability",
         "version": 1,
-        "blocking": false,
+        "blocking": scenario_evidence_blocks_merge_gate,
         "scope": {
             "repository_changes": changes.len(),
             "requirements": coverage.len(),
@@ -338,19 +366,25 @@ pub async fn run_and_publish(
         "findings": findings,
         "limitations": [
             "coverage is change-level because the current model does not yet map individual requirement deltas to source files or tests",
-            "scenario verification contracts are advisory; configure spec/traceability as a required branch check to make them merge-blocking",
+            "scenario verification contracts become Merge Gate blockers when spec/traceability is configured as a required branch check",
             "semantic implementation verification is intentionally not part of structural Phase 9f",
         ],
     });
-    // Advisory by default: the existing Merge Gate sees a normal passing
-    // check, while the factual findings remain visible to humans and agents.
+    // Keep the check advisory when it is not named by branch protection, but
+    // publish a failure for missing/failed/pending scenario evidence so the
+    // existing Merge Gate blocks the MR when this context is required.
+    let conclusion = if scenario_evidence_blocks_merge_gate {
+        CheckConclusion::Failure
+    } else {
+        CheckConclusion::Success
+    };
     deps.check_runs
         .upsert_check_run(
             repo_id,
             sha,
             TRACEABILITY_CHECK_CONTEXT,
             CheckStatus::Completed,
-            Some(CheckConclusion::Success),
+            Some(conclusion),
             details,
             None,
             &[],
@@ -393,10 +427,28 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }];
-        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: Some("cargo test".to_string()) };
+        let contract = spec::ScenarioVerification {
+            context: "ci/build".to_string(),
+            command: Some("cargo test".to_string()),
+        };
         let evidence = build_scenario_evidence("REQ-DEMO-001", "Build passes", &contract, &checks);
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn only_successful_scenario_evidence_keeps_traceability_check_passing() {
+        let passed = ScenarioEvidence {
+            requirement: "REQ-DEMO-001".to_string(),
+            scenario: "Build passes".to_string(),
+            context: "ci/build".to_string(),
+            command: Some("cargo test".to_string()),
+            state: "passed".to_string(),
+            check_status: Some("completed".to_string()),
+            check_conclusion: Some("success".to_string()),
+        };
+        assert!(!scenario_evidence_blocks_merge_gate(&[passed]));
     }
 
     #[test]
