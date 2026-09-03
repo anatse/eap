@@ -81,6 +81,41 @@ the overlapping execution windows.
 ./demo/run-agent-demo.sh
 ```
 
+### Real external harness adapter
+
+`run-external-agent.sh` is the integration point for a real Codex or Claude
+Code process. It creates an Agent Run from the supplied OpenSpec task, starts it,
+creates an immutable Context Pack, gives Claude a temporary MCP configuration
+with the run-scoped grant, passes an optional review/CI feedback file, and
+records the final run state. By default it uses a stdio bridge, which proxies
+the typed MCP calls to the platform's Streamable HTTP endpoint; set
+`AGENT_MCP_TRANSPORT=http` for a client with reliable remote-tool discovery.
+The prompt is an input file; the adapter contains no repository-specific
+solution or pre-authored file payloads.
+
+The adapter is intentionally separate from `scenario_agent_showcase.sh`: the
+showcase remains deterministic evidence for the platform primitives, while
+this command proves that an external model can consume those primitives.
+
+```sh
+AGENT_COORDINATOR_TOKEN="$TOKEN" \
+AGENT_REPO_ID="$REPO_ID" AGENT_SYSTEM_ID="$SYSTEM_ID" \
+AGENT_SPEC_CHANGE_ID="$SPEC_CHANGE_ID" \
+AGENT_REPOSITORY_CHANGE_ID="$REPOSITORY_CHANGE_ID" AGENT_TASK_ID="$AGENT_TASK_ID" \
+AGENT_PROMPT_FILE=demo/fixtures/agent-showcase/external-agent-prompt.md \
+sh demo/run-external-agent.sh
+```
+
+For wiring checks without spending an external model request, set
+`AGENT_DRY_RUN=true`. To resume a review cycle, provide
+`AGENT_FEEDBACK_FILE=/path/to/feedback.md`; its contents are appended to the
+external prompt, while the grant and all artifacts remain run-scoped. The
+default harness is Codex CLI; set `AGENT_HARNESS=claude` to use Claude Code.
+Selecting another provider is an explicit adapter extension, not an assumption
+hidden in the demo. For this stand's
+self-signed certificate only, set `AGENT_ALLOW_INSECURE_TLS=true`; production
+must use a trusted certificate and leave it unset.
+
 `run-agent-demo.sh` starts with `preflight-agent-demo.sh` and saves its
 result as `preflight.log` in the evidence directory. The preflight checks the
 API URL/health, required CLI tools, Liquibase changelog, validation image
@@ -382,23 +417,3 @@ touches a non-demo dev session's own state). Jenkins data lives in the
 `demo_jenkins_data` volume — `podman volume rm demo_jenkins_data` for a
 truly fresh instance (a stale one just keeps accumulating demo jobs,
 harmlessly).
-
-
-## Idle-resource diagnostics
-
-Task 4.2 has a separate black-box diagnostic scenario. It records a
-pre-warm-up `/proc` snapshot, waits for every backfill selected by
-`APP_INTELLIGENCE_BACKFILL_MODE` to emit its real `index backfill finished`
-event, then measures the same server PID for a 30-second request-free window.
-The result is a release-style gate: CPU is reported as a percentage of one
-logical CPU, RSS is reported in KiB, and thread growth is reported explicitly.
-There is no automatic restart and a missing log or a breached budget fails the
-scenario. The output folder contains `before-warmup.json`, `warmup-final.json`,
-`idle.csv`, `idle.jsonl` and `result.json`.
-
-```sh
-SERVER_PID_FILE=demo/server.pid \
-  SERVER_LOG=demo/server.log \
-  AGENT_ARTIFACT_DIR=demo/evidence/idle-diagnostics \
-  sh ./demo/scenario_idle_diagnostics.sh
-```
