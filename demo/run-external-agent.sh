@@ -235,7 +235,7 @@ fi
 
 echo "Starting external Claude Code process"
 set +e
-"$HARNESS_COMMAND" --bare --print --no-session-persistence \
+"$HARNESS_COMMAND" --bare --print --verbose --no-session-persistence \
   --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
   --model "$MODEL" --permission-mode dontAsk --add-dir "$WORKDIR" \
   <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
