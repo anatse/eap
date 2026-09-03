@@ -624,7 +624,7 @@ TASK_TWO="$(echo "$OPEN_TWO" | jq -r --arg rc "$RC_TWO" '.result.structuredConte
 [ -n "$TASK_ONE" ] && [ "$TASK_ONE" != null ] || fail "no open task found for the first scoped Agent Run"
 [ -n "$TASK_TWO" ] && [ "$TASK_TWO" != null ] || fail "no open task found for the second scoped Agent Run"
 
-RUN_TOOLS='["create_agent_run","transition_agent_run","create_context_pack","get_context_pack","get_workspace_context","get_agent_run","claim_task","complete_task","commit_workspace_changes","open_merge_request","list_agent_activity"]'
+RUN_TOOLS='["create_agent_run","transition_agent_run","create_context_pack","get_context_pack","get_workspace_context","get_agent_run","claim_task","complete_task","commit_workspace_changes","open_merge_request","list_agent_activity","post_check_run","submit_review","get_merge_request_feedback"]'
 PAT_ONE_RESPONSE="$(curl -sf -X POST "$BASE/pats" -H "$AUTH" -H 'Content-Type: application/json' \
   -d "$(jq -n --arg repo "$TARGET_REPO_ID" --argjson tools "$RUN_TOOLS" \
     '{name:"pilot-two-agents-one",kind:"agent",repo_ids:[$repo],path_globs:["tests/**"],tool_allowlist:$tools}')")" \
@@ -709,6 +709,65 @@ run_pilot_agent() {
   echo "$mr" >"$ARTIFACT_DIR/$label-merge-request.json"
   mr_id="$(echo "$mr" | jq -r '.id')"
   [ -n "$mr_id" ] && [ "$mr_id" != null ] || return 1
+
+  # The selected pilot must exercise the complete review loop, not only the
+  # happy-path commit/MR path.  Both independently scoped agents receive the
+  # same kind of factual feedback, resume the same Agent Run, and publish a
+  # correction against the exact previous tip.  REST is used only for the
+  # operator-side read of durable feedback; all agent-side mutations remain
+  # MCP calls through the run-scoped grant.
+  if [ "${PHASE9_FEEDBACK_LOOP:-0}" = "1" ]; then
+    failed_check="$(mcp_call_as "$token" "$session" post_check_run "$(jq -n \
+      --arg repo "$repo" --arg run "$run_id" --arg mr "$mr_id" --arg sha "$commit" --arg model "$model" \
+      '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,sha:$sha,context:"agent/spec-contract",status:"completed",conclusion:"failure",details_json:{requirement:"REQ-REL-MULTI-001",finding:("contract boundary is not covered by "+$model)}}')")" || return 1
+    echo "$failed_check" >"$ARTIFACT_DIR/$label-failed-check.json"
+    echo "$failed_check" | jq -e --arg sha "$commit" '.sha == $sha and .conclusion == "failure"' >/dev/null || return 1
+    requested="$(mcp_call_as "$token" "$session" submit_review "$(jq -n \
+      --arg repo "$repo" --arg run "$run_id" --arg mr "$mr_id" --arg model "$model" \
+      '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,state:"changes_requested",model_id:$model,prompt_hash:"phase9-multirepo-feedback"}')")" || return 1
+    echo "$requested" >"$ARTIFACT_DIR/$label-changes-requested-review.json"
+    feedback='[]'
+    run_state='{}'
+    feedback_found=0
+    poll=0
+    while [ "$poll" -lt 20 ]; do
+      feedback="$(curl -sf "$BASE/repos/$repo/agent-runs/$run_id/feedback" -H "$AUTH" 2>/dev/null || echo '[]')"
+      run_state="$(curl -sf "$BASE/repos/$repo/agent-runs/$run_id" -H "$AUTH" 2>/dev/null || echo '{}')"
+      if echo "$feedback" | jq -e 'length == 2 and any(.[]; .topic == "check-run-completed") and any(.[]; .topic == "review-submitted")' >/dev/null 2>&1 \
+        && echo "$run_state" | jq -e '.status == "waiting_feedback"' >/dev/null 2>&1; then
+        feedback_found=1
+        break
+      fi
+      poll=$((poll + 1)); sleep 1
+    done
+    echo "$feedback" >"$ARTIFACT_DIR/$label-feedback.json"
+    echo "$run_state" >"$ARTIFACT_DIR/$label-run-waiting-feedback.json"
+    [ "$feedback_found" = "1" ] || return 1
+    resumed="$(mcp_call_as "$token" "$session" transition_agent_run "$(jq -n \
+      --arg repo "$repo" --arg run "$run_id" '{repo_id:$repo,run_id:$run,status:"running",summary:"Feedback acknowledged; correction work resumed"}')")" || return 1
+    echo "$resumed" >"$ARTIFACT_DIR/$label-run-resumed.json"
+    echo "$resumed" | jq -e '.status == "running"' >/dev/null || return 1
+    correction="$(mcp_call_as "$token" "$session" commit_workspace_changes "$(jq -n \
+      --arg repo "$repo" --arg workspace "$WORKSPACE_ID" --arg run "$run_id" --arg expected "$commit" --arg file "$file" --arg model "$model" \
+      --arg content "$text corrected after review\n" --arg msg "fix: cover contract boundary after feedback ($label)" \
+      '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:$file,content:$content}],message:$msg,author_name:$model,author_email:(($model+"@pilot.example")),model_id:$model,prompt_hash:"phase9-multirepo-feedback-correction"}')")" || return 1
+    echo "$correction" >"$ARTIFACT_DIR/$label-correction-commit.json"
+    correction_sha="$(echo "$correction" | jq -r '.commit')"
+    [ -n "$correction_sha" ] && [ "$correction_sha" != null ] || return 1
+    echo "$correction" | jq -e --arg previous "$commit" '.previous_commit == $previous' >/dev/null || return 1
+    recheck="$(mcp_call_as "$token" "$session" post_check_run "$(jq -n \
+      --arg repo "$repo" --arg run "$run_id" --arg mr "$mr_id" --arg sha "$correction_sha" \
+      '{repo_id:$repo,agent_run_id:$run,mr_id:$mr,sha:$sha,context:"agent/spec-contract",status:"completed",conclusion:"success",details_json:{requirement:"REQ-REL-MULTI-001",finding:"contract boundary is covered after correction"}}')")" || return 1
+    echo "$recheck" >"$ARTIFACT_DIR/$label-successful-recheck.json"
+    echo "$recheck" | jq -e --arg sha "$correction_sha" '.sha == $sha and .conclusion == "success"' >/dev/null || return 1
+    feedback_after="$(mcp_call_as "$token" "$session" get_merge_request_feedback "$(jq -n --arg repo "$repo" --arg mr "$mr_id" '{repo_id:$repo,mr_id:$mr}')")" || return 1
+    echo "$feedback_after" >"$ARTIFACT_DIR/$label-feedback-after-recheck.json"
+    echo "$feedback_after" | jq -e --arg sha "$correction_sha" '.source_tip == $sha and any(.checks[]; .sha == $sha and .conclusion == "success")' >/dev/null || return 1
+    jq -n --arg initial "$commit" --arg correction "$correction_sha" --arg run "$run_id" --arg mr "$mr_id" \
+      '{agent_run_id:$run,merge_request_id:$mr,initial_commit_sha:$initial,correction_commit_sha:$correction,feedback_routed:true,waiting_feedback:true,recheck_success:true}' \
+      >"$ARTIFACT_DIR/$label-feedback-summary.json"
+  fi
+
   complete="$(mcp_call_as "$token" "$session" complete_task "$(jq -n --arg repo "$repo" --arg task "$task" '{repo_id:$repo,task_id:$task}')")" || return 1
   echo "$complete" >"$ARTIFACT_DIR/$label-task-completed.json"
   echo "$complete" | jq -e '.status == "done"' >/dev/null || return 1
@@ -717,7 +776,8 @@ run_pilot_agent() {
   echo "$finished" | jq -e '.status == "completed"' >/dev/null || return 1
   end_ms="$(date +%s%3N)"
   jq -n --arg label "$label" --arg repo "$repo" --arg run "$run_id" --arg task "$task" --arg rc "$rc" --arg branch "$branch" --arg commit "$commit" --arg mr "$mr_id" --arg start "$start_ms" --arg end "$end_ms" \
-    '{agent:$label,repo_id:$repo,agent_run_id:$run,agent_task_id:$task,repository_change_id:$rc,branch:$branch,commit:$commit,merge_request_id:$mr,start_ms:($start|tonumber),end_ms:($end|tonumber)}' >"$ARTIFACT_DIR/$label-window.json"
+    --arg correction "$(if [ "${PHASE9_FEEDBACK_LOOP:-0}" = "1" ]; then jq -r '.correction_commit_sha' "$ARTIFACT_DIR/$label-feedback-summary.json"; else printf ''; fi)" \
+    '{agent:$label,repo_id:$repo,agent_run_id:$run,agent_task_id:$task,repository_change_id:$rc,branch:$branch,commit:$commit,merge_request_id:$mr,correction_commit:(if $correction == "" then null else $correction end),start_ms:($start|tonumber),end_ms:($end|tonumber)}' >"$ARTIFACT_DIR/$label-window.json"
 }
 
 run_pilot_agent "pilot-agent-one" "$RUN_ONE_TOKEN" "$PILOT_SESSION_ONE" "$RUN_ONE_ID" "$TARGET_REPO_ID" "$TASK_ONE" "$RC_ONE" \
@@ -728,6 +788,14 @@ run_pilot_agent "pilot-agent-two" "$RUN_TWO_TOKEN" "$PILOT_SESSION_TWO" "$RUN_TW
 PILOT_TWO_PID=$!
 if ! wait "$PILOT_ONE_PID"; then fail "first independent Agent Run workflow failed"; fi
 if ! wait "$PILOT_TWO_PID"; then fail "second independent Agent Run workflow failed"; fi
+
+if [ "${PHASE9_FEEDBACK_LOOP:-0}" = "1" ]; then
+  jq -e '.feedback_routed and .waiting_feedback and .recheck_success and .correction_commit_sha != null' "$ARTIFACT_DIR/pilot-agent-one-feedback-summary.json" >/dev/null \
+    || fail "first selected pilot Agent Run did not complete feedback/correction loop"
+  jq -e '.feedback_routed and .waiting_feedback and .recheck_success and .correction_commit_sha != null' "$ARTIFACT_DIR/pilot-agent-two-feedback-summary.json" >/dev/null \
+    || fail "second selected pilot Agent Run did not complete feedback/correction loop"
+  pass "both selected pilot Agent Runs routed feedback, resumed, corrected, and passed recheck"
+fi
 
 ONE_START="$(jq -r '.start_ms' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
 ONE_END="$(jq -r '.end_ms' "$ARTIFACT_DIR/pilot-agent-one-window.json")"
