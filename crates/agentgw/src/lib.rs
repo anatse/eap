@@ -1787,20 +1787,30 @@ impl AgentGateway {
             Some(stored) if stored.scope == spec::SpecScope::System => matches!((stored.system_id, run_system_id), (Some(a), Some(b)) if a == b) && self.can_serialize_system_spec(claims, stored.system_id.unwrap(), repo_id).await,
             Some(_) => true, None => false,
         };
-        let spec_value = spec.filter(|_| spec_visible).map(|stored| serde_json::json!({
+        let spec_value = spec.as_ref().filter(|_| spec_visible).map(|stored| serde_json::json!({
             "identity": format!("specification:{}:{}", repo_id.as_uuid(), stored.source_sha),
-            "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha },
-            "source_sha": stored.source_sha, "last_good_sha": stored.last_good_sha, "parse_error": stored.parse_error,
+            "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha.clone() },
+            "source_sha": stored.source_sha.clone(),
+            "last_good_sha": stored.last_good_sha,
+            "parse_error": stored.parse_error,
             "scope": match stored.scope { spec::SpecScope::System => "system", spec::SpecScope::Repository => "repository" },
-            "system_id": stored.system_id, "capabilities": stored.capabilities, "findings": stored.findings,
+            "system_id": stored.system_id,
+            "capabilities": stored.capabilities,
+            "findings": stored.findings,
         }));
+        let scope = serde_json::json!({
+            "repositories": [repo_id.as_uuid()],
+            "paths": claims.agent_scope.path_globs,
+            "tools": claims.agent_scope.tool_allowlist,
+        });
         let manifest = serde_json::json!({
-            "schema_version": 1, "run_id": run_id,
+            "schema_version": 1,
+            "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value },
-            "filtered": { "specification": if spec_visible { None::<&str> } else { Some("acl_or_path_scope") } },
+            "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
             "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
-            "scope": { "repositories": [repo_id.as_uuid()], "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
+            "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
         let manifest_hash = Self::context_manifest_hash(&manifest)?;
