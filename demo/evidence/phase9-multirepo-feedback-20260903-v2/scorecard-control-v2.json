@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-03T17:07:41Z",
+  "scenario": "phase9-multirepo-pilot",
+  "input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+  "platform": {
+    "status": "passed",
+    "system_id": "d7084701-1be4-4cf8-8864-98b49f7d2ba5",
+    "spec_change_id": "41f1ea43-0596-4163-a0a9-5e6937fed2f2",
+    "implementation_repositories": 3,
+    "agent_runs": 2,
+    "context_packs": 2,
+    "commits": 2,
+    "merge_requests": 2,
+    "scenario_checks": {
+      "passed": 42,
+      "failed": 0
+    },
+    "agent_execution_window_ms": 2154,
+    "trace_completeness": true,
+    "denied_operations": 1,
+    "explicit_grant_revocation_assertions": 1,
+    "human_effort": "unavailable",
+    "clarifications": "unavailable",
+    "ci_review_iterations": "unavailable",
+    "first_pass_success": "unavailable",
+    "usage": "unavailable",
+    "cost": "unavailable"
+  },
+  "control_run": {
+    "status": "passed",
+    "reason": "control evidence was supplied by scenario_standard_git_control.sh",
+    "input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+    "same_input": true,
+    "elapsed_ms": 79,
+    "repositories": 3,
+    "commits": 3,
+    "merge_requests": 0,
+    "agent_runs": 0,
+    "context_packs": 0
+  },
+  "go_no_go": {
+    "status": "conditional_go",
+    "reason": "platform and standard-Git control passed on the same input; external harness, adversarial release gate, and deployment/recovery evidence remain pilot conditions"
+  }
+}

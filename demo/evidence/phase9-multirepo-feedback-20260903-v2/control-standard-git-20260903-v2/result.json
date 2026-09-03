@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-03T17:07:41Z",
+  "scenario": "standard-git-control",
+  "status": "passed",
+  "input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+  "control_input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+  "same_input": true,
+  "repositories": [
+    {
+      "name": "service-1",
+      "baseline_sha": "68a07fa9f4da3f4d63016b5695d8571f511270e2",
+      "commit_sha": "35bddf0991954523e3ff10ca0464b5d275bdb486",
+      "merge_requests": 0,
+      "agent_runs": 0,
+      "context_packs": 0
+    },
+    {
+      "name": "service-2",
+      "baseline_sha": "9a5089990d4580e610d7a65f9755747faa3b3b67",
+      "commit_sha": "7821bac84dc531476ca0ddd2340624eac4484065",
+      "merge_requests": 0,
+      "agent_runs": 0,
+      "context_packs": 0
+    },
+    {
+      "name": "service-3",
+      "baseline_sha": "d6c5bc664834679a94b7f6acc6083fc90cb6c930",
+      "commit_sha": "cc50d503d7db485046890de11f5bbd15deda55ec",
+      "merge_requests": 0,
+      "agent_runs": 0,
+      "context_packs": 0
+    }
+  ],
+  "repository_count": 3,
+  "commits": 3,
+  "merge_requests": 0,
+  "agent_runs": 0,
+  "context_packs": 0,
+  "trace_completeness": false,
+  "scenario_checks": {
+    "passed": 4,
+    "failed": 0
+  },
+  "elapsed_ms": 79,
+  "human_effort": "unavailable",
+  "clarifications": "unavailable",
+  "ci_review_iterations": "unavailable",
+  "usage": "unavailable",
+  "cost": "unavailable"
+}

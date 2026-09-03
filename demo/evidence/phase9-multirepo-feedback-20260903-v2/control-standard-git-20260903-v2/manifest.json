@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-03T17:07:41Z",
+  "mode": "ordinary-git",
+  "input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+  "control_input_sha256": "423438fc12ab570ce988e5f159581bb4c6da1619c11e9ed4051a0e6b636c0d48",
+  "same_input": true,
+  "start_ms": 1788455260942,
+  "end_ms": 1788455261021,
+  "elapsed_ms": 79,
+  "human_actions": "unavailable",
+  "platform_agent_trace": "not applicable",
+  "platform_grants": "not applicable",
+  "platform_context_packs": "not applicable",
+  "platform_merge_gate": "not applicable"
+}
