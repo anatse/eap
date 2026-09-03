@@ -1,5 +1,3 @@
-/tmp/lib-task22.rs:
-
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
 //!
@@ -177,13 +175,13 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentTask,
-    AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, Annotation,
-    BranchProtectionRepository, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus,
-    CommitComment, CommitCommentRepository, ContextPackRepository, McpAuditPublisher, MergeRequest,
-    MergeRequestRepository, MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository,
-    NewAnnotation, OrganizationRepository, ReviewState, RiskDecision, RiskFacts,
-    TaskReferenceRepository, TaskTrackerConnector,
+    observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority,
+    AgentTaskRepository, AgentTaskStatus, Annotation, BranchProtectionRepository, CheckConclusion,
+    CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
+    ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
+    MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
+    OrganizationRepository, RiskDecision, RiskFacts, ReviewState, TaskReferenceRepository,
+    TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -216,33 +214,16 @@ impl ImpactAnalysis {
         architecture: Arc<architecture::ArchitectureStore>,
         git_backend: Arc<dyn GitBackend>,
     ) -> Self {
-        Self {
-            authorizer,
-            metadata,
-            architecture,
-            git_backend,
-        }
+        Self { authorizer, metadata, architecture, git_backend }
     }
 
     /// Computes factual impact for one target repository. Architecture edges
     /// require an explicit stable id; dependency edges require an exact
     /// canonical repository path from `.gitmodules`. Every readable source
     /// repository is authorized independently.
-    pub async fn analyze(
-        &self,
-        claims: &Claims,
-        repo_id: RepoId,
-        paths: &[String],
-    ) -> common::Result<ImpactAnalysisOutput> {
-        if self
-            .authorizer
-            .enforce(claims, Resource::Repository(repo_id), Action::Read)
-            .await
-            .is_err()
-        {
-            return Err(common::Error::Forbidden(
-                "impact target is not readable".to_string(),
-            ));
+    pub async fn analyze(&self, claims: &Claims, repo_id: RepoId, paths: &[String]) -> common::Result<ImpactAnalysisOutput> {
+        if self.authorizer.enforce(claims, Resource::Repository(repo_id), Action::Read).await.is_err() {
+            return Err(common::Error::Forbidden("impact target is not readable".to_string()));
         }
         let target = self.metadata.get_repository(repo_id).await?;
         let target_path = target.path.to_string();
@@ -250,45 +231,17 @@ impl ImpactAnalysis {
 
         let mut architecture_impacts = Vec::new();
         for architecture_repo_id in self.architecture.list_repos_with_model().await? {
-            if self
-                .authorizer
-                .enforce(
-                    claims,
-                    Resource::Repository(architecture_repo_id),
-                    Action::Read,
-                )
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(claims, Resource::Repository(architecture_repo_id), Action::Read).await.is_err() {
                 continue;
             }
-            let Some(stored) = self.architecture.get_model(architecture_repo_id).await? else {
-                continue;
-            };
-            let Ok(architecture_repo) = self.metadata.get_repository(architecture_repo_id).await
-            else {
-                continue;
-            };
+            let Some(stored) = self.architecture.get_model(architecture_repo_id).await? else { continue };
+            let Ok(architecture_repo) = self.metadata.get_repository(architecture_repo_id).await else { continue };
             for element in &stored.model.elements {
-                let Some(element_id) = element.stable_id.as_deref() else {
-                    continue;
-                };
+                let Some(element_id) = element.stable_id.as_deref() else { continue };
                 for binding in &element.bindings {
-                    let Ok(binding_path) = RepoPath::new(&binding.repo) else {
-                        continue;
-                    };
-                    let Ok(bound_repo_id) = self
-                        .metadata
-                        .resolve_path(binding_path, stored.org_id)
-                        .await
-                    else {
-                        continue;
-                    };
-                    if bound_repo_id != repo_id
-                        || !impact_binding_matches_paths(binding.path_glob.as_deref(), paths)
-                    {
-                        continue;
-                    }
+                    let Ok(binding_path) = RepoPath::new(&binding.repo) else { continue };
+                    let Ok(bound_repo_id) = self.metadata.resolve_path(binding_path, stored.org_id).await else { continue };
+                    if bound_repo_id != repo_id || !impact_binding_matches_paths(binding.path_glob.as_deref(), paths) { continue; }
                     architecture_impacts.push(ArchitectureImpactOutput {
                         architecture_repo_id: architecture_repo_id.as_uuid(),
                         architecture_repo: architecture_repo.path.to_string(),
@@ -304,43 +257,13 @@ impl ImpactAnalysis {
         let mut submodules = Vec::new();
         let mut unresolved_submodules = Vec::new();
         for dependent_repo_id in repo_ids {
-            if dependent_repo_id == repo_id
-                || self
-                    .authorizer
-                    .enforce(
-                        claims,
-                        Resource::Repository(dependent_repo_id),
-                        Action::Read,
-                    )
-                    .await
-                    .is_err()
-            {
-                continue;
-            }
-            let Ok(dependent_repo) = self.metadata.get_repository(dependent_repo_id).await else {
-                continue;
-            };
-            let Some(head) = self.git_backend.resolve_head(dependent_repo_id).await? else {
-                continue;
-            };
+            if dependent_repo_id == repo_id || self.authorizer.enforce(claims, Resource::Repository(dependent_repo_id), Action::Read).await.is_err() { continue; }
+            let Ok(dependent_repo) = self.metadata.get_repository(dependent_repo_id).await else { continue };
+            let Some(head) = self.git_backend.resolve_head(dependent_repo_id).await? else { continue };
             let refs = self.git_backend.list_refs(dependent_repo_id).await?;
-            let Some(head_oid) = refs
-                .iter()
-                .find(|r| r.name == format!("refs/heads/{head}"))
-                .map(|r| r.target.clone())
-            else {
-                continue;
-            };
-            let Ok(Some(bytes)) = self
-                .git_backend
-                .read_blob_at_path(dependent_repo_id, head_oid, ".gitmodules")
-                .await
-            else {
-                continue;
-            };
-            let Ok(content) = String::from_utf8(bytes) else {
-                continue;
-            };
+            let Some(head_oid) = refs.iter().find(|r| r.name == format!("refs/heads/{head}")).map(|r| r.target.clone()) else { continue };
+            let Ok(Some(bytes)) = self.git_backend.read_blob_at_path(dependent_repo_id, head_oid, ".gitmodules").await else { continue };
+            let Ok(content) = String::from_utf8(bytes) else { continue };
             let entries = match git::submodules::parse(&content) {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -369,8 +292,7 @@ impl ImpactAnalysis {
                         dependent_repo: dependent_repo.path.to_string(),
                         submodule_path: entry.path,
                         declared_url: entry.url,
-                        reason: "URL cannot be resolved to a canonical platform repository path"
-                            .to_string(),
+                        reason: "URL cannot be resolved to a canonical platform repository path".to_string(),
                     }),
                 }
             }
@@ -426,53 +348,25 @@ pub struct ImpactAnalysisOutput {
 }
 
 fn impact_binding_matches_paths(glob: Option<&str>, paths: &[String]) -> bool {
-    paths.is_empty()
-        || paths.iter().any(|path| {
-            glob.map(|pattern| git::glob::glob_covers_path(pattern, path))
-                .unwrap_or(true)
-        })
+    paths.is_empty() || paths.iter().any(|path| glob.map(|pattern| git::glob::glob_covers_path(pattern, path)).unwrap_or(true))
 }
 
 fn impact_resolve_repo_url(source_repo: &str, raw_url: &str) -> Option<String> {
     let url = raw_url.trim().trim_matches('<').trim_matches('>');
-    if url.is_empty() {
-        return None;
-    }
+    if url.is_empty() { return None; }
     let url = url.split(['#', '?']).next().unwrap_or(url);
-    let relative =
-        url.starts_with('.') || !url.contains("://") && !url.contains(':') && !url.starts_with('/');
+    let relative = url.starts_with('.') || !url.contains("://") && !url.contains(':') && !url.starts_with('/');
     let path = if let Some((_, rest)) = url.split_once("://") {
         rest.split_once('/').map(|(_, path)| path).unwrap_or("")
-    } else if let Some((_, path)) = url.split_once(':') {
-        path
-    } else {
-        url
-    };
-    let base = if relative {
-        source_repo
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .unwrap_or("")
-    } else {
-        ""
-    };
-    impact_canonical_path(if base.is_empty() {
-        path.to_string()
-    } else {
-        format!("{base}/{path}")
-    })
+    } else if let Some((_, path)) = url.split_once(':') { path } else { url };
+    let base = if relative { source_repo.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("") } else { "" };
+    impact_canonical_path(if base.is_empty() { path.to_string() } else { format!("{base}/{path}") })
 }
 
 fn impact_canonical_path(path: String) -> Option<String> {
     let mut parts = Vec::new();
     for part in path.trim_start_matches('/').split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            value => parts.push(value.strip_suffix(".git").unwrap_or(value)),
-        }
+        match part { "" | "." => {}, ".." => { parts.pop()?; }, value => parts.push(value.strip_suffix(".git").unwrap_or(value)) }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
 }
@@ -483,48 +377,24 @@ mod impact_analysis_tests {
 
     #[test]
     fn resolves_absolute_and_scp_repository_urls_to_canonical_paths() {
-        assert_eq!(
-            impact_resolve_repo_url("team/app", "https://git.example/team/lib.git"),
-            Some("team/lib".to_string())
-        );
-        assert_eq!(
-            impact_resolve_repo_url("team/app", "git@git.example:team/lib.git"),
-            Some("team/lib".to_string())
-        );
-        assert_eq!(
-            impact_resolve_repo_url("team/app", "../shared/lib.git"),
-            Some("shared/lib".to_string())
-        );
+        assert_eq!(impact_resolve_repo_url("team/app", "https://git.example/team/lib.git"), Some("team/lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "git@git.example:team/lib.git"), Some("team/lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "../shared/lib.git"), Some("shared/lib".to_string()));
     }
 
     #[test]
     fn keeps_repository_namespace_and_rejects_empty_urls() {
-        assert_eq!(
-            impact_resolve_repo_url("team/app", "https://git.example/lib.git"),
-            Some("lib".to_string())
-        );
-        assert_eq!(
-            impact_resolve_repo_url("team/app", "../other.git"),
-            Some("other".to_string())
-        );
+        assert_eq!(impact_resolve_repo_url("team/app", "https://git.example/lib.git"), Some("lib".to_string()));
+        assert_eq!(impact_resolve_repo_url("team/app", "../other.git"), Some("other".to_string()));
         assert_eq!(impact_resolve_repo_url("team/app", ""), None);
         assert_eq!(impact_canonical_path("../../".to_string()), None);
     }
 
     #[test]
     fn path_filter_requires_a_matching_architecture_binding() {
-        assert!(impact_binding_matches_paths(
-            Some("src/**"),
-            &["src/lib.rs".to_string()]
-        ));
-        assert!(!impact_binding_matches_paths(
-            Some("src/**"),
-            &["tests/lib.rs".to_string()]
-        ));
-        assert!(impact_binding_matches_paths(
-            None,
-            &["anywhere.txt".to_string()]
-        ));
+        assert!(impact_binding_matches_paths(Some("src/**"), &["src/lib.rs".to_string()]));
+        assert!(!impact_binding_matches_paths(Some("src/**"), &["tests/lib.rs".to_string()]));
+        assert!(impact_binding_matches_paths(None, &["anywhere.txt".to_string()]));
         assert!(impact_binding_matches_paths(Some("src/**"), &[]));
     }
 }
@@ -559,8 +429,7 @@ pub struct ProvenanceMeta {
 /// work without inventing a second, subtly different matcher. The empty
 /// pattern remains a special root-path scope used by the demo grants.
 fn path_glob_matches(path: &str, glob: &str) -> bool {
-    glob.is_empty() && path.is_empty()
-        || !glob.is_empty() && git::glob::glob_covers_path(glob, path)
+    glob.is_empty() && path.is_empty() || !glob.is_empty() && git::glob::glob_covers_path(glob, path)
 }
 
 #[cfg(test)]
@@ -611,29 +480,19 @@ pub struct RateLimitConfig {
 impl RateLimitConfig {
     pub fn new(burst: f64, refill_per_sec: f64) -> Result<Self, String> {
         if !burst.is_finite() || burst < 1.0 {
-            return Err(format!(
-                "MCP rate-limit burst must be finite and at least 1, got {burst}"
-            ));
+            return Err(format!("MCP rate-limit burst must be finite and at least 1, got {burst}"));
         }
         if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
-            return Err(format!(
-                "MCP rate-limit refill must be finite and greater than 0, got {refill_per_sec}"
-            ));
+            return Err(format!("MCP rate-limit refill must be finite and greater than 0, got {refill_per_sec}"));
         }
-        Ok(Self {
-            burst,
-            refill_per_sec,
-        })
+        Ok(Self { burst, refill_per_sec })
     }
 }
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
         // Safe production defaults: 30-call burst, then one call per ~50s.
-        Self {
-            burst: 30.0,
-            refill_per_sec: 0.02,
-        }
+        Self { burst: 30.0, refill_per_sec: 0.02 }
     }
 }
 
@@ -648,16 +507,9 @@ pub struct AgentRunPathPolicyConfig {
 
 impl AgentRunPathPolicyConfig {
     pub fn new(globs: Vec<String>) -> Result<Self, String> {
-        let allowed_path_globs = globs
-            .into_iter()
-            .map(|glob| glob.trim().to_string())
-            .filter(|glob| !glob.is_empty())
-            .collect::<Vec<_>>();
+        let allowed_path_globs = globs.into_iter().map(|glob| glob.trim().to_string()).filter(|glob| !glob.is_empty()).collect::<Vec<_>>();
         if allowed_path_globs.is_empty() {
-            return Err(
-                "Agent Run allowed path globs must contain at least one non-empty pattern"
-                    .to_string(),
-            );
+            return Err("Agent Run allowed path globs must contain at least one non-empty pattern".to_string());
         }
         Ok(Self { allowed_path_globs })
     }
@@ -665,9 +517,7 @@ impl AgentRunPathPolicyConfig {
 
 impl Default for AgentRunPathPolicyConfig {
     fn default() -> Self {
-        Self {
-            allowed_path_globs: vec!["**/src/**".to_string(), "**/tests/**".to_string()],
-        }
+        Self { allowed_path_globs: vec!["**/src/**".to_string(), "**/tests/**".to_string()] }
     }
 }
 
@@ -689,11 +539,7 @@ impl AgentRunBudgetConfig {
                 "Agent Run action budgets must all be at least 1, got low={low_actions}, medium={medium_actions}, high={high_actions}"
             ));
         }
-        Ok(Self {
-            low_actions,
-            medium_actions,
-            high_actions,
-        })
+        Ok(Self { low_actions, medium_actions, high_actions })
     }
 
     fn limit_for(&self, decision: &RiskDecision) -> i64 {
@@ -709,11 +555,7 @@ impl Default for AgentRunBudgetConfig {
     fn default() -> Self {
         // Conservative defaults: high-risk runs have fewer attempts and
         // require the human gate already enforced by the risk policy.
-        Self {
-            low_actions: 100,
-            medium_actions: 50,
-            high_actions: 10,
-        }
+        Self { low_actions: 100, medium_actions: 50, high_actions: 10 }
     }
 }
 
@@ -725,11 +567,7 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn with_config(config: RateLimitConfig) -> Self {
-        Self {
-            tokens: config.burst,
-            last_refill: std::time::Instant::now(),
-            config,
-        }
+        Self { tokens: config.burst, last_refill: std::time::Instant::now(), config }
     }
 
     /// Refills for the elapsed time (capped at full), then consumes one
@@ -745,9 +583,7 @@ impl TokenBucket {
             self.tokens -= 1.0;
             Ok(())
         } else {
-            let seconds = ((1.0 - self.tokens) / self.config.refill_per_sec)
-                .ceil()
-                .max(1.0) as u64;
+            let seconds = ((1.0 - self.tokens) / self.config.refill_per_sec).ceil().max(1.0) as u64;
             Err(seconds)
         }
     }
@@ -761,30 +597,18 @@ mod rate_limit_tests {
     fn exhausted_bucket_reports_a_retry_delay() {
         let mut bucket = TokenBucket::with_config(RateLimitConfig::default());
         bucket.tokens = 0.0;
-        let retry_after = bucket
-            .try_consume()
-            .expect_err("an empty bucket must refuse immediately");
-        assert!(
-            retry_after >= 49,
-            "one token should take roughly 50 seconds to refill, got {retry_after}"
-        );
+        let retry_after = bucket.try_consume().expect_err("an empty bucket must refuse immediately");
+        assert!(retry_after >= 49, "one token should take roughly 50 seconds to refill, got {retry_after}");
     }
 
     #[test]
     fn accepts_a_fast_demo_configuration_without_changing_the_default() {
-        let config =
-            RateLimitConfig::new(2.0, 1.0).expect("positive finite settings should be accepted");
+        let config = RateLimitConfig::new(2.0, 1.0).expect("positive finite settings should be accepted");
         let mut bucket = TokenBucket::with_config(config);
         assert!(bucket.try_consume().is_ok());
         assert!(bucket.try_consume().is_ok());
         assert_eq!(bucket.try_consume().unwrap_err(), 1);
-        assert_eq!(
-            RateLimitConfig::default(),
-            RateLimitConfig {
-                burst: 30.0,
-                refill_per_sec: 0.02
-            }
-        );
+        assert_eq!(RateLimitConfig::default(), RateLimitConfig { burst: 30.0, refill_per_sec: 0.02 });
     }
 
     #[test]
@@ -797,51 +621,22 @@ mod rate_limit_tests {
 
     #[test]
     fn agent_run_budget_is_positive_and_risk_specific() {
-        let config =
-            AgentRunBudgetConfig::new(7, 5, 2).expect("positive action budgets should be accepted");
+        let config = AgentRunBudgetConfig::new(7, 5, 2).expect("positive action budgets should be accepted");
         assert_eq!(config.low_actions, 7);
         assert_eq!(config.medium_actions, 5);
         assert_eq!(config.high_actions, 2);
         assert!(AgentRunBudgetConfig::new(0, 5, 2).is_err());
         assert!(AgentRunBudgetConfig::new(7, -1, 2).is_err());
-        assert_eq!(
-            AgentRunBudgetConfig::default(),
-            AgentRunBudgetConfig {
-                low_actions: 100,
-                medium_actions: 50,
-                high_actions: 10
-            }
-        );
+        assert_eq!(AgentRunBudgetConfig::default(), AgentRunBudgetConfig { low_actions: 100, medium_actions: 50, high_actions: 10 });
     }
 
     #[test]
     fn sandbox_profile_selects_runtime_class_and_fails_closed_for_gated_runs() {
-        assert_eq!(
-            AgentGateway::runtime_class_for_sandbox_profile("isolated", None).unwrap(),
-            None
-        );
-        assert_eq!(
-            AgentGateway::runtime_class_for_sandbox_profile("isolated", Some("kata-qemu"))
-                .unwrap()
-                .as_deref(),
-            Some("kata-qemu")
-        );
-        assert!(
-            AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", None).is_err()
-        );
-        assert_eq!(
-            AgentGateway::runtime_class_for_sandbox_profile(
-                "isolated-human-gated",
-                Some("kata-qemu")
-            )
-            .unwrap()
-            .as_deref(),
-            Some("kata-qemu")
-        );
-        assert!(
-            AgentGateway::runtime_class_for_sandbox_profile("untrusted", Some("kata-qemu"))
-                .is_err()
-        );
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", None).unwrap(), None);
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
+        assert!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", None).is_err());
+        assert_eq!(AgentGateway::runtime_class_for_sandbox_profile("isolated-human-gated", Some("kata-qemu")).unwrap().as_deref(), Some("kata-qemu"));
+        assert!(AgentGateway::runtime_class_for_sandbox_profile("untrusted", Some("kata-qemu")).is_err());
     }
 }
 
@@ -1033,8 +828,7 @@ impl AgentGateway {
 
     fn apply_agent_run_path_policy(&self, mut decision: RiskDecision) -> RiskDecision {
         if decision.risk_class != metadata::RiskClass::High {
-            decision.allowed_path_globs =
-                self.agent_run_path_policy_config.allowed_path_globs.clone();
+            decision.allowed_path_globs = self.agent_run_path_policy_config.allowed_path_globs.clone();
         }
         decision
     }
@@ -1065,10 +859,7 @@ impl AgentGateway {
     fn check_tool_allowed(&self, claims: &Claims, tool: &str) -> Result<(), McpError> {
         if let Some(allowlist) = &claims.agent_scope.tool_allowlist {
             if !allowlist.iter().any(|t| t == tool) {
-                return Err(McpError::invalid_request(
-                    "this token's tool allowlist does not include this tool",
-                    None,
-                ));
+                return Err(McpError::invalid_request("this token's tool allowlist does not include this tool", None));
             }
         }
         Ok(())
@@ -1099,32 +890,17 @@ impl AgentGateway {
     ///    A real, named limit, not an oversight: an operator who wants a
     ///    path-scoped grant to also block pathless tools should pair it
     ///    with a `tool_allowlist`.
-    async fn authorize_tool(
-        &self,
-        claims: &Claims,
-        repo_id: RepoId,
-        action: Action,
-        tool: &str,
-        path: Option<&str>,
-    ) -> Result<(), McpError> {
+    async fn authorize_tool(&self, claims: &Claims, repo_id: RepoId, action: Action, tool: &str, path: Option<&str>) -> Result<(), McpError> {
         self.authorizer
             .enforce(claims, Resource::Repository(repo_id), action)
             .await
-            .map_err(|_| {
-                McpError::invalid_request(
-                    format!("not authorized to {} this repository", action.as_str()),
-                    None,
-                )
-            })?;
+            .map_err(|_| McpError::invalid_request(format!("not authorized to {} this repository", action.as_str()), None))?;
 
         self.check_tool_allowed(claims, tool)?;
 
         if let (Some(globs), Some(p)) = (&claims.agent_scope.path_globs, path) {
             if !globs.iter().any(|g| path_glob_matches(p, g)) {
-                return Err(McpError::invalid_request(
-                    "this token's path scope does not include this path",
-                    None,
-                ));
+                return Err(McpError::invalid_request("this token's path scope does not include this path", None));
             }
         }
         Ok(())
@@ -1134,39 +910,19 @@ impl AgentGateway {
     /// just like the REST change routes. A change may name repositories the
     /// caller cannot independently write, so checking one implementation
     /// repository here would be both too broad and the wrong boundary.
-    async fn authorize_system_tool(
-        &self,
-        claims: &Claims,
-        system_id: Uuid,
-        action: Action,
-        tool: &str,
-    ) -> Result<(), McpError> {
+    async fn authorize_system_tool(&self, claims: &Claims, system_id: Uuid, action: Action, tool: &str) -> Result<(), McpError> {
         let org = self
             .organizations
             .get_organization(OrgId::new(system_id))
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to resolve System: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to resolve System: {e}"), None))?;
         if org.kind != metadata::OrgKind::System {
-            return Err(McpError::invalid_request(
-                "system_id must identify an ORGANIZATION with kind SYSTEM",
-                None,
-            ));
+            return Err(McpError::invalid_request("system_id must identify an ORGANIZATION with kind SYSTEM", None));
         }
         self.authorizer
-            .enforce(
-                claims,
-                Resource::Organization(OrgId::new(system_id)),
-                action,
-            )
+            .enforce(claims, Resource::Organization(OrgId::new(system_id)), action)
             .await
-            .map_err(|_| {
-                McpError::invalid_request(
-                    format!("not authorized to {} this System", action.as_str()),
-                    None,
-                )
-            })?;
+            .map_err(|_| McpError::invalid_request(format!("not authorized to {} this System", action.as_str()), None))?;
         self.check_tool_allowed(claims, tool)
     }
 
@@ -1181,40 +937,20 @@ impl AgentGateway {
         let rref = if rref.is_empty() {
             match self.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) => branch,
-                Ok(None) => {
-                    return Err(McpError::invalid_request(
-                        "this repository has no commits yet (HEAD is unborn)",
-                        None,
-                    ))
-                }
-                Err(e) => {
-                    return Err(McpError::internal_error(
-                        format!("failed to resolve HEAD: {e}"),
-                        None,
-                    ))
-                }
+                Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
+                Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
             }
         } else {
             rref.to_string()
         };
 
-        let refs = self
-            .git_backend
-            .list_refs(repo_id)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
-        for candidate in [
-            format!("refs/heads/{rref}"),
-            format!("refs/tags/{rref}"),
-            rref.clone(),
-        ] {
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        for candidate in [format!("refs/heads/{rref}"), format!("refs/tags/{rref}"), rref.clone()] {
             if let Some(r) = refs.iter().find(|r| r.name == candidate) {
                 return Ok(r.target.clone());
             }
         }
-        common::Oid::new(rref.clone()).map_err(|_| {
-            McpError::invalid_request(format!("{rref:?} is not a known ref or a valid oid"), None)
-        })
+        common::Oid::new(rref.clone()).map_err(|_| McpError::invalid_request(format!("{rref:?} is not a known ref or a valid oid"), None))
     }
 
     /// NF-22: fetches `mr_id` and confirms it actually belongs to
@@ -1228,10 +964,7 @@ impl AgentGateway {
             e => McpError::internal_error(format!("failed to look up merge request: {e}"), None),
         })?;
         if mr.target_repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                format!("merge request {mr_id} on repo {repo_id}"),
-                None,
-            ));
+            return Err(McpError::invalid_request(format!("merge request {mr_id} on repo {repo_id}"), None));
         }
         Ok(mr)
     }
@@ -1241,16 +974,9 @@ impl AgentGateway {
     /// authorized against, so a caller with standing on any repo can't
     /// reach another repo's task just by guessing its id.
     async fn owned_task(&self, repo_id: RepoId, task_id: Uuid) -> Result<AgentTask, McpError> {
-        let task = self
-            .agent_tasks
-            .get(task_id)
-            .await
-            .map_err(Self::map_task_error)?;
+        let task = self.agent_tasks.get(task_id).await.map_err(Self::map_task_error)?;
         if task.repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                format!("task {task_id} on repo {repo_id}"),
-                None,
-            ));
+            return Err(McpError::invalid_request(format!("task {task_id} on repo {repo_id}"), None));
         }
         Ok(task)
     }
@@ -1261,9 +987,7 @@ impl AgentGateway {
     /// other tool in this file already follows.
     fn map_task_error(e: common::Error) -> McpError {
         match e {
-            common::Error::NotFound(msg) | common::Error::Conflict(msg) => {
-                McpError::invalid_request(msg, None)
-            }
+            common::Error::NotFound(msg) | common::Error::Conflict(msg) => McpError::invalid_request(msg, None),
             e => McpError::internal_error(format!("agent task operation failed: {e}"), None),
         }
     }
@@ -1275,26 +999,10 @@ impl AgentGateway {
     /// `resolve_mr_diff_tips`'s logic directly instead, since both only
     /// ever need `GitBackend` and `MergeRequest`, both already available
     /// here).
-    async fn resolve_branch_tip(
-        &self,
-        repo_id: RepoId,
-        branch: &str,
-    ) -> Result<common::Oid, McpError> {
-        let refs = self
-            .git_backend
-            .list_refs(repo_id)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+    async fn resolve_branch_tip(&self, repo_id: RepoId, branch: &str) -> Result<common::Oid, McpError> {
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
         let ref_name = format!("refs/heads/{branch}");
-        refs.into_iter()
-            .find(|r| r.name == ref_name)
-            .map(|r| r.target)
-            .ok_or_else(|| {
-                McpError::invalid_request(
-                    format!("branch {branch:?} does not exist in this repository"),
-                    None,
-                )
-            })
+        refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| McpError::invalid_request(format!("branch {branch:?} does not exist in this repository"), None))
     }
 
     /// NF-22's own `get_diff` needs exactly the two tips
@@ -1306,24 +1014,14 @@ impl AgentGateway {
     /// moved on to since; an **open or closed** MR resolves both
     /// branches' real, live tips, importing the source's tip into the
     /// target's own object store first for a cross-fork MR.
-    async fn mr_diff_tips(
-        &self,
-        target_repo_id: RepoId,
-        mr: &MergeRequest,
-        mr_id: Uuid,
-    ) -> Result<(common::Oid, common::Oid), McpError> {
+    async fn mr_diff_tips(&self, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(common::Oid, common::Oid), McpError> {
         if mr.status == MergeRequestStatus::Merged {
             if let Some(merge_commit_oid) = &mr.merge_commit_oid {
                 let commits = self
                     .git_backend
                     .commit_log_page(target_repo_id, merge_commit_oid.clone(), 1)
                     .await
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("failed to look up the merge commit: {e}"),
-                            None,
-                        )
-                    })?;
+                    .map_err(|e| McpError::internal_error(format!("failed to look up the merge commit: {e}"), None))?;
                 if let Some(merge_commit) = commits.into_iter().next() {
                     if let [target_tip, source_tip] = &merge_commit.parents[..] {
                         return Ok((target_tip.clone(), source_tip.clone()));
@@ -1331,29 +1029,16 @@ impl AgentGateway {
                 }
             }
         }
-        let target_tip = self
-            .resolve_branch_tip(target_repo_id, &mr.target_branch)
-            .await?;
+        let target_tip = self.resolve_branch_tip(target_repo_id, &mr.target_branch).await?;
         let source_tip = if mr.source_repo_id == target_repo_id {
-            self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch)
-                .await?
+            self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await?
         } else {
             let source_ref_name = format!("refs/heads/{}", mr.source_branch);
             let dest_ref = format!("refs/mr-source/{mr_id}");
             self.git_backend
-                .import_ref(
-                    target_repo_id,
-                    mr.source_repo_id,
-                    &source_ref_name,
-                    &dest_ref,
-                )
+                .import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref)
                 .await
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("failed to import the source branch: {e}"),
-                        None,
-                    )
-                })?
+                .map_err(|e| McpError::internal_error(format!("failed to import the source branch: {e}"), None))?
         };
         Ok((target_tip, source_tip))
     }
@@ -1370,9 +1055,7 @@ impl AgentGateway {
     /// not distinguished here either, mirroring `auth::pat::verify`'s own
     /// "don't hand an attacker a free oracle" reasoning).
     async fn authenticate(&self, parts: &http::request::Parts) -> Result<Claims, McpError> {
-        self.authenticate_with_kind(parts)
-            .await
-            .map(|(claims, _kind)| claims)
+        self.authenticate_with_kind(parts).await.map(|(claims, _kind)| claims)
     }
 
     /// Same as [`authenticate`](Self::authenticate), but also returns the
@@ -1380,18 +1063,12 @@ impl AgentGateway {
     /// slice) need it to record who/what made a change, not just who to
     /// authorize; every read-only tool keeps using the plain
     /// `authenticate` and stays unaware this even exists.
-    async fn authenticate_with_kind(
-        &self,
-        parts: &http::request::Parts,
-    ) -> Result<(Claims, auth::pat::TokenKind), McpError> {
+    async fn authenticate_with_kind(&self, parts: &http::request::Parts) -> Result<(Claims, auth::pat::TokenKind), McpError> {
         // NF-21: the kill-switch, first -- before parsing the header, let
         // alone touching Postgres. A disabled gateway refuses everyone,
         // not only already-authenticated callers.
         if !self.is_mcp_gateway_enabled() {
-            return Err(McpError::invalid_request(
-                "the agent gateway is currently disabled",
-                None,
-            ));
+            return Err(McpError::invalid_request("the agent gateway is currently disabled", None));
         }
 
         let header = parts
@@ -1399,9 +1076,9 @@ impl AgentGateway {
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| McpError::invalid_request("missing Authorization header", None))?;
-        let token = header.strip_prefix("Bearer ").ok_or_else(|| {
-            McpError::invalid_request("Authorization header must be a Bearer token", None)
-        })?;
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| McpError::invalid_request("Authorization header must be a Bearer token", None))?;
         let (subject, kind, scope) = auth::pat::verify_with_kind(&self.db_pool, token)
             .await
             .map_err(|_| McpError::invalid_request("invalid or expired token", None))?;
@@ -1431,10 +1108,7 @@ impl AgentGateway {
     fn check_rate_limit(&self, subject: &str) -> Result<(), u64> {
         let mut limits = self.rate_limits.lock().expect("rate_limits mutex poisoned");
         let config = self.rate_limit_config;
-        limits
-            .entry(subject.to_string())
-            .or_insert_with(|| TokenBucket::with_config(config))
-            .try_consume()
+        limits.entry(subject.to_string()).or_insert_with(|| TokenBucket::with_config(config)).try_consume()
     }
 
     /// NF-4: the `Mcp-Session-Id` header rmcp's own streamable-HTTP
@@ -1445,11 +1119,7 @@ impl AgentGateway {
     /// `initialize` response) -- read here server-side, never
     /// caller-asserted, unlike `model_id`/`prompt_hash` below.
     fn session_id_header(parts: &http::request::Parts) -> Option<String> {
-        parts
-            .headers
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
+        parts.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_string)
     }
 
     /// Records one row in `agent_provenance` (7E, `ARCHITECTURE.md`
@@ -1519,11 +1189,7 @@ impl AgentGateway {
         // above -- every call site already has everything this needs.
         // Best-effort, same "the action already happened" reasoning the
         // `agent_provenance` write itself follows.
-        if let Err(e) = self
-            .mcp_audit
-            .publish_tool_call(repo_id, subject, action, resource_ref, outcome)
-            .await
-        {
+        if let Err(e) = self.mcp_audit.publish_tool_call(repo_id, subject, action, resource_ref, outcome).await {
             tracing::error!(error = %e, repo_id = %repo_id, action, resource_ref, "failed to publish the mcp-tool-call event");
         }
     }
@@ -1532,22 +1198,14 @@ impl AgentGateway {
     /// outbox used by REST handlers. Keeping this tiny writer here lets MCP
     /// reviews/checks participate in the same Agent Run feedback loop without
     /// making the gateway depend on the server crate.
-    async fn record_feedback_event(
-        &self,
-        repo_id: RepoId,
-        topic: &str,
-        key: &str,
-        payload: serde_json::Value,
-    ) {
-        if let Err(error) = sqlx::query(
-            "INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(repo_id.as_uuid())
-        .bind(topic)
-        .bind(key)
-        .bind(payload)
-        .execute(&self.db_pool)
-        .await
+    async fn record_feedback_event(&self, repo_id: RepoId, topic: &str, key: &str, payload: serde_json::Value) {
+        if let Err(error) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind(topic)
+            .bind(key)
+            .bind(payload)
+            .execute(&self.db_pool)
+            .await
         {
             tracing::error!(%error, %repo_id, %key, "failed to record MCP feedback event in the outbox");
         }
@@ -1557,12 +1215,7 @@ impl AgentGateway {
     /// Both ids are required together and must already be the adopted pair
     /// for this repository; callers cannot attach an unrelated task merely
     /// by knowing a UUID.
-    async fn validate_artifact_trace(
-        &self,
-        repo_id: RepoId,
-        repository_change_id: Option<Uuid>,
-        agent_task_id: Option<Uuid>,
-    ) -> Result<(), McpError> {
+    async fn validate_artifact_trace(&self, repo_id: RepoId, repository_change_id: Option<Uuid>, agent_task_id: Option<Uuid>) -> Result<(), McpError> {
         match (repository_change_id, agent_task_id) {
             (None, None) => Ok(()),
             (Some(_), None) | (None, Some(_)) => Err(McpError::invalid_request(
@@ -1570,37 +1223,24 @@ impl AgentGateway {
                 None,
             )),
             (Some(repository_change_id), Some(agent_task_id)) => {
-                let change_repo: Option<Uuid> =
-                    sqlx::query_scalar("SELECT repo_id FROM repository_change WHERE id = $1")
-                        .bind(repository_change_id)
-                        .fetch_optional(&self.db_pool)
-                        .await
-                        .map_err(|e| {
-                            McpError::internal_error(
-                                format!("failed to validate repository change: {e}"),
-                                None,
-                            )
-                        })?;
+                let change_repo: Option<Uuid> = sqlx::query_scalar("SELECT repo_id FROM repository_change WHERE id = $1")
+                    .bind(repository_change_id)
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to validate repository change: {e}"), None))?;
                 if change_repo != Some(repo_id.as_uuid()) {
-                    return Err(McpError::invalid_request(
-                        "repository_change_id is not scoped to this repository",
-                        None,
-                    ));
+                    return Err(McpError::invalid_request("repository_change_id is not scoped to this repository", None));
                 }
-                let task = self.agent_tasks.get(agent_task_id).await.map_err(|e| {
-                    McpError::invalid_request(
-                        format!("agent_task_id is not a readable task: {e}"),
-                        None,
-                    )
-                })?;
+                let task = self
+                    .agent_tasks
+                    .get(agent_task_id)
+                    .await
+                    .map_err(|e| McpError::invalid_request(format!("agent_task_id is not a readable task: {e}"), None))?;
                 if task.repo_id != repo_id
                     || task.repository_change_id != Some(repository_change_id)
                     || task.spec_change_task_id.is_none()
                 {
-                    return Err(McpError::invalid_request(
-                        "agent_task_id is not the adopted task for repository_change_id",
-                        None,
-                    ));
+                    return Err(McpError::invalid_request("agent_task_id is not the adopted task for repository_change_id", None));
                 }
                 Ok(())
             }
@@ -1609,44 +1249,22 @@ impl AgentGateway {
 
     /// Pilot Track PT-1: an action may be attributed to one active run only
     /// when that run belongs to the same repository and subject.
-    async fn validate_agent_run(
-        &self,
-        repo_id: RepoId,
-        agent_run_id: Option<Uuid>,
-        subject: &str,
-        bound_run_id: Option<Uuid>,
-    ) -> Result<(), McpError> {
+    async fn validate_agent_run(&self, repo_id: RepoId, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
         if let Some(bound_run_id) = bound_run_id {
             if agent_run_id != Some(bound_run_id) {
-                return Err(McpError::invalid_request(
-                    "this Agent Run grant may only be used with its bound agent_run_id",
-                    None,
-                ));
+                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
             }
         }
-        let Some(agent_run_id) = agent_run_id else {
-            return Ok(());
-        };
-        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| {
-            McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None)
-        })?;
+        let Some(agent_run_id) = agent_run_id else { return Ok(()) };
+        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
         if run.repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                "agent_run_id is not scoped to this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id is not scoped to this repository", None));
         }
         if run.subject != subject {
-            return Err(McpError::invalid_request(
-                "agent_run_id belongs to another subject",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id belongs to another subject", None));
         }
         if run.status.is_terminal() {
-            return Err(McpError::invalid_request(
-                "agent_run_id is already terminal",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id is already terminal", None));
         }
         Ok(())
     }
@@ -1660,58 +1278,30 @@ impl AgentGateway {
     /// with the run it is bound to -- is repository-independent and is
     /// enforced here unchanged, because that one is a real security gate
     /// rather than a scoping question.
-    async fn validate_agent_run_for_system(
-        &self,
-        system_id: Uuid,
-        agent_run_id: Option<Uuid>,
-        subject: &str,
-        bound_run_id: Option<Uuid>,
-    ) -> Result<(), McpError> {
+    async fn validate_agent_run_for_system(&self, system_id: Uuid, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
         if let Some(bound_run_id) = bound_run_id {
             if agent_run_id != Some(bound_run_id) {
-                return Err(McpError::invalid_request(
-                    "this Agent Run grant may only be used with its bound agent_run_id",
-                    None,
-                ));
+                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
             }
         }
-        let Some(agent_run_id) = agent_run_id else {
-            return Ok(());
-        };
-        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| {
-            McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None)
-        })?;
+        let Some(agent_run_id) = agent_run_id else { return Ok(()) };
+        let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
         if run.system_id != Some(system_id) {
-            return Err(McpError::invalid_request(
-                "agent_run_id is not scoped to this System",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id is not scoped to this System", None));
         }
         if run.subject != subject {
-            return Err(McpError::invalid_request(
-                "agent_run_id belongs to another subject",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id belongs to another subject", None));
         }
         if run.status.is_terminal() {
-            return Err(McpError::invalid_request(
-                "agent_run_id is already terminal",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent_run_id is already terminal", None));
         }
         Ok(())
     }
 
-    fn validate_bound_run(
-        bound_run_id: Option<Uuid>,
-        requested_run_id: Uuid,
-    ) -> Result<(), McpError> {
+    fn validate_bound_run(bound_run_id: Option<Uuid>, requested_run_id: Uuid) -> Result<(), McpError> {
         if let Some(bound_run_id) = bound_run_id {
             if bound_run_id != requested_run_id {
-                return Err(McpError::invalid_request(
-                    "this Agent Run grant may only access its bound run",
-                    None,
-                ));
+                return Err(McpError::invalid_request("this Agent Run grant may only access its bound run", None));
             }
         }
         Ok(())
@@ -1738,27 +1328,17 @@ impl AgentGateway {
         .bind(agent_run_id)
         .fetch_optional(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(format!("failed to load Agent Run policy: {error}"), None)
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy: {error}"), None))?;
         let Some((facts_json, baseline_json)) = row else {
             return Err(McpError::invalid_request(
                 "Agent Run has no persisted risk policy decision",
                 None,
             ));
         };
-        let mut facts: RiskFacts = serde_json::from_value(facts_json).map_err(|error| {
-            McpError::internal_error(
-                format!("stored Agent Run policy facts are invalid: {error}"),
-                None,
-            )
-        })?;
-        let baseline: RiskDecision = serde_json::from_value(baseline_json).map_err(|error| {
-            McpError::internal_error(
-                format!("stored Agent Run policy decision is invalid: {error}"),
-                None,
-            )
-        })?;
+        let mut facts: RiskFacts = serde_json::from_value(facts_json)
+            .map_err(|error| McpError::internal_error(format!("stored Agent Run policy facts are invalid: {error}"), None))?;
+        let baseline: RiskDecision = serde_json::from_value(baseline_json)
+            .map_err(|error| McpError::internal_error(format!("stored Agent Run policy decision is invalid: {error}"), None))?;
         observe_changed_paths(&mut facts, paths);
         facts.contains_deletion |= contains_deletion;
         facts.contains_binary |= contains_binary;
@@ -1767,84 +1347,47 @@ impl AgentGateway {
 
         let (initial_verdict, initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
-                (
-                    "escalate",
-                    "concrete change facts increased the minimum risk; human decision required"
-                        .to_string(),
-                )
+                ("escalate", "concrete change facts increased the minimum risk; human decision required".to_string())
             } else {
-                (
-                    "human_gate",
-                    "the run risk policy requires human approval before this action".to_string(),
-                )
+                ("human_gate", "the run risk policy requires human approval before this action".to_string())
             }
         } else if !decision.allowed_tools.iter().any(|allowed| allowed == tool) {
-            (
-                "deny",
-                format!("tool {tool:?} is not allowed by the run risk policy"),
-            )
+            ("deny", format!("tool {tool:?} is not allowed by the run risk policy"))
         } else if !paths.is_empty()
             && !decision.allowed_path_globs.is_empty()
-            && paths.iter().any(|path| {
-                !decision
-                    .allowed_path_globs
-                    .iter()
-                    .any(|glob| path_glob_matches(path, glob))
-            })
+            && paths.iter().any(|path| !decision.allowed_path_globs.iter().any(|glob| path_glob_matches(path, glob)))
         {
-            (
-                "deny",
-                "one or more requested paths are outside the run risk policy".to_string(),
-            )
+            ("deny", "one or more requested paths are outside the run risk policy".to_string())
         } else {
-            (
-                "allow",
-                "the run risk policy allows this action for the observed facts".to_string(),
-            )
+            ("allow", "the run risk policy allows this action for the observed facts".to_string())
         };
 
-        let facts_json = serde_json::to_value(&facts).map_err(|error| {
-            McpError::internal_error(format!("failed to serialize policy facts: {error}"), None)
-        })?;
-        let decision_json = serde_json::to_value(&decision).map_err(|error| {
-            McpError::internal_error(
-                format!("failed to serialize policy decision: {error}"),
-                None,
-            )
-        })?;
+        let facts_json = serde_json::to_value(&facts)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts: {error}"), None))?;
+        let decision_json = serde_json::to_value(&decision)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy decision: {error}"), None))?;
         let facts_hash = Self::policy_facts_hash(tool, &facts, paths)?;
         let budget_limit = self.agent_run_budget_config.limit_for(&baseline);
         // Serialize the check-and-record pair per run. Without a transaction
         // lock, two concurrent MCP sessions could both observe the last free
         // action and exceed the configured budget.
-        let mut tx = self.db_pool.begin().await.map_err(|error| {
-            McpError::internal_error(
-                format!("failed to start Agent Run policy transaction: {error}"),
-                None,
-            )
-        })?;
+        let mut tx = self
+            .db_pool
+            .begin()
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to start Agent Run policy transaction: {error}"), None))?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(agent_run_id.to_string())
             .execute(&mut *tx)
             .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to serialize Agent Run policy evaluation: {error}"),
-                    None,
-                )
-            })?;
+            .map_err(|error| McpError::internal_error(format!("failed to serialize Agent Run policy evaluation: {error}"), None))?;
         let budget_used: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM agent_run_policy_evaluation WHERE agent_run_id = $1",
         )
         .bind(agent_run_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read Agent Run action budget: {error}"),
-                None,
-            )
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run action budget: {error}"), None))?;
         let budget_exhausted = budget_used >= budget_limit;
         let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
             sqlx::query_scalar(
@@ -1857,12 +1400,7 @@ impl AgentGateway {
             .bind(&facts_hash)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to load Agent Run policy approval: {error}"),
-                    None,
-                )
-            })?
+            .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy approval: {error}"), None))?
         } else {
             None
         };
@@ -1872,10 +1410,7 @@ impl AgentGateway {
                 format!("Agent Run action budget exhausted ({budget_used}/{budget_limit} policy evaluations)"),
             )
         } else if let Some(approved_by) = approved_by {
-            (
-                "allow",
-                format!("human approval by {approved_by} covers this exact action and facts hash"),
-            )
+            ("allow", format!("human approval by {approved_by} covers this exact action and facts hash"))
         } else {
             (initial_verdict, initial_reason)
         };
@@ -1898,12 +1433,9 @@ impl AgentGateway {
         .execute(&mut *tx)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to persist Agent Run policy evaluation: {error}"), None))?;
-        tx.commit().await.map_err(|error| {
-            McpError::internal_error(
-                format!("failed to commit Agent Run policy evaluation: {error}"),
-                None,
-            )
-        })?;
+        tx.commit()
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to commit Agent Run policy evaluation: {error}"), None))?;
 
         if verdict == "allow" {
             Ok(())
@@ -1911,17 +1443,7 @@ impl AgentGateway {
             if matches!(verdict, "human_gate" | "escalate") {
                 if let Ok(run) = self.agent_runs.get(agent_run_id).await {
                     if run.status == AgentRunStatus::Running {
-                        if let Err(error) = self
-                            .agent_runs
-                            .transition(
-                                agent_run_id,
-                                subject,
-                                AgentRunStatus::WaitingHuman,
-                                Some(&reason),
-                                None,
-                            )
-                            .await
-                        {
+                        if let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None).await {
                             tracing::warn!(%error, %agent_run_id, "policy gate was recorded but Agent Run could not enter waiting_human");
                         }
                     }
@@ -1942,19 +1464,10 @@ impl AgentGateway {
         }
     }
 
-    fn policy_facts_hash(
-        action: &str,
-        facts: &RiskFacts,
-        paths: &[String],
-    ) -> Result<String, McpError> {
-        let payload =
-            serde_json::json!({ "action": action, "facts": facts, "requested_paths": paths });
-        let bytes = serde_json::to_vec(&payload).map_err(|error| {
-            McpError::internal_error(
-                format!("failed to serialize policy facts hash: {error}"),
-                None,
-            )
-        })?;
+    fn policy_facts_hash(action: &str, facts: &RiskFacts, paths: &[String]) -> Result<String, McpError> {
+        let payload = serde_json::json!({ "action": action, "facts": facts, "requested_paths": paths });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts hash: {error}"), None))?;
         let digest = Sha256::digest(bytes);
         Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
@@ -1973,24 +1486,10 @@ impl AgentGateway {
     /// append-only tables remain the source of truth; this projection gives an
     /// agent or auditor one explanation of what happened, including artifact
     /// and feedback identifiers, without reconstructing SQL joins themselves.
-    async fn agent_run_timeline(
-        &self,
-        run_id: Uuid,
-    ) -> Result<Vec<AgentRunTimelineEntry>, McpError> {
+    async fn agent_run_timeline(&self, run_id: Uuid) -> Result<Vec<AgentRunTimelineEntry>, McpError> {
         let mut entries = Vec::new();
 
-        type ProvenanceRow = (
-            String,
-            String,
-            Option<String>,
-            chrono::DateTime<chrono::Utc>,
-            Option<String>,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<String>,
-            Option<Uuid>,
-            Option<String>,
-        );
+        type ProvenanceRow = (String, String, Option<String>, chrono::DateTime<chrono::Utc>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<Uuid>, Option<String>);
         let provenance: Vec<ProvenanceRow> = sqlx::query_as(
             "SELECT action, resource_ref, outcome, created_at, subject, repository_change_id,
                     agent_task_id, commit_sha, merge_request_id, token_kind
@@ -2001,57 +1500,17 @@ impl AgentGateway {
         .bind(run_id)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read Agent Run provenance: {error}"),
-                None,
-            )
-        })?;
-        for (
-            action,
-            resource_ref,
-            outcome,
-            created_at,
-            subject,
-            repository_change_id,
-            agent_task_id,
-            commit_sha,
-            merge_request_id,
-            token_kind,
-        ) in provenance
-        {
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run provenance: {error}"), None))?;
+        for (action, resource_ref, outcome, created_at, subject, repository_change_id, agent_task_id, commit_sha, merge_request_id, token_kind) in provenance {
             entries.push(AgentRunTimelineEntry {
-                event_type: "action".to_string(),
-                action: Some(action),
-                resource_ref: Some(resource_ref),
-                outcome,
-                subject,
-                token_kind,
-                repository_change_id,
-                agent_task_id,
-                commit_sha,
-                merge_request_id,
-                sha: None,
-                context: None,
-                conclusion: None,
-                risk_class: None,
-                verdict: None,
-                reason: None,
-                title: None,
-                body: None,
-                created_at,
+                event_type: "action".to_string(), action: Some(action), resource_ref: Some(resource_ref), outcome,
+                subject, token_kind, repository_change_id, agent_task_id, commit_sha, merge_request_id,
+                sha: None, context: None, conclusion: None, risk_class: None, verdict: None, reason: None,
+                title: None, body: None, created_at,
             });
         }
 
-        type FeedbackRow = (
-            String,
-            String,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            chrono::DateTime<chrono::Utc>,
-        );
+        type FeedbackRow = (String, String, Option<Uuid>, Option<String>, Option<String>, Option<String>, chrono::DateTime<chrono::Utc>);
         let feedback: Vec<FeedbackRow> = sqlx::query_as(
             "SELECT topic, event_key, merge_request_id, sha, context, conclusion, created_at
              FROM agent_run_feedback_event
@@ -2062,41 +1521,17 @@ impl AgentGateway {
         .bind(run_id)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(format!("failed to read Agent Run feedback: {error}"), None)
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run feedback: {error}"), None))?;
         for (topic, event_key, merge_request_id, sha, context, conclusion, created_at) in feedback {
             entries.push(AgentRunTimelineEntry {
-                event_type: "feedback".to_string(),
-                action: Some(topic),
-                resource_ref: Some(event_key),
-                outcome: None,
-                subject: None,
-                token_kind: None,
-                repository_change_id: None,
-                agent_task_id: None,
-                commit_sha: None,
-                merge_request_id,
-                sha,
-                context,
-                conclusion,
-                risk_class: None,
-                verdict: None,
-                reason: None,
-                title: None,
-                body: None,
-                created_at,
+                event_type: "feedback".to_string(), action: Some(topic), resource_ref: Some(event_key),
+                outcome: None, subject: None, token_kind: None, repository_change_id: None, agent_task_id: None,
+                commit_sha: None, merge_request_id, sha, context, conclusion, risk_class: None, verdict: None, reason: None,
+                title: None, body: None, created_at,
             });
         }
 
-        type PolicyRow = (
-            Uuid,
-            String,
-            String,
-            String,
-            String,
-            chrono::DateTime<chrono::Utc>,
-        );
+        type PolicyRow = (Uuid, String, String, String, String, chrono::DateTime<chrono::Utc>);
         let policies: Vec<PolicyRow> = sqlx::query_as(
             "SELECT id, action, verdict, risk_class, reason, created_at
              FROM agent_run_policy_evaluation
@@ -2106,44 +1541,17 @@ impl AgentGateway {
         .bind(run_id)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read Agent Run policy evaluations: {error}"),
-                None,
-            )
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run policy evaluations: {error}"), None))?;
         for (id, action, verdict, risk_class, reason, created_at) in policies {
             entries.push(AgentRunTimelineEntry {
-                event_type: "policy_evaluation".to_string(),
-                action: Some(action),
-                resource_ref: Some(id.to_string()),
-                outcome: None,
-                subject: None,
-                token_kind: None,
-                repository_change_id: None,
-                agent_task_id: None,
-                commit_sha: None,
-                merge_request_id: None,
-                sha: None,
-                context: None,
-                conclusion: None,
-                risk_class: Some(risk_class),
-                verdict: Some(verdict),
-                reason,
-                title: None,
-                body: None,
-                created_at,
+                event_type: "policy_evaluation".to_string(), action: Some(action), resource_ref: Some(id.to_string()),
+                outcome: None, subject: None, token_kind: None, repository_change_id: None, agent_task_id: None,
+                commit_sha: None, merge_request_id: None, sha: None, context: None, conclusion: None,
+                risk_class: Some(risk_class), verdict: Some(verdict), reason, title: None, body: None, created_at,
             });
         }
 
-        type ApprovalRow = (
-            Uuid,
-            String,
-            String,
-            String,
-            Option<String>,
-            chrono::DateTime<chrono::Utc>,
-        );
+        type ApprovalRow = (Uuid, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>);
         let approvals: Vec<ApprovalRow> = sqlx::query_as(
             "SELECT id, action, risk_class, approved_by, reason, created_at
              FROM agent_run_policy_approval
@@ -2153,43 +1561,18 @@ impl AgentGateway {
         .bind(run_id)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read Agent Run human decisions: {error}"),
-                None,
-            )
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run human decisions: {error}"), None))?;
         for (id, action, risk_class, approved_by, reason, created_at) in approvals {
             entries.push(AgentRunTimelineEntry {
-                event_type: "human_decision".to_string(),
-                action: Some(action),
-                resource_ref: Some(id.to_string()),
-                outcome: Some("approved".to_string()),
-                subject: Some(approved_by),
-                token_kind: Some("human".to_string()),
-                repository_change_id: None,
-                agent_task_id: None,
-                commit_sha: None,
-                merge_request_id: None,
-                sha: None,
-                context: None,
-                conclusion: None,
-                risk_class: Some(risk_class),
-                verdict: Some("allow".to_string()),
-                reason,
-                title: None,
-                body: None,
-                created_at,
+                event_type: "human_decision".to_string(), action: Some(action), resource_ref: Some(id.to_string()),
+                outcome: Some("approved".to_string()), subject: Some(approved_by), token_kind: Some("human".to_string()),
+                repository_change_id: None, agent_task_id: None, commit_sha: None, merge_request_id: None,
+                sha: None, context: None, conclusion: None, risk_class: Some(risk_class), verdict: Some("allow".to_string()),
+                reason, title: None, body: None, created_at,
             });
         }
 
-        entries.sort_by_key(|entry| {
-            (
-                entry.created_at,
-                entry.event_type.clone(),
-                entry.resource_ref.clone(),
-            )
-        });
+        entries.sort_by_key(|entry| (entry.created_at, entry.event_type.clone(), entry.resource_ref.clone()));
         Ok(entries)
     }
 
@@ -2203,12 +1586,7 @@ impl AgentGateway {
         .bind(run.id)
         .fetch_optional(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read Agent Run policy decision: {error}"),
-                None,
-            )
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read Agent Run policy decision: {error}"), None))?;
         let mut output = AgentRunOutput::from(run);
         if let Some((id, risk_class)) = policy {
             output.policy_decision_id = Some(id);
@@ -2222,23 +1600,9 @@ impl AgentGateway {
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
     /// empty rather than being confused with requirements.
-    async fn build_context_pack(
-        &self,
-        repo_id: RepoId,
-        run_id: Uuid,
-        source_sha: &str,
-        source_ref: &str,
-        claims: &Claims,
-    ) -> Result<metadata::NewContextPack, McpError> {
-        let repository = self.metadata.get_repository(repo_id).await.map_err(|e| {
-            McpError::internal_error(format!("failed to read repository identity: {e}"), None)
-        })?;
-        let spec = self.spec.get_specs(repo_id).await.map_err(|e| {
-            McpError::internal_error(
-                format!("failed to read specification projection: {e}"),
-                None,
-            )
-        })?;
+    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, source_sha: &str, source_ref: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
+        let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
+        let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
         let spec_value = spec.as_ref().map(|stored| serde_json::json!({
             "source_sha": stored.source_sha,
             "last_good_sha": stored.last_good_sha,
@@ -2262,24 +1626,11 @@ impl AgentGateway {
             "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
-        let bytes = serde_json::to_vec(&manifest).map_err(|e| {
-            McpError::internal_error(format!("failed to serialize context manifest: {e}"), None)
-        })?;
+        let bytes = serde_json::to_vec(&manifest).map_err(|e| McpError::internal_error(format!("failed to serialize context manifest: {e}"), None))?;
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        let manifest_hash = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        Ok(metadata::NewContextPack {
-            id: Uuid::new_v4(),
-            run_id,
-            repo_id,
-            source_sha: source_sha.to_string(),
-            manifest,
-            manifest_hash,
-        })
+        let manifest_hash = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
     }
 
     async fn context_pack_output(&self, pack: metadata::ContextPack) -> ContextPackOutput {
@@ -2293,9 +1644,7 @@ impl AgentGateway {
             .await
             .ok()
             .map(|oid| oid.to_string());
-        let is_stale = current_source_sha
-            .as_ref()
-            .map(|current| current != &pack.source_sha);
+        let is_stale = current_source_sha.as_ref().map(|current| current != &pack.source_sha);
         let mut output = ContextPackOutput::from(pack);
         output.current_source_sha = current_source_sha;
         output.is_stale = is_stale;
@@ -2312,30 +1661,19 @@ impl AgentGateway {
     /// requires, so it's answered here rather than exposed as new
     /// public surface on `MetadataRepository` for one caller.
     async fn git_clone_url(&self, repo_id: RepoId) -> Result<String, McpError> {
-        let repo = self.metadata.get_repository(repo_id).await.map_err(|e| {
-            McpError::internal_error(format!("failed to resolve the repository: {e}"), None)
-        })?;
+        let repo = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to resolve the repository: {e}"), None))?;
         let address = match repo.org_id {
             Some(org_id) => {
                 let org = self
                     .organizations
                     .get_organization(common::OrgId::new(org_id))
                     .await
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("failed to resolve the owning organization: {e}"),
-                            None,
-                        )
-                    })?;
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the owning organization: {e}"), None))?;
                 format!("{}/{}", org.path.replace('.', "/"), repo.path)
             }
             None => repo.path.to_string(),
         };
-        Ok(format!(
-            "{}/{}.git",
-            self.git_clone_base_url.trim_end_matches('/'),
-            address
-        ))
+        Ok(format!("{}/{}.git", self.git_clone_base_url.trim_end_matches('/'), address))
     }
 
     /// The real namespace `k8s/ci-job-template.yaml` was already
@@ -2350,18 +1688,12 @@ impl AgentGateway {
     /// dump back through MCP.
     const LOG_BYTE_LIMIT: usize = 64 * 1024;
 
-    fn runtime_class_for_sandbox_profile(
-        profile: &str,
-        kata_runtime_class: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    fn runtime_class_for_sandbox_profile(profile: &str, kata_runtime_class: Option<&str>) -> Result<Option<String>, String> {
         match profile {
             "isolated" => Ok(kata_runtime_class.map(str::to_string)),
             "isolated-human-gated" => kata_runtime_class
                 .map(str::to_string)
-                .ok_or_else(|| {
-                    "sandbox profile isolated-human-gated requires a configured Kata RuntimeClass"
-                        .to_string()
-                })
+                .ok_or_else(|| "sandbox profile isolated-human-gated requires a configured Kata RuntimeClass".to_string())
                 .map(Some),
             other => Err(format!("unknown sandbox profile {other:?}")),
         }
@@ -2392,20 +1724,15 @@ impl AgentGateway {
         timeout_secs: u64,
         sandbox_profile: &str,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
-        let client = kube::Client::try_default().await.map_err(|e| {
-            McpError::internal_error(format!("no reachable Kubernetes cluster: {e}"), None)
-        })?;
+        let client = kube::Client::try_default()
+            .await
+            .map_err(|e| McpError::internal_error(format!("no reachable Kubernetes cluster: {e}"), None))?;
 
         let namespaces: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(client.clone());
         if namespaces
             .get_opt(Self::VALIDATION_NAMESPACE)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to check the validation namespace: {e}"),
-                    None,
-                )
-            })?
+            .map_err(|e| McpError::internal_error(format!("failed to check the validation namespace: {e}"), None))?
             .is_none()
         {
             return Err(McpError::internal_error(
@@ -2469,11 +1796,8 @@ impl AgentGateway {
             "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
             "containers": [container_spec.take()],
         });
-        let runtime_class = Self::runtime_class_for_sandbox_profile(
-            sandbox_profile,
-            self.kata_runtime_class.as_deref(),
-        )
-        .map_err(|error| McpError::internal_error(error, None))?;
+        let runtime_class = Self::runtime_class_for_sandbox_profile(sandbox_profile, self.kata_runtime_class.as_deref())
+            .map_err(|error| McpError::internal_error(error, None))?;
         if let Some(runtime_class) = runtime_class {
             pod_spec["runtimeClassName"] = serde_json::Value::String(runtime_class);
         }
@@ -2488,19 +1812,11 @@ impl AgentGateway {
                 "template": { "spec": pod_spec },
             },
         });
-        let job: Job = serde_json::from_value(job_spec).map_err(|e| {
-            McpError::internal_error(
-                format!("failed to build the validation Job spec: {e}"),
-                None,
-            )
-        })?;
+        let job: Job = serde_json::from_value(job_spec).map_err(|e| McpError::internal_error(format!("failed to build the validation Job spec: {e}"), None))?;
 
         let jobs: Api<Job> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
         if let Err(e) = jobs.create(&PostParams::default(), &job).await {
-            return Err(McpError::internal_error(
-                format!("failed to create the validation Job: {e}"),
-                None,
-            ));
+            return Err(McpError::internal_error(format!("failed to create the validation Job: {e}"), None));
         }
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
@@ -2512,10 +1828,7 @@ impl AgentGateway {
                 Ok(j) => j,
                 Err(e) => {
                     let _ = jobs.delete(&job_name, &DeleteParams::background()).await;
-                    return Err(McpError::internal_error(
-                        format!("failed to poll the validation Job: {e}"),
-                        None,
-                    ));
+                    return Err(McpError::internal_error(format!("failed to poll the validation Job: {e}"), None));
                 }
             };
             let status = current.status.unwrap_or_default();
@@ -2529,19 +1842,10 @@ impl AgentGateway {
         };
 
         let pods: Api<Pod> = Api::namespaced(client, Self::VALIDATION_NAMESPACE);
-        let logs = match pods
-            .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
-            .await
-        {
+        let logs = match pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
             Ok(list) => match list.items.first().and_then(|p| p.metadata.name.clone()) {
                 Some(pod_name) => pods
-                    .logs(
-                        &pod_name,
-                        &LogParams {
-                            previous: false,
-                            ..Default::default()
-                        },
-                    )
+                    .logs(&pod_name, &LogParams { previous: false, ..Default::default() })
                     .await
                     .unwrap_or_else(|e| format!("(failed to fetch logs: {e})")),
                 None => "(no pod found for this job)".to_string(),
@@ -2549,11 +1853,7 @@ impl AgentGateway {
             Err(e) => format!("(failed to list pods for this job: {e})"),
         };
         let truncated_logs = if logs.len() > Self::LOG_BYTE_LIMIT {
-            format!(
-                "{}\n... (truncated, {} bytes total)",
-                &logs[..Self::LOG_BYTE_LIMIT],
-                logs.len()
-            )
+            format!("{}\n... (truncated, {} bytes total)", &logs[..Self::LOG_BYTE_LIMIT], logs.len())
         } else {
             logs
         };
@@ -2562,12 +1862,7 @@ impl AgentGateway {
             tracing::warn!(error = %e, job_name, "failed to delete the finished validation Job (ttlSecondsAfterFinished will still clean it up)");
         }
 
-        Ok(ValidateProposedChangeOutput {
-            succeeded: outcome == "completed",
-            outcome: outcome.to_string(),
-            logs: truncated_logs,
-            sandbox_profile: sandbox_profile.to_string(),
-        })
+        Ok(ValidateProposedChangeOutput { succeeded: outcome == "completed", outcome: outcome.to_string(), logs: truncated_logs, sandbox_profile: sandbox_profile.to_string() })
     }
 
     /// NF-20: a real, macro-maintained enumeration of every registered
@@ -2586,14 +1881,7 @@ impl AgentGateway {
     /// (an associated function, not a method) since the tool set itself
     /// is static, known at compile time.
     pub fn registered_tool_names() -> Vec<AgentToolInfo> {
-        Self::tool_router()
-            .list_all()
-            .into_iter()
-            .map(|t| AgentToolInfo {
-                name: t.name.to_string(),
-                description: t.description.map(|d| d.to_string()),
-            })
-            .collect()
+        Self::tool_router().list_all().into_iter().map(|t| AgentToolInfo { name: t.name.to_string(), description: t.description.map(|d| d.to_string()) }).collect()
     }
 }
 
@@ -2610,11 +1898,7 @@ pub struct AgentToolInfo {
 /// metacharacters is passed through as literal arguments rather than
 /// re-interpreted by the wrapping `sh -c`.
 fn shell_join(command: &[String]) -> String {
-    command
-        .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
-        .collect::<Vec<_>>()
-        .join(" ")
+    command.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
 }
 
 /// Injects a `git:<token>` Basic-auth credential into a `http(s)://`
@@ -2645,10 +1929,7 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .expect("validation_in_flight mutex poisoned")
-            .remove(&self.subject);
+        self.in_flight.lock().expect("validation_in_flight mutex poisoned").remove(&self.subject);
     }
 }
 
@@ -2657,21 +1938,13 @@ impl Drop for InFlightGuard {
 /// each independently consume a real Kubernetes Job's worth of cluster
 /// resources. `None` means the subject already holds the one slot it's
 /// allowed.
-fn try_acquire_validation_slot(
-    in_flight: &Arc<Mutex<HashMap<String, ()>>>,
-    subject: &str,
-) -> Option<InFlightGuard> {
-    let mut guard = in_flight
-        .lock()
-        .expect("validation_in_flight mutex poisoned");
+fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subject: &str) -> Option<InFlightGuard> {
+    let mut guard = in_flight.lock().expect("validation_in_flight mutex poisoned");
     if guard.contains_key(subject) {
         None
     } else {
         guard.insert(subject.to_string(), ());
-        Some(InFlightGuard {
-            subject: subject.to_string(),
-            in_flight: Arc::clone(in_flight),
-        })
+        Some(InFlightGuard { subject: subject.to_string(), in_flight: Arc::clone(in_flight) })
     }
 }
 
@@ -2700,18 +1973,9 @@ mod validation_outcome_to_check_tests {
 
     #[test]
     fn validation_outcomes_map_onto_check_conclusions_exhaustively() {
-        assert_eq!(
-            validation_outcome_to_check("completed"),
-            (CheckStatus::Completed, CheckConclusion::Success)
-        );
-        assert_eq!(
-            validation_outcome_to_check("job failed"),
-            (CheckStatus::Completed, CheckConclusion::Failure)
-        );
-        assert_eq!(
-            validation_outcome_to_check("timed out"),
-            (CheckStatus::Completed, CheckConclusion::TimedOut)
-        );
+        assert_eq!(validation_outcome_to_check("completed"), (CheckStatus::Completed, CheckConclusion::Success));
+        assert_eq!(validation_outcome_to_check("job failed"), (CheckStatus::Completed, CheckConclusion::Failure));
+        assert_eq!(validation_outcome_to_check("timed out"), (CheckStatus::Completed, CheckConclusion::TimedOut));
         assert_eq!(
             validation_outcome_to_check("error: no reachable Kubernetes cluster"),
             (CheckStatus::Completed, CheckConclusion::ActionRequired),
@@ -2732,25 +1996,17 @@ mod in_flight_guard_tests {
     #[test]
     fn a_second_acquire_for_the_same_subject_is_refused_while_the_first_is_held() {
         let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
-        let first = try_acquire_validation_slot(&in_flight, "alice")
-            .expect("first acquire for a free subject must succeed");
-        assert!(
-            try_acquire_validation_slot(&in_flight, "alice").is_none(),
-            "a second concurrent acquire for the same subject must be refused"
-        );
+        let first = try_acquire_validation_slot(&in_flight, "alice").expect("first acquire for a free subject must succeed");
+        assert!(try_acquire_validation_slot(&in_flight, "alice").is_none(), "a second concurrent acquire for the same subject must be refused");
         drop(first);
     }
 
     #[test]
     fn releasing_the_guard_frees_the_slot_for_reacquisition() {
         let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
-        let first =
-            try_acquire_validation_slot(&in_flight, "alice").expect("first acquire must succeed");
+        let first = try_acquire_validation_slot(&in_flight, "alice").expect("first acquire must succeed");
         drop(first);
-        assert!(
-            try_acquire_validation_slot(&in_flight, "alice").is_some(),
-            "the slot must be free again once the guard holding it is dropped"
-        );
+        assert!(try_acquire_validation_slot(&in_flight, "alice").is_some(), "the slot must be free again once the guard holding it is dropped");
     }
 
     #[test]
@@ -2758,10 +2014,7 @@ mod in_flight_guard_tests {
         let in_flight: Arc<Mutex<HashMap<String, ()>>> = Arc::new(Mutex::new(HashMap::new()));
         let alice = try_acquire_validation_slot(&in_flight, "alice");
         let bob = try_acquire_validation_slot(&in_flight, "bob");
-        assert!(
-            alice.is_some() && bob.is_some(),
-            "one subject's in-flight validation must never block a different subject's own"
-        );
+        assert!(alice.is_some() && bob.is_some(), "one subject's in-flight validation must never block a different subject's own");
     }
 }
 
@@ -3109,14 +2362,9 @@ fn validate_workspace_component(value: &str, field: &str) -> Result<(), McpError
         || value.len() > 64
         || value == "."
         || value == ".."
-        || !value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
+        || !value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
     {
-        return Err(McpError::invalid_request(
-            format!("{field} must be 1–64 characters of ASCII letters, digits, '-', '_', or '.'"),
-            None,
-        ));
+        return Err(McpError::invalid_request(format!("{field} must be 1–64 characters of ASCII letters, digits, '-', '_', or '.'"), None));
     }
     Ok(())
 }
@@ -3128,26 +2376,17 @@ fn validate_workspace_branch_prefix(value: &str) -> Result<(), McpError> {
         || value.ends_with('/')
         || value.contains("//")
         || value.contains("..")
-        || value
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
-        || !value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/')
-        })
+        || value.split('/').any(|component| component.is_empty() || component == "." || component == "..")
+        || !value.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/'))
     {
-        return Err(McpError::invalid_request(
-            "branch_prefix must be a safe non-empty Git branch path",
-            None,
-        ));
+        return Err(McpError::invalid_request("branch_prefix must be a safe non-empty Git branch path", None));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod workspace_status_tests {
-    use super::{
-        validate_workspace_branch_prefix, validate_workspace_component, workspace_diverged,
-    };
+    use super::{validate_workspace_branch_prefix, validate_workspace_component, workspace_diverged};
 
     #[test]
     fn equal_live_tip_is_not_diverged() {
@@ -3299,8 +2538,7 @@ mod agent_workspace_merge_request_tests {
     /// `design.md` decision Р2 specifies instead of a stored column — from
     /// its `repository_change`.
     #[tokio::test]
-    async fn a_merge_request_is_reachable_from_its_workspace_repository_and_its_repository_change()
-    {
+    async fn a_merge_request_is_reachable_from_its_workspace_repository_and_its_repository_change() {
         let pool = test_support::ephemeral_db_pool().await;
         let (workspace_id, impl_repo_id, repository_change_id) = fixture(&pool).await;
         let mr_id = insert_merge_request(&pool, impl_repo_id).await;
@@ -3345,13 +2583,8 @@ mod agent_workspace_merge_request_tests {
             .bind(impl_repo_id)
             .execute(&pool)
             .await;
-        let err = result
-            .expect_err("a FAILED row with no mr_error must violate the real CHECK constraint");
-        assert!(
-            err.to_string()
-                .contains("agent_workspace_repository_mr_error_matches_status"),
-            "unexpected error: {err}"
-        );
+        let err = result.expect_err("a FAILED row with no mr_error must violate the real CHECK constraint");
+        assert!(err.to_string().contains("agent_workspace_repository_mr_error_matches_status"), "unexpected error: {err}");
     }
 
     /// The mirror case: a non-`FAILED` status is not allowed to carry an
@@ -3367,14 +2600,8 @@ mod agent_workspace_merge_request_tests {
             .bind(impl_repo_id)
             .execute(&pool)
             .await;
-        let err = result.expect_err(
-            "an OPENED row carrying an mr_error must violate the real CHECK constraint",
-        );
-        assert!(
-            err.to_string()
-                .contains("agent_workspace_repository_mr_error_matches_status"),
-            "unexpected error: {err}"
-        );
+        let err = result.expect_err("an OPENED row carrying an mr_error must violate the real CHECK constraint");
+        assert!(err.to_string().contains("agent_workspace_repository_mr_error_matches_status"), "unexpected error: {err}");
     }
 
     /// Proves the CHECK constraint can actually reject something — the
@@ -3412,11 +2639,7 @@ mod agent_workspace_merge_request_tests {
             .await
             .unwrap();
 
-        sqlx::query("DELETE FROM merge_request WHERE id = $1")
-            .bind(mr_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query("DELETE FROM merge_request WHERE id = $1").bind(mr_id).execute(&pool).await.unwrap();
 
         let (merge_request_id, branch_status): (Option<Uuid>, String) = sqlx::query_as(
             "SELECT merge_request_id, status FROM agent_workspace_repository WHERE workspace_id = $1 AND repo_id = $2",
@@ -3426,14 +2649,8 @@ mod agent_workspace_merge_request_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            merge_request_id, None,
-            "the FK's own ON DELETE SET NULL must have cleared the link"
-        );
-        assert_eq!(
-            branch_status, "CREATED",
-            "deleting the merge request must not touch the unrelated branch-creation record"
-        );
+        assert_eq!(merge_request_id, None, "the FK's own ON DELETE SET NULL must have cleared the link");
+        assert_eq!(branch_status, "CREATED", "deleting the merge request must not touch the unrelated branch-creation record");
     }
 }
 
@@ -3774,10 +2991,7 @@ fn parse_file_mode(mode: Option<&str>) -> Result<git::FileMode, McpError> {
         None | Some("regular") => Ok(git::FileMode::Regular),
         Some("executable") => Ok(git::FileMode::Executable),
         Some("symlink") => Ok(git::FileMode::Symlink),
-        Some(other) => Err(McpError::invalid_request(
-            format!("unknown mode {other:?} (expected regular, executable, or symlink)"),
-            None,
-        )),
+        Some(other) => Err(McpError::invalid_request(format!("unknown mode {other:?} (expected regular, executable, or symlink)"), None)),
     }
 }
 
@@ -3816,13 +3030,19 @@ fn file_ops(files: &[FileChangeParam]) -> Result<Vec<git::FileOp>, McpError> {
                 }
                 (None, None) => {
                     return Err(McpError::invalid_request(
-                        format!("{:?}: set content, content_base64, or delete", file.path),
+                        format!(
+                            "{:?}: set content, content_base64, or delete",
+                            file.path
+                        ),
                         None,
                     ));
                 }
                 (Some(_), Some(_)) => {
                     return Err(McpError::invalid_request(
-                        format!("{:?}: set at most one of content/content_base64", file.path),
+                        format!(
+                            "{:?}: set at most one of content/content_base64",
+                            file.path
+                        ),
                         None,
                     ));
                 }
@@ -3842,9 +3062,7 @@ fn policy_file_facts(files: &[FileChangeParam]) -> (Vec<String>, bool, bool, boo
         files.iter().map(|file| file.path.clone()).collect(),
         files.iter().any(|file| file.delete),
         files.iter().any(|file| file.content_base64.is_some()),
-        files
-            .iter()
-            .any(|file| matches!(file.mode.as_deref(), Some("executable" | "symlink"))),
+        files.iter().any(|file| matches!(file.mode.as_deref(), Some("executable" | "symlink"))),
     )
 }
 
@@ -4121,10 +3339,7 @@ pub struct GetMergeRequestFeedbackOutput {
     pub merge_gate: MergeGateFeedback,
 }
 
-fn feedback_check_state(
-    checks: &[CheckRun],
-    now: chrono::DateTime<chrono::Utc>,
-) -> (&'static str, Vec<String>) {
+fn feedback_check_state(checks: &[CheckRun], now: chrono::DateTime<chrono::Utc>) -> (&'static str, Vec<String>) {
     if checks.is_empty() {
         return ("no_checks", Vec::new());
     }
@@ -4135,20 +3350,14 @@ fn feedback_check_state(
     for check in checks {
         match check.status {
             CheckStatus::Completed if check.conclusion != Some(CheckConclusion::Success) => {
-                failing.push(format!(
-                    "required check {:?} is not successful",
-                    check.context
-                ));
+                failing.push(format!("required check {:?} is not successful", check.context));
             }
             CheckStatus::Completed => {}
             CheckStatus::Queued | CheckStatus::InProgress => {
                 if now - check.updated_at > chrono::Duration::minutes(30) {
                     stale.push(format!("required check {:?} is stale", check.context));
                 } else {
-                    pending.push(format!(
-                        "required check {:?} is still pending",
-                        check.context
-                    ));
+                    pending.push(format!("required check {:?} is still pending", check.context));
                 }
             }
         }
@@ -4187,14 +3396,7 @@ pub struct MrReviewDetail {
 
 impl From<MrReview> for MrReviewDetail {
     fn from(r: MrReview) -> Self {
-        Self {
-            id: r.id,
-            mr_id: r.mr_id,
-            reviewer_subject: r.reviewer_subject,
-            state: r.state.as_str(),
-            author_kind: r.author_kind.as_str(),
-            submitted_at: r.submitted_at,
-        }
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
     }
 }
 
@@ -4233,14 +3435,8 @@ pub enum ChangeKindSummary {
     Added,
     Deleted,
     Modified,
-    Renamed {
-        from: String,
-        similarity_percent: u8,
-    },
-    Copied {
-        from: String,
-        similarity_percent: u8,
-    },
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
 }
 
 impl From<git::ChangeKind> for ChangeKindSummary {
@@ -4249,20 +3445,8 @@ impl From<git::ChangeKind> for ChangeKindSummary {
             git::ChangeKind::Added => Self::Added,
             git::ChangeKind::Deleted => Self::Deleted,
             git::ChangeKind::Modified => Self::Modified,
-            git::ChangeKind::Renamed {
-                from,
-                similarity_percent,
-            } => Self::Renamed {
-                from,
-                similarity_percent,
-            },
-            git::ChangeKind::Copied {
-                from,
-                similarity_percent,
-            } => Self::Copied {
-                from,
-                similarity_percent,
-            },
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
         }
     }
 }
@@ -4280,10 +3464,7 @@ impl From<git::DiffLine> for DiffLineSummary {
             git::DiffLineKind::Added => "added",
             git::DiffLineKind::Removed => "removed",
         };
-        Self {
-            kind,
-            content: line.content,
-        }
+        Self { kind, content: line.content }
     }
 }
 
@@ -4327,11 +3508,7 @@ impl From<git::FileChange> for FileChangeSummary {
             old_oid: change.old_oid.map(|o| o.to_string()),
             new_oid: change.new_oid.map(|o| o.to_string()),
             is_binary: change.is_binary,
-            hunks: change
-                .hunks
-                .into_iter()
-                .map(DiffHunkSummary::from)
-                .collect(),
+            hunks: change.hunks.into_iter().map(DiffHunkSummary::from).collect(),
         }
     }
 }
@@ -4364,14 +3541,7 @@ pub struct CommitCommentSummary {
 
 impl From<CommitComment> for CommitCommentSummary {
     fn from(c: CommitComment) -> Self {
-        Self {
-            id: c.id,
-            author_subject: c.author_subject,
-            body: c.body,
-            file_path: c.file_path,
-            line: c.line,
-            created_at: c.created_at,
-        }
+        Self { id: c.id, author_subject: c.author_subject, body: c.body, file_path: c.file_path, line: c.line, created_at: c.created_at }
     }
 }
 
@@ -4418,11 +3588,7 @@ pub struct AnnotationSummary {
 
 impl From<Annotation> for AnnotationSummary {
     fn from(a: Annotation) -> Self {
-        Self {
-            file: a.file_path,
-            line: a.line,
-            message: a.message,
-        }
+        Self { file: a.file_path, line: a.line, message: a.message }
     }
 }
 
@@ -4450,11 +3616,7 @@ impl From<CheckRun> for CheckRunSummary {
             status: c.status.as_str(),
             conclusion: c.conclusion.map(|conc| conc.as_str()),
             target_url: c.target_url,
-            annotations: c
-                .annotations
-                .into_iter()
-                .map(AnnotationSummary::from)
-                .collect(),
+            annotations: c.annotations.into_iter().map(AnnotationSummary::from).collect(),
             created_at: c.created_at,
             updated_at: c.updated_at,
         }
@@ -4569,33 +3731,17 @@ pub struct AgentRunTimelineEntry {
 impl From<AgentRun> for AgentRunOutput {
     fn from(run: AgentRun) -> Self {
         Self {
-            id: run.id,
-            repo_id: run.repo_id.as_uuid(),
-            system_id: run.system_id,
-            spec_change_id: run.spec_change_id,
-            agent_task_id: run.agent_task_id,
-            repository_change_id: run.repository_change_id,
-            parent_run_id: run.parent_run_id,
-            subject: run.subject,
-            token_kind: run.token_kind,
-            harness: run.harness,
-            provider: run.provider,
-            model_id: run.model_id,
-            status: run.status.as_str().to_string(),
-            context_pack_id: run.context_pack_id,
-            grant_id: run.grant_id,
-            started_at: run.started_at,
-            finished_at: run.finished_at,
-            input_tokens: run.input_tokens,
-            output_tokens: run.output_tokens,
-            reported_cost_micros: run.reported_cost_micros,
-            usage_source: run.usage_source,
-            outcome: run.outcome,
-            summary: run.summary,
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-            policy_decision_id: None,
-            risk_class: None,
+            id: run.id, repo_id: run.repo_id.as_uuid(), system_id: run.system_id,
+            spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
+            repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
+            subject: run.subject, token_kind: run.token_kind, harness: run.harness,
+            provider: run.provider, model_id: run.model_id, status: run.status.as_str().to_string(),
+            context_pack_id: run.context_pack_id, grant_id: run.grant_id,
+            started_at: run.started_at, finished_at: run.finished_at,
+            input_tokens: run.input_tokens, output_tokens: run.output_tokens,
+            reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
+            outcome: run.outcome, summary: run.summary, created_at: run.created_at,
+            updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
             grant_token: None,
             timeline: Vec::new(),
         }
@@ -4606,27 +3752,19 @@ impl From<AgentRun> for AgentRunOutput {
 pub struct CreateAgentRunParams {
     pub repo_id: Uuid,
     pub harness: String,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model_id: Option<String>,
-    #[serde(default)]
-    pub system_id: Option<Uuid>,
-    #[serde(default)]
-    pub spec_change_id: Option<Uuid>,
-    #[serde(default)]
-    pub agent_task_id: Option<Uuid>,
-    #[serde(default)]
-    pub repository_change_id: Option<Uuid>,
-    #[serde(default)]
-    pub parent_run_id: Option<Uuid>,
+    #[serde(default)] pub provider: Option<String>,
+    #[serde(default)] pub model_id: Option<String>,
+    #[serde(default)] pub system_id: Option<Uuid>,
+    #[serde(default)] pub spec_change_id: Option<Uuid>,
+    #[serde(default)] pub agent_task_id: Option<Uuid>,
+    #[serde(default)] pub repository_change_id: Option<Uuid>,
+    #[serde(default)] pub parent_run_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListAgentRunsParams {
     pub repo_id: Uuid,
-    #[serde(default)]
-    pub limit: Option<i64>,
+    #[serde(default)] pub limit: Option<i64>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -4645,10 +3783,8 @@ pub struct TransitionAgentRunParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
     pub status: String,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub outcome: Option<String>,
+    #[serde(default)] pub summary: Option<String>,
+    #[serde(default)] pub outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4656,8 +3792,7 @@ pub struct ApproveAgentRunPolicyParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
     pub policy_evaluation_id: Uuid,
-    #[serde(default)]
-    pub reason: Option<String>,
+    #[serde(default)] pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -4695,17 +3830,7 @@ pub struct ContextPackOutput {
 
 impl From<metadata::ContextPack> for ContextPackOutput {
     fn from(pack: metadata::ContextPack) -> Self {
-        Self {
-            id: pack.id,
-            run_id: pack.run_id,
-            repo_id: pack.repo_id.as_uuid(),
-            source_sha: pack.source_sha,
-            manifest: pack.manifest,
-            manifest_hash: pack.manifest_hash,
-            created_at: pack.created_at,
-            current_source_sha: None,
-            is_stale: None,
-        }
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None }
     }
 }
 
@@ -4713,8 +3838,7 @@ impl From<metadata::ContextPack> for ContextPackOutput {
 pub struct CreateContextPackParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
-    #[serde(default)]
-    pub r#ref: String,
+    #[serde(default)] pub r#ref: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4728,79 +3852,26 @@ pub struct GetContextPackParams {
 pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 
 const AGENT_RUN_TOOLS: &[&str] = &[
-    "list_repositories",
-    "get_repo_tree",
-    "get_file_content",
-    "search_commits",
-    "list_capabilities",
-    "get_requirement",
-    "get_impact",
-    "list_spec_changes",
-    "get_spec_change",
-    "get_change_trace",
-    "adopt_spec_change",
-    "list_change_tasks",
-    "get_workspace_status",
-    "create_workspace",
-    "get_workspace",
-    "get_workspace_context",
+    "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
+    "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "list_change_tasks",
+    "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
-    "propose_file_change",
-    "commit_workspace_changes",
-    "open_merge_request",
-    "list_agent_activity",
-    "index_repository",
-    "find_code_references",
-    "explain_commit",
-    "record_decision",
-    "semantic_search_commits",
-    "validate_proposed_change",
-    "resolve_task_references",
-    "find_task_references",
-    "get_merge_request",
-    "get_merge_request_feedback",
-    "list_mr_reviews",
-    "submit_review",
-    "get_diff",
-    "list_comments",
-    "post_check_run",
-    "create_task",
-    "list_open_tasks",
-    "claim_task",
-    "release_task",
-    "complete_task",
-    "list_agent_runs",
-    "get_agent_run",
-    "transition_agent_run",
-    "create_context_pack",
-    "get_context_pack",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
+    "index_repository", "find_code_references", "explain_commit", "record_decision",
+    "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
+    "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
+    "submit_review", "get_diff", "list_comments", "post_check_run", "create_task", "list_open_tasks",
+    "claim_task", "release_task", "complete_task",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack",
 ];
 
-pub fn pilot_agent_run_scope(
-    repo_id: RepoId,
-    caller: &auth::pat::AgentScope,
-) -> auth::pat::AgentScope {
+pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
     let tool_allowlist = match &caller.tool_allowlist {
-        Some(requested) => Some(
-            AGENT_RUN_TOOLS
-                .iter()
-                .filter(|tool| requested.iter().any(|item| item == **tool))
-                .map(|tool| (*tool).to_string())
-                .collect(),
-        ),
-        None => Some(
-            AGENT_RUN_TOOLS
-                .iter()
-                .map(|tool| (*tool).to_string())
-                .collect(),
-        ),
+        Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
+        None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
     };
-    auth::pat::AgentScope {
-        repo_ids: Some(vec![repo_id]),
-        path_globs: caller.path_globs.clone(),
-        tool_allowlist,
-        agent_run_id: None,
-    }
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
 }
 
 #[cfg(test)]
@@ -4813,22 +3884,11 @@ mod agent_run_scope_tests {
     #[test]
     fn child_grant_is_bound_to_one_repo_and_intersects_tools() {
         let repo_id = RepoId::new(Uuid::new_v4());
-        let caller = AgentScope {
-            repo_ids: None,
-            path_globs: Some(vec!["src/**".to_string()]),
-            tool_allowlist: Some(vec![
-                "get_file_content".to_string(),
-                "create_agent_run".to_string(),
-            ]),
-            agent_run_id: None,
-        };
+        let caller = AgentScope { repo_ids: None, path_globs: Some(vec!["src/**".to_string()]), tool_allowlist: Some(vec!["get_file_content".to_string(), "create_agent_run".to_string()]), agent_run_id: None };
         let child = pilot_agent_run_scope(repo_id, &caller);
         assert_eq!(child.repo_ids, Some(vec![repo_id]));
         assert_eq!(child.path_globs, caller.path_globs);
-        assert_eq!(
-            child.tool_allowlist,
-            Some(vec!["get_file_content".to_string()])
-        );
+        assert_eq!(child.tool_allowlist, Some(vec!["get_file_content".to_string()]));
     }
 
     #[test]
@@ -4849,11 +3909,7 @@ mod feedback_check_tests {
     use metadata::{CheckConclusion, CheckRun, CheckStatus};
     use uuid::Uuid;
 
-    fn check(
-        status: CheckStatus,
-        conclusion: Option<CheckConclusion>,
-        updated_at: chrono::DateTime<Utc>,
-    ) -> CheckRun {
+    fn check(status: CheckStatus, conclusion: Option<CheckConclusion>, updated_at: chrono::DateTime<Utc>) -> CheckRun {
         CheckRun {
             id: Uuid::new_v4(),
             repo_id: RepoId::generate(),
@@ -4887,22 +3943,14 @@ mod feedback_check_tests {
     fn fresh_pending_and_all_successful_checks_are_distinguished() {
         let now = Utc::now();
         let (pending, pending_blockers) = feedback_check_state(
-            &[check(
-                CheckStatus::InProgress,
-                None,
-                now - Duration::minutes(1),
-            )],
+            &[check(CheckStatus::InProgress, None, now - Duration::minutes(1))],
             now,
         );
         assert_eq!(pending, "pending");
         assert_eq!(pending_blockers.len(), 1);
 
         let (passing, passing_blockers) = feedback_check_state(
-            &[check(
-                CheckStatus::Completed,
-                Some(CheckConclusion::Success),
-                now,
-            )],
+            &[check(CheckStatus::Completed, Some(CheckConclusion::Success), now)],
             now,
         );
         assert_eq!(passing, "passing");
@@ -5005,14 +4053,7 @@ pub struct MergeRequestSummary {
 
 impl From<metadata::MergeRequest> for MergeRequestSummary {
     fn from(mr: metadata::MergeRequest) -> Self {
-        Self {
-            id: mr.id,
-            title: mr.title,
-            description: mr.description,
-            author_subject: mr.author_subject,
-            source_branch: mr.source_branch,
-            target_branch: mr.target_branch,
-        }
+        Self { id: mr.id, title: mr.title, description: mr.description, author_subject: mr.author_subject, source_branch: mr.source_branch, target_branch: mr.target_branch }
     }
 }
 
@@ -5025,11 +4066,7 @@ pub struct MrReviewSummary {
 
 impl From<metadata::MrReview> for MrReviewSummary {
     fn from(r: metadata::MrReview) -> Self {
-        Self {
-            reviewer_subject: r.reviewer_subject,
-            state: r.state.as_str().to_string(),
-            submitted_at: r.submitted_at,
-        }
+        Self { reviewer_subject: r.reviewer_subject, state: r.state.as_str().to_string(), submitted_at: r.submitted_at }
     }
 }
 
@@ -5042,11 +4079,7 @@ pub struct TaskReferenceSummary {
 
 impl From<metadata::TaskReference> for TaskReferenceSummary {
     fn from(t: metadata::TaskReference) -> Self {
-        Self {
-            reference_text: t.reference_text,
-            tracker_name: t.tracker_name,
-            resolved_title: t.resolved_title,
-        }
+        Self { reference_text: t.reference_text, tracker_name: t.tracker_name, resolved_title: t.resolved_title }
     }
 }
 
@@ -5267,10 +4300,7 @@ impl AgentGateway {
     /// skip what's denied), reused here rather than re-invented so this
     /// tool inherits that same, already-tested filtering behavior rather
     /// than a second implementation of it that could silently drift.
-    #[tool(
-        name = "list_repositories",
-        description = "List repositories the authenticated caller may read"
-    )]
+    #[tool(name = "list_repositories", description = "List repositories the authenticated caller may read")]
     async fn list_repositories(
         &self,
         Parameters(ListRepositoriesParams {}): Parameters<ListRepositoriesParams>,
@@ -5279,25 +4309,19 @@ impl AgentGateway {
         let claims = self.authenticate(&parts).await?;
         self.check_tool_allowed(&claims, "list_repositories")?;
 
-        let ids = self.metadata.list_all_repository_ids().await.map_err(|e| {
-            McpError::internal_error(format!("failed to list repositories: {e}"), None)
-        })?;
+        let ids = self
+            .metadata
+            .list_all_repository_ids()
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list repositories: {e}"), None))?;
 
         let mut repositories = Vec::new();
         for id in ids {
-            if self
-                .authorizer
-                .enforce(&claims, Resource::Repository(id), Action::Read)
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(&claims, Resource::Repository(id), Action::Read).await.is_err() {
                 continue;
             }
             match self.metadata.get_repository(id).await {
-                Ok(repo) => repositories.push(RepositorySummary {
-                    id: id.as_uuid(),
-                    path: repo.path.to_string(),
-                }),
+                Ok(repo) => repositories.push(RepositorySummary { id: id.as_uuid(), path: repo.path.to_string() }),
                 // Same "listed a moment ago, gone since -- skip it, don't
                 // fail the whole listing" race `list_repos` itself accepts.
                 Err(_) => continue,
@@ -5311,10 +4335,7 @@ impl AgentGateway {
     /// repository. This is a read of the platform's parsed OpenSpec model,
     /// not a fresh markdown parse, so the agent also sees source health and
     /// the last-good SHA when a later push was malformed.
-    #[tool(
-        name = "list_capabilities",
-        description = "List the projected OpenSpec capabilities in a repository, including projection health"
-    )]
+    #[tool(name = "list_capabilities", description = "List the projected OpenSpec capabilities in a repository, including projection health")]
     async fn list_capabilities(
         &self,
         Parameters(params): Parameters<ListCapabilitiesParams>,
@@ -5322,8 +4343,7 @@ impl AgentGateway {
     ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_capabilities", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_capabilities", None).await?;
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -5331,18 +4351,8 @@ impl AgentGateway {
             .spec
             .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| {
-                McpError::invalid_request(
-                    format!("failed to resolve the spec projection: {e}"),
-                    None,
-                )
-            })?
-            .ok_or_else(|| {
-                McpError::invalid_request(
-                    "neither this repository nor its System has a projected OpenSpec tree",
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
         let capabilities = stored
             .capabilities
             .into_iter()
@@ -5353,21 +4363,13 @@ impl AgentGateway {
                 requirement_count: capability.requirements.len(),
             })
             .collect();
-        Ok(Json(ListCapabilitiesOutput {
-            source_sha: stored.source_sha,
-            last_good_sha: stored.last_good_sha,
-            parse_error: stored.parse_error,
-            capabilities,
-        }))
+        Ok(Json(ListCapabilitiesOutput { source_sha: stored.source_sha, last_good_sha: stored.last_good_sha, parse_error: stored.parse_error, capabilities }))
     }
 
     /// Phase 9/9c-1: resolve one stable requirement id from the projected
     /// model, returning its scenarios and owning capability so the agent can
     /// use the requirement as a traceability root without reading markdown.
-    #[tool(
-        name = "get_requirement",
-        description = "Read one projected OpenSpec requirement by stable or provisional id"
-    )]
+    #[tool(name = "get_requirement", description = "Read one projected OpenSpec requirement by stable or provisional id")]
     async fn get_requirement(
         &self,
         Parameters(params): Parameters<GetRequirementParams>,
@@ -5375,8 +4377,7 @@ impl AgentGateway {
     ) -> Result<Json<GetRequirementOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_requirement", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_requirement", None).await?;
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -5384,18 +4385,8 @@ impl AgentGateway {
             .spec
             .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| {
-                McpError::invalid_request(
-                    format!("failed to resolve the spec projection: {e}"),
-                    None,
-                )
-            })?
-            .ok_or_else(|| {
-                McpError::invalid_request(
-                    "neither this repository nor its System has a projected OpenSpec tree",
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
         let found = stored.capabilities.iter().find_map(|capability| {
             capability
                 .requirements
@@ -5404,13 +4395,7 @@ impl AgentGateway {
                 .map(|requirement| (capability.id.as_str(), requirement))
         });
         let Some((capability_key, requirement)) = found else {
-            return Err(McpError::invalid_request(
-                format!(
-                    "no requirement {:?} exists in the current projection",
-                    params.requirement_key
-                ),
-                None,
-            ));
+            return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
         };
         Ok(Json(GetRequirementOutput {
             requirement: RequirementOutput {
@@ -5418,14 +4403,7 @@ impl AgentGateway {
                 is_stable: requirement.id.is_stable(),
                 name: requirement.name.clone(),
                 text: requirement.text.clone(),
-                scenarios: requirement
-                    .scenarios
-                    .iter()
-                    .map(|scenario| ScenarioOutput {
-                        name: scenario.name.clone(),
-                        text: scenario.text.clone(),
-                    })
-                    .collect(),
+                scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
                 capability_key: capability_key.to_string(),
             },
         }))
@@ -5434,10 +4412,7 @@ impl AgentGateway {
     /// Phase 9g-3: return the same factual impact result exposed by REST.
     /// The shared service applies repository ACLs independently and never
     /// guesses from names, embeddings, or source imports.
-    #[tool(
-        name = "get_impact",
-        description = "Find architecture and submodule repositories affected by a repository change"
-    )]
+    #[tool(name = "get_impact", description = "Find architecture and submodule repositories affected by a repository change")]
     async fn get_impact(
         &self,
         Parameters(params): Parameters<GetImpactParams>,
@@ -5450,9 +4425,7 @@ impl AgentGateway {
             .analyze(&claims, RepoId::new(params.repo_id), &params.path)
             .await
             .map_err(|error| match error {
-                common::Error::Forbidden(_) => {
-                    McpError::invalid_request("impact target is not readable", None)
-                }
+                common::Error::Forbidden(_) => McpError::invalid_request("impact target is not readable", None),
                 other => McpError::internal_error(format!("impact analysis failed: {other}"), None),
             })?;
         Ok(Json(result))
@@ -5461,21 +4434,19 @@ impl AgentGateway {
     /// Phase 9/9c-1: list System-level changes from the SPEC projection.
     /// Authorization is deliberately on the System, not on every scoped
     /// implementation repository: scope is the object the agent is reading.
-    #[tool(
-        name = "list_spec_changes",
-        description = "List projected OpenSpec changes for a System"
-    )]
+    #[tool(name = "list_spec_changes", description = "List projected OpenSpec changes for a System")]
     async fn list_spec_changes(
         &self,
         Parameters(params): Parameters<ListSpecChangesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListSpecChangesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes")
-            .await?;
-        let changes = self.spec.get_changes(params.system_id).await.map_err(|e| {
-            McpError::internal_error(format!("failed to list spec changes: {e}"), None)
-        })?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes").await?;
+        let changes = self
+            .spec
+            .get_changes(params.system_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list spec changes: {e}"), None))?;
         Ok(Json(ListSpecChangesOutput {
             changes: changes
                 .into_iter()
@@ -5493,45 +4464,30 @@ impl AgentGateway {
 
     /// Phase 9/9c-1: read a complete System-level change, including its
     /// declared scope, mutable execution rows and immutable snapshots.
-    #[tool(
-        name = "get_spec_change",
-        description = "Read one projected OpenSpec change with scope, repository lifecycle and immutable snapshots"
-    )]
+    #[tool(name = "get_spec_change", description = "Read one projected OpenSpec change with scope, repository lifecycle and immutable snapshots")]
     async fn get_spec_change(
         &self,
         Parameters(params): Parameters<GetSpecChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetSpecChangeOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change")
-            .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change").await?;
         let change = self
             .spec
             .get_change(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read spec change: {e}"), None)
-            })?
-            .ok_or_else(|| {
-                McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
         let repository_changes = self
             .spec
             .list_repository_changes(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to read repository change scope: {e}"),
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
         let snapshots = self
             .spec
             .list_change_snapshots(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read change snapshots: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read change snapshots: {e}"), None))?;
         Ok(Json(GetSpecChangeOutput {
             slug: change.slug,
             title: change.title,
@@ -5552,17 +4508,9 @@ impl AgentGateway {
             tasks: change
                 .tasks
                 .into_iter()
-                .map(|task| SpecChangeTaskOutput {
-                    section: task.section,
-                    number: task.number,
-                    text: task.text,
-                    done: task.done,
-                })
+                .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
                 .collect(),
-            scope: repository_changes
-                .iter()
-                .map(|repository_change| repository_change.repo_id.as_uuid())
-                .collect(),
+            scope: repository_changes.iter().map(|repository_change| repository_change.repo_id.as_uuid()).collect(),
             repository_changes: repository_changes
                 .into_iter()
                 .map(|repository_change| RepositoryChangeOutput {
@@ -5590,61 +4538,37 @@ impl AgentGateway {
     /// or agent artifacts are loaded. This makes the trace useful to a
     /// coordinator without turning a System membership into repository read
     /// access.
-    #[tool(
-        name = "get_change_trace",
-        description = "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests"
-    )]
+    #[tool(name = "get_change_trace", description = "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests")]
     async fn get_change_trace(
         &self,
         Parameters(params): Parameters<GetChangeTraceParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetChangeTraceOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace")
-            .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_trace").await?;
 
         let change = self
             .spec
             .get_change(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read spec change: {e}"), None)
-            })?
-            .ok_or_else(|| {
-                McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
         let repository_changes = self
             .spec
             .list_repository_changes(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to read repository change scope: {e}"),
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
 
         let mut repositories = Vec::new();
         for repository_change in repository_changes {
-            if self
-                .authorizer
-                .enforce(
-                    &claims,
-                    Resource::Repository(repository_change.repo_id),
-                    Action::Read,
-                )
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
                 continue;
             }
             let tasks = self
                 .agent_tasks
                 .list_for_repo(repository_change.repo_id, None)
                 .await
-                .map_err(|e| {
-                    McpError::internal_error(format!("failed to read agent tasks: {e}"), None)
-                })?
+                .map_err(|e| McpError::internal_error(format!("failed to read agent tasks: {e}"), None))?
                 .into_iter()
                 .filter(|task| task.repository_change_id == Some(repository_change.id))
                 .map(AgentTaskOutput::from)
@@ -5690,73 +4614,39 @@ impl AgentGateway {
     /// that repository's lifecycle row into `IN_PROGRESS` in the same user
     /// action. Claiming and completing remain the queue's existing atomic
     /// operations.
-    #[tool(
-        name = "adopt_spec_change",
-        description = "Adopt a System change into one repository's agent task queue and start its execution"
-    )]
+    #[tool(name = "adopt_spec_change", description = "Adopt a System change into one repository's agent task queue and start its execution")]
     async fn adopt_spec_change(
         &self,
         Parameters(params): Parameters<AdoptSpecChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(
-            &claims,
-            params.system_id,
-            Action::Write,
-            "adopt_spec_change",
-        )
-        .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "adopt_spec_change", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "adopt_spec_change", None).await?;
 
         let repository_change = self
             .spec
             .list_repository_changes(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to read repository change scope: {e}"),
-                    None,
-                )
-            })?
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?
             .into_iter()
             .find(|row| row.repo_id == repo_id)
-            .ok_or_else(|| {
-                McpError::invalid_request(
-                    format!(
-                        "repository {repo_id} is not in change {:?} scope",
-                        params.slug
-                    ),
-                    None,
-                )
-            })?;
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} is not in change {:?} scope", params.slug), None))?;
 
         let tasks = self
             .agent_tasks
-            .adopt(
-                repository_change.spec_change_id,
-                repository_change.id,
-                repo_id,
-                &params.slug,
-                &claims.subject,
-            )
+            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject)
             .await
             .map_err(Self::map_task_error)?;
         if tasks.is_empty() {
-            return Err(McpError::invalid_request(
-                "the change has no tasks to adopt",
-                None,
-            ));
+            return Err(McpError::invalid_request("the change has no tasks to adopt", None));
         }
         let active = self
             .spec
             .mark_repository_change_in_progress(params.system_id, &params.slug, repo_id)
             .await
-            .map_err(|e| {
-                McpError::invalid_request(format!("failed to start repository change: {e}"), None)
-            })?;
+            .map_err(|e| McpError::invalid_request(format!("failed to start repository change: {e}"), None))?;
         Ok(Json(AdoptSpecChangeOutput {
             repo_id: repo_id.as_uuid(),
             repository_change_id: active.id,
@@ -5769,40 +4659,22 @@ impl AgentGateway {
     /// adopted queue for a System change. Repository ACLs are applied to each
     /// group independently, so System visibility cannot be used to enumerate
     /// tasks from an implementation repository the caller cannot read.
-    #[tool(
-        name = "list_change_tasks",
-        description = "List adopted agent tasks for a System change, grouped by readable repository"
-    )]
+    #[tool(name = "list_change_tasks", description = "List adopted agent tasks for a System change, grouped by readable repository")]
     async fn list_change_tasks(
         &self,
         Parameters(params): Parameters<ListChangeTasksParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListChangeTasksOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_change_tasks")
-            .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_change_tasks").await?;
         let repository_changes = self
             .spec
             .list_repository_changes(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to read repository change scope: {e}"),
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
         let mut repositories = Vec::new();
         for repository_change in repository_changes {
-            if self
-                .authorizer
-                .enforce(
-                    &claims,
-                    Resource::Repository(repository_change.repo_id),
-                    Action::Read,
-                )
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
                 continue;
             }
             let tasks = self
@@ -5821,10 +4693,7 @@ impl AgentGateway {
                 tasks,
             });
         }
-        Ok(Json(ListChangeTasksOutput {
-            slug: params.slug,
-            repositories,
-        }))
+        Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
     }
 
     /// Phase 9/9d-1: reports whether each readable implementation repository
@@ -5832,79 +4701,41 @@ impl AgentGateway {
     /// This deliberately performs live Git reads instead of trusting a
     /// cached commit-index row: a workspace coordinator needs the current
     /// branch tip, including changes that arrived after the snapshot.
-    #[tool(
-        name = "get_workspace_status",
-        description = "Compare readable repositories in a System change with their immutable snapshot baselines"
-    )]
+    #[tool(name = "get_workspace_status", description = "Compare readable repositories in a System change with their immutable snapshot baselines")]
     async fn get_workspace_status(
         &self,
         Parameters(params): Parameters<GetWorkspaceStatusParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetWorkspaceStatusOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(
-            &claims,
-            params.system_id,
-            Action::Read,
-            "get_workspace_status",
-        )
-        .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_workspace_status").await?;
         let repository_changes = self
             .spec
             .list_repository_changes(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to read repository change scope: {e}"),
-                    None,
-                )
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
         let snapshots = self
             .spec
             .list_change_snapshots(params.system_id, &params.slug)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read workspace snapshot: {e}"), None)
-            })?;
-        let baselines: HashMap<Uuid, String> = snapshots
-            .into_iter()
-            .map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha))
-            .collect();
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshot: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
         let mut repositories = Vec::new();
         for repository_change in repository_changes {
-            if self
-                .authorizer
-                .enforce(
-                    &claims,
-                    Resource::Repository(repository_change.repo_id),
-                    Action::Read,
-                )
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
                 continue;
             }
             let default_branch = self
                 .git_backend
                 .resolve_head(repository_change.repo_id)
                 .await
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("failed to resolve repository default branch: {e}"),
-                        None,
-                    )
-                })?;
+                .map_err(|e| McpError::internal_error(format!("failed to resolve repository default branch: {e}"), None))?;
             let current_sha = if let Some(branch) = &default_branch {
                 let ref_name = format!("refs/heads/{branch}");
                 self.git_backend
                     .list_refs(repository_change.repo_id)
                     .await
-                    .map_err(|e| {
-                        McpError::internal_error(
-                            format!("failed to list repository refs: {e}"),
-                            None,
-                        )
-                    })?
+                    .map_err(|e| McpError::internal_error(format!("failed to list repository refs: {e}"), None))?
                     .into_iter()
                     .find(|reference| reference.name == ref_name)
                     .map(|reference| reference.target.to_string())
@@ -5923,104 +4754,44 @@ impl AgentGateway {
                 diverged,
             });
         }
-        Ok(Json(GetWorkspaceStatusOutput {
-            slug: params.slug,
-            repositories,
-        }))
+        Ok(Json(GetWorkspaceStatusOutput { slug: params.slug, repositories }))
     }
 
-    #[tool(
-        name = "create_workspace",
-        description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change"
-    )]
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
     async fn create_workspace(
         &self,
         Parameters(params): Parameters<CreateWorkspaceParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<CreateWorkspaceOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace")
-            .await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace").await?;
         validate_workspace_component(&params.workspace_key, "workspace_key")?;
-        let branch_prefix = params
-            .branch_prefix
-            .unwrap_or_else(|| "agent/workspace".to_string());
+        let branch_prefix = params.branch_prefix.unwrap_or_else(|| "agent/workspace".to_string());
         validate_workspace_branch_prefix(&branch_prefix)?;
-        if self
-            .spec
-            .get_change(params.system_id, &params.slug)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read spec change: {e}"), None)
-            })?
-            .is_none()
-        {
-            return Err(McpError::invalid_request(
-                format!("no spec change {:?} exists", params.slug),
-                None,
-            ));
+        if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
+            return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
         }
-        let spec_change_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
-                .bind(params.system_id)
-                .bind(&params.slug)
-                .fetch_one(&self.db_pool)
-                .await
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("failed to resolve spec change identity: {e}"),
-                        None,
-                    )
-                })?;
-        let repository_changes = self
-            .spec
-            .list_repository_changes(params.system_id, &params.slug)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read workspace scope: {e}"), None)
-            })?;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
+        let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
         if repository_changes.is_empty() {
-            return Err(McpError::invalid_request(
-                "this change has no implementation repositories in scope",
-                None,
-            ));
+            return Err(McpError::invalid_request("this change has no implementation repositories in scope", None));
         }
-        let snapshots = self
-            .spec
-            .list_change_snapshots(params.system_id, &params.slug)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None)
-            })?;
-        let baselines: HashMap<Uuid, String> = snapshots
-            .into_iter()
-            .map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha))
-            .collect();
+        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None))?;
+        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
         let workspace_id: Uuid = sqlx::query_scalar(
             "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) \
              VALUES ($1, $2, $3, $4, $5, 'CREATING', $6) \
              ON CONFLICT (system_id, spec_change_id, workspace_key) DO UPDATE SET updated_at = now() RETURNING id",
         ).bind(Uuid::new_v4()).bind(params.system_id).bind(spec_change_id).bind(&params.workspace_key).bind(&branch_prefix).bind(&claims.subject)
             .fetch_one(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to create workspace identity: {e}"), None))?;
-        let stored_prefix: String =
-            sqlx::query_scalar("SELECT branch_prefix FROM agent_workspace WHERE id = $1")
-                .bind(workspace_id)
-                .fetch_one(&self.db_pool)
-                .await
-                .map_err(|e| {
-                    McpError::internal_error(
-                        format!("failed to read workspace identity: {e}"),
-                        None,
-                    )
-                })?;
+        let stored_prefix: String = sqlx::query_scalar("SELECT branch_prefix FROM agent_workspace WHERE id = $1").bind(workspace_id).fetch_one(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read workspace identity: {e}"), None))?;
         if stored_prefix != branch_prefix {
-            return Err(McpError::invalid_request(
-                format!(
-                    "workspace_key {:?} already belongs to a workspace with branch_prefix {:?}",
-                    params.workspace_key, stored_prefix
-                ),
-                None,
-            ));
+            return Err(McpError::invalid_request(format!("workspace_key {:?} already belongs to a workspace with branch_prefix {:?}", params.workspace_key, stored_prefix), None));
         }
         let branch_name = format!("{stored_prefix}/{}/{}", params.slug, params.workspace_key);
         for repository_change in &repository_changes {
@@ -6034,146 +4805,58 @@ impl AgentGateway {
         for repository_change in &repository_changes {
             let repo_id = repository_change.repo_id;
             let baseline = baselines.get(&repo_id.as_uuid()).cloned();
-            if let Err(error) = self
-                .create_or_resume_workspace_branch(
-                    &claims,
-                    workspace_id,
-                    repo_id,
-                    &branch_name,
-                    baseline.as_deref(),
-                )
-                .await
-            {
-                self.record_workspace_branch_failure(workspace_id, repo_id, &error)
-                    .await?;
+            if let Err(error) = self.create_or_resume_workspace_branch(&claims, workspace_id, repo_id, &branch_name, baseline.as_deref()).await {
+                self.record_workspace_branch_failure(workspace_id, repo_id, &error).await?;
             }
         }
         let output = self.read_workspace_output(workspace_id).await?;
-        Ok(Json(CreateWorkspaceOutput {
-            workspace_id: output.workspace_id,
-            system_id: output.system_id,
-            slug: output.slug,
-            status: output.status,
-            repositories: output.repositories,
-        }))
+        Ok(Json(CreateWorkspaceOutput { workspace_id: output.workspace_id, system_id: output.system_id, slug: output.slug, status: output.status, repositories: output.repositories }))
     }
 
-    #[tool(
-        name = "get_workspace",
-        description = "Read a durable coordinated workspace and the branch result for each repository"
-    )]
+    #[tool(name = "get_workspace", description = "Read a durable coordinated workspace and the branch result for each repository")]
     async fn get_workspace(
         &self,
         Parameters(params): Parameters<GetWorkspaceParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetWorkspaceOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        let system_id: Uuid =
-            sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1")
-                .bind(params.workspace_id)
-                .fetch_optional(&self.db_pool)
-                .await
-                .map_err(|e| {
-                    McpError::internal_error(format!("failed to resolve workspace: {e}"), None)
-                })?
-                .ok_or_else(|| {
-                    McpError::invalid_request(
-                        format!("no workspace {} exists", params.workspace_id),
-                        None,
-                    )
-                })?;
-        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace")
-            .await?;
-        Ok(Json(
-            self.read_workspace_output_for_claims(&claims, params.workspace_id)
-                .await?,
-        ))
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace").await?;
+        Ok(Json(self.read_workspace_output_for_claims(&claims, params.workspace_id).await?))
     }
 
-    #[tool(
-        name = "get_workspace_context",
-        description = "Return changed files and linked agent tasks for each readable repository in a coordinated workspace"
-    )]
+    #[tool(name = "get_workspace_context", description = "Return changed files and linked agent tasks for each readable repository in a coordinated workspace")]
     async fn get_workspace_context(
         &self,
         Parameters(params): Parameters<GetWorkspaceContextParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetWorkspaceContextOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
-        let system_id: Uuid =
-            sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1")
-                .bind(params.workspace_id)
-                .fetch_optional(&self.db_pool)
-                .await
-                .map_err(|e| {
-                    McpError::internal_error(format!("failed to resolve workspace: {e}"), None)
-                })?
-                .ok_or_else(|| {
-                    McpError::invalid_request(
-                        format!("no workspace {} exists", params.workspace_id),
-                        None,
-                    )
-                })?;
-        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace_context")
-            .await?;
-        let workspace = self
-            .read_workspace_output_for_claims(&claims, params.workspace_id)
-            .await?;
+        let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(params.workspace_id).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
+        self.authorize_system_tool(&claims, system_id, Action::Read, "get_workspace_context").await?;
+        let workspace = self.read_workspace_output_for_claims(&claims, params.workspace_id).await?;
         let mut repositories = Vec::with_capacity(workspace.repositories.len());
         for branch in workspace.repositories {
             let repo_id = RepoId::new(branch.repo_id);
-            let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to inspect workspace repository {repo_id}: {e}"),
-                    None,
-                )
-            })?;
-            let current_oid = refs
-                .iter()
-                .find(|reference| reference.name == format!("refs/heads/{}", branch.branch_name))
-                .map(|reference| reference.target.clone());
+            let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect workspace repository {repo_id}: {e}"), None))?;
+            let current_oid = refs.iter().find(|reference| reference.name == format!("refs/heads/{}", branch.branch_name)).map(|reference| reference.target.clone());
             let files = match (branch.baseline_sha.as_deref(), current_oid.as_ref()) {
                 (Some(baseline), Some(current)) if baseline != current.to_string() => {
-                    let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| {
-                        McpError::internal_error(
-                            format!(
-                                "workspace baseline for repository {repo_id} is not a valid oid"
-                            ),
-                            None,
-                        )
-                    })?;
+                    let baseline_oid = common::Oid::new(baseline.to_string()).map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
                     self.git_backend.diff_tree(repo_id, baseline_oid, current.clone()).await
                         .map_err(|e| McpError::internal_error(format!("failed to compute workspace diff for repository {repo_id}: {e}"), None))?.files.into_iter().map(FileChangeSummary::from).collect()
                 }
                 _ => Vec::new(),
             };
-            let tasks = self
-                .agent_tasks
-                .list_for_repo(repo_id, None)
-                .await
-                .map_err(Self::map_task_error)?
-                .into_iter()
-                .filter(|task| task.repository_change_id == Some(branch.repository_change_id))
-                .map(AgentTaskOutput::from)
-                .collect();
-            repositories.push(WorkspaceRepositoryContextOutput {
-                repo_id: branch.repo_id,
-                repository_change_id: branch.repository_change_id,
-                branch_name: branch.branch_name,
-                baseline_sha: branch.baseline_sha,
-                current_sha: current_oid.map(|oid| oid.to_string()),
-                status: branch.status,
-                files,
-                tasks,
-            });
+            let tasks = self.agent_tasks.list_for_repo(repo_id, None).await.map_err(Self::map_task_error)?.into_iter()
+                .filter(|task| task.repository_change_id == Some(branch.repository_change_id)).map(AgentTaskOutput::from).collect();
+            repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, tasks });
         }
-        Ok(Json(GetWorkspaceContextOutput {
-            workspace_id: workspace.workspace_id,
-            system_id: workspace.system_id,
-            slug: workspace.slug,
-            status: workspace.status,
-            repositories,
-        }))
+        Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
     }
 
     /// Task 1.2 of `openspec/changes/cross-repo-change-set`
@@ -6199,10 +4882,7 @@ impl AgentGateway {
     /// workspace's own `(workspace_id, repo_id)` row is the key, so a repeat
     /// call returns the merge requests already recorded and never opens a
     /// second one anywhere.
-    #[tool(
-        name = "open_change_set",
-        description = "Open one merge request per implementation repository of a coordinated workspace, as one set"
-    )]
+    #[tool(name = "open_change_set", description = "Open one merge request per implementation repository of a coordinated workspace, as one set")]
     async fn open_change_set(
         &self,
         Parameters(params): Parameters<OpenChangeSetParams>,
@@ -6221,27 +4901,11 @@ impl AgentGateway {
                 .await
                 .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
                 .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
-        self.authorize_system_tool(&claims, system_id, Action::Write, "open_change_set")
-            .await?;
+        self.authorize_system_tool(&claims, system_id, Action::Write, "open_change_set").await?;
 
-        self.validate_agent_run_for_system(
-            system_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.validate_agent_run_for_system(system_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(
-                agent_run_id,
-                &claims.subject,
-                "open_change_set",
-                &[],
-                false,
-                false,
-                false,
-            )
-            .await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "open_change_set", &[], false, false, false).await?;
         }
 
         // A base set must belong to the same System: stacking across Systems
@@ -6249,17 +4913,11 @@ impl AgentGateway {
         // one System name merge requests in another.
         let base_merge_requests: HashMap<Uuid, Uuid> = match params.stacked_on_workspace_id {
             Some(base_id) => {
-                let base_system: Option<Uuid> =
-                    sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1")
-                        .bind(base_id)
-                        .fetch_optional(&self.db_pool)
-                        .await
-                        .map_err(|e| {
-                            McpError::internal_error(
-                                format!("failed to resolve the base workspace: {e}"),
-                                None,
-                            )
-                        })?;
+                let base_system: Option<Uuid> = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1")
+                    .bind(base_id)
+                    .fetch_optional(&self.db_pool)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the base workspace: {e}"), None))?;
                 match base_system {
                     None => return Err(McpError::invalid_request(format!("no workspace {base_id} exists to stack on"), None)),
                     Some(other) if other != system_id => {
@@ -6286,19 +4944,12 @@ impl AgentGateway {
         .bind(params.workspace_id)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|e| {
-            McpError::internal_error(format!("failed to read workspace repositories: {e}"), None)
-        })?;
+        .map_err(|e| McpError::internal_error(format!("failed to read workspace repositories: {e}"), None))?;
         if members.is_empty() {
-            return Err(McpError::invalid_request(
-                "this workspace has no repositories to open merge requests in",
-                None,
-            ));
+            return Err(McpError::invalid_request("this workspace has no repositories to open merge requests in", None));
         }
 
-        for (repo_id_raw, _repository_change_id, branch_name, branch_status, existing_mr) in
-            &members
-        {
+        for (repo_id_raw, _repository_change_id, branch_name, branch_status, existing_mr) in &members {
             // Idempotent: this workspace already recorded a merge request for
             // this repository, so return it rather than opening a second.
             if existing_mr.is_some() {
@@ -6319,12 +4970,8 @@ impl AgentGateway {
                 },
                 None => None,
             };
-            if let Err(error) = self
-                .authorize_tool(&claims, repo_id, Action::Write, "open_change_set", None)
-                .await
-            {
-                self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string())
-                    .await?;
+            if let Err(error) = self.authorize_tool(&claims, repo_id, Action::Write, "open_change_set", None).await {
+                self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string()).await?;
                 continue;
             }
             let meta = ProvenanceMeta {
@@ -6343,10 +4990,7 @@ impl AgentGateway {
                 description: &params.description,
                 is_draft: params.is_draft,
             };
-            match self
-                .open_one_merge_request(&claims, kind, "open_change_set", spec, meta)
-                .await
-            {
+            match self.open_one_merge_request(&claims, kind, "open_change_set", spec, meta).await {
                 Ok(mr) => {
                     sqlx::query("UPDATE agent_workspace_repository SET merge_request_id = $3, mr_status = 'OPENED', mr_error = NULL, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2")
                         .bind(params.workspace_id)
@@ -6356,24 +5000,14 @@ impl AgentGateway {
                         .await
                         .map_err(|e| McpError::internal_error(format!("merge request {} was opened but could not be recorded: {e}", mr.id), None))?;
                 }
-                Err(error) => {
-                    self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string())
-                        .await?
-                }
+                Err(error) => self.record_change_set_failure(params.workspace_id, repo_id, &error.to_string()).await?,
             }
         }
 
-        self.read_change_set_output(params.workspace_id, system_id, slug)
-            .await
-            .map(Json)
+        self.read_change_set_output(params.workspace_id, system_id, slug).await.map(Json)
     }
 
-    async fn record_change_set_failure(
-        &self,
-        workspace_id: Uuid,
-        repo_id: RepoId,
-        error: &str,
-    ) -> Result<(), McpError> {
+    async fn record_change_set_failure(&self, workspace_id: Uuid, repo_id: RepoId, error: &str) -> Result<(), McpError> {
         sqlx::query("UPDATE agent_workspace_repository SET mr_status = 'FAILED', mr_error = $3, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2")
             .bind(workspace_id)
             .bind(repo_id.as_uuid())
@@ -6388,20 +5022,8 @@ impl AgentGateway {
     /// Р4): `agent_workspace.status` means branch creation, a different
     /// lifecycle entirely (Р3), and a second stored status would be one more
     /// thing able to disagree with the merge requests themselves.
-    async fn read_change_set_output(
-        &self,
-        workspace_id: Uuid,
-        system_id: Uuid,
-        slug: String,
-    ) -> Result<OpenChangeSetOutput, McpError> {
-        type MemberRow = (
-            Uuid,
-            Uuid,
-            String,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-        );
+    async fn read_change_set_output(&self, workspace_id: Uuid, system_id: Uuid, slug: String) -> Result<OpenChangeSetOutput, McpError> {
+        type MemberRow = (Uuid, Uuid, String, Option<Uuid>, Option<String>, Option<String>);
         let rows: Vec<MemberRow> = sqlx::query_as(
             "SELECT repo_id, repository_change_id, branch_name, merge_request_id, mr_status, mr_error \
              FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id",
@@ -6411,10 +5033,7 @@ impl AgentGateway {
         .await
         .map_err(|e| McpError::internal_error(format!("failed to read the change set: {e}"), None))?;
 
-        let statuses: Vec<&str> = rows
-            .iter()
-            .map(|row| row.4.as_deref().unwrap_or("PENDING"))
-            .collect();
+        let statuses: Vec<&str> = rows.iter().map(|row| row.4.as_deref().unwrap_or("PENDING")).collect();
         let status = if statuses.iter().all(|value| *value == "OPENED") {
             "READY"
         } else if statuses.iter().all(|value| *value == "FAILED") {
@@ -6429,141 +5048,56 @@ impl AgentGateway {
             status: status.to_string(),
             repositories: rows
                 .into_iter()
-                .map(
-                    |(
-                        repo_id,
-                        repository_change_id,
-                        branch_name,
-                        merge_request_id,
-                        mr_status,
-                        mr_error,
-                    )| ChangeSetRepositoryOutput {
-                        repo_id,
-                        repository_change_id,
-                        branch_name,
-                        merge_request_id,
-                        mr_status,
-                        mr_error,
-                    },
-                )
+                .map(|(repo_id, repository_change_id, branch_name, merge_request_id, mr_status, mr_error)| ChangeSetRepositoryOutput {
+                    repo_id,
+                    repository_change_id,
+                    branch_name,
+                    merge_request_id,
+                    mr_status,
+                    mr_error,
+                })
                 .collect(),
         })
     }
 
-    async fn create_or_resume_workspace_branch(
-        &self,
-        claims: &Claims,
-        workspace_id: Uuid,
-        repo_id: RepoId,
-        branch_name: &str,
-        baseline_sha: Option<&str>,
-    ) -> Result<(), McpError> {
-        self.authorize_tool(claims, repo_id, Action::Write, "create_workspace", None)
-            .await?;
-        let Some(baseline_sha) = baseline_sha else {
-            return Err(McpError::invalid_request(
-                format!("repository {repo_id} has no immutable snapshot baseline"),
-                None,
-            ));
-        };
-        let baseline = common::Oid::new(baseline_sha.to_string()).map_err(|_| {
-            McpError::invalid_request(
-                format!("snapshot baseline for repository {repo_id} is not a valid oid"),
-                None,
-            )
-        })?;
+    async fn create_or_resume_workspace_branch(&self, claims: &Claims, workspace_id: Uuid, repo_id: RepoId, branch_name: &str, baseline_sha: Option<&str>) -> Result<(), McpError> {
+        self.authorize_tool(claims, repo_id, Action::Write, "create_workspace", None).await?;
+        let Some(baseline_sha) = baseline_sha else { return Err(McpError::invalid_request(format!("repository {repo_id} has no immutable snapshot baseline"), None)); };
+        let baseline = common::Oid::new(baseline_sha.to_string()).map_err(|_| McpError::invalid_request(format!("snapshot baseline for repository {repo_id} is not a valid oid"), None))?;
         let ref_name = format!("refs/heads/{branch_name}");
-        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| {
-            McpError::internal_error(
-                format!("failed to inspect repository {repo_id} refs: {e}"),
-                None,
-            )
-        })?;
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect repository {repo_id} refs: {e}"), None))?;
         if let Some(existing) = refs.iter().find(|reference| reference.name == ref_name) {
-            if existing.target == baseline {
-                self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha)
-                    .await?;
-                return Ok(());
-            }
+            if existing.target == baseline { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; return Ok(()); }
             return Err(McpError::invalid_request(format!("branch {branch_name:?} already exists at a different commit in repository {repo_id}"), None));
         }
         let zero = common::Oid::new("0".repeat(40)).expect("zero oid is valid");
-        match self
-            .git_backend
-            .update_ref(repo_id, &ref_name, zero, baseline.clone())
-            .await
-        {
-            Ok(()) => {
-                self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha)
-                    .await?;
-                Ok(())
-            }
+        match self.git_backend.update_ref(repo_id, &ref_name, zero, baseline.clone()).await {
+            Ok(()) => { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; Ok(()) }
             Err(error) => {
-                let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| {
-                    McpError::internal_error(
-                        format!("branch creation failed and ref recheck failed: {e}"),
-                        None,
-                    )
-                })?;
-                if refs
-                    .iter()
-                    .any(|reference| reference.name == ref_name && reference.target == baseline)
-                {
-                    self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha)
-                        .await?;
-                    Ok(())
-                } else {
-                    Err(McpError::invalid_request(
-                        format!(
-                            "failed to create workspace branch in repository {repo_id}: {error}"
-                        ),
-                        None,
-                    ))
-                }
+                let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("branch creation failed and ref recheck failed: {e}"), None))?;
+                if refs.iter().any(|reference| reference.name == ref_name && reference.target == baseline) { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; Ok(()) }
+                else { Err(McpError::invalid_request(format!("failed to create workspace branch in repository {repo_id}: {error}"), None)) }
             }
         }
     }
 
-    async fn mark_workspace_branch_created(
-        &self,
-        workspace_id: Uuid,
-        repo_id: RepoId,
-        baseline_sha: &str,
-    ) -> Result<(), McpError> {
+    async fn mark_workspace_branch_created(&self, workspace_id: Uuid, repo_id: RepoId, baseline_sha: &str) -> Result<(), McpError> {
         sqlx::query("UPDATE agent_workspace_repository SET status = 'CREATED', baseline_sha = $3, error = NULL, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2").bind(workspace_id).bind(repo_id.as_uuid()).bind(baseline_sha).execute(&self.db_pool).await
             .map_err(|e| McpError::internal_error(format!("failed to persist created workspace branch: {e}"), None))?;
         Ok(())
     }
 
-    async fn record_workspace_branch_failure(
-        &self,
-        workspace_id: Uuid,
-        repo_id: RepoId,
-        error: &McpError,
-    ) -> Result<(), McpError> {
+    async fn record_workspace_branch_failure(&self, workspace_id: Uuid, repo_id: RepoId, error: &McpError) -> Result<(), McpError> {
         sqlx::query("UPDATE agent_workspace_repository SET status = 'FAILED', error = $3, updated_at = now() WHERE workspace_id = $1 AND repo_id = $2").bind(workspace_id).bind(repo_id.as_uuid()).bind(error.to_string()).execute(&self.db_pool).await
             .map_err(|e| McpError::internal_error(format!("failed to persist workspace branch failure: {e}"), None))?;
         Ok(())
     }
 
-    async fn read_workspace_output(
-        &self,
-        workspace_id: Uuid,
-    ) -> Result<GetWorkspaceOutput, McpError> {
+    async fn read_workspace_output(&self, workspace_id: Uuid) -> Result<GetWorkspaceOutput, McpError> {
         type WorkspaceRow = (Uuid, Uuid, String, String, String, String);
         let (id, system_id, slug, workspace_key, branch_prefix, _status): WorkspaceRow = sqlx::query_as("SELECT w.id, w.system_id, c.slug, w.workspace_key, w.branch_prefix, w.status FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id WHERE w.id = $1").bind(workspace_id).fetch_optional(&self.db_pool).await
             .map_err(|e| McpError::internal_error(format!("failed to read workspace: {e}"), None))?.ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", workspace_id), None))?;
-        type BranchRow = (
-            Uuid,
-            Uuid,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-        );
+        type BranchRow = (Uuid, Uuid, String, Option<String>, String, Option<String>, Option<Uuid>, Option<String>, Option<String>);
         let rows: Vec<BranchRow> = sqlx::query_as("SELECT repo_id, repository_change_id, branch_name, baseline_sha, status, error, merge_request_id, mr_status, mr_error FROM agent_workspace_repository WHERE workspace_id = $1 ORDER BY repo_id").bind(workspace_id).fetch_all(&self.db_pool).await
             .map_err(|e| McpError::internal_error(format!("failed to read workspace branches: {e}"), None))?;
         // Branch-creation readiness only -- deliberately independent of
@@ -6571,79 +5105,17 @@ impl AgentGateway {
         // readiness are 1.2/1.3's own concern, computed live from the
         // merge requests themselves, never cached onto this workspace row.
         let statuses: Vec<&str> = rows.iter().map(|row| row.4.as_str()).collect();
-        let status = if statuses.iter().all(|value| *value == "CREATED") {
-            "READY"
-        } else if statuses.iter().all(|value| *value == "PENDING") {
-            "CREATING"
-        } else if statuses.iter().all(|value| *value == "FAILED") {
-            "FAILED"
-        } else {
-            "PARTIAL"
-        };
-        sqlx::query("UPDATE agent_workspace SET status = $2, updated_at = now() WHERE id = $1")
-            .bind(workspace_id)
-            .bind(status)
-            .execute(&self.db_pool)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to update workspace status: {e}"), None)
-            })?;
-        Ok(GetWorkspaceOutput {
-            workspace_id: id,
-            system_id,
-            slug,
-            workspace_key,
-            branch_prefix,
-            status: status.to_string(),
-            repositories: rows
-                .into_iter()
-                .map(
-                    |(
-                        repo_id,
-                        repository_change_id,
-                        branch_name,
-                        baseline_sha,
-                        status,
-                        error,
-                        merge_request_id,
-                        mr_status,
-                        mr_error,
-                    )| WorkspaceBranchOutput {
-                        repo_id,
-                        repository_change_id,
-                        branch_name,
-                        baseline_sha,
-                        status,
-                        error,
-                        merge_request_id,
-                        mr_status,
-                        mr_error,
-                    },
-                )
-                .collect(),
-        })
+        let status = if statuses.iter().all(|value| *value == "CREATED") { "READY" } else if statuses.iter().all(|value| *value == "PENDING") { "CREATING" } else if statuses.iter().all(|value| *value == "FAILED") { "FAILED" } else { "PARTIAL" };
+        sqlx::query("UPDATE agent_workspace SET status = $2, updated_at = now() WHERE id = $1").bind(workspace_id).bind(status).execute(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to update workspace status: {e}"), None))?;
+        Ok(GetWorkspaceOutput { workspace_id: id, system_id, slug, workspace_key, branch_prefix, status: status.to_string(), repositories: rows.into_iter().map(|(repo_id, repository_change_id, branch_name, baseline_sha, status, error, merge_request_id, mr_status, mr_error)| WorkspaceBranchOutput { repo_id, repository_change_id, branch_name, baseline_sha, status, error, merge_request_id, mr_status, mr_error }).collect() })
     }
 
-    async fn read_workspace_output_for_claims(
-        &self,
-        claims: &Claims,
-        workspace_id: Uuid,
-    ) -> Result<GetWorkspaceOutput, McpError> {
+    async fn read_workspace_output_for_claims(&self, claims: &Claims, workspace_id: Uuid) -> Result<GetWorkspaceOutput, McpError> {
         let mut output = self.read_workspace_output(workspace_id).await?;
         let mut readable = Vec::with_capacity(output.repositories.len());
         for repository in output.repositories {
-            if self
-                .authorizer
-                .enforce(
-                    claims,
-                    Resource::Repository(RepoId::new(repository.repo_id)),
-                    Action::Read,
-                )
-                .await
-                .is_ok()
-            {
-                readable.push(repository);
-            }
+            if self.authorizer.enforce(claims, Resource::Repository(RepoId::new(repository.repo_id)), Action::Read).await.is_ok() { readable.push(repository); }
         }
         output.repositories = readable;
         Ok(output)
@@ -6652,10 +5124,7 @@ impl AgentGateway {
     /// Lists the entries at `path` in a repository at a given ref — the
     /// same `GitBackend::list_tree` call `apps/server::browse::get_tree`
     /// makes over REST, now over MCP.
-    #[tool(
-        name = "get_repo_tree",
-        description = "List the files and directories at a path in a repository, at a given ref (default branch if omitted)"
-    )]
+    #[tool(name = "get_repo_tree", description = "List the files and directories at a path in a repository, at a given ref (default branch if omitted)")]
     async fn get_repo_tree(
         &self,
         Parameters(params): Parameters<GetRepoTreeParams>,
@@ -6663,45 +5132,22 @@ impl AgentGateway {
     ) -> Result<Json<GetRepoTreeOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "get_repo_tree",
-            Some(&params.path),
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_repo_tree", Some(&params.path)).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.list_tree(repo_id, oid, &params.path).await {
             Ok(Some(entries)) => Ok(Json(GetRepoTreeOutput {
-                entries: entries
-                    .into_iter()
-                    .map(|e| TreeEntrySummary {
-                        name: e.name,
-                        oid: e.oid.to_string(),
-                        is_dir: e.is_dir,
-                    })
-                    .collect(),
+                entries: entries.into_iter().map(|e| TreeEntrySummary { name: e.name, oid: e.oid.to_string(), is_dir: e.is_dir }).collect(),
             })),
-            Ok(None) => Err(McpError::invalid_request(
-                "path not found, or not a directory",
-                None,
-            )),
-            Err(e) => Err(McpError::internal_error(
-                format!("failed to list tree: {e}"),
-                None,
-            )),
+            Ok(None) => Err(McpError::invalid_request("path not found, or not a directory", None)),
+            Err(e) => Err(McpError::internal_error(format!("failed to list tree: {e}"), None)),
         }
     }
 
     /// Reads one file's content at a given ref — the same
     /// `GitBackend::read_blob_at_path` call `apps/server::browse::get_blob`
     /// makes over REST, now over MCP.
-    #[tool(
-        name = "get_file_content",
-        description = "Read one file's content from a repository, at a given ref (default branch if omitted)"
-    )]
+    #[tool(name = "get_file_content", description = "Read one file's content from a repository, at a given ref (default branch if omitted)")]
     async fn get_file_content(
         &self,
         Parameters(params): Parameters<GetFileContentParams>,
@@ -6709,21 +5155,10 @@ impl AgentGateway {
     ) -> Result<Json<GetFileContentOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "get_file_content",
-            Some(&params.path),
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_file_content", Some(&params.path)).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
-        match self
-            .git_backend
-            .read_blob_at_path(repo_id, oid, &params.path)
-            .await
-        {
+        match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
             Ok(Some(bytes)) => {
                 // Same heuristic `browse.rs`'s own `get_blob` uses (NUL
                 // byte, OR a known binary/preview-only extension via
@@ -6731,24 +5166,12 @@ impl AgentGateway {
                 // -- a file's "binary" classification must never disagree
                 // between the two.
                 let looks_binary = git::has_binary_extension(&params.path) || bytes.contains(&0);
-                let content = if looks_binary {
-                    None
-                } else {
-                    String::from_utf8(bytes.clone()).ok()
-                };
+                let content = if looks_binary { None } else { String::from_utf8(bytes.clone()).ok() };
                 let is_binary = looks_binary || content.is_none();
-                Ok(Json(GetFileContentOutput {
-                    path: params.path,
-                    size: bytes.len(),
-                    is_binary,
-                    content,
-                }))
+                Ok(Json(GetFileContentOutput { path: params.path, size: bytes.len(), is_binary, content }))
             }
             Ok(None) => Err(McpError::invalid_request("path not found", None)),
-            Err(e) => Err(McpError::internal_error(
-                format!("failed to read blob: {e}"),
-                None,
-            )),
+            Err(e) => Err(McpError::internal_error(format!("failed to read blob: {e}"), None)),
         }
     }
 
@@ -6758,10 +5181,7 @@ impl AgentGateway {
     /// permission-leaking retrieval applies here exactly as much as it
     /// does to the REST route: tantivy has no concept of the org tree, so
     /// a hit from a repo the caller cannot read must never be returned).
-    #[tool(
-        name = "search_commits",
-        description = "Full-text search over commit messages and authors, ACL-filtered to what the caller can read"
-    )]
+    #[tool(name = "search_commits", description = "Full-text search over commit messages and authors, ACL-filtered to what the caller can read")]
     async fn search_commits(
         &self,
         Parameters(params): Parameters<SearchCommitsParams>,
@@ -6772,10 +5192,7 @@ impl AgentGateway {
         if params.q.trim().is_empty() {
             return Err(McpError::invalid_request("q must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEARCH_DEFAULT_LIMIT)
-            .clamp(1, SEARCH_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, SEARCH_MAX_LIMIT);
         let repo_id = params.repo_id.map(RepoId::new);
 
         let candidates = self
@@ -6788,12 +5205,7 @@ impl AgentGateway {
             if hits.len() >= limit {
                 break;
             }
-            if self
-                .authorizer
-                .enforce(&claims, Resource::Repository(hit.repo_id), Action::Read)
-                .await
-                .is_err()
-            {
+            if self.authorizer.enforce(&claims, Resource::Repository(hit.repo_id), Action::Read).await.is_err() {
                 // Not an error worth surfacing -- a caller without read
                 // access to a matched repo is the expected, common case
                 // for any broad query, exactly matching search_api's own
@@ -6833,33 +5245,19 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchCommitsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_commits",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_commits", None).await?;
 
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_MAX_LIMIT);
 
         let mut query_embedding = self
             .embedder
             .embed(std::slice::from_ref(&params.query))
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to embed the query: {e}"), None)
-            })?;
-        let query_vector = query_embedding.pop().ok_or_else(|| {
-            McpError::internal_error("embedder returned no vector for the query", None)
-        })?;
+            .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?;
+        let query_vector = query_embedding.pop().ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
 
         let hits = self
             .vector_index
@@ -6867,15 +5265,7 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("semantic search failed: {e}"), None))?;
 
-        Ok(Json(SemanticSearchCommitsOutput {
-            hits: hits
-                .into_iter()
-                .map(|h| SemanticCommitHit {
-                    sha: h.sha,
-                    distance: h.distance,
-                })
-                .collect(),
-        }))
+        Ok(Json(SemanticSearchCommitsOutput { hits: hits.into_iter().map(|h| SemanticCommitHit { sha: h.sha, distance: h.distance }).collect() }))
     }
 
     /// GPT-10a / OpenSpec `semantic-file-search`: find files by meaning,
@@ -6895,21 +5285,11 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchFilesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_files",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_files", None).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_FILES_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_FILES_MAX_LIMIT);
         let query = format!("query: {}", params.query);
         let query_embedding = self
             .embedder
@@ -6918,25 +5298,14 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                McpError::internal_error("embedder returned no vector for the query", None)
-            })?;
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
         let hits = self
             .vector_index
             .search_files(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("semantic file search failed: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("semantic file search failed: {e}"), None))?;
         Ok(Json(SemanticSearchFilesOutput {
-            hits: hits
-                .into_iter()
-                .map(|hit| SemanticFileHitOutput {
-                    path: hit.path,
-                    blob_oid: hit.blob_oid,
-                    distance: hit.distance,
-                })
-                .collect(),
+            hits: hits.into_iter().map(|hit| SemanticFileHitOutput { path: hit.path, blob_oid: hit.blob_oid, distance: hit.distance }).collect(),
         }))
     }
 
@@ -6955,21 +5324,11 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchMergeRequestsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_merge_requests",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_merge_requests", None).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_MRS_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_MRS_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_MRS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_MRS_MAX_LIMIT);
         let query = format!("query: {}", params.query);
         let query_embedding = self
             .embedder
@@ -6978,16 +5337,12 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                McpError::internal_error("embedder returned no vector for the query", None)
-            })?;
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
         let hits = self
             .vector_index
             .search_merge_requests(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("semantic Merge Request search failed: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("semantic Merge Request search failed: {e}"), None))?;
         Ok(Json(SemanticSearchMergeRequestsOutput {
             hits: hits
                 .into_iter()
@@ -7017,21 +5372,11 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchSpecificationsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_specifications",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_specifications", None).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_SPECS_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_SPECS_MAX_LIMIT);
         let query = format!("query: {}", params.query);
         let query_embedding = self
             .embedder
@@ -7040,16 +5385,12 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                McpError::internal_error("embedder returned no vector for the query", None)
-            })?;
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
         let hits = self
             .vector_index
             .search_spec_requirements(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("semantic OpenSpec search failed: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("semantic OpenSpec search failed: {e}"), None))?;
         Ok(Json(SemanticSearchSpecificationsOutput {
             hits: hits
                 .into_iter()
@@ -7080,21 +5421,11 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchArchitectureOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_architecture",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_architecture", None).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_ARCH_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_ARCH_MAX_LIMIT);
         let query = format!("query: {}", params.query);
         let query_embedding = self
             .embedder
@@ -7103,21 +5434,12 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                McpError::internal_error("embedder returned no vector for the query", None)
-            })?;
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
         let hits = self
             .vector_index
-            .search_architecture_elements(
-                repo_id,
-                self.embedder.model_id(),
-                &query_embedding,
-                limit,
-            )
+            .search_architecture_elements(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("semantic architecture search failed: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("semantic architecture search failed: {e}"), None))?;
         Ok(Json(SemanticSearchArchitectureOutput {
             hits: hits
                 .into_iter()
@@ -7148,21 +5470,11 @@ impl AgentGateway {
     ) -> Result<Json<SemanticSearchDecisionsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "semantic_search_decisions",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_decisions", None).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
-        let limit = params
-            .limit
-            .unwrap_or(SEMANTIC_SEARCH_DECISIONS_DEFAULT_LIMIT)
-            .clamp(1, SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(SEMANTIC_SEARCH_DECISIONS_DEFAULT_LIMIT).clamp(1, SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT);
         let query = format!("query: decision rationale {}", params.query);
         let query_embedding = self
             .embedder
@@ -7171,16 +5483,12 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to embed the query: {e}"), None))?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                McpError::internal_error("embedder returned no vector for the query", None)
-            })?;
+            .ok_or_else(|| McpError::internal_error("embedder returned no vector for the query", None))?;
         let hits = self
             .vector_index
             .search_decision_records(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("semantic decision search failed: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("semantic decision search failed: {e}"), None))?;
         Ok(Json(SemanticSearchDecisionsOutput {
             hits: hits
                 .into_iter()
@@ -7232,55 +5540,15 @@ impl AgentGateway {
         // `Write` too) — the image allowlist and per-principal quota
         // below are what actually close the hole until a strict-mode
         // authorization flag (a later task) lands.
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Write,
-            "validate_proposed_change",
-            None,
-        )
-        .await?;
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(
-                agent_run_id,
-                &claims.subject,
-                "validate_proposed_change",
-                &[],
-                false,
-                false,
-                false,
-            )
-            .await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "validate_proposed_change", &[], false, false, false).await?;
         }
 
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let meta = ProvenanceMeta {
-            model_id: params.model_id.clone(),
-            session_id: Self::session_id_header(&parts),
-            prompt_hash: params.prompt_hash.clone(),
-            agent_run_id: params.agent_run_id,
-            ..Default::default()
-        };
-        self.run_validation(
-            repo_id,
-            sha,
-            &params.image,
-            &params.command,
-            params.timeout_seconds,
-            &claims.subject,
-            kind,
-            "validate_proposed_change",
-            &meta,
-        )
-        .await
-        .map(Json)
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
+        self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
     }
 
     /// NF-24: the real allowlist-enforcement + job-running +
@@ -7317,10 +5585,7 @@ impl AgentGateway {
         // visibly does nothing, never one that silently runs anything a
         // caller names.
         if !self.image_allowlist.iter().any(|allowed| allowed == image) {
-            return Err(McpError::invalid_request(
-                format!("image {image:?} is not on the configured validation image allowlist"),
-                None,
-            ));
+            return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
         let sandbox_profile = if let Some(agent_run_id) = meta.agent_run_id {
             sqlx::query_scalar::<_, Option<String>>(
@@ -7341,9 +5606,7 @@ impl AgentGateway {
         // every exit path, including an early `?` below.
         let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
             .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
-        let timeout_secs = timeout_seconds
-            .unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS)
-            .clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
+        let timeout_secs = timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
 
         let clone_url = self.git_clone_url(repo_id).await?;
 
@@ -7361,29 +5624,12 @@ impl AgentGateway {
             subject,
             "validate_proposed_change (ephemeral)",
             Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
-            auth::pat::AgentScope {
-                repo_ids: Some(vec![repo_id]),
-                path_globs: None,
-                tool_allowlist: None,
-                agent_run_id: None,
-            },
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
         )
         .await
-        .map_err(|e| {
-            McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None)
-        })?;
+        .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self
-            .run_validation_job(
-                &clone_url,
-                &job_pat.token,
-                sha.as_str(),
-                image,
-                command,
-                timeout_secs,
-                &sandbox_profile,
-            )
-            .await;
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, timeout_secs, &sandbox_profile).await;
 
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
@@ -7398,16 +5644,7 @@ impl AgentGateway {
             Ok(output) => output.outcome.clone(),
             Err(e) => format!("error: {e}"),
         };
-        self.record_provenance(
-            repo_id,
-            subject,
-            kind,
-            action,
-            sha.as_str(),
-            Some(&outcome),
-            meta,
-        )
-        .await;
+        self.record_provenance(repo_id, subject, kind, action, sha.as_str(), Some(&outcome), meta).await;
 
         // NF-6 (`tasks/new_features_plan.md`): the same `mr_status_check`
         // row `apps/server::check_runs::report_check_run`'s own inbound
@@ -7420,25 +5657,10 @@ impl AgentGateway {
         // validation Job that already ran.
         let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
         let details = match &result {
-            Ok(output) => {
-                serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs })
-            }
+            Ok(output) => serde_json::json!({ "outcome": outcome, "sandbox_profile": output.sandbox_profile, "logs": output.logs }),
             Err(_) => serde_json::json!({ "outcome": outcome }),
         };
-        if let Err(e) = self
-            .check_runs
-            .upsert_check_run(
-                repo_id,
-                &sha,
-                "agent/validate",
-                check_status,
-                Some(check_conclusion),
-                details,
-                None,
-                &[],
-            )
-            .await
-        {
+        if let Err(e) = self.check_runs.upsert_check_run(repo_id, &sha, "agent/validate", check_status, Some(check_conclusion), details, None, &[]).await {
             tracing::error!(error = %e, repo_id = %repo_id, sha = %sha, "failed to record the agent/validate check run");
         }
 
@@ -7489,30 +5711,15 @@ impl AgentGateway {
             return Err(McpError::invalid_request("files must not be empty", None));
         }
         for file in &params.files {
-            self.authorize_tool(
-                &claims,
-                repo_id,
-                Action::Write,
-                "propose_file_change",
-                Some(&file.path),
-            )
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
         }
 
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
-        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id)
-            .await?;
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
         if let Some(agent_run_id) = params.agent_run_id {
-            let (paths, contains_deletion, contains_binary, changes_permission_mode) =
-                policy_file_facts(&params.files);
+            let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
             self.enforce_run_policy(
                 agent_run_id,
                 &claims.subject,
@@ -7526,10 +5733,7 @@ impl AgentGateway {
         }
 
         if params.new_branch.is_empty() {
-            return Err(McpError::invalid_request(
-                "new_branch must not be empty",
-                None,
-            ));
+            return Err(McpError::invalid_request("new_branch must not be empty", None));
         }
 
         let ops = file_ops(&params.files)?;
@@ -7539,35 +5743,19 @@ impl AgentGateway {
             .git_backend
             .write_tree_with_files(repo_id, base_oid.clone(), &ops)
             .await
-            .map_err(|e| {
-                McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None)
-            })?;
-        let signature = git::Signature {
-            name: params.author_name,
-            email: params.author_email,
-        };
+            .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
+        let signature = git::Signature { name: params.author_name, email: params.author_email };
         let commit = self
             .git_backend
             .create_commit(repo_id, new_tree, &[base_oid], signature, &params.message)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to create the proposed commit: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to create the proposed commit: {e}"), None))?;
 
         let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
         let ref_name = format!("refs/heads/{}", params.new_branch);
-        self.git_backend
-            .update_ref(repo_id, &ref_name, zero, commit.clone())
-            .await
-            .map_err(|e| {
-                McpError::invalid_request(
-                    format!(
-                        "failed to create branch {:?} (it may already exist): {e}",
-                        params.new_branch
-                    ),
-                    None,
-                )
-            })?;
+        self.git_backend.update_ref(repo_id, &ref_name, zero, commit.clone()).await.map_err(|e| {
+            McpError::invalid_request(format!("failed to create branch {:?} (it may already exist): {e}", params.new_branch), None)
+        })?;
 
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
@@ -7579,21 +5767,9 @@ impl AgentGateway {
             commit_sha: Some(commit.to_string()),
             ..Default::default()
         };
-        self.record_provenance(
-            repo_id,
-            &claims.subject,
-            kind,
-            "propose_file_change",
-            &params.new_branch,
-            None,
-            &meta,
-        )
-        .await;
+        self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
 
-        Ok(Json(ProposeFileChangeOutput {
-            commit: commit.to_string(),
-            branch: params.new_branch,
-        }))
+        Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: params.new_branch }))
     }
 
     /// Adds the next commit to a branch owned by a durable coordinated
@@ -7627,46 +5803,37 @@ impl AgentGateway {
             .await?;
         }
 
-        self.validate_agent_run(
-            repo_id,
-            Some(params.agent_run_id),
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.validate_agent_run(repo_id, Some(params.agent_run_id), &claims.subject, claims.agent_scope.agent_run_id)
+            .await?;
         let run = self
             .agent_runs
             .get(params.agent_run_id)
             .await
             .map_err(Self::map_agent_run_error)?;
-        let (repository_change_id, branch_name, _baseline_sha, branch_status): (
-            Uuid,
-            String,
-            Option<String>,
-            String,
-        ) = sqlx::query_as(
-            "SELECT awr.repository_change_id, awr.branch_name, awr.baseline_sha, awr.status
+        let (repository_change_id, branch_name, _baseline_sha, branch_status):
+            (Uuid, String, Option<String>, String) = sqlx::query_as(
+                "SELECT awr.repository_change_id, awr.branch_name, awr.baseline_sha, awr.status
                  FROM agent_workspace_repository awr
                  JOIN agent_workspace aw ON aw.id = awr.workspace_id
                  WHERE awr.workspace_id = $1 AND awr.repo_id = $2 AND aw.created_by = $3",
-        )
-        .bind(params.workspace_id)
-        .bind(repo_id.as_uuid())
-        .bind(&claims.subject)
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to resolve owned workspace branch: {error}"),
-                None,
             )
-        })?
-        .ok_or_else(|| {
-            McpError::invalid_request(
-                "workspace branch is not owned by this subject in this repository",
-                None,
-            )
-        })?;
+            .bind(params.workspace_id)
+            .bind(repo_id.as_uuid())
+            .bind(&claims.subject)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(
+                    format!("failed to resolve owned workspace branch: {error}"),
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "workspace branch is not owned by this subject in this repository",
+                    None,
+                )
+            })?;
         if branch_status != "CREATED" {
             return Err(McpError::invalid_request(
                 format!("workspace branch is not ready (status: {branch_status})"),
@@ -7680,12 +5847,15 @@ impl AgentGateway {
             ));
         }
         if let Some(agent_task_id) = run.agent_task_id {
-            self.validate_artifact_trace(repo_id, Some(repository_change_id), Some(agent_task_id))
-                .await?;
+            self.validate_artifact_trace(
+                repo_id,
+                Some(repository_change_id),
+                Some(agent_task_id),
+            )
+            .await?;
         }
 
-        let (paths, contains_deletion, contains_binary, changes_permission_mode) =
-            policy_file_facts(&params.files);
+        let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
         self.enforce_run_policy(
             params.agent_run_id,
             &claims.subject,
@@ -7697,19 +5867,11 @@ impl AgentGateway {
         )
         .await?;
 
-        let expected_old_sha = common::Oid::new(params.expected_old_sha.clone()).map_err(|_| {
-            McpError::invalid_request("expected_old_sha must be a valid commit sha", None)
+        let expected_old_sha = common::Oid::new(params.expected_old_sha.clone())
+            .map_err(|_| McpError::invalid_request("expected_old_sha must be a valid commit sha", None))?;
+        let default_branch = self.git_backend.resolve_head(repo_id).await.map_err(|error| {
+            McpError::internal_error(format!("failed to resolve repository HEAD: {error}"), None)
         })?;
-        let default_branch = self
-            .git_backend
-            .resolve_head(repo_id)
-            .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to resolve repository HEAD: {error}"),
-                    None,
-                )
-            })?;
         if default_branch.as_deref() == Some(branch_name.as_str()) {
             return Err(McpError::invalid_request(
                 "workspace branch cannot be the repository default branch",
@@ -7717,9 +5879,11 @@ impl AgentGateway {
             ));
         }
         let ref_name = format!("refs/heads/{branch_name}");
-        let refs = self.git_backend.list_refs(repo_id).await.map_err(|error| {
-            McpError::internal_error(format!("failed to inspect workspace branch: {error}"), None)
-        })?;
+        let refs = self
+            .git_backend
+            .list_refs(repo_id)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect workspace branch: {error}"), None))?;
         let current = refs
             .iter()
             .find(|reference| reference.name == ref_name)
@@ -7815,10 +5979,7 @@ impl AgentGateway {
     /// (opening an MR is a metadata row, not a push — the branch it
     /// references already had to exist, created under whatever
     /// authorization *that* required).
-    #[tool(
-        name = "open_merge_request",
-        description = "Open a Merge Request from an existing branch, defaulting to a draft (structurally unmergeable until a human marks it ready)"
-    )]
+    #[tool(name = "open_merge_request", description = "Open a Merge Request from an existing branch, defaulting to a draft (structurally unmergeable until a human marks it ready)")]
     async fn open_merge_request(
         &self,
         Parameters(params): Parameters<OpenMergeRequestParams>,
@@ -7826,32 +5987,15 @@ impl AgentGateway {
     ) -> Result<Json<OpenMergeRequestOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "open_merge_request", None).await?;
 
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(
-                agent_run_id,
-                &claims.subject,
-                "open_merge_request",
-                &[],
-                false,
-                false,
-                false,
-            )
-            .await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "open_merge_request", &[], false, false, false).await?;
         }
 
-        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id)
-            .await?;
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
@@ -7873,8 +6017,7 @@ impl AgentGateway {
                 OpenMergeRequestSpec {
                     repo_id,
                     source_branch: &params.source_branch,
-                    target_branch: (!params.target_branch.is_empty())
-                        .then_some(params.target_branch.as_str()),
+                    target_branch: (!params.target_branch.is_empty()).then_some(params.target_branch.as_str()),
                     stacked_on_mr_id: params.stacked_on_mr_id,
                     title: &params.title,
                     description: &params.description,
@@ -7884,10 +6027,7 @@ impl AgentGateway {
             )
             .await?;
 
-        Ok(Json(OpenMergeRequestOutput {
-            id: mr.id,
-            is_draft: mr.is_draft,
-        }))
+        Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
 
     /// Opens one repository's merge request: target-branch derivation, the
@@ -7912,13 +6052,7 @@ impl AgentGateway {
         let target_branch = if let Some(parent_id) = spec.stacked_on_mr_id {
             let parent = self.owned_mr(repo_id, parent_id).await?;
             if parent.status != MergeRequestStatus::Open {
-                return Err(McpError::invalid_request(
-                    format!(
-                        "cannot stack on merge request {parent_id}: not open (status: {})",
-                        parent.status.as_str()
-                    ),
-                    None,
-                ));
+                return Err(McpError::invalid_request(format!("cannot stack on merge request {parent_id}: not open (status: {})", parent.status.as_str()), None));
             }
             parent.source_branch
         } else if let Some(branch) = spec.target_branch {
@@ -7926,44 +6060,21 @@ impl AgentGateway {
         } else {
             match self.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) => branch,
-                Ok(None) => {
-                    return Err(McpError::invalid_request(
-                        "this repository has no commits yet (HEAD is unborn)",
-                        None,
-                    ))
-                }
-                Err(e) => {
-                    return Err(McpError::internal_error(
-                        format!("failed to resolve HEAD: {e}"),
-                        None,
-                    ))
-                }
+                Ok(None) => return Err(McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None)),
+                Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
             }
         };
         if spec.source_branch == target_branch {
-            return Err(McpError::invalid_request(
-                "source and target cannot be the same branch",
-                None,
-            ));
+            return Err(McpError::invalid_request("source and target cannot be the same branch", None));
         }
         // Same real existence check the REST route makes (`resolve_branch_tip`)
         // -- an MR referencing a branch that doesn't actually exist is a
         // caller mistake worth rejecting now, not a broken MR discovered later.
-        let refs = self
-            .git_backend
-            .list_refs(repo_id)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
-        for (label, branch) in [
-            ("source_branch", spec.source_branch),
-            ("target_branch", target_branch.as_str()),
-        ] {
+        let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        for (label, branch) in [("source_branch", spec.source_branch), ("target_branch", target_branch.as_str())] {
             let ref_name = format!("refs/heads/{branch}");
             if !refs.iter().any(|r| r.name == ref_name) {
-                return Err(McpError::invalid_request(
-                    format!("{label} {branch:?} does not exist in this repository"),
-                    None,
-                ));
+                return Err(McpError::invalid_request(format!("{label} {branch:?} does not exist in this repository"), None));
             }
         }
 
@@ -7982,9 +6093,7 @@ impl AgentGateway {
                 spec.stacked_on_mr_id,
             )
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to open the merge request: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;
 
         // The MCP path owns the metadata insert directly, so it must also
         // publish the same outbox event as the REST route. Without this row
@@ -8000,30 +6109,19 @@ impl AgentGateway {
             "source_repo_id": mr.source_repo_id.to_string(),
             "source_branch": mr.source_branch,
         });
-        if let Err(e) = sqlx::query(
-            "INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(repo_id.as_uuid())
-        .bind("merge-request-opened")
-        .bind(mr.id.to_string())
-        .bind(opened_event)
-        .execute(&self.db_pool)
-        .await
+        if let Err(e) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind("merge-request-opened")
+            .bind(mr.id.to_string())
+            .bind(opened_event)
+            .execute(&self.db_pool)
+            .await
         {
             tracing::error!(error = %e, mr_id = %mr.id, "agent opened merge request but failed to record its outbox event");
         }
 
         meta.merge_request_id = Some(mr.id);
-        self.record_provenance(
-            repo_id,
-            &claims.subject,
-            kind,
-            tool,
-            &mr.id.to_string(),
-            None,
-            &meta,
-        )
-        .await;
+        self.record_provenance(repo_id, &claims.subject, kind, tool, &mr.id.to_string(), None, &meta).await;
 
         Ok(mr)
     }
@@ -8032,19 +6130,11 @@ impl AgentGateway {
     /// more standing than reading the repository it belongs to,
     /// mirroring `GET /repos/{id}/merge-requests/{mr_id}`'s own real
     /// authorization exactly.
-    #[tool(
-        name = "get_merge_request",
-        description = "Fetch one Merge Request's full details by id"
-    )]
-    async fn get_merge_request(
-        &self,
-        Parameters(params): Parameters<GetMergeRequestParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<MergeRequestDetail>, McpError> {
+    #[tool(name = "get_merge_request", description = "Fetch one Merge Request's full details by id")]
+    async fn get_merge_request(&self, Parameters(params): Parameters<GetMergeRequestParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MergeRequestDetail>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         Ok(Json(MergeRequestDetail::from(mr)))
     }
@@ -8055,10 +6145,7 @@ impl AgentGateway {
     /// correction commits. Gate blockers mirror the server's approval/check
     /// rules; merge conflicts remain explicitly unevaluated because the
     /// server discovers those only inside the merge transaction.
-    #[tool(
-        name = "get_merge_request_feedback",
-        description = "Read one Merge Request's current stack, reviews, comments, checks, annotations, and Merge Gate blockers for the next agent iteration"
-    )]
+    #[tool(name = "get_merge_request_feedback", description = "Read one Merge Request's current stack, reviews, comments, checks, annotations, and Merge Gate blockers for the next agent iteration")]
     async fn get_merge_request_feedback(
         &self,
         Parameters(params): Parameters<GetMergeRequestFeedbackParams>,
@@ -8077,11 +6164,7 @@ impl AgentGateway {
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         if self
             .authorizer
-            .enforce(
-                &claims,
-                Resource::Repository(mr.source_repo_id),
-                Action::Read,
-            )
+            .enforce(&claims, Resource::Repository(mr.source_repo_id), Action::Read)
             .await
             .is_err()
         {
@@ -8099,32 +6182,25 @@ impl AgentGateway {
             .list_check_runs(mr.source_repo_id, &source_tip)
             .await
             .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to read merge request checks: {error}"),
-                    None,
-                )
+                McpError::internal_error(format!("failed to read merge request checks: {error}"), None)
             })?;
-        let reviews = self.mr_reviews.list_reviews(mr.id).await.map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read merge request reviews: {error}"),
-                None,
-            )
-        })?;
+        let reviews = self
+            .mr_reviews
+            .list_reviews(mr.id)
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to read merge request reviews: {error}"), None)
+            })?;
         let comments = self
             .commit_comments
             .list_comments(mr.source_repo_id, &source_tip)
             .await
             .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to read source-tip comments: {error}"),
-                    None,
-                )
+                McpError::internal_error(format!("failed to read source-tip comments: {error}"), None)
             })?;
 
         let stacked_on = match mr.stacked_on_mr_id {
-            Some(parent_id) => Some(MergeRequestDetail::from(
-                self.owned_mr(repo_id, parent_id).await?,
-            )),
+            Some(parent_id) => Some(MergeRequestDetail::from(self.owned_mr(repo_id, parent_id).await?)),
             None => None,
         };
         let children = self
@@ -8132,10 +6208,7 @@ impl AgentGateway {
             .list_children(mr.id)
             .await
             .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to read stacked merge requests: {error}"),
-                    None,
-                )
+                McpError::internal_error(format!("failed to read stacked merge requests: {error}"), None)
             })?
             .into_iter()
             .filter(|child| child.target_repo_id == repo_id)
@@ -8144,10 +6217,7 @@ impl AgentGateway {
 
         let (check_state, mut blockers) = feedback_check_state(&checks, chrono::Utc::now());
         if mr.status != MergeRequestStatus::Open {
-            blockers.push(format!(
-                "merge request is not open (status: {})",
-                mr.status.as_str()
-            ));
+            blockers.push(format!("merge request is not open (status: {})", mr.status.as_str()));
         }
         if mr.is_draft {
             blockers.push("merge request is still a draft".to_string());
@@ -8158,16 +6228,13 @@ impl AgentGateway {
             .list_effective_rules(mr.target_repo_id)
             .await
             .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to read effective branch protection: {error}"),
-                    None,
-                )
+                McpError::internal_error(format!("failed to read effective branch protection: {error}"), None)
             })?;
-        let matched_rule =
-            metadata::matching_rule(&rules, &format!("refs/heads/{}", mr.target_branch));
-        let required_approvals = matched_rule
-            .map(|rule| rule.required_approvals)
-            .unwrap_or(0);
+        let matched_rule = metadata::matching_rule(
+            &rules,
+            &format!("refs/heads/{}", mr.target_branch),
+        );
+        let required_approvals = matched_rule.map(|rule| rule.required_approvals).unwrap_or(0);
         let required_human_approvals = matched_rule
             .map(|rule| rule.required_human_approvals)
             .unwrap_or(0);
@@ -8198,10 +6265,7 @@ impl AgentGateway {
             stacked_on,
             children,
             reviews: reviews.into_iter().map(MrReviewDetail::from).collect(),
-            comments: comments
-                .into_iter()
-                .map(CommitCommentSummary::from)
-                .collect(),
+            comments: comments.into_iter().map(CommitCommentSummary::from).collect(),
             checks: checks.into_iter().map(CheckRunSummary::from).collect(),
             merge_gate: MergeGateFeedback {
                 allowed: blockers.is_empty(),
@@ -8220,28 +6284,14 @@ impl AgentGateway {
     /// — reviews are visible to anyone who can read the repository (see
     /// `apps/server::merge_requests`'s own module doc: "reviewing is
     /// participation, not a structural change").
-    #[tool(
-        name = "list_mr_reviews",
-        description = "List all reviews submitted on a Merge Request"
-    )]
-    async fn list_mr_reviews(
-        &self,
-        Parameters(params): Parameters<ListMrReviewsParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ListMrReviewsOutput>, McpError> {
+    #[tool(name = "list_mr_reviews", description = "List all reviews submitted on a Merge Request")]
+    async fn list_mr_reviews(&self, Parameters(params): Parameters<ListMrReviewsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListMrReviewsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_mr_reviews", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_mr_reviews", None).await?;
         self.owned_mr(repo_id, params.mr_id).await?;
-        let reviews = self
-            .mr_reviews
-            .list_reviews(params.mr_id)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list reviews: {e}"), None))?;
-        Ok(Json(ListMrReviewsOutput {
-            reviews: reviews.into_iter().map(MrReviewDetail::from).collect(),
-        }))
+        let reviews = self.mr_reviews.list_reviews(params.mr_id).await.map_err(|e| McpError::internal_error(format!("failed to list reviews: {e}"), None))?;
+        Ok(Json(ListMrReviewsOutput { reviews: reviews.into_iter().map(MrReviewDetail::from).collect() }))
     }
 
     /// NF-22. `Action::Read` only, same reviewing-is-participation
@@ -8256,81 +6306,30 @@ impl AgentGateway {
     /// it into `submit_review` too costs nothing extra, unlike the REST
     /// route (`apps/server::merge_requests::submit_review`), which has no
     /// kind-aware auth path at all yet and always records `Human`.
-    #[tool(
-        name = "submit_review",
-        description = "Submit (or update) a review on a Merge Request -- approved or changes_requested"
-    )]
-    async fn submit_review(
-        &self,
-        Parameters(params): Parameters<SubmitReviewParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<MrReviewDetail>, McpError> {
+    #[tool(name = "submit_review", description = "Submit (or update) a review on a Merge Request -- approved or changes_requested")]
+    async fn submit_review(&self, Parameters(params): Parameters<SubmitReviewParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MrReviewDetail>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None)
-            .await?;
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "submit_review", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(
-                agent_run_id,
-                &claims.subject,
-                "submit_review",
-                &[],
-                false,
-                false,
-                false,
-            )
-            .await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "submit_review", &[], false, false, false).await?;
         }
         self.owned_mr(repo_id, params.mr_id).await?;
-        let review_state = ReviewState::parse(&params.state).map_err(|_| {
-            McpError::invalid_request(
-                format!(
-                    "unknown review state {:?} (expected approved or changes_requested)",
-                    params.state
-                ),
-                None,
-            )
-        })?;
+        let review_state = ReviewState::parse(&params.state)
+            .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
         let author_kind = match kind {
             auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human,
             auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent,
         };
         let review = self
             .mr_reviews
-            .submit_review(
-                Uuid::new_v4(),
-                params.mr_id,
-                &claims.subject,
-                review_state,
-                author_kind,
-            )
+            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state, author_kind)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
 
-        let meta = ProvenanceMeta {
-            model_id: params.model_id.clone(),
-            session_id: Self::session_id_header(&parts),
-            prompt_hash: params.prompt_hash.clone(),
-            agent_run_id: params.agent_run_id,
-            ..Default::default()
-        };
-        self.record_provenance(
-            repo_id,
-            &claims.subject,
-            kind,
-            "submit_review",
-            &review.id.to_string(),
-            None,
-            &meta,
-        )
-        .await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
+        self.record_provenance(repo_id, &claims.subject, kind, "submit_review", &review.id.to_string(), None, &meta).await;
         let payload = serde_json::json!({
             "mr_id": params.mr_id.to_string(),
             "repo_id": repo_id.to_string(),
@@ -8338,8 +6337,7 @@ impl AgentGateway {
             "state": review.state.as_str(),
             "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
         });
-        self.record_feedback_event(repo_id, "review-submitted", &review.id.to_string(), payload)
-            .await;
+        self.record_feedback_event(repo_id, "review-submitted", &review.id.to_string(), payload).await;
 
         Ok(Json(MrReviewDetail::from(review)))
     }
@@ -8350,19 +6348,11 @@ impl AgentGateway {
     /// (see that method's own doc), not a naive live-tips-only
     /// re-derivation, so a merged MR's diff is still correct after the
     /// target branch has moved on.
-    #[tool(
-        name = "get_diff",
-        description = "Compute the real diff between a Merge Request's two tips (target vs. source)"
-    )]
-    async fn get_diff(
-        &self,
-        Parameters(params): Parameters<GetDiffParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<GetDiffOutput>, McpError> {
+    #[tool(name = "get_diff", description = "Compute the real diff between a Merge Request's two tips (target vs. source)")]
+    async fn get_diff(&self, Parameters(params): Parameters<GetDiffParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetDiffOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_diff", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_diff", None).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
         let diff = self
@@ -8373,42 +6363,20 @@ impl AgentGateway {
         Ok(Json(GetDiffOutput {
             target_oid: target_tip.to_string(),
             source_oid: source_tip.to_string(),
-            files: diff
-                .files
-                .into_iter()
-                .map(FileChangeSummary::from)
-                .collect(),
+            files: diff.files.into_iter().map(FileChangeSummary::from).collect(),
         }))
     }
 
     /// NF-22. `Action::Read` only, matching
     /// `GET /repos/{id}/commits/{sha}/comments`'s own real authorization.
-    #[tool(
-        name = "list_comments",
-        description = "List commit comments left on a specific commit"
-    )]
-    async fn list_comments(
-        &self,
-        Parameters(params): Parameters<ListCommentsParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ListCommentsOutput>, McpError> {
+    #[tool(name = "list_comments", description = "List commit comments left on a specific commit")]
+    async fn list_comments(&self, Parameters(params): Parameters<ListCommentsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListCommentsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_comments", None)
-            .await?;
-        let sha = common::Oid::new(params.sha)
-            .map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
-        let comments = self
-            .commit_comments
-            .list_comments(repo_id, &sha)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to list comments: {e}"), None))?;
-        Ok(Json(ListCommentsOutput {
-            comments: comments
-                .into_iter()
-                .map(CommitCommentSummary::from)
-                .collect(),
-        }))
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_comments", None).await?;
+        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+        let comments = self.commit_comments.list_comments(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to list comments: {e}"), None))?;
+        Ok(Json(ListCommentsOutput { comments: comments.into_iter().map(CommitCommentSummary::from).collect() }))
     }
 
     /// NF-22. `Action::Write` — the same standing a real `git push`
@@ -8419,97 +6387,39 @@ impl AgentGateway {
     /// Agent Run and Merge Request identifiers, allowing the feedback consumer
     /// to route corrective results back to the originating run. REST-only
     /// failure-summary comments remain outside this MCP tool's contract.
-    #[tool(
-        name = "post_check_run",
-        description = "Report (create or update) a check run's status for a commit -- queued, in_progress, or completed with a conclusion"
-    )]
-    async fn post_check_run(
-        &self,
-        Parameters(params): Parameters<PostCheckRunParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<CheckRunSummary>, McpError> {
+    #[tool(name = "post_check_run", description = "Report (create or update) a check run's status for a commit -- queued, in_progress, or completed with a conclusion")]
+    async fn post_check_run(&self, Parameters(params): Parameters<PostCheckRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CheckRunSummary>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None)
-            .await?;
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
-            self.enforce_run_policy(
-                agent_run_id,
-                &claims.subject,
-                "post_check_run",
-                &[],
-                false,
-                false,
-                false,
-            )
-            .await?;
+            self.enforce_run_policy(agent_run_id, &claims.subject, "post_check_run", &[], false, false, false).await?;
         }
         if let Some(mr_id) = params.mr_id {
             self.owned_mr(repo_id, mr_id).await?;
         }
-        let sha = common::Oid::new(params.sha)
-            .map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         if params.context.is_empty() {
             return Err(McpError::invalid_request("context must not be empty", None));
         }
-        let status = CheckStatus::parse(&params.status).map_err(|_| {
-            McpError::invalid_request(
-                format!(
-                    "unknown status {:?} (expected queued, in_progress, or completed)",
-                    params.status
-                ),
-                None,
-            )
-        })?;
+        let status = CheckStatus::parse(&params.status)
+            .map_err(|_| McpError::invalid_request(format!("unknown status {:?} (expected queued, in_progress, or completed)", params.status), None))?;
         let conclusion = params
             .conclusion
             .as_deref()
             .map(CheckConclusion::parse)
             .transpose()
-            .map_err(|_| {
-                McpError::invalid_request(
-                    format!("unknown conclusion {:?}", params.conclusion),
-                    None,
-                )
-            })?;
+            .map_err(|_| McpError::invalid_request(format!("unknown conclusion {:?}", params.conclusion), None))?;
         if status == CheckStatus::Completed && conclusion.is_none() {
-            return Err(McpError::invalid_request(
-                "conclusion is required when status is completed",
-                None,
-            ));
+            return Err(McpError::invalid_request("conclusion is required when status is completed", None));
         }
-        let annotations: Vec<NewAnnotation> = params
-            .annotations
-            .into_iter()
-            .map(|a| NewAnnotation {
-                file_path: a.file,
-                line: a.line,
-                message: a.message,
-            })
-            .collect();
+        let annotations: Vec<NewAnnotation> = params.annotations.into_iter().map(|a| NewAnnotation { file_path: a.file, line: a.line, message: a.message }).collect();
         let check = self
             .check_runs
-            .upsert_check_run(
-                repo_id,
-                &sha,
-                &params.context,
-                status,
-                conclusion,
-                params.details_json,
-                params.target_url.as_deref(),
-                &annotations,
-            )
+            .upsert_check_run(repo_id, &sha, &params.context, status, conclusion, params.details_json, params.target_url.as_deref(), &annotations)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to report check run: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to report check run: {e}"), None))?;
         let payload = serde_json::json!({
             "repo_id": repo_id.to_string(),
             "sha": sha.as_str(),
@@ -8519,22 +6429,13 @@ impl AgentGateway {
             "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
         });
         if check.status == CheckStatus::Completed {
-            self.record_feedback_event(
-                repo_id,
-                "check-run-completed",
-                &format!("{}:{}", sha, params.context),
-                payload,
-            )
-            .await;
+            self.record_feedback_event(repo_id, "check-run-completed", &format!("{}:{}", sha, params.context), payload).await;
         }
         Ok(Json(CheckRunSummary::from(check)))
     }
 
     /// Materializes an immutable, hashed context for one active run.
-    #[tool(
-        name = "create_context_pack",
-        description = "Create an immutable ACL-filtered Context Pack for an Agent Run, pinned to a repository commit"
-    )]
+    #[tool(name = "create_context_pack", description = "Create an immutable ACL-filtered Context Pack for an Agent Run, pinned to a repository commit")]
     async fn create_context_pack(
         &self,
         Parameters(params): Parameters<CreateContextPackParams>,
@@ -8542,47 +6443,24 @@ impl AgentGateway {
     ) -> Result<Json<ContextPackOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "create_context_pack", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "create_context_pack", None).await?;
         Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
-        let run = self
-            .agent_runs
-            .get(params.run_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id || run.subject != claims.subject {
-            return Err(McpError::invalid_request(
-                "run is not owned by this subject in this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("run is not owned by this subject in this repository", None));
         }
         if run.status.is_terminal() {
-            return Err(McpError::invalid_request(
-                "cannot create context for a terminal run",
-                None,
-            ));
+            return Err(McpError::invalid_request("cannot create context for a terminal run", None));
         }
         let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let new_pack = self
-            .build_context_pack(repo_id, run.id, source_sha.as_str(), &params.r#ref, &claims)
-            .await?;
-        let pack = self
-            .context_packs
-            .create(new_pack)
-            .await
-            .map_err(Self::map_agent_run_error)?;
-        self.agent_runs
-            .set_context_pack_id(run.id, &claims.subject, pack.id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        let new_pack = self.build_context_pack(repo_id, run.id, source_sha.as_str(), &params.r#ref, &claims).await?;
+        let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
+        self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(self.context_pack_output(pack).await))
     }
 
     /// Reads an immutable pack by id after checking the repository boundary.
-    #[tool(
-        name = "get_context_pack",
-        description = "Read an immutable Context Pack and verify its manifest hash"
-    )]
+    #[tool(name = "get_context_pack", description = "Read an immutable Context Pack and verify its manifest hash")]
     async fn get_context_pack(
         &self,
         Parameters(params): Parameters<GetContextPackParams>,
@@ -8590,18 +6468,10 @@ impl AgentGateway {
     ) -> Result<Json<ContextPackOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_context_pack", None)
-            .await?;
-        let pack = self
-            .context_packs
-            .get(params.pack_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_context_pack", None).await?;
+        let pack = self.context_packs.get(params.pack_id).await.map_err(Self::map_agent_run_error)?;
         if pack.repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                "context pack is not in this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("context pack is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, pack.run_id)?;
         Ok(Json(self.context_pack_output(pack).await))
@@ -8609,10 +6479,7 @@ impl AgentGateway {
 
     /// Creates a durable execution and a one-hour, repository-scoped child
     /// grant. The secret is returned once so the worker can use MCP with it.
-    #[tool(
-        name = "create_agent_run",
-        description = "Create a durable agent execution and receive its short-lived repository-scoped MCP grant"
-    )]
+    #[tool(name = "create_agent_run", description = "Create a durable agent execution and receive its short-lived repository-scoped MCP grant")]
     async fn create_agent_run(
         &self,
         Parameters(params): Parameters<CreateAgentRunParams>,
@@ -8620,24 +6487,15 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "create_agent_run", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "create_agent_run", None).await?;
         if params.harness.trim().is_empty() {
             return Err(McpError::invalid_request("harness must not be empty", None));
         }
-        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id)
-            .await?;
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
         if let Some(parent_id) = params.parent_run_id {
-            let parent = self
-                .agent_runs
-                .get(parent_id)
-                .await
-                .map_err(Self::map_agent_run_error)?;
+            let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
             if parent.repo_id != repo_id || parent.subject != claims.subject {
-                return Err(McpError::invalid_request(
-                    "parent_run_id is not owned by this subject in this repository",
-                    None,
-                ));
+                return Err(McpError::invalid_request("parent_run_id is not owned by this subject in this repository", None));
             }
         }
         // PT-6: establish the minimum risk before minting the child grant.
@@ -8646,78 +6504,39 @@ impl AgentGateway {
         // is evaluated; run creation already knows the System scope and the
         // target repository's effective branch protection.
         let repository_count = if let Some(system_id) = params.system_id {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM system_repository WHERE system_id = $1",
-            )
-            .bind(system_id)
-            .fetch_one(&self.db_pool)
-            .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to inspect Agent Run repository scope: {error}"),
-                    None,
-                )
-            })?
-            .max(1) as u32
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM system_repository WHERE system_id = $1")
+                .bind(system_id)
+                .fetch_one(&self.db_pool)
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to inspect Agent Run repository scope: {error}"), None))?
+                .max(1) as u32
         } else {
             1
         };
-        let default_branch = self
-            .git_backend
-            .resolve_head(repo_id)
-            .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to inspect target branch for risk policy: {error}"),
-                    None,
-                )
-            })?;
+        let default_branch = self.git_backend.resolve_head(repo_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect target branch for risk policy: {error}"), None))?;
         let effective_rules = self
             .branch_protection
             .list_effective_rules(repo_id)
             .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("failed to inspect branch policy for risk evaluation: {error}"),
-                    None,
-                )
-            })?;
-        let target_ref = default_branch
-            .as_deref()
-            .map(|branch| format!("refs/heads/{branch}"));
-        let matched_rule = target_ref
-            .as_deref()
-            .and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
+            .map_err(|error| McpError::internal_error(format!("failed to inspect branch policy for risk evaluation: {error}"), None))?;
+        let target_ref = default_branch.as_deref().map(|branch| format!("refs/heads/{branch}"));
+        let matched_rule = target_ref.as_deref().and_then(|ref_name| metadata::matching_rule(&effective_rules, ref_name));
         let risk_facts = RiskFacts {
             repository_count,
             protected_branch: matched_rule.is_some(),
-            required_check_count: matched_rule
-                .map(|rule| rule.required_check_contexts.len() as u32)
-                .unwrap_or(0),
-            required_check_contexts: matched_rule
-                .map(|rule| rule.required_check_contexts.clone())
-                .unwrap_or_default(),
+            required_check_count: matched_rule.map(|rule| rule.required_check_contexts.len() as u32).unwrap_or(0),
+            required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
             ..RiskFacts::default()
         };
         let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts));
         let run_id = Uuid::new_v4();
         let new_run = metadata::NewAgentRun {
-            id: run_id,
-            repo_id,
-            system_id: params.system_id,
-            spec_change_id: params.spec_change_id,
-            agent_task_id: params.agent_task_id,
-            repository_change_id: params.repository_change_id,
-            parent_run_id: params.parent_run_id,
-            subject: claims.subject.clone(),
-            token_kind: match kind {
-                auth::pat::TokenKind::Human => "human",
-                auth::pat::TokenKind::Agent => "agent",
-            }
-            .to_string(),
-            harness: params.harness.clone(),
-            provider: params.provider,
-            model_id: params.model_id,
+            id: run_id, repo_id, system_id: params.system_id,
+            spec_change_id: params.spec_change_id, agent_task_id: params.agent_task_id,
+            repository_change_id: params.repository_change_id, parent_run_id: params.parent_run_id,
+            subject: claims.subject.clone(), token_kind: match kind { auth::pat::TokenKind::Human => "human", auth::pat::TokenKind::Agent => "agent" }.to_string(), harness: params.harness.clone(),
+            provider: params.provider, model_id: params.model_id,
         };
         let run = match self.agent_runs.create(new_run).await {
             Ok(run) => run,
@@ -8730,34 +6549,18 @@ impl AgentGateway {
             Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
             pilot_agent_run_scope(repo_id, &claims.agent_scope),
             run.id,
-        )
-        .await
-        {
+        ).await {
             Ok(grant) => grant,
             Err(error) => {
-                let _ = self
-                    .agent_runs
-                    .transition(
-                        run.id,
-                        &claims.subject,
-                        AgentRunStatus::Failed,
-                        Some("failed to mint the run-scoped grant"),
-                        Some("grant_creation_failed"),
-                    )
-                    .await;
-                return Err(McpError::internal_error(
-                    format!("failed to mint agent run grant: {error}"),
-                    None,
-                ));
+                let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("failed to mint the run-scoped grant"), Some("grant_creation_failed")).await;
+                return Err(McpError::internal_error(format!("failed to mint agent run grant: {error}"), None));
             }
         };
         let policy_decision_id = Uuid::new_v4();
-        let facts_json = serde_json::to_value(&risk_facts).map_err(|error| {
-            McpError::internal_error(format!("failed to serialize risk facts: {error}"), None)
-        })?;
-        let decision_json = serde_json::to_value(&risk_decision).map_err(|error| {
-            McpError::internal_error(format!("failed to serialize risk decision: {error}"), None)
-        })?;
+        let facts_json = serde_json::to_value(&risk_facts)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize risk facts: {error}"), None))?;
+        let decision_json = serde_json::to_value(&risk_decision)
+            .map_err(|error| McpError::internal_error(format!("failed to serialize risk decision: {error}"), None))?;
         if let Err(error) = sqlx::query(
             "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
         )
@@ -8773,11 +6576,7 @@ impl AgentGateway {
             let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
             return Err(McpError::internal_error(format!("failed to persist Agent Run risk policy decision: {error}"), None));
         }
-        let run = match self
-            .agent_runs
-            .set_grant_id(run.id, &claims.subject, grant.id)
-            .await
-        {
+        let run = match self.agent_runs.set_grant_id(run.id, &claims.subject, grant.id).await {
             Ok(run) => run,
             Err(error) => {
                 let _ = auth::pat::revoke(&self.db_pool, grant.id, &claims.subject).await;
@@ -8789,10 +6588,7 @@ impl AgentGateway {
         Ok(Json(output))
     }
 
-    #[tool(
-        name = "list_agent_runs",
-        description = "List durable agent executions for a repository, newest first"
-    )]
+    #[tool(name = "list_agent_runs", description = "List durable agent executions for a repository, newest first")]
     async fn list_agent_runs(
         &self,
         Parameters(params): Parameters<ListAgentRunsParams>,
@@ -8800,18 +6596,11 @@ impl AgentGateway {
     ) -> Result<Json<ListAgentRunsOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_runs", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_runs", None).await?;
         let limit = params.limit.unwrap_or(50).clamp(1, 200);
-        let runs = self
-            .agent_runs
-            .list_for_repo(repo_id, limit)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        let runs = self.agent_runs.list_for_repo(repo_id, limit).await.map_err(Self::map_agent_run_error)?;
         let runs = if let Some(bound_run_id) = claims.agent_scope.agent_run_id {
-            runs.into_iter()
-                .filter(|run| run.id == bound_run_id)
-                .collect()
+            runs.into_iter().filter(|run| run.id == bound_run_id).collect()
         } else {
             runs
         };
@@ -8822,10 +6611,7 @@ impl AgentGateway {
         Ok(Json(ListAgentRunsOutput { runs: outputs }))
     }
 
-    #[tool(
-        name = "get_agent_run",
-        description = "Read one durable agent execution"
-    )]
+    #[tool(name = "get_agent_run", description = "Read one durable agent execution")]
     async fn get_agent_run(
         &self,
         Parameters(params): Parameters<GetAgentRunParams>,
@@ -8833,27 +6619,16 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_agent_run", None)
-            .await?;
-        let run = self
-            .agent_runs
-            .get(params.run_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_agent_run", None).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                "agent run is not in this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent run is not in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
         Ok(Json(self.agent_run_output(run).await?))
     }
 
-    #[tool(
-        name = "transition_agent_run",
-        description = "Advance an agent execution lifecycle and revoke its child grant when it finishes"
-    )]
+    #[tool(name = "transition_agent_run", description = "Advance an agent execution lifecycle and revoke its child grant when it finishes")]
     async fn transition_agent_run(
         &self,
         Parameters(params): Parameters<TransitionAgentRunParams>,
@@ -8861,59 +6636,27 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Write,
-            "transition_agent_run",
-            None,
-        )
-        .await?;
-        let current = self
-            .agent_runs
-            .get(params.run_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "transition_agent_run", None).await?;
+        let current = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if current.repo_id != repo_id || current.subject != claims.subject {
-            return Err(McpError::invalid_request(
-                "agent run is not owned by this subject in this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
         let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
-        let run = self
-            .agent_runs
-            .transition(
-                params.run_id,
-                &claims.subject,
-                next,
-                params.summary.as_deref(),
-                params.outcome.as_deref(),
-            )
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
         if next.is_terminal() {
             if let Some(grant_id) = run.grant_id {
                 match auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
-                    Ok(()) => {
-                        self.record_provenance(
-                            repo_id,
-                            &claims.subject,
-                            kind,
-                            "revoke_agent_run_grant",
-                            &grant_id.to_string(),
-                            None,
-                            &ProvenanceMeta {
-                                agent_run_id: Some(run.id),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked")
-                    }
+                    Ok(()) => self.record_provenance(
+                        repo_id,
+                        &claims.subject,
+                        kind,
+                        "revoke_agent_run_grant",
+                        &grant_id.to_string(),
+                        None,
+                        &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
+                    ).await,
+                    Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
                 }
             }
         }
@@ -8924,10 +6667,7 @@ impl AgentGateway {
     /// The approval is deliberately separate from the immutable evaluation;
     /// an agent cannot approve its own escalation, and a retry is allowed
     /// only when its action and server-observed facts produce the same hash.
-    #[tool(
-        name = "approve_agent_run_policy",
-        description = "Approve one exact human-gated Agent Run policy evaluation; the agent must resume and retry through its scoped grant"
-    )]
+    #[tool(name = "approve_agent_run_policy", description = "Approve one exact human-gated Agent Run policy evaluation; the agent must resume and retry through its scoped grant")]
     async fn approve_agent_run_policy(
         &self,
         Parameters(params): Parameters<ApproveAgentRunPolicyParams>,
@@ -8935,36 +6675,16 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunPolicyApprovalOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         if kind != auth::pat::TokenKind::Human {
-            return Err(McpError::invalid_request(
-                "only a human credential may approve an Agent Run policy gate",
-                None,
-            ));
+            return Err(McpError::invalid_request("only a human credential may approve an Agent Run policy gate", None));
         }
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Write,
-            "approve_agent_run_policy",
-            None,
-        )
-        .await?;
-        let run = self
-            .agent_runs
-            .get(params.run_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
+        self.authorize_tool(&claims, repo_id, Action::Write, "approve_agent_run_policy", None).await?;
+        let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id {
-            return Err(McpError::invalid_request(
-                "agent run is not in this repository",
-                None,
-            ));
+            return Err(McpError::invalid_request("agent run is not in this repository", None));
         }
         if run.status.is_terminal() {
-            return Err(McpError::invalid_request(
-                "cannot approve a terminal Agent Run",
-                None,
-            ));
+            return Err(McpError::invalid_request("cannot approve a terminal Agent Run", None));
         }
         let evaluation: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
             "SELECT id, action, verdict, risk_class, facts_hash
@@ -8975,26 +6695,15 @@ impl AgentGateway {
         .bind(params.run_id)
         .fetch_optional(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(format!("failed to load policy evaluation: {error}"), None)
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to load policy evaluation: {error}"), None))?;
         let Some((evaluation_id, action, verdict, risk_class, facts_hash)) = evaluation else {
-            return Err(McpError::invalid_request(
-                "policy evaluation is not attached to this Agent Run",
-                None,
-            ));
+            return Err(McpError::invalid_request("policy evaluation is not attached to this Agent Run", None));
         };
         if !matches!(verdict.as_str(), "human_gate" | "escalate") {
-            return Err(McpError::invalid_request(
-                "only a human_gate or escalate evaluation can be approved",
-                None,
-            ));
+            return Err(McpError::invalid_request("only a human_gate or escalate evaluation can be approved", None));
         }
         if facts_hash.is_empty() {
-            return Err(McpError::invalid_request(
-                "policy evaluation predates approval hashing and cannot be approved safely",
-                None,
-            ));
+            return Err(McpError::invalid_request("policy evaluation predates approval hashing and cannot be approved safely", None));
         }
         sqlx::query(
             "INSERT INTO agent_run_policy_approval
@@ -9012,15 +6721,7 @@ impl AgentGateway {
         .execute(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to persist policy approval: {error}"), None))?;
-        let approved: (
-            Uuid,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            chrono::DateTime<chrono::Utc>,
-        ) = sqlx::query_as(
+        let approved: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
             "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
              FROM agent_run_policy_approval
              WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
@@ -9029,12 +6730,7 @@ impl AgentGateway {
         .bind(evaluation_id)
         .fetch_one(&self.db_pool)
         .await
-        .map_err(|error| {
-            McpError::internal_error(
-                format!("failed to read persisted policy approval: {error}"),
-                None,
-            )
-        })?;
+        .map_err(|error| McpError::internal_error(format!("failed to read persisted policy approval: {error}"), None))?;
         self.record_provenance(
             repo_id,
             &claims.subject,
@@ -9042,12 +6738,8 @@ impl AgentGateway {
             "approve_agent_run_policy",
             &evaluation_id.to_string(),
             None,
-            &ProvenanceMeta {
-                agent_run_id: Some(params.run_id),
-                ..Default::default()
-            },
-        )
-        .await;
+            &ProvenanceMeta { agent_run_id: Some(params.run_id), ..Default::default() },
+        ).await;
         Ok(Json(AgentRunPolicyApprovalOutput {
             approval_id: approved.0,
             repo_id: params.repo_id,
@@ -9065,10 +6757,7 @@ impl AgentGateway {
     /// 7E's own read side — every `agent_provenance` row recorded for a
     /// repository, newest first. `Action::Read` only: this is a record of
     /// *what happened*, not a capability that needs `Write` to observe.
-    #[tool(
-        name = "list_agent_activity",
-        description = "List recorded agent actions (propose_file_change, open_merge_request, ...) against a repository, newest first"
-    )]
+    #[tool(name = "list_agent_activity", description = "List recorded agent actions (propose_file_change, open_merge_request, ...) against a repository, newest first")]
     async fn list_agent_activity(
         &self,
         Parameters(params): Parameters<ListAgentActivityParams>,
@@ -9076,13 +6765,9 @@ impl AgentGateway {
     ) -> Result<Json<ListAgentActivityOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_activity", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_activity", None).await?;
 
-        let limit = params
-            .limit
-            .unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT)
-            .clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
+        let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
         let entries: Vec<AgentActivityEntry> = sqlx::query_as(
             "SELECT p.subject, p.token_kind, p.action, p.resource_ref, p.created_at, p.outcome, \
                     d.title AS decision_title, d.body AS decision_body, \
@@ -9127,23 +6812,14 @@ impl AgentGateway {
     ) -> Result<Json<IndexRepositoryOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "index_repository", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "index_repository", None).await?;
 
         let commit = self.resolve_ref(repo_id, &params.r#ref).await?;
 
-        let checkout = tempfile::tempdir().map_err(|e| {
-            McpError::internal_error(format!("failed to create a temp checkout dir: {e}"), None)
+        let checkout = tempfile::tempdir().map_err(|e| McpError::internal_error(format!("failed to create a temp checkout dir: {e}"), None))?;
+        self.git_backend.export_worktree(repo_id, commit.clone(), checkout.path()).await.map_err(|e| {
+            McpError::internal_error(format!("failed to check out {commit} for indexing: {e}"), None)
         })?;
-        self.git_backend
-            .export_worktree(repo_id, commit.clone(), checkout.path())
-            .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("failed to check out {commit} for indexing: {e}"),
-                    None,
-                )
-            })?;
 
         let scip_output_path = checkout.path().join("index.scip");
         let ra_output = tokio::process::Command::new("rust-analyzer")
@@ -9153,37 +6829,21 @@ impl AgentGateway {
             .arg(&scip_output_path)
             .output()
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to spawn rust-analyzer: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to spawn rust-analyzer: {e}"), None))?;
         if !ra_output.status.success() {
-            return Err(McpError::internal_error(
-                format!(
-                    "rust-analyzer scip failed: {}",
-                    String::from_utf8_lossy(&ra_output.stderr)
-                ),
-                None,
-            ));
+            return Err(McpError::internal_error(format!("rust-analyzer scip failed: {}", String::from_utf8_lossy(&ra_output.stderr)), None));
         }
-        let scip_bytes = tokio::fs::read(&scip_output_path).await.map_err(|e| {
-            McpError::internal_error(
-                format!("failed to read rust-analyzer's own output: {e}"),
-                None,
-            )
-        })?;
+        let scip_bytes = tokio::fs::read(&scip_output_path)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read rust-analyzer's own output: {e}"), None))?;
 
         let occurrences_indexed = self
             .code_intel
             .index_scip_bytes(repo_id, commit.as_str(), &scip_bytes)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to store the index: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to store the index: {e}"), None))?;
 
-        Ok(Json(IndexRepositoryOutput {
-            commit: commit.to_string(),
-            occurrences_indexed,
-        }))
+        Ok(Json(IndexRepositoryOutput { commit: commit.to_string(), occurrences_indexed }))
     }
 
     /// Queries an already-indexed repository (`index_repository` must
@@ -9201,16 +6861,13 @@ impl AgentGateway {
     ) -> Result<Json<FindCodeReferencesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "find_code_references", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "find_code_references", None).await?;
 
         let occurrences = self
             .code_intel
             .find_occurrences(repo_id, &params.query, params.only_definitions)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to query the code index: {e}"), None)
-            })?
+            .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?
             .into_iter()
             .map(|o| CodeOccurrenceSummary {
                 symbol: o.symbol,
@@ -9235,10 +6892,7 @@ impl AgentGateway {
     /// the MR's own decision records, and the commit's task references.
     /// `Action::Read` only: this is a read over already-existing data,
     /// the same standing `find_code_references` has.
-    #[tool(
-        name = "explain_commit",
-        description = "Explain why a commit looks the way it does: its decision records, the MR it was merged through (if any), that MR's reviews, and linked task references"
-    )]
+    #[tool(name = "explain_commit", description = "Explain why a commit looks the way it does: its decision records, the MR it was merged through (if any), that MR's reviews, and linked task references")]
     async fn explain_commit(
         &self,
         Parameters(params): Parameters<ExplainCommitParams>,
@@ -9246,43 +6900,20 @@ impl AgentGateway {
     ) -> Result<Json<ExplainCommitOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "explain_commit", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "explain_commit", None).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
-        let bundle = self
-            .rationale_graph
-            .rationale_for_commit(repo_id, &sha)
-            .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to resolve rationale: {e}"), None)
-            })?;
+        let bundle = self.rationale_graph.rationale_for_commit(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to resolve rationale: {e}"), None))?;
 
         Ok(Json(ExplainCommitOutput {
             commit_sha: sha.to_string(),
             commit_message: bundle.commit.as_ref().map(|c| c.message.clone()),
             commit_author: bundle.commit.as_ref().map(|c| c.author_name.clone()),
-            decision_records: bundle
-                .decision_records
-                .into_iter()
-                .map(DecisionRecordSummary::from)
-                .collect(),
+            decision_records: bundle.decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
             merge_request: bundle.merge_request.map(MergeRequestSummary::from),
-            mr_reviews: bundle
-                .mr_reviews
-                .into_iter()
-                .map(MrReviewSummary::from)
-                .collect(),
-            mr_decision_records: bundle
-                .mr_decision_records
-                .into_iter()
-                .map(DecisionRecordSummary::from)
-                .collect(),
-            task_references: bundle
-                .task_references
-                .into_iter()
-                .map(TaskReferenceSummary::from)
-                .collect(),
+            mr_reviews: bundle.mr_reviews.into_iter().map(MrReviewSummary::from).collect(),
+            mr_decision_records: bundle.mr_decision_records.into_iter().map(DecisionRecordSummary::from).collect(),
+            task_references: bundle.task_references.into_iter().map(TaskReferenceSummary::from).collect(),
         }))
     }
 
@@ -9309,80 +6940,42 @@ impl AgentGateway {
     ) -> Result<Json<ResolveTaskReferencesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(
-            &claims,
-            repo_id,
-            Action::Read,
-            "resolve_task_references",
-            None,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "resolve_task_references", None).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
         let refs = self
             .task_references
             .list_references(repo_id, &sha)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to list task references: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to list task references: {e}"), None))?;
 
         // Same org-pattern url_template lookup `apps/server::task_references::list_references`
         // does over REST (UI-8b), kept in step deliberately -- a small,
         // real duplication, the same shape `resolve_ref` above already
         // accepts for this crate rather than exposing new public surface
         // on `MetadataRepository`/`TaskReferenceRepository` for one caller.
-        let url_templates: std::collections::HashMap<String, String> =
-            match self.metadata.get_repository(repo_id).await {
-                Ok(repo) => match repo.org_id {
-                    Some(org_id) => match self.task_references.list_patterns(org_id).await {
-                        Ok(patterns) => patterns
-                            .into_iter()
-                            .filter_map(|p| p.url_template.map(|t| (p.tracker_name, t)))
-                            .collect(),
-                        Err(e) => {
-                            return Err(McpError::internal_error(
-                                format!("failed to list task reference patterns: {e}"),
-                                None,
-                            ))
-                        }
-                    },
-                    None => Default::default(),
+        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
+            Ok(repo) => match repo.org_id {
+                Some(org_id) => match self.task_references.list_patterns(org_id).await {
+                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
+                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
                 },
-                Err(e) => {
-                    return Err(McpError::internal_error(
-                        format!("failed to resolve the repository: {e}"),
-                        None,
-                    ))
-                }
-            };
+                None => Default::default(),
+            },
+            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
+        };
 
         let mut references = Vec::with_capacity(refs.len());
         for r in refs {
-            let url = url_templates
-                .get(&r.tracker_name)
-                .map(|template| metadata::resolve_reference_url(template, &r.reference_text));
+            let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
             // Best-effort: an unreachable/erroring tracker never fails
             // this whole call, the identical contract `indexer.rs`'s own
             // best-effort `resolve()` call already has at index time.
-            let live_title = self
-                .task_tracker
-                .resolve(&r.reference_text)
-                .await
-                .unwrap_or(None);
-            references.push(ResolvedTaskReference {
-                reference_text: r.reference_text,
-                tracker_name: r.tracker_name,
-                cached_title: r.resolved_title,
-                live_title,
-                url,
-            });
+            let live_title = self.task_tracker.resolve(&r.reference_text).await.unwrap_or(None);
+            references.push(ResolvedTaskReference { reference_text: r.reference_text, tracker_name: r.tracker_name, cached_title: r.resolved_title, live_title, url });
         }
 
-        Ok(Json(ResolveTaskReferencesOutput {
-            commit_sha: sha.to_string(),
-            references,
-        }))
+        Ok(Json(ResolveTaskReferencesOutput { commit_sha: sha.to_string(), references }))
     }
 
     /// "Наброски" idea #4 (`tasks/impr_and_errors.md`): the reverse of
@@ -9405,74 +6998,43 @@ impl AgentGateway {
     ) -> Result<Json<FindTaskReferencesOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "find_task_references", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "find_task_references", None).await?;
 
         if params.reference_text.trim().is_empty() {
-            return Err(McpError::invalid_request(
-                "reference_text must not be empty",
-                None,
-            ));
+            return Err(McpError::invalid_request("reference_text must not be empty", None));
         }
 
         let refs = self
             .task_references
             .list_references_by_text(repo_id, &params.reference_text)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("failed to search task references: {e}"), None)
-            })?;
+            .map_err(|e| McpError::internal_error(format!("failed to search task references: {e}"), None))?;
 
         // Same org-pattern url_template lookup `resolve_task_references`
         // above (and `apps/server::task_references`'s own REST routes)
         // already duplicate -- kept in step deliberately, the same real,
         // small duplication this crate already accepted for the identical
         // reason there.
-        let url_templates: std::collections::HashMap<String, String> =
-            match self.metadata.get_repository(repo_id).await {
-                Ok(repo) => match repo.org_id {
-                    Some(org_id) => match self.task_references.list_patterns(org_id).await {
-                        Ok(patterns) => patterns
-                            .into_iter()
-                            .filter_map(|p| p.url_template.map(|t| (p.tracker_name, t)))
-                            .collect(),
-                        Err(e) => {
-                            return Err(McpError::internal_error(
-                                format!("failed to list task reference patterns: {e}"),
-                                None,
-                            ))
-                        }
-                    },
-                    None => Default::default(),
+        let url_templates: std::collections::HashMap<String, String> = match self.metadata.get_repository(repo_id).await {
+            Ok(repo) => match repo.org_id {
+                Some(org_id) => match self.task_references.list_patterns(org_id).await {
+                    Ok(patterns) => patterns.into_iter().filter_map(|p| p.url_template.map(|t| (p.tracker_name, t))).collect(),
+                    Err(e) => return Err(McpError::internal_error(format!("failed to list task reference patterns: {e}"), None)),
                 },
-                Err(e) => {
-                    return Err(McpError::internal_error(
-                        format!("failed to resolve the repository: {e}"),
-                        None,
-                    ))
-                }
-            };
+                None => Default::default(),
+            },
+            Err(e) => return Err(McpError::internal_error(format!("failed to resolve the repository: {e}"), None)),
+        };
 
         let matches = refs
             .into_iter()
             .map(|r| {
-                let url = url_templates
-                    .get(&r.tracker_name)
-                    .map(|template| metadata::resolve_reference_url(template, &r.reference_text));
-                TaskReferenceMatch {
-                    sha: r.sha.to_string(),
-                    tracker_name: r.tracker_name,
-                    resolved_title: r.resolved_title,
-                    url,
-                    created_at: r.created_at,
-                }
+                let url = url_templates.get(&r.tracker_name).map(|template| metadata::resolve_reference_url(template, &r.reference_text));
+                TaskReferenceMatch { sha: r.sha.to_string(), tracker_name: r.tracker_name, resolved_title: r.resolved_title, url, created_at: r.created_at }
             })
             .collect();
 
-        Ok(Json(FindTaskReferencesOutput {
-            reference_text: params.reference_text,
-            matches,
-        }))
+        Ok(Json(FindTaskReferencesOutput { reference_text: params.reference_text, matches }))
     }
 
     /// Records one `decision_record` row (`intelligence::RationaleGraph::create_decision_record`)
@@ -9481,10 +7043,7 @@ impl AgentGateway {
     /// already have: this is a metadata annotation, not a git-level
     /// write. Records provenance on success, the same as every other
     /// write-shaped tool here.
-    #[tool(
-        name = "record_decision",
-        description = "Record why a change was made the way it was, attached to a commit sha, an MR, or both"
-    )]
+    #[tool(name = "record_decision", description = "Record why a change was made the way it was, attached to a commit sha, an MR, or both")]
     async fn record_decision(
         &self,
         Parameters(params): Parameters<RecordDecisionParams>,
@@ -9492,24 +7051,14 @@ impl AgentGateway {
     ) -> Result<Json<RecordDecisionOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None)
-            .await?;
-        self.validate_agent_run(
-            repo_id,
-            params.agent_run_id,
-            &claims.subject,
-            claims.agent_scope.agent_run_id,
-        )
-        .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "record_decision", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
         }
         if params.commit.is_none() && params.mr_id.is_none() {
-            return Err(McpError::invalid_request(
-                "at least one of commit/mr_id must be given",
-                None,
-            ));
+            return Err(McpError::invalid_request("at least one of commit/mr_id must be given", None));
         }
         let sha = match &params.commit {
             Some(rref) if !rref.is_empty() => Some(self.resolve_ref(repo_id, rref).await?),
@@ -9517,10 +7066,7 @@ impl AgentGateway {
         };
         if let Some(confidence) = params.confidence {
             if !(0.0..=1.0).contains(&confidence) {
-                return Err(McpError::invalid_request(
-                    format!("confidence must be between 0.0 and 1.0, got {confidence}"),
-                    None,
-                ));
+                return Err(McpError::invalid_request(format!("confidence must be between 0.0 and 1.0, got {confidence}"), None));
             }
         }
 
@@ -9534,28 +7080,15 @@ impl AgentGateway {
         };
         let record = self
             .rationale_graph
-            .create_decision_record(
-                Uuid::new_v4(),
-                repo_id,
-                &params.title,
-                &params.body,
-                &claims.subject,
-                sha.as_ref(),
-                params.mr_id,
-                author_kind,
-                params.confidence,
-            )
+            .create_decision_record(Uuid::new_v4(), repo_id, &params.title, &params.body, &claims.subject, sha.as_ref(), params.mr_id, author_kind, params.confidence)
             .await
-            .map_err(|e| {
-                McpError::invalid_request(format!("failed to record the decision: {e}"), None)
-            })?;
+            .map_err(|e| McpError::invalid_request(format!("failed to record the decision: {e}"), None))?;
 
         // The rationale row is the source of truth. Embedding is an auxiliary
         // read model: a transient model/database failure must not turn a
         // successfully recorded decision into a false negative; startup
         // backfill will repair it.
-        let decision_passage =
-            format!("passage: decision record {}\n{}", record.title, record.body);
+        let decision_passage = format!("passage: decision record {}\n{}", record.title, record.body);
         match self.embedder.embed(&[decision_passage]).await {
             Ok(mut embeddings) if !embeddings.is_empty() => {
                 if let Err(error) = self
@@ -9577,31 +7110,12 @@ impl AgentGateway {
                     tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic indexing failed");
                 }
             }
-            Ok(_) => {
-                tracing::warn!(decision_id = %record.id, "decision recorded but embedder returned no vector")
-            }
-            Err(error) => {
-                tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic embedding failed")
-            }
+            Ok(_) => tracing::warn!(decision_id = %record.id, "decision recorded but embedder returned no vector"),
+            Err(error) => tracing::warn!(%error, decision_id = %record.id, "decision recorded but semantic embedding failed"),
         }
 
-        let meta = ProvenanceMeta {
-            model_id: params.model_id.clone(),
-            session_id: Self::session_id_header(&parts),
-            prompt_hash: params.prompt_hash.clone(),
-            agent_run_id: params.agent_run_id,
-            ..Default::default()
-        };
-        self.record_provenance(
-            repo_id,
-            &claims.subject,
-            kind,
-            "record_decision",
-            &record.id.to_string(),
-            None,
-            &meta,
-        )
-        .await;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
+        self.record_provenance(repo_id, &claims.subject, kind, "record_decision", &record.id.to_string(), None, &meta).await;
 
         Ok(Json(RecordDecisionOutput { id: record.id }))
     }
@@ -9610,43 +7124,22 @@ impl AgentGateway {
     /// the same standing `open_merge_request`/`record_decision` need to
     /// propose *their* own new rows: nothing about creating a queue
     /// entry touches git state.
-    #[tool(
-        name = "create_task",
-        description = "Add a task to a repository's agent task queue"
-    )]
-    async fn create_task(
-        &self,
-        Parameters(params): Parameters<CreateTaskParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<AgentTaskOutput>, McpError> {
+    #[tool(name = "create_task", description = "Add a task to a repository's agent task queue")]
+    async fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "create_task", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "create_task", None).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
         }
         let priority = AgentTaskPriority::parse(&params.priority).map_err(|_| {
-            McpError::invalid_request(
-                format!(
-                    "priority must be one of low/normal/high/urgent, got {:?}",
-                    params.priority
-                ),
-                None,
-            )
+            McpError::invalid_request(format!("priority must be one of low/normal/high/urgent, got {:?}", params.priority), None)
         })?;
 
         let task = self
             .agent_tasks
-            .create(
-                Uuid::new_v4(),
-                repo_id,
-                &params.title,
-                &params.description,
-                priority,
-                &claims.subject,
-            )
+            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject)
             .await
             .map_err(Self::map_task_error)?;
         Ok(Json(task.into()))
@@ -9654,28 +7147,14 @@ impl AgentGateway {
 
     /// The queue's own primary read: every `open` task on a repository,
     /// newest first -- what an idle agent polls before picking up work.
-    #[tool(
-        name = "list_open_tasks",
-        description = "List a repository's open (unclaimed) agent tasks, newest first"
-    )]
-    async fn list_open_tasks(
-        &self,
-        Parameters(params): Parameters<ListOpenTasksParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ListTasksOutput>, McpError> {
+    #[tool(name = "list_open_tasks", description = "List a repository's open (unclaimed) agent tasks, newest first")]
+    async fn list_open_tasks(&self, Parameters(params): Parameters<ListOpenTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_open_tasks", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "list_open_tasks", None).await?;
 
-        let tasks = self
-            .agent_tasks
-            .list_for_repo(repo_id, Some(AgentTaskStatus::Open))
-            .await
-            .map_err(Self::map_task_error)?;
-        Ok(Json(ListTasksOutput {
-            tasks: tasks.into_iter().map(Into::into).collect(),
-        }))
+        let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
+        Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
     }
 
     /// Atomically moves a task `open -> in_progress`, recording the
@@ -9684,52 +7163,28 @@ impl AgentGateway {
     /// succeed (`AgentTaskRepository::claim`'s own atomic `UPDATE ...
     /// WHERE status = 'open'`), so a losing caller gets a clear
     /// "already claimed" error instead of silently duplicating work.
-    #[tool(
-        name = "claim_task",
-        description = "Atomically claim an open task -- fails if it's already claimed or no longer open"
-    )]
-    async fn claim_task(
-        &self,
-        Parameters(params): Parameters<TaskIdParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<AgentTaskOutput>, McpError> {
+    #[tool(name = "claim_task", description = "Atomically claim an open task -- fails if it's already claimed or no longer open")]
+    async fn claim_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "claim_task", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "claim_task", None).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
-        let task = self
-            .agent_tasks
-            .claim(params.task_id, &claims.subject)
-            .await
-            .map_err(Self::map_task_error)?;
+        let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         Ok(Json(task.into()))
     }
 
     /// `in_progress -> open`, for an agent that claimed a task and can't
     /// finish it -- only the caller who currently holds the claim may
     /// release it (`AgentTaskRepository::release`'s own doc).
-    #[tool(
-        name = "release_task",
-        description = "Give up a claimed task, returning it to the open queue for another agent"
-    )]
-    async fn release_task(
-        &self,
-        Parameters(params): Parameters<TaskIdParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<AgentTaskOutput>, McpError> {
+    #[tool(name = "release_task", description = "Give up a claimed task, returning it to the open queue for another agent")]
+    async fn release_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "release_task", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "release_task", None).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
-        let task = self
-            .agent_tasks
-            .release(params.task_id, &claims.subject)
-            .await
-            .map_err(Self::map_task_error)?;
+        let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         Ok(Json(task.into()))
     }
 
@@ -9739,22 +7194,13 @@ impl AgentGateway {
     /// any) still goes through the normal `open_merge_request`/human
     /// review path exactly as it would without a task queue at all.
     #[tool(name = "complete_task", description = "Mark a claimed task done")]
-    async fn complete_task(
-        &self,
-        Parameters(params): Parameters<TaskIdParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<AgentTaskOutput>, McpError> {
+    async fn complete_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "complete_task", None)
-            .await?;
+        self.authorize_tool(&claims, repo_id, Action::Read, "complete_task", None).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
-        let task = self
-            .agent_tasks
-            .complete(params.task_id, &claims.subject)
-            .await
-            .map_err(Self::map_task_error)?;
+        let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         Ok(Json(task.into()))
     }
 }
@@ -9765,9 +7211,5 @@ impl AgentGateway {
 /// the current single-node demo; it must be revisited when a real multi-node
 /// deployment needs session affinity or a shared session store.
 pub fn service(gateway: AgentGateway) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
-    StreamableHttpService::new(
-        move || Ok(gateway.clone()),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    )
+    StreamableHttpService::new(move || Ok(gateway.clone()), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default())
 }
