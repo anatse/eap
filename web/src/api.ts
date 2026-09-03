@@ -469,6 +469,38 @@ export interface AgentRunInfo {
   updated_at: string;
 }
 
+/// The two auxiliary event streams are intentionally kept separate from the
+/// run envelope: they are append-only evidence, while an Agent Run is a
+/// mutable lifecycle object. The Agent Activity page joins them by run id.
+export interface AgentRunFeedbackEvent {
+  id: string;
+  agent_run_id: string;
+  event_key: string;
+  topic: string;
+  merge_request_id?: string;
+  repo_id?: string;
+  sha?: string;
+  context?: string;
+  conclusion?: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AgentRunPolicyEvaluation {
+  id: string;
+  agent_run_id: string;
+  action: string;
+  verdict: string;
+  policy_version: string;
+  risk_class: string;
+  facts: Record<string, unknown>;
+  decision: Record<string, unknown>;
+  reason: string;
+  requested_paths: string[];
+  facts_hash: string;
+  created_at: string;
+}
+
 export interface ContextPackInfo {
   id: string;
   run_id: string;
@@ -1498,6 +1530,19 @@ export async function listAgentRuns(repoId: string, limit?: number): Promise<Age
   const query = limit !== undefined ? `?limit=${limit}` : "";
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs${query}`), "GET agent runs");
   return (await res.json()) as AgentRunInfo[];
+}
+
+/// Evidence endpoints used to render one human-readable Agent Run timeline.
+/// They are read-only and repository-scoped by the server, just like the run
+/// list itself.
+export async function listAgentRunFeedback(repoId: string, runId: string): Promise<AgentRunFeedbackEvent[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/feedback`), "GET agent run feedback");
+  return (await res.json()) as AgentRunFeedbackEvent[];
+}
+
+export async function listAgentRunPolicyEvaluations(repoId: string, runId: string): Promise<AgentRunPolicyEvaluation[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/policy-evaluations`), "GET agent run policy evaluations");
+  return (await res.json()) as AgentRunPolicyEvaluation[];
 }
 
 export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {

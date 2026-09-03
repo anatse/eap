@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { getCurrentUser, listAgentActivity, listAgentRuns, type AgentActivityEntry, type AgentRunInfo, type CurrentUser } from "@/api";
+import { getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -111,7 +111,7 @@ export function AgentActivityPage() {
                 </div>
               </div>
               <div className="grid gap-3 lg:grid-cols-2">
-                {runs.map((run) => <AgentRunCard key={run.id} run={run} currentUser={currentUser} t={t} repoId={repoId} />)}
+                {runs.map((run) => <AgentRunCard key={run.id} run={run} entries={entries} currentUser={currentUser} t={t} repoId={repoId} />)}
               </div>
             </section>
           )}
@@ -223,15 +223,36 @@ export function AgentActivityPage() {
 
 function AgentRunCard({
   run,
+  entries,
   currentUser,
   t,
   repoId,
 }: {
   run: AgentRunInfo;
+  entries: AgentActivityEntry[];
   currentUser: CurrentUser | null;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
 }) {
+  const [feedback, setFeedback] = useState<AgentRunFeedbackEvent[] | null>(null);
+  const [policyEvaluations, setPolicyEvaluations] = useState<AgentRunPolicyEvaluation[] | null>(null);
+  const [evidenceError, setEvidenceError] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      listAgentRunFeedback(repoId, run.id),
+      listAgentRunPolicyEvaluations(repoId, run.id),
+    ]).then(([nextFeedback, nextPolicyEvaluations]) => {
+      if (!active) return;
+      setFeedback(nextFeedback);
+      setPolicyEvaluations(nextPolicyEvaluations);
+    }).catch(() => {
+      if (active) setEvidenceError(true);
+    });
+    return () => { active = false; };
+  }, [repoId, run.id]);
+
   const actor = run.token_kind === "agent"
     ? (run.model_id ? `${run.harness} · ${run.model_id}` : run.harness)
     : (currentUser?.subject === run.subject ? currentUser.display_name : t("agent_activity_page.human_actor"));
@@ -262,10 +283,130 @@ function AgentRunCard({
             </Link>
             <span className="font-mono text-muted-foreground">{run.id.slice(0, 12)}</span>
           </div>
+          <AgentRunTimeline
+            run={run}
+            entries={entries}
+            feedback={feedback}
+            policyEvaluations={policyEvaluations}
+            error={evidenceError}
+            t={t}
+            repoId={repoId}
+          />
         </div>
       </div>
     </Card>
   );
+}
+
+type TimelineItem =
+  | { kind: "run" | "action" | "feedback" | "policy" | "finish"; at: string; entry?: AgentActivityEntry; feedback?: AgentRunFeedbackEvent; policy?: AgentRunPolicyEvaluation };
+
+function AgentRunTimeline({
+  run,
+  entries,
+  feedback,
+  policyEvaluations,
+  error,
+  t,
+  repoId,
+}: {
+  run: AgentRunInfo;
+  entries: AgentActivityEntry[];
+  feedback: AgentRunFeedbackEvent[] | null;
+  policyEvaluations: AgentRunPolicyEvaluation[] | null;
+  error: boolean;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  repoId: string;
+}) {
+  const items: TimelineItem[] = [
+    { kind: "run" as const, at: run.created_at },
+    ...entries
+      .filter((entry) => entry.agent_run_id === run.id)
+      .map((entry) => ({ kind: "action" as const, at: entry.created_at, entry })),
+    ...(feedback ?? []).map((event) => ({ kind: "feedback" as const, at: event.created_at, feedback: event })),
+    ...(policyEvaluations ?? []).map((evaluation) => ({ kind: "policy" as const, at: evaluation.created_at, policy: evaluation })),
+    ...(run.finished_at ? [{ kind: "finish" as const, at: run.finished_at }] : []),
+  ].sort((left, right) => left.at.localeCompare(right.at));
+
+  return (
+    <div className="mt-4 border-t pt-3" data-testid={`agent-run-timeline-${run.id}`}>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.timeline_title")}</p>
+        <span className="text-xs text-muted-foreground">
+          {t("agent_activity_page.timeline_events", { count: items.length })}
+        </span>
+      </div>
+      {error ? (
+        <p className="mt-2 text-xs text-amber-700">{t("agent_activity_page.timeline_unavailable")}</p>
+      ) : (
+        <ol className="mt-3 space-y-3 border-l pl-4">
+          {items.map((item, index) => (
+            <li key={`${item.kind}-${item.at}-${index}`} className="relative text-xs">
+              <span className="absolute -left-[1.22rem] top-0.5 size-2 rounded-full border-2 border-background bg-primary" />
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                <span className="font-medium">{timelineTitle(t, item)}</span>
+                <time className="text-muted-foreground" dateTime={item.at}>{new Date(item.at).toLocaleString()}</time>
+              </div>
+              <TimelineDetails item={item} t={t} repoId={repoId} />
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function timelineTitle(t: (key: string, options?: Record<string, unknown>) => string, item: TimelineItem) {
+  if (item.kind === "run") return t("agent_activity_page.timeline_run_created");
+  if (item.kind === "finish") return t("agent_activity_page.timeline_run_finished");
+  if (item.kind === "feedback") return t("agent_activity_page.timeline_feedback");
+  if (item.kind === "policy") return t("agent_activity_page.timeline_policy", { verdict: item.policy?.verdict, risk: item.policy?.risk_class });
+  return item.entry ? actionTitle(t, item.entry.action) : t("agent_activity_page.generic_action");
+}
+
+function TimelineDetails({
+  item,
+  t,
+  repoId,
+}: {
+  item: TimelineItem;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  repoId: string;
+}) {
+  if (item.kind === "action" && item.entry) {
+    const entry = item.entry;
+    return (
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+        <span>{entry.token_kind === "agent" ? t("agent_activity_page.agent") : t("agent_activity_page.human")}</span>
+        {entry.model_id && <span>{entry.model_id}</span>}
+        {entry.commit_sha && <Link className="font-mono text-primary hover:underline" to={`/repos/${repoId}/commits/${entry.commit_sha}`}>{t("agent_activity_page.open_commit")} {entry.commit_sha.slice(0, 10)}</Link>}
+        {entry.merge_request_id && <Link className="text-primary hover:underline" to={`/repos/${repoId}/merge-requests/${entry.merge_request_id}`}>{t("agent_activity_page.open_artifact_mr")}</Link>}
+      </div>
+    );
+  }
+  if (item.kind === "feedback" && item.feedback) {
+    const event = item.feedback;
+    return (
+      <div className="mt-1 space-y-1 text-muted-foreground">
+        <p>{event.topic} · {event.event_key}{event.conclusion ? ` · ${event.conclusion}` : ""}</p>
+        {event.context && <p className="break-words">{event.context}</p>}
+        <div className="flex flex-wrap gap-x-2">
+          {event.sha && <Link className="font-mono text-primary hover:underline" to={`/repos/${repoId}/commits/${event.sha}`}>{t("agent_activity_page.open_commit")} {event.sha.slice(0, 10)}</Link>}
+          {event.merge_request_id && <Link className="text-primary hover:underline" to={`/repos/${repoId}/merge-requests/${event.merge_request_id}`}>{t("agent_activity_page.open_artifact_mr")}</Link>}
+        </div>
+      </div>
+    );
+  }
+  if (item.kind === "policy" && item.policy) {
+    return (
+      <div className="mt-1 space-y-1 text-muted-foreground">
+        <p>{item.policy.action} · {item.policy.policy_version}</p>
+        <p className="break-words">{item.policy.reason}</p>
+        {item.policy.requested_paths.length > 0 && <p className="break-words font-mono">{item.policy.requested_paths.join(", ")}</p>}
+      </div>
+    );
+  }
+  return null;
 }
 
 /// A small, deliberately non-exhaustive map from real MCP tool names to
