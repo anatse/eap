@@ -1577,14 +1577,61 @@ impl AgentGateway {
         Ok(())
     }
 
+    /// An OpenSpec projection is a repository-backed authoritative source,
+    /// not an implicit grant to every path in that repository. A scoped run
+    /// may receive it only when its path scope contains the source tree.
+    fn specification_path_is_visible(claims: &Claims) -> bool {
+        claims.agent_scope.path_globs.as_ref().is_none_or(|globs| {
+            globs.iter().any(|glob| path_glob_matches("openspec/specs", glob) || path_glob_matches("openspec", glob))
+        })
+    }
+
+    /// System ACL is an additional narrowing check for a system-level
+    /// projection. Repository-scoped grants intentionally contain no
+    /// `Organization` scope, so temporarily removing only that attenuation
+    /// lets the authorizer evaluate the subject's standing on the concrete
+    /// System. The actual repository/path grant remains enforced by the
+    /// caller before this helper and is never widened for serialization.
+    async fn can_serialize_system_spec(&self, claims: &Claims, system_id: Uuid, repo_id: RepoId) -> bool {
+        let mut system_claims = claims.clone();
+        system_claims.agent_scope.repo_ids = None;
+        if self
+            .authorizer
+            .enforce(&system_claims, Resource::Organization(OrgId::new(system_id)), Action::Read)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM system_repository WHERE system_id = $1 AND repo_id = $2)",
+        )
+        .bind(system_id)
+        .bind(repo_id.as_uuid())
+        .fetch_one(&self.db_pool)
+        .await
+        .unwrap_or(false)
+    }
+
     /// Builds the first reproducible Context Pack shape. Only the requested
     /// repository is included in this slice; its already ACL-filtered spec
     /// projection is authoritative, while retrieval results are explicit and
     /// empty rather than being confused with requirements.
-    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, source_sha: &str, source_ref: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
+    async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, run_system_id: Option<Uuid>, source_sha: &str, source_ref: &str, claims: &Claims) -> Result<metadata::NewContextPack, McpError> {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
-        let spec_value = spec.as_ref().map(|stored| serde_json::json!({
+        let spec_visible = match spec.as_ref() {
+            Some(_stored) if !Self::specification_path_is_visible(claims) => false,
+            Some(stored) if stored.scope == spec::SpecScope::System => {
+                match (stored.system_id, run_system_id) {
+                    (Some(system_id), Some(run_system_id)) if system_id == run_system_id => self.can_serialize_system_spec(claims, system_id, repo_id).await,
+                    _ => false,
+                }
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let spec_value = spec.as_ref().filter(|_| spec_visible).map(|stored| serde_json::json!({
             "identity": format!("specification:{}:{}", repo_id.as_uuid(), stored.source_sha),
             "source": { "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": stored.source_sha.clone() },
             "source_sha": stored.source_sha.clone(),
@@ -1605,6 +1652,7 @@ impl AgentGateway {
             "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value },
+            "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
             "retrieval_results": [],
             "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
@@ -6407,7 +6455,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("cannot create context for a terminal run", None));
         }
         let source_sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let new_pack = self.build_context_pack(repo_id, run.id, source_sha.as_str(), &params.r#ref, &claims).await?;
+        let new_pack = self.build_context_pack(repo_id, run.id, run.system_id, source_sha.as_str(), &params.r#ref, &claims).await?;
         let pack = self.context_packs.create(new_pack).await.map_err(Self::map_agent_run_error)?;
         self.agent_runs.set_context_pack_id(run.id, &claims.subject, pack.id).await.map_err(Self::map_agent_run_error)?;
         Ok(Json(self.context_pack_output(pack).await))
@@ -7167,6 +7215,7 @@ impl AgentGateway {
 #[cfg(test)]
 mod context_manifest_tests {
     use super::AgentGateway;
+    use auth::{Claims, pat::AgentScope};
     use common::RepoId;
     use serde_json::json;
     use uuid::Uuid;
@@ -7196,6 +7245,30 @@ mod context_manifest_tests {
         let mut value = manifest(repo_id);
         value["authoritative"]["specification"]["source"]["repository_id"] = json!(Uuid::new_v4());
         assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, "0123456789abcdef0123456789abcdef01234567").is_err());
+    }
+
+    #[test]
+    fn unrestricted_scope_can_receive_the_specification() {
+        let claims = Claims::from_subject_scoped("agent".to_string(), AgentScope::default());
+        assert!(AgentGateway::specification_path_is_visible(&claims));
+    }
+
+    #[test]
+    fn repository_path_scope_hides_the_specification_tree() {
+        let claims = Claims::from_subject_scoped(
+            "agent".to_string(),
+            AgentScope { path_globs: Some(vec!["src/**".to_string()]), ..AgentScope::default() },
+        );
+        assert!(!AgentGateway::specification_path_is_visible(&claims));
+    }
+
+    #[test]
+    fn openspec_path_scope_keeps_the_specification_visible() {
+        let claims = Claims::from_subject_scoped(
+            "agent".to_string(),
+            AgentScope { path_globs: Some(vec!["openspec/**".to_string()]), ..AgentScope::default() },
+        );
+        assert!(AgentGateway::specification_path_is_visible(&claims));
     }
 }
 
