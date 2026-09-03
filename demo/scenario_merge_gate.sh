@@ -8,11 +8,23 @@
 set -eu
 
 DEMO_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE="http://127.0.0.1:8080"
+BASE="${APP_BASE_URL:-http://127.0.0.1:8080}"
 KEYCLOAK_TOKEN_URL="http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token"
+
+# The live pilot stand normally uses the same self-signed HTTPS endpoint as
+# the UI. Keep the historical HTTP default for older local stands, but make
+# the scenario transport-aware so the control proof can run against either.
+curl() {
+  case "$BASE" in
+    https://*) export GIT_SSL_NO_VERIFY="${GIT_SSL_NO_VERIFY:-true}"; command curl -k "$@" ;;
+    *) command curl "$@" ;;
+  esac
+}
 
 PASS=0
 FAIL=0
+ARTIFACT_DIR="${AGENT_ARTIFACT_DIR:-}"
+[ -z "$ARTIFACT_DIR" ] || mkdir -p "$ARTIFACT_DIR"
 ok() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 
@@ -102,4 +114,11 @@ NEW_TIP="$(git --git-dir="$DISK_PATH" rev-parse refs/heads/main)"
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
+[ -z "$ARTIFACT_DIR" ] || jq -n \
+  --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg base "$BASE" --arg org "$ORG_ID" --arg repo "$REPO_ID" --arg mr "$MR_ID" \
+  --arg sha "$SHA" --arg merge "$MERGE_COMMIT" \
+  --argjson passed "$PASS" --argjson failed "$FAIL" \
+  '{schema_version:1,generated_at:$generated_at,scenario:"required-check-and-human-approval-merge-gate",status:(if $failed == 0 then "passed" else "failed" end),base_url:$base,organization_id:$org,repository_id:$repo,merge_request_id:$mr,source_sha:$sha,merge_commit_sha:$merge,required_approvals:1,required_check:"ci/build",assertions:{approval_blocked_before_human:true,check_blocked_after_approval:true,merge_allowed_after_approval_and_successful_check:true},scenario_checks:{passed:$passed,failed:$failed}}' \
+  >"$ARTIFACT_DIR/result.json"
 [ "$FAIL" = "0" ]

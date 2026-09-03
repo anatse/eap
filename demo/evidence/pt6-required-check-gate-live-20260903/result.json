@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-09-03T17:18:41Z",
+  "scenario": "required-check-and-human-approval-merge-gate",
+  "status": "passed",
+  "base_url": "https://127.0.0.1:8080",
+  "organization_id": "9f1ed729-8608-4e2b-bd90-738c04988945",
+  "repository_id": "2a05e078-7e5a-45d2-a719-4e0e5f8219d7",
+  "merge_request_id": "a9b31969-193e-416b-8929-53578e41e054",
+  "source_sha": "11c487efac011a9f79d0f03b24b83fa5b69da178",
+  "merge_commit_sha": "6456017de2ec3e094cdb3beb628e0559d5edb005",
+  "required_approvals": 1,
+  "required_check": "ci/build",
+  "assertions": {
+    "approval_blocked_before_human": true,
+    "check_blocked_after_approval": true,
+    "merge_allowed_after_approval_and_successful_check": true
+  },
+  "scenario_checks": {
+    "passed": 14,
+    "failed": 0
+  }
+}
