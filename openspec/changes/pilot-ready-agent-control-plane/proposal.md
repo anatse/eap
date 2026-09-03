@@ -85,6 +85,35 @@ The pilot must not collapse these into a shared write scope.
 7. Export the requirement, snapshots, run/task/grant links, commits, MRs,
    feedback, checks, policy decisions, and final outcome for the scorecard.
 
+## Standard-Git control run and Pilot Scorecard
+
+The control is a reproducible execution of the same
+`coordinate-three-services` change using only the pilot company's standard
+Git service and its ordinary branch, pull/merge-request, CI, review, and audit
+facilities. It uses the same three repository identities, immutable baseline
+SHAs, change input, external-agent harness/model configuration, human roles,
+time window, and final acceptance criteria as the platform run. The control
+does not receive a platform Context Pack, Agent Run, scoped grant, policy
+decision, workspace, or platform feedback aggregation.
+
+A designated human coordinator prepares the same input and baselines, records
+start and end timestamps, performs the same required human approvals, and
+retains only standard-Git-service audit, CI, review, and agent-harness evidence.
+The final human decision applies the same acceptance checklist: the intended
+three-repository change, repository-local review and CI evidence, one
+feedback/correction/recheck loop where required, the same out-of-scope attempt
+when safely reproducible, and a recorded go/no-go outcome. A standard Git
+service cannot by itself establish platform-specific grant, policy, Context
+Pack, workspace, or Agent Run facts.
+
+`pilot-scorecard.schema.json` is the normative machine-readable schema for
+both arms. Every populated value must link to an observed source, timestamp,
+and relevant revision when one exists. If a control metric is not available
+from its retained evidence, it is the literal `"unavailable"`, never an
+estimate, inference, proxy, or zero. The same rule applies to unavailable
+platform metrics. The 2026-09-03 coordinator result of 41 checks passed and
+zero failed is platform baseline evidence only, not a control result.
+
 ## Recorded selection evidence
 
 On 2026-09-03 the coordinator ran this real three-repository fixture and
@@ -119,7 +148,7 @@ narrow per-repository facts to each run and label them as such.
 This change modifies the control-plane OpenSpec documentation in the main
 repository only. The selected fixture belongs to a separate System and is the
 execution target, not an implementation scope expansion of this adopted change.
-No application source is part of task 1.1.
+No application source is part of tasks 1.1 or 1.2.
 
 ## Ecosystem position
 
