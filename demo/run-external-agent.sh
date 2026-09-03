@@ -6,8 +6,9 @@
 # prompt, repository scope and OpenSpec identifiers are inputs. The external
 # agent must use the run-scoped MCP grant for repository facts and writes.
 #
-# Default harness: Claude Code (installed as `claude`). A different Claude
-# executable can be selected with AGENT_HARNESS_COMMAND. The generated MCP
+# Default harness: Codex CLI (installed as `codex`). Claude Code is also
+# supported with AGENT_HARNESS=claude. A different executable can be selected
+# with AGENT_HARNESS_COMMAND. The generated MCP
 # configuration contains the short-lived grant only in a private temporary
 # directory and is removed on exit.
 #
@@ -22,13 +23,16 @@
 #
 # Optional environment:
 #   APP_BASE_URL                   default: https://127.0.0.1:8080
-#   AGENT_HARNESS                  claude (only supported built-in harness)
-#   AGENT_HARNESS_COMMAND          default: claude
+#   AGENT_HARNESS                  codex (or claude)
+#   AGENT_HARNESS_COMMAND          default: codex
+#   AGENT_MCP_TRANSPORT            stdio (default) or http
+#   AGENT_MCP_BRIDGE_PATH           path to the stdio bridge when used
 #   AGENT_MODEL                    default: claude-sonnet-4-5
 #   AGENT_PROVIDER                 default: anthropic
 #   AGENT_HARNESS_NAME             default: external-claude-code
 #   AGENT_SOURCE_REF               default: master
 #   AGENT_FEEDBACK_FILE            reviewer/CI feedback appended to the prompt
+#   AGENT_ALLOW_INSECURE_TLS       set to true only for a self-signed dev stand
 #   AGENT_ARTIFACT_DIR             default: demo/evidence/external-agent-<stamp>
 #   AGENT_WORKDIR                  default: a private temporary directory
 #   AGENT_DRY_RUN                  set to true to validate wiring without API call
@@ -46,14 +50,16 @@ set -eu
 DEMO_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 BASE="${APP_BASE_URL:-https://127.0.0.1:8080}"
 MCP_URL="${AGENT_MCP_URL:-$BASE/mcp}"
-HARNESS="${AGENT_HARNESS:-claude}"
-HARNESS_COMMAND="${AGENT_HARNESS_COMMAND:-claude}"
-MODEL="${AGENT_MODEL:-claude-sonnet-4-5}"
-PROVIDER="${AGENT_PROVIDER:-anthropic}"
-HARNESS_NAME="${AGENT_HARNESS_NAME:-external-claude-code}"
+MCP_TRANSPORT="${AGENT_MCP_TRANSPORT:-stdio}"
+HARNESS="${AGENT_HARNESS:-codex}"
+HARNESS_COMMAND="${AGENT_HARNESS_COMMAND:-codex}"
+MODEL="${AGENT_MODEL:-gpt-5.6-sol}"
+PROVIDER="${AGENT_PROVIDER:-openai}"
+HARNESS_NAME="${AGENT_HARNESS_NAME:-external-codex}"
 SOURCE_REF="${AGENT_SOURCE_REF:-master}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 ARTIFACT_DIR="${AGENT_ARTIFACT_DIR:-$DEMO_DIR/evidence/external-agent-$STAMP}"
+BRIDGE_PATH="${AGENT_MCP_BRIDGE_PATH:-$DEMO_DIR/mcp_stdio_bridge.py}"
 WORKDIR="${AGENT_WORKDIR:-}"
 TEMP_DIR=""
 COORDINATOR_TOKEN="${AGENT_COORDINATOR_TOKEN:-}"
@@ -157,12 +163,12 @@ echo "Harness: $HARNESS_NAME ($HARNESS), model: $MODEL"
 
 require_value AGENT_HARNESS "$HARNESS"
 case "$HARNESS" in
-  claude) command -v "$HARNESS_COMMAND" >/dev/null 2>&1 || {
-    echo "AGENT adapter: Claude executable not found: $HARNESS_COMMAND" >&2
+  codex|claude) command -v "$HARNESS_COMMAND" >/dev/null 2>&1 || {
+    echo "AGENT adapter: $HARNESS executable not found: $HARNESS_COMMAND" >&2
     exit 2
   } ;;
   *)
-    echo "AGENT adapter: unsupported built-in harness '$HARNESS'; use claude" >&2
+    echo "AGENT adapter: unsupported built-in harness '$HARNESS'; use codex or claude" >&2
     exit 2
     ;;
 esac
@@ -216,12 +222,30 @@ PROMPT_FILE="$WORKDIR/external-agent-prompt.md"
 } >"$PROMPT_FILE"
 
 MCP_CONFIG="$WORKDIR/mcp-config.json"
-jq -n --arg url "$MCP_URL" --arg token "$RUN_GRANT_TOKEN" \
-  '{mcpServers:{enterprise_git_platform:{type:"http",url:$url,headers:{Authorization:("Bearer "+$token)}}}}' \
-  >"$MCP_CONFIG"
+case "$MCP_TRANSPORT" in
+  stdio)
+    [ -r "$BRIDGE_PATH" ] || {
+      echo "AGENT adapter: MCP bridge is not readable: $BRIDGE_PATH" >&2
+      exit 2
+    }
+    jq -n --arg url "$MCP_URL" --arg token "$RUN_GRANT_TOKEN" --arg bridge "$BRIDGE_PATH" \
+      --arg insecure "${AGENT_ALLOW_INSECURE_TLS:-false}" \
+      '{mcpServers:{enterprise_git_platform:{command:"python3",args:[$bridge],env:{EGP_MCP_URL:$url,EGP_MCP_BEARER_TOKEN:$token,EGP_MCP_INSECURE_TLS:$insecure}}}}' \
+      >"$MCP_CONFIG"
+    ;;
+  http)
+    jq -n --arg url "$MCP_URL" --arg token "$RUN_GRANT_TOKEN" \
+      '{mcpServers:{enterprise_git_platform:{type:"http",url:$url,headers:{Authorization:("Bearer "+$token)}}}}' \
+      >"$MCP_CONFIG"
+    ;;
+  *)
+    echo "AGENT adapter: AGENT_MCP_TRANSPORT must be stdio or http" >&2
+    exit 2
+    ;;
+esac
 
 cat >"$ARTIFACT_DIR/04-harness-metadata.json" <<EOF
-{"harness":"$HARNESS_NAME","provider":"$PROVIDER","model":"$MODEL","mcp_url":"$MCP_URL","run_id":"$RUN_ID","context_pack_id":"$CONTEXT_PACK_ID","prompt_file":"$(basename "$AGENT_PROMPT_FILE")","feedback_supplied":$([ -n "${AGENT_FEEDBACK_FILE:-}" ] && echo true || echo false)}
+{"harness":"$HARNESS_NAME","provider":"$PROVIDER","model":"$MODEL","mcp_url":"$MCP_URL","mcp_transport":"$MCP_TRANSPORT","run_id":"$RUN_ID","context_pack_id":"$CONTEXT_PACK_ID","prompt_file":"$(basename "$AGENT_PROMPT_FILE")","feedback_supplied":$([ -n "${AGENT_FEEDBACK_FILE:-}" ] && echo true || echo false)}
 EOF
 
 if [ "${AGENT_DRY_RUN:-false}" = "true" ]; then
@@ -233,14 +257,62 @@ if [ "${AGENT_DRY_RUN:-false}" = "true" ]; then
   exit 0
 fi
 
-echo "Starting external Claude Code process"
+echo "Starting external $HARNESS process"
 set +e
-"$HARNESS_COMMAND" --bare --print --verbose --no-session-persistence \
-  --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
-  --model "$MODEL" --permission-mode dontAsk --add-dir "$WORKDIR" \
-  <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+if [ "$HARNESS" = "codex" ]; then
+  echo "Starting external Codex CLI process"
+  if [ "$MCP_TRANSPORT" = "stdio" ]; then
+    if [ "${AGENT_CODEX_AUTO_APPROVE:-true}" = "true" ]; then
+      "$HARNESS_COMMAND" exec --ephemeral --json --skip-git-repo-check --approve-for-me \
+        -C "$WORKDIR" -m "$MODEL" \
+        -c 'mcp_servers.enterprise_git_platform.command="python3"' \
+        -c "mcp_servers.enterprise_git_platform.args=[\"$BRIDGE_PATH\"]" \
+        -c "mcp_servers.enterprise_git_platform.env={EGP_MCP_URL=\"$MCP_URL\",EGP_MCP_BEARER_TOKEN=\"$RUN_GRANT_TOKEN\",EGP_MCP_INSECURE_TLS=\"${AGENT_ALLOW_INSECURE_TLS:-false}\"}" \
+        <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+    else
+      "$HARNESS_COMMAND" exec --ephemeral --json --skip-git-repo-check -s read-only \
+        -C "$WORKDIR" -m "$MODEL" \
+        -c 'mcp_servers.enterprise_git_platform.command="python3"' \
+        -c "mcp_servers.enterprise_git_platform.args=[\"$BRIDGE_PATH\"]" \
+        -c "mcp_servers.enterprise_git_platform.env={EGP_MCP_URL=\"$MCP_URL\",EGP_MCP_BEARER_TOKEN=\"$RUN_GRANT_TOKEN\",EGP_MCP_INSECURE_TLS=\"${AGENT_ALLOW_INSECURE_TLS:-false}\"}" \
+        <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+    fi
+  else
+    EGP_MCP_BEARER_TOKEN="$RUN_GRANT_TOKEN" "$HARNESS_COMMAND" exec --ephemeral --json --skip-git-repo-check --approve-for-me \
+      -C "$WORKDIR" -m "$MODEL" \
+      -c "mcp_servers.enterprise_git_platform.url=\"$MCP_URL\"" \
+      -c 'mcp_servers.enterprise_git_platform.bearer_token_env_var="EGP_MCP_BEARER_TOKEN"' \
+      <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+  fi
+else
+  echo "Starting external Claude Code process"
+  if [ "${AGENT_ALLOW_INSECURE_TLS:-false}" = "true" ]; then
+    NODE_TLS_REJECT_UNAUTHORIZED=0 "$HARNESS_COMMAND" --print --verbose --no-session-persistence \
+      --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
+      --model "$MODEL" --permission-mode dontAsk --allowed-tools ToolSearch 'mcp__enterprise_git_platform__*' --add-dir "$WORKDIR" \
+      <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+  else
+    "$HARNESS_COMMAND" --print --verbose --no-session-persistence \
+      --output-format stream-json --strict-mcp-config --mcp-config "$MCP_CONFIG" \
+      --model "$MODEL" --permission-mode dontAsk --allowed-tools ToolSearch 'mcp__enterprise_git_platform__*' --add-dir "$WORKDIR" \
+      <"$PROMPT_FILE" >"$ARTIFACT_DIR/06-harness-output.jsonl" 2>"$ARTIFACT_DIR/06-harness-stderr.log"
+  fi
+fi
 HARNESS_EXIT=$?
 set -e
+
+# Claude can report a denied MCP call in a successful process envelope. Treat
+# that as a failed harness run so a coordinator never records a false green.
+if [ "$HARNESS_EXIT" -eq 0 ] && [ -s "$ARTIFACT_DIR/06-harness-output.jsonl" ] && \
+  rg -q '"subtype":"permission_denied"|"error":"authentication_failed"|"is_error":true' \
+    "$ARTIFACT_DIR/06-harness-output.jsonl"; then
+  HARNESS_EXIT=1
+fi
+if [ "$HARNESS_EXIT" -eq 0 ] && [ -s "$ARTIFACT_DIR/06-harness-output.jsonl" ] && \
+  ! rg -q 'mcp__enterprise_git_platform__|"server":"enterprise_git_platform"' "$ARTIFACT_DIR/06-harness-output.jsonl"; then
+  echo "AGENT adapter: external process completed without calling a platform MCP tool" >&2
+  HARNESS_EXIT=1
+fi
 
 # Do not put the grant in evidence even if a third-party harness echoes its
 # MCP configuration or prompt. The token alphabet is URL-safe in this API.
