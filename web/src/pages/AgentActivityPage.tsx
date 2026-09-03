@@ -274,6 +274,11 @@ function AgentRunCard({
             <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
               <div className="font-medium">{t("agent_activity_page.context_pack")}</div>
               <div className="mt-1 break-all font-mono text-muted-foreground">{run.context_pack_id}</div>
+              {run.context_pack_manifest_hash && (
+                <div className="mt-1 break-all font-mono text-muted-foreground">
+                  {t("agent_activity_page.context_pack_hash")}: {run.context_pack_manifest_hash}
+                </div>
+              )}
               <div className="mt-1 text-muted-foreground">{t("agent_activity_page.context_pack_hint")}</div>
             </div>
           )}

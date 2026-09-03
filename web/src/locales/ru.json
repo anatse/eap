@@ -395,6 +395,7 @@
     "agent_run": "Запуск агента",
     "open_run_activity": "Показать действия запуска",
     "context_pack": "Контекст запуска",
+    "context_pack_hash": "Хэш манифеста",
     "context_pack_hint": "Неизменяемый манифест с source SHA и хэшем доступен через API.",
     "run_without_summary": "Описание результата ещё не добавлено.",
     "run_started": "Создано: {{date}}",
