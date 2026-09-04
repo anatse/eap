@@ -1681,4 +1681,172 @@ mod tests {
         assert_eq!(cap.requirements[0].id, RequirementId::Stable(id.clone()), "the allocated id must be accepted as a stable identity, not fall back to provisional");
         assert!(cap.findings.is_empty(), "a well-formed, correctly-placed id must not produce any finding: {:?}", cap.findings);
     }
+
+    async fn lifecycle_fixture(pool: &sqlx::PgPool) -> (SpecStore, Uuid, RepoId, Uuid, Uuid) {
+        let system_id = make_system(pool).await;
+        let spec_repo = RepoId::generate();
+        let implementation_repo = RepoId::generate();
+        for repo in [spec_repo, implementation_repo] {
+            sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+                .bind(repo.as_uuid())
+                .bind(format!("lifecycle-{repo}"))
+                .bind(format!("/tmp/lifecycle-{repo}"))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'spec-sha')")
+            .bind(spec_repo.as_uuid())
+            .bind(system_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'lifecycle-test', 'spec-sha')")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(spec_repo.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+        let source_task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Implementation', '1.1', 'Implement lifecycle', true, 0)")
+            .bind(source_task_id)
+            .bind(spec_change_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(implementation_repo.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+        let agent_task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, status, priority, completed_at, author_subject, spec_change_task_id, repository_change_id) VALUES ($1, $2, 'Implement lifecycle', 'done', 'normal', now(), 'agent-test', $3, $4)")
+            .bind(agent_task_id)
+            .bind(implementation_repo.as_uuid())
+            .bind(source_task_id)
+            .bind(repository_change_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        (SpecStore::new(pool.clone()), system_id, implementation_repo, repository_change_id, agent_task_id)
+    }
+
+    async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
+        let sha = format!("commit-{suffix}");
+        let mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'master', $2, $3, 'Lifecycle test', 'agent-test')")
+            .bind(mr_id)
+            .bind(repo_id.as_uuid())
+            .bind(format!("agent/lifecycle/{suffix}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha, merge_request_id) VALUES ($1, 'agent-test', 'agent', 'propose_file_change', $2, $3, $4, $5, $6)")
+            .bind(repo_id.as_uuid())
+            .bind(&sha)
+            .bind(repository_change_id)
+            .bind(agent_task_id)
+            .bind(&sha)
+            .bind(mr_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        (sha, mr_id)
+    }
+
+    async fn insert_success_check(pool: &sqlx::PgPool, repo_id: RepoId, sha: &str, conclusion: &str) {
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion) VALUES ($1, $2, $3, 'completed', $4)")
+            .bind(repo_id.as_uuid())
+            .bind(sha)
+            .bind(format!("lifecycle/{sha}"))
+            .bind(conclusion)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_does_not_complete_a_partial_change() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let progress = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(progress.repository_change.status, RepositoryChangeStatus::InProgress);
+        assert_eq!(progress.completed_task_count, 1);
+        assert_eq!(progress.artifact_count, 0);
+        assert_eq!(progress.repository_change.id, repository_change_id);
+        let _ = agent_task_id;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_requires_successful_checks_before_verification_and_merge() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, _, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (sha, mr_id) = insert_artifact(&pool, repo_id, store.list_repository_changes(system_id, "lifecycle-test").await.unwrap()[0].id, agent_task_id, "complete").await;
+
+        let completed = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(completed.repository_change.status, RepositoryChangeStatus::Completed);
+        assert_eq!(completed.verified_artifact_count, 0);
+
+        insert_success_check(&pool, repo_id, &sha, "success").await;
+        let verified = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(verified.repository_change.status, RepositoryChangeStatus::Verified);
+
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-complete', merged_at = now() WHERE id = $1")
+            .bind(mr_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let merged = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(merged.repository_change.status, RepositoryChangeStatus::Merged);
+        assert_eq!(store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap().repository_change.status, RepositoryChangeStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_keeps_partial_merge_at_verified() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (sha_a, mr_a) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "a").await;
+        let (sha_b, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "b").await;
+        insert_success_check(&pool, repo_id, &sha_a, "success").await;
+        insert_success_check(&pool, repo_id, &sha_b, "success").await;
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-a', merged_at = now() WHERE id = $1").bind(mr_a).execute(&pool).await.unwrap();
+        let progress = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(progress.repository_change.status, RepositoryChangeStatus::Verified);
+        assert_eq!(progress.merged_merge_request_count, 1);
+        assert_eq!(progress.merge_request_count, 2);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_keeps_failed_verification_before_verified() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (sha, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "failed").await;
+        insert_success_check(&pool, repo_id, &sha, "failure").await;
+        let progress = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(progress.repository_change.status, RepositoryChangeStatus::Completed);
+        assert_eq!(progress.verified_artifact_count, 0);
+    }
+
+    #[tokio::test]
+    async fn reimport_preserves_repository_change_identity_and_execution_status() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, repository_change_id, _) = lifecycle_fixture(&pool).await;
+        store.mark_repository_change_in_progress(system_id, "lifecycle-test", repo_id).await.unwrap();
+        store.replace_changes(
+            RepoId::new(sqlx::query_scalar::<_, Uuid>("SELECT repo_id FROM spec_change WHERE slug = 'lifecycle-test'").fetch_one(&pool).await.unwrap()),
+            system_id,
+            &[ParsedChangeInput {
+                slug: "lifecycle-test".to_string(), title: Some("Updated".to_string()), proposal: None, created_from_sha: "new-sha".to_string(), archived_at: None,
+                repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![ChangeTask { section: Some("Implementation".to_string()), number: Some("1.1".to_string()), text: "Updated lifecycle".to_string(), done: true }],
+            }],
+        ).await.unwrap();
+        let row = store.list_repository_changes(system_id, "lifecycle-test").await.unwrap().pop().unwrap();
+        assert_eq!(row.id, repository_change_id);
+        assert_eq!(row.status, RepositoryChangeStatus::InProgress);
+    }
 }
