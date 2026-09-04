@@ -173,6 +173,20 @@ pub struct StoredRepositoryChange {
     pub status: RepositoryChangeStatus,
 }
 
+/// Durable facts used to reconcile one scoped repository change. Counts are
+/// deliberately derived from the task, provenance, check-run, and merge
+/// request tables instead of being maintained as mutable counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepositoryChangeProgress {
+    pub repository_change: StoredRepositoryChange,
+    pub task_count: usize,
+    pub completed_task_count: usize,
+    pub artifact_count: usize,
+    pub verified_artifact_count: usize,
+    pub merge_request_count: usize,
+    pub merged_merge_request_count: usize,
+}
+
 /// Input for taking the immutable baseline of one repository participating
 /// in a system-level change. The caller resolves `base_sha` from the real
 /// repository default branch; this crate stores the resulting fact.
@@ -1051,6 +1065,103 @@ impl SpecStore {
             .await
             .map_err(|e| Error::Other(format!("failed to advance repository_change: {e}")))?;
         Ok(StoredRepositoryChange { id, spec_change_id, repo_id, status: next })
+    }
+
+    /// Reconciles one repository-change row from durable execution facts.
+    ///
+    /// The state machine remains monotonic: this method can only take the
+    /// legal edges `IN_PROGRESS -> COMPLETED -> VERIFIED -> MERGED`, and it
+    /// never guesses that an empty task/artifact/check/MR set is complete.
+    /// Reconciliation is idempotent and safe to call after any task, check,
+    /// or merge event.
+    pub async fn reconcile_repository_change(
+        &self,
+        system_id: Uuid,
+        slug: &str,
+        repo_id: RepoId,
+    ) -> Result<RepositoryChangeProgress> {
+        type ChangeRow = (Uuid, Uuid, String);
+        type CountRow = (i64, i64, i64, i64, i64, i64);
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start lifecycle reconciliation: {e}")))?;
+        let row: Option<ChangeRow> = sqlx::query_as(
+            "SELECT rc.id, rc.spec_change_id, rc.status
+             FROM repository_change rc
+             JOIN spec_change c ON c.id = rc.spec_change_id
+             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3
+             FOR UPDATE",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to load repository_change for reconciliation: {e}")))?;
+        let Some((id, spec_change_id, status_raw)) = row else {
+            return Err(Error::NotFound(format!("repository_change for {slug:?} and repo {repo_id}")));
+        };
+
+        let counts: CountRow = sqlx::query_as(
+            "SELECT
+                 COUNT(DISTINCT at.id),
+                 COUNT(DISTINCT at.id) FILTER (WHERE at.status = 'done'),
+                 COUNT(DISTINCT ap.commit_sha) FILTER (WHERE ap.commit_sha IS NOT NULL),
+                 COUNT(DISTINCT ap.commit_sha) FILTER (WHERE ap.commit_sha IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM mr_status_check check_run
+                     WHERE check_run.repo_id = ap.repo_id AND check_run.sha = ap.commit_sha
+                       AND check_run.status = 'completed' AND check_run.conclusion = 'success'
+                 )),
+                 COUNT(DISTINCT ap.merge_request_id) FILTER (WHERE ap.merge_request_id IS NOT NULL),
+                 COUNT(DISTINCT ap.merge_request_id) FILTER (WHERE ap.merge_request_id IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM merge_request mr
+                     WHERE mr.id = ap.merge_request_id AND mr.status = 'merged'
+                 ))
+             FROM repository_change rc
+             LEFT JOIN agent_task at ON at.repository_change_id = rc.id
+             LEFT JOIN agent_provenance ap ON ap.repository_change_id = rc.id
+             WHERE rc.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to count lifecycle facts: {e}")))?;
+
+        let task_count = usize::try_from(counts.0).unwrap_or(usize::MAX);
+        let completed_task_count = usize::try_from(counts.1).unwrap_or(usize::MAX);
+        let artifact_count = usize::try_from(counts.2).unwrap_or(usize::MAX);
+        let verified_artifact_count = usize::try_from(counts.3).unwrap_or(usize::MAX);
+        let merge_request_count = usize::try_from(counts.4).unwrap_or(usize::MAX);
+        let merged_merge_request_count = usize::try_from(counts.5).unwrap_or(usize::MAX);
+        let tasks_complete = task_count > 0 && task_count == completed_task_count;
+        let implementation_exists = artifact_count > 0;
+        let verification_complete = implementation_exists && artifact_count == verified_artifact_count;
+        let merge_complete = verification_complete && merge_request_count > 0 && merge_request_count == merged_merge_request_count;
+
+        let mut status = RepositoryChangeStatus::from_db_str(&status_raw);
+        for (next, sufficient) in [
+            (RepositoryChangeStatus::Completed, tasks_complete && implementation_exists),
+            (RepositoryChangeStatus::Verified, verification_complete),
+            (RepositoryChangeStatus::Merged, merge_complete),
+        ] {
+            if sufficient && status.can_advance_to(next) {
+                sqlx::query("UPDATE repository_change SET status = $1 WHERE id = $2")
+                    .bind(next.as_str())
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to advance repository_change during reconciliation: {e}")))?;
+                status = next;
+            }
+        }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit lifecycle reconciliation: {e}")))?;
+        Ok(RepositoryChangeProgress {
+            repository_change: StoredRepositoryChange { id, spec_change_id, repo_id, status },
+            task_count,
+            completed_task_count,
+            artifact_count,
+            verified_artifact_count,
+            merge_request_count,
+            merged_merge_request_count,
+        })
     }
 
     /// Adoption consumes the planning/readiness boundary and makes one

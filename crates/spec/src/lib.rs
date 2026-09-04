@@ -51,4 +51,4 @@ pub use parser::{
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
 pub use render::render;
-pub use store::{ChangeSnapshotInput, ParsedChangeInput, RepositoryChangeStatus, SpecScope, SpecStore, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredRepositoryChange, StoredSpecs};
+pub use store::{ChangeSnapshotInput, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredRepositoryChange, StoredSpecs};
