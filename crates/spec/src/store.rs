@@ -176,7 +176,7 @@ pub struct StoredRepositoryChange {
 /// Durable facts used to reconcile one scoped repository change. Counts are
 /// deliberately derived from the task, provenance, check-run, and merge
 /// request tables instead of being maintained as mutable counters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryChangeProgress {
     pub repository_change: StoredRepositoryChange,
     pub task_count: usize,
