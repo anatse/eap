@@ -23,9 +23,20 @@ export async function resolveRepoAddress(repoPath: string, orgId?: string): Prom
 /// UI-7's own new addition). The SSH username is free text, ignored
 /// server-side (`ssh_server.rs`'s own doc) -- `git` here purely by the
 /// same convention the PAT-over-HTTPS Basic-auth username already uses.
+///
+/// User-reported: on the HTTPS dev stand the HTTPS field showed a bare
+/// `/api/<address>.git` -- `config.apiBaseUrl` is deliberately relative
+/// there (`config.ts`'s own comment: the app's own XHR calls stay
+/// same-origin through Vite's proxy, so the browser never has to trust
+/// the backend's separate self-signed cert on :8080), which is exactly
+/// right for `fetch`, but meaningless as a `git clone` argument typed
+/// into a terminal outside the browser entirely. Resolved against the
+/// current origin here, for this one real-command use, without touching
+/// `config.apiBaseUrl` itself or any other caller.
 export function buildCloneUrls(address: string): { https: string; ssh: string } {
+  const httpsBase = config.apiBaseUrl.startsWith("/") ? `${window.location.origin}${config.apiBaseUrl}` : config.apiBaseUrl;
   return {
-    https: `${config.apiBaseUrl}/${address}.git`,
+    https: `${httpsBase}/${address}.git`,
     ssh: `ssh://git@${config.sshCloneHost}/${address}.git`,
   };
 }
