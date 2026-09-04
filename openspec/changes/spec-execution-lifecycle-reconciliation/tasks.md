@@ -10,4 +10,4 @@
 
 ## 3. Verification
 
-- [ ] 3.1 Add real Postgres tests for adoption, re-import, partial merge, failed checks, and full completion — **GPT-5.6-sol**
+- [x] 3.1 Add real Postgres tests for adoption, re-import, partial merge, failed checks, and full completion — **GPT-5.6-sol**
