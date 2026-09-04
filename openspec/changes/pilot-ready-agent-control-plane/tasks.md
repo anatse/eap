@@ -37,7 +37,7 @@
 - [x] 2.4 Revoke the run grant on completion, cancellation, timeout, or explicit
   human revocation (terminal transition revokes it; the persisted grant is also
   bound to the exact Agent Run)
-- [ ] 2.5 Add the Agent Run timeline and attribution to the UI
+- [x] 2.5 Add the Agent Run timeline and attribution to the UI
 
 ## Reproducible context
 
