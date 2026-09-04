@@ -267,6 +267,24 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .await
             .map_err(|e| Error::Other(format!("failed to adopt OpenSpec tasks: {e}")))?;
 
+        // Adoption is also a reconciliation boundary. A task may have been
+        // adopted before its source checklist was checked off; on a retry we
+        // must materialize that durable fact without reopening a task that is
+        // already done (or interrupting one currently claimed by an agent).
+        sqlx::query(
+            "UPDATE agent_task at
+             SET status = 'done', completed_at = COALESCE(at.completed_at, now()), updated_at = now()
+             FROM spec_change_task sct
+             WHERE at.spec_change_task_id = sct.id
+               AND at.repository_change_id = $1
+               AND at.status = 'open'
+               AND sct.done",
+        )
+        .bind(repository_change_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to reconcile adopted OpenSpec tasks: {e}")))?;
+
         let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE repository_change_id = $1 ORDER BY created_at, id");
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(repository_change_id)
