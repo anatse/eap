@@ -8649,7 +8649,7 @@ mod tests {
         // see audit::spawn_consumer's own doc for why sharing
         // "audit-service" here would compete with every other test doing
         // the identical thing for single-partition-topic assignment.
-        audit::spawn_consumer(&cfg_kafka_brokers(), state.db_pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
+        audit::spawn_consumer_from_latest(&cfg_kafka_brokers(), state.db_pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -72,6 +72,19 @@ const MAX_LIMIT: i64 = 200;
 /// own tests running in parallel against each other.
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(brokers: &str, db_pool: PgPool, group_id: &str) -> tokio::task::JoinHandle<()> {
+    spawn_consumer_with_offset_reset(brokers, db_pool, group_id, "earliest")
+}
+
+/// Test-only variant: a fresh test group must not replay the unbounded
+/// history accumulated by earlier tests on the shared development broker.
+/// Production always uses [`spawn_consumer`] and therefore keeps the
+/// completeness-preserving `earliest` behavior.
+#[cfg(test)]
+pub fn spawn_consumer_from_latest(brokers: &str, db_pool: PgPool, group_id: &str) -> tokio::task::JoinHandle<()> {
+    spawn_consumer_with_offset_reset(brokers, db_pool, group_id, "latest")
+}
+
+fn spawn_consumer_with_offset_reset(brokers: &str, db_pool: PgPool, group_id: &str, offset_reset: &str) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", group_id)
@@ -79,7 +92,7 @@ pub fn spawn_consumer(brokers: &str, db_pool: PgPool, group_id: &str) -> tokio::
         // (re)starting must not silently skip events published while it
         // was down, unlike `policy_relay`'s in-memory-cache case where
         // that would just be redundant work.
-        .set("auto.offset.reset", "earliest")
+        .set("auto.offset.reset", offset_reset)
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the audit consumer: {e}"));
@@ -254,12 +267,12 @@ mod tests {
         // means competing for single-partition-topic assignment against
         // every other test doing the identical thing, a real, previously
         // misdiagnosed source of this test's own flakiness.
-        spawn_consumer(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
+        spawn_consumer_from_latest(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
         let producer = test_producer();
 
         // Give the consumer a moment to join before publishing -- same
         // reasoning used throughout this workspace's Kafka tests.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
 
         let marker = Uuid::new_v4().simple().to_string();
         for topic in events::ALL_DOMAIN_EVENT_TOPICS {
@@ -288,9 +301,9 @@ mod tests {
         // means competing for single-partition-topic assignment against
         // every other test doing the identical thing, a real, previously
         // misdiagnosed source of this test's own flakiness.
-        spawn_consumer(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
+        spawn_consumer_from_latest(BROKERS, pool.clone(), &format!("audit-service-test-{}", Uuid::new_v4()));
         let producer = test_producer();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
 
         let marker = Uuid::new_v4().simple().to_string();
         publish(&producer, events::POLICY_CHANGED_TOPIC, &marker, b"not valid json at all").await;
