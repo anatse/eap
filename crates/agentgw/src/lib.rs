@@ -4898,8 +4898,8 @@ impl AgentGateway {
             repository_changes: lifecycle
                 .into_iter()
                 .map(|progress| {
-                    let repository_change = progress.repository_change;
                     let blockers = lifecycle_blockers(&progress);
+                    let repository_change = progress.repository_change;
                     RepositoryChangeOutput {
                     id: repository_change.id,
                     spec_change_id: repository_change.spec_change_id,
