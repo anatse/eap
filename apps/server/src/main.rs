@@ -50,7 +50,6 @@ mod internal_tls;
 mod lease;
 mod lfs;
 mod mcp_audit;
-mod merge_gate;
 mod merge_requests;
 mod mirror_scheduler;
 mod push_mirror_indexer;
@@ -1114,7 +1113,7 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/import", post(repos::import_repo))
         // NF-9/NF-9b: visibility + archive state (`repos::patch_repo`).
         // NF-37: real deletion, refuse-rather-than-corrupt (`repos::delete_repo`).
-        .route("/repos/{id}", axum::routing::patch(repos::patch_repo).delete(repos::delete_repo))
+        .route("/repos/{id}", get(repos::get_repo).patch(repos::patch_repo).delete(repos::delete_repo))
         .route("/repos/{id}/fork", post(repos::fork_repo))
         .route("/repos/{id}/tree", get(browse::get_tree))
         .route("/repos/{id}/blob", get(browse::get_blob))
@@ -1685,6 +1684,7 @@ mod tests {
             path: "/repos/import",
             body: Some(r#"{"path":"x","org_id":"00000000-0000-0000-0000-000000000000","remote_url":"https://example.invalid/x.git"}"#),
         },
+        RouteSpec { method: "GET", path: "/repos/{id}", body: None },
         RouteSpec { method: "PATCH", path: "/repos/{id}", body: Some(r#"{"visibility":"internal"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/tree", body: None },
@@ -6069,6 +6069,75 @@ mod tests {
             patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}"), serde_json::json!({ "visibility": "internal" }))
                 .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "an org-less repo has no admin distinct from any other caller");
+    }
+
+    /// User-reported: with no `GET /repos/{id}` at all, a page holding
+    /// only a repo's id (a direct link, a refresh) had no authoritative
+    /// way to learn its real `path`/`org_id` -- most visibly, the clone
+    /// dialog built a URL from a truncated id-prefix placeholder. `Read`
+    /// suffices (a `Reader` binding, not `admin` like `PATCH`), and the
+    /// real `path`/`org_id`/`visibility` come back, not a guess.
+    #[tokio::test]
+    async fn get_repo_returns_the_real_path_and_org_by_id() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("repo-{suffix}")).unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let app = build_app(state);
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{}", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], serde_json::json!(repo_id.as_uuid()));
+        assert_eq!(body["path"], format!("repo-{suffix}"));
+        assert_eq!(body["org_id"], serde_json::json!(org_id.as_uuid()));
+    }
+
+    /// A caller with no standing anywhere in the org gets a real `403`,
+    /// not a leaked path -- the same `Read` gate every other repo-scoped
+    /// read route already enforces.
+    #[tokio::test]
+    async fn get_repo_is_forbidden_without_read_standing() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let mallory = authenticated_as(&pool, "mallory").await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Acme", common::OrgSlug::new(format!("acme_{suffix}")).unwrap())
+            .await
+            .unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        let disk_path = state.storage.repo_dir(repo_id);
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("repo-{suffix}")).unwrap(), Some(org_id.as_uuid()), &disk_path.to_string_lossy())
+            .await
+            .unwrap();
+        let app = build_app(state);
+
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/repos/{}", repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// `PATCH /repos/{id}` requires `admin` -- a `Reader` binding is not
@@ -11311,6 +11380,52 @@ mod tests {
             .await;
             let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::OK, "a fixed, now-passing check should unblock the merge: {merged}");
+        }
+
+        /// User-reported live: the badge read `MERGEABLE` and `POST
+        /// .../merge` still 409'd with "merge gate blocked: a required
+        /// check is failing" -- `evaluate_mergeability_for` (the `GET`
+        /// read path) asked the git tree alone, never the gate. The git
+        /// tree here merges perfectly cleanly (same fixture shape as
+        /// `merge_is_blocked_by_a_real_failing_check_and_allowed_once_it_passes`
+        /// just above, sharing no branch-protection rule either) --
+        /// proving this is really about the gate, not conflated with a
+        /// real conflict.
+        #[tokio::test]
+        async fn the_mergeability_read_reflects_a_failing_required_check_not_just_a_clean_git_tree() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let source_sha = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "MERGEABLE", "no check reported yet -- the read should say so honestly: {before}");
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "failure" }),
+            )
+            .await;
+
+            let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(after["mergeability"]["status"], "GATE_BLOCKED", "the read must reflect the failing check, not just the (still perfectly clean) git tree: {after}");
+            assert_eq!(after["mergeability"]["conflicting_paths"], serde_json::json!([]));
+            let reasons = after["mergeability"]["gate_reasons"].as_array().unwrap_or_else(|| panic!("gate_reasons should be a real array: {after}"));
+            assert!(reasons.iter().any(|r| r.as_str().unwrap_or_default().contains("check is failing")), "the real gate reason should be visible: {after}");
+
+            // And the merge action itself still refuses for the identical
+            // reason -- the read and the action must never disagree.
+            let (status, merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{merge_body}");
         }
 
         #[tokio::test]

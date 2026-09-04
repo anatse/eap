@@ -164,6 +164,38 @@ paths:
             sync from the remote failed — the periodic mirror scheduler
             will retry automatically.
   /repos/{id}:
+    get:
+      operationId: getRepo
+      summary: One repository's own real metadata (path, org, visibility) by id.
+      description: >
+        User-reported: with no matching single-repo read route, a page
+        that only has a repository's `id` (no `location.state` from
+        whatever linked here — a direct link, a refresh) had no
+        authoritative way to learn its real `path`/`org_id`, most
+        visibly the clone-URL dialog. Requires `read` on the repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such repository.
     patch:
       operationId: patchRepo
       summary: Set a repository's visibility and/or archive state (NF-9/NF-9b/NF-36).
@@ -3270,6 +3302,50 @@ paths:
           description: Authenticated, but lacks read access to the System.
         "404":
           description: No change with this slug exists in the current projection.
+  /systems/{id}/spec/changes/{slug}/tasks:
+    get:
+      operationId: getSpecChangeTasks
+      summary: The real, per-repository adopted-task queue for one OpenSpec change (Phase 9).
+      description: >
+        For each in-scope repository the caller may read, every real
+        `agent_task` row adopted from this change's own `tasks.md`
+        checklist -- status, who claimed it, when it completed, and the
+        `spec_change_task_id` joining it back to `SpecChangeTask.id` on
+        `GET /systems/{id}/spec/changes/{slug}`. A repository the caller
+        cannot read is simply absent, the same ACL-filter-at-the-query-
+        boundary shape `GET /repos` already established.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: >
+            The real adopted-task queue, by repository. An unknown slug
+            is not a 404 -- it reads the same as a real change with no
+            repository changes yet: `repositories: []`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpecChangeTasksResponse"
+        "400":
+          description: The path parameter does not name a SYSTEM node.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read access to the System.
   /systems/{id}/spec/changes/{slug}/snapshot:
     post:
       operationId: createSpecChangeSnapshot
@@ -6414,6 +6490,14 @@ components:
           type: string
         done:
           type: boolean
+        id:
+          type: string
+          format: uuid
+          description: >
+            The real `spec_change_task` row id, present when read back
+            from the store (never present from the pure markdown parser
+            alone). Joins against `SpecChangeAdoptedTask.spec_change_task_id`
+            once a task is adopted into a repository's real queue.
     SpecChange:
       type: object
       required: [slug, created_from_sha, deltas, tasks, scope, repository_changes, snapshots]
@@ -6473,6 +6557,59 @@ components:
           type: string
           enum: [PLANNED, READY, IN_PROGRESS, COMPLETED, VERIFIED, MERGED]
       description: One repository's mutable execution state; reimport does not reset it.
+    SpecChangeAdoptedTask:
+      type: object
+      required: [id, title, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        status:
+          type: string
+        claimed_by:
+          type: string
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        spec_change_task_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            Present for a task adopted from the change's own tasks.md;
+            absent for a manually-created queue item that happens to
+            share this repository_change.
+      description: One real `agent_task` row adopted from an OpenSpec change's own tasks.md checklist.
+    SpecChangeRepositoryTasks:
+      type: object
+      required: [repo_id, repository_change_id, repository_change_status, tasks]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        repository_change_id:
+          type: string
+          format: uuid
+        repository_change_status:
+          type: string
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecChangeAdoptedTask"
+    SpecChangeTasksResponse:
+      type: object
+      required: [slug, repositories]
+      properties:
+        slug:
+          type: string
+        repositories:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecChangeRepositoryTasks"
     SpecChangeSnapshot:
       type: object
       required: [spec_change_id, repo_id, base_sha, taken_at]

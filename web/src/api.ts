@@ -202,8 +202,17 @@ export interface StackedMrSummary {
 /// draft, a not-open request, or a real git-level failure resolving
 /// either branch -- never used to mean clean or conflicting).
 export interface Mergeability {
-  status: "MERGEABLE" | "CONFLICT" | "UNKNOWN";
+  status: "MERGEABLE" | "CONFLICT" | "GATE_BLOCKED" | "UNKNOWN";
   conflicting_paths: string[];
+  /// Non-empty only when `status === "GATE_BLOCKED"` -- the Merge Gate's
+  /// own reasons (required checks/approvals not satisfied), verbatim.
+  /// User-reported: a `MERGEABLE` badge next to a merge that still 409'd
+  /// with "a required check is failing" -- the git tree merged cleanly,
+  /// but nothing had asked the gate before showing the badge.
+  /// Optional for rolling deployments: an older server predates this
+  /// field entirely and omits it, same reason `mergeability` itself is
+  /// optional on `MergeRequestDetail`.
+  gate_reasons?: string[];
   blocked_by_base: { merge_request_id: string; status: string } | null;
 }
 
@@ -639,6 +648,18 @@ export async function listRepos(orgId?: string, language?: string): Promise<Repo
   const path = query ? `/repos?${query}` : "/repos";
   const res = await expectOk(await apiFetch(path), "GET /repos");
   return (await res.json()) as RepoSummary[];
+}
+
+/// `GET /repos/{id}` -- one repository's own real metadata by id.
+/// User-reported: pages that only have `repoId` (a direct link, a
+/// refresh, or a chain of pages that quietly passed a truncated
+/// id-prefix placeholder forward as if it were the real path) had no
+/// authoritative way to learn the real `path`/`org_id`, most visibly
+/// the clone-URL dialog showing a broken URL built from that
+/// placeholder.
+export async function getRepo(repoId: string): Promise<RepoSummary> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}`), "GET repo");
+  return (await res.json()) as RepoSummary;
 }
 
 /// `POST /repos/{id}/fork` (P1-8, `ARCHITECTURE.md` §4.6). `orgId`
