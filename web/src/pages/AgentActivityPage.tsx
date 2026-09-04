@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
@@ -16,6 +16,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 /// every real action an AI agent takes against a repository (propose a
 /// change, open an MR, record why) was only ever visible through a raw
 /// MCP client. This page is that missing visibility, for a human.
+///
+/// **User-reported (2026-09), rebuilt as a master-detail split**: the
+/// original layout stacked a grid of run cards (each with its own inline
+/// timeline) above a second, separately-scrolling flat activity list --
+/// "hard to read, unclear how things relate", and clicking "show run
+/// activity" just re-filtered that same flat list below, invisibly, with
+/// no indication anything had happened. The left pane now lists
+/// selectable items (runs, then anything not tied to a run); the right
+/// pane shows exactly the selected item's own detail -- one place that
+/// visibly changes on click, nothing to scroll past to find it.
+type Selection = { kind: "run"; id: string } | { kind: "entry"; key: string } | null;
+
 export function AgentActivityPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
@@ -26,10 +38,13 @@ export function AgentActivityPage() {
   const [runs, setRuns] = useState<AgentRunInfo[] | null>(null);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<Selection>(null);
+
   const query = new URLSearchParams(location.search);
   const focusAction = query.get("action");
   const focusResourceRef = query.get("resource_ref");
   const focusRun = query.get("run");
+  const focusTask = query.get("task");
   const hasFocus = Boolean(focusAction && focusResourceRef);
 
   useEffect(() => {
@@ -51,14 +66,52 @@ export function AgentActivityPage() {
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
   }, []);
 
-  const displayedEntries = entries && hasFocus
-    ? entries.filter((entry) => entry.action === focusAction && entry.resource_ref === focusResourceRef)
-    : entries && focusRun
-      ? entries.filter((entry) => entry.agent_run_id === focusRun)
-    : entries;
+  const filteredEntries = useMemo(
+    () =>
+      entries
+        ? hasFocus
+          ? entries.filter((entry) => entry.action === focusAction && entry.resource_ref === focusResourceRef)
+          : focusTask
+            ? entries.filter((entry) => entry.agent_task_id === focusTask)
+            : focusRun
+              ? entries.filter((entry) => entry.agent_run_id === focusRun)
+              : entries
+        : null,
+    [entries, hasFocus, focusAction, focusResourceRef, focusTask, focusRun],
+  );
+  const filteredRuns = useMemo(
+    () =>
+      runs
+        ? focusTask
+          ? runs.filter((run) => run.agent_task_id === focusTask)
+          : focusRun
+            ? runs.filter((run) => run.id === focusRun)
+            : hasFocus
+              ? []
+              : runs
+        : null,
+    [runs, focusTask, focusRun, hasFocus],
+  );
+  const otherEntries = useMemo(() => (filteredEntries ?? []).filter((entry) => !entry.agent_run_id), [filteredEntries]);
+
+  // Auto-select something as soon as data + any URL filter are known, so
+  // the right pane is never blank on a first load -- but only once, and
+  // only if nothing has been explicitly clicked yet (a real click always
+  // wins over this).
+  useEffect(() => {
+    if (selection !== null) return;
+    if (filteredRuns && filteredRuns.length > 0) {
+      setSelection({ kind: "run", id: filteredRuns[0].id });
+    } else if (filteredEntries && otherEntries.length > 0) {
+      setSelection({ kind: "entry", key: entryKey(otherEntries[0]) });
+    }
+  }, [filteredRuns, filteredEntries, otherEntries, selection]);
+
+  const selectedRun = selection?.kind === "run" ? (filteredRuns ?? []).find((run) => run.id === selection.id) : undefined;
+  const selectedEntry = selection?.kind === "entry" ? otherEntries.find((entry) => entryKey(entry) === selection.key) : undefined;
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-8">
+    <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="mb-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
@@ -102,203 +155,225 @@ export function AgentActivityPage() {
 
       {entries && (
         <>
-          {runs && runs.length > 0 && (
-            <section className="mb-6" aria-labelledby="agent-runs-heading">
-              <div className="mb-3 flex items-center justify-between gap-3">
-                <div>
-                  <h2 id="agent-runs-heading" className="text-lg font-semibold">{t("agent_activity_page.runs_title")}</h2>
-                  <p className="text-sm text-muted-foreground">{t("agent_activity_page.runs_description")}</p>
-                </div>
-              </div>
-              <div className="grid gap-3 lg:grid-cols-2">
-                {runs.map((run) => <AgentRunCard key={run.id} run={run} entries={entries} currentUser={currentUser} t={t} repoId={repoId} />)}
-              </div>
-            </section>
-          )}
-          {hasFocus && (
+          {(hasFocus || focusTask || focusRun) && (
             <Alert className="mb-4">
               <Bot />
               <AlertTitle>{t("agent_activity_page.focused_activity")}</AlertTitle>
               <AlertDescription className="flex flex-wrap items-center gap-2">
-                <span>{focusAction}</span>
-                <span className="font-mono">{focusResourceRef}</span>
+                {hasFocus && (
+                  <>
+                    <span>{focusAction}</span>
+                    <span className="font-mono">{focusResourceRef}</span>
+                  </>
+                )}
+                {focusTask && <span>{t("agent_activity_page.filtered_by_task", { defaultValue: "Filtered to one specification task" })}</span>}
+                {focusRun && !focusTask && !hasFocus && <span>{t("agent_activity_page.filtered_by_run", { defaultValue: "Filtered to one agent run" })}</span>}
                 <Link to={`/repos/${repoId}/agent-activity`} className="text-primary hover:underline">
                   {t("agent_activity_page.show_all_activity")}
                 </Link>
               </AlertDescription>
             </Alert>
           )}
-          <Card className="p-0">
-          <ul className="divide-y">
-            {displayedEntries?.map((entry, i) => (
-              <li id={`agent-activity-${i}`} key={`${entry.action}-${entry.resource_ref}-${entry.created_at}`} className={`flex items-start gap-3 px-4 py-4 ${hasFocus ? "bg-primary/5" : ""}`}>
-                <ActionIcon action={entry.action} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-medium">{actionTitle(t, entry.action)}</span>
-                    <TokenKindBadge kind={entry.token_kind} />
-                    <span className="text-xs text-muted-foreground">{t("agent_activity_page.via_mcp")}</span>
-                    <OutcomeBadge outcome={entry.outcome} />
-                  </div>
-                  <p className="mt-2 flex items-center gap-1.5 text-sm font-medium">
-                    {entry.token_kind === "agent" ? <Bot className="size-3.5 text-muted-foreground" /> : <User className="size-3.5 text-muted-foreground" />}
-                    {actorLabel(t, entry, currentUser)}
-                  </p>
-                  <p className="mt-1 text-sm text-muted-foreground">{actionDescription(t, entry.action)}</p>
 
-                  {entry.decision_body ? (
-                    <div className="mt-3 rounded-lg border bg-muted/20 p-3">
-                      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.decision_record")}</p>
-                      <p className="mt-1 font-medium">{entry.decision_title}</p>
-                      <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{entry.decision_body}</p>
-                      {entry.decision_commit_sha && (
-                        <Link
-                          to={`/repos/${repoId}/commits/${entry.decision_commit_sha}`}
-                          className="mt-2 inline-flex font-mono text-xs text-primary hover:underline"
-                        >
-                          {t("agent_activity_page.open_commit")} {entry.decision_commit_sha.slice(0, 12)}
-                        </Link>
-                      )}
-                    </div>
-                  ) : null}
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+            {/* Left pane: everything selectable. */}
+            <div className="flex w-full shrink-0 flex-col gap-4 lg:w-80">
+              {filteredRuns && filteredRuns.length > 0 && (
+                <section aria-labelledby="agent-runs-heading">
+                  <h2 id="agent-runs-heading" className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {t("agent_activity_page.runs_title")}
+                  </h2>
+                  <Card className="divide-y p-0">
+                    {filteredRuns.map((run) => (
+                      <RunListItem
+                        key={run.id}
+                        run={run}
+                        selected={selection?.kind === "run" && selection.id === run.id}
+                        currentUser={currentUser}
+                        t={t}
+                        onSelect={() => setSelection({ kind: "run", id: run.id })}
+                      />
+                    ))}
+                  </Card>
+                </section>
+              )}
+              {otherEntries.length > 0 && (
+                <section aria-labelledby="other-activity-heading">
+                  <h2 id="other-activity-heading" className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {t("agent_activity_page.other_activity", { defaultValue: "Not tied to a run" })}
+                  </h2>
+                  <Card className="divide-y p-0">
+                    {otherEntries.map((entry) => (
+                      <EntryListItem
+                        key={entryKey(entry)}
+                        entry={entry}
+                        selected={selection?.kind === "entry" && selection.key === entryKey(entry)}
+                        currentUser={currentUser}
+                        t={t}
+                        onSelect={() => setSelection({ kind: "entry", key: entryKey(entry) })}
+                      />
+                    ))}
+                  </Card>
+                </section>
+              )}
+              {(filteredRuns?.length ?? 0) === 0 && otherEntries.length === 0 && (
+                <p className="px-1 py-6 text-center text-sm text-muted-foreground">
+                  {hasFocus || focusTask || focusRun ? t("agent_activity_page.focused_activity_not_found") : t("agent_activity_page.no_activity_yet")}
+                </p>
+              )}
+            </div>
 
-                  {(entry.commit_sha || entry.merge_request_id || entry.repository_change_id || entry.agent_task_id) ? (
-                    <div className="mt-3 rounded-lg border border-primary/20 bg-primary/5 p-3">
-                      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.traceability")}</p>
-                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                        {entry.commit_sha && (
-                          <Link to={`/repos/${repoId}/commits/${entry.commit_sha}`} className="font-mono text-primary hover:underline">
-                            {t("agent_activity_page.open_artifact_commit")} {entry.commit_sha.slice(0, 12)}
-                          </Link>
-                        )}
-                        {entry.merge_request_id && (
-                          <Link to={`/repos/${repoId}/merge-requests/${entry.merge_request_id}`} className="text-primary hover:underline">
-                            {t("agent_activity_page.open_artifact_mr")}
-                          </Link>
-                        )}
-                        {entry.agent_run_id && (
-                          <Link to={`/repos/${repoId}/agent-activity?run=${entry.agent_run_id}`} className="text-primary hover:underline">
-                            {t("agent_activity_page.open_agent_run")}
-                          </Link>
-                        )}
-                      </div>
-                      <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_1fr] sm:gap-x-3">
-                        {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><span className="break-all font-mono">{entry.repository_change_id}</span></>}
-                        {entry.agent_task_id && <><span>{t("agent_activity_page.agent_task")}</span><span className="break-all font-mono">{entry.agent_task_id}</span></>}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  <details className="group mt-3 text-xs text-muted-foreground">
-                    <summary className="flex cursor-pointer list-none items-center gap-1 hover:text-foreground">
-                      <ChevronDown className="size-3 transition-transform group-open:rotate-180" />
-                      {t("agent_activity_page.technical_details")}
-                    </summary>
-                    <dl className="mt-2 grid gap-1 rounded-md bg-muted/40 p-2 sm:grid-cols-[auto_1fr] sm:gap-x-3">
-                      <dt>{t("agent_activity_page.action")}</dt>
-                      <dd className="font-mono">{entry.action}</dd>
-                      <dt>{t("agent_activity_page.subject")}</dt>
-                      <dd className="break-all font-mono">{entry.subject}</dd>
-                      <dt>{t("agent_activity_page.resource")}</dt>
-                      <dd className="break-all font-mono">{entry.resource_ref}</dd>
-                      {entry.model_id && <><dt>{t("agent_activity_page.model")}</dt><dd>{entry.model_id}</dd></>}
-                      {entry.session_id && <><dt>{t("agent_activity_page.session")}</dt><dd className="break-all font-mono">{entry.session_id}</dd></>}
-                      {entry.agent_run_id && <><dt>{t("agent_activity_page.agent_run")}</dt><dd className="break-all font-mono">{entry.agent_run_id}</dd></>}
-                    </dl>
-                  </details>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {t("agent_activity_page.performed_at", { date: new Date(entry.created_at).toLocaleString(i18n.language) })}
-                  </p>
-                </div>
-              </li>
-            ))}
-            {displayedEntries?.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{hasFocus ? t("agent_activity_page.focused_activity_not_found") : t("agent_activity_page.no_activity_yet")}</li>}
-          </ul>
-          </Card>
+            {/* Right pane: detail for whatever is selected on the left. */}
+            <div className="min-w-0 flex-1">
+              {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} />}
+              {selectedEntry && <ActivityEntryDetail entry={selectedEntry} currentUser={currentUser} t={t} i18n={i18n} repoId={repoId} />}
+              {!selectedRun && !selectedEntry && ((filteredRuns?.length ?? 0) > 0 || otherEntries.length > 0) && (
+                <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint", { defaultValue: "Select an item on the left to see its detail here." })}</Card>
+              )}
+            </div>
+          </div>
         </>
       )}
     </div>
   );
 }
 
-function AgentRunCard({
+function entryKey(entry: AgentActivityEntry): string {
+  return `${entry.action}-${entry.resource_ref}-${entry.created_at}`;
+}
+
+function RunListItem({
+  run,
+  selected,
+  currentUser,
+  t,
+  onSelect,
+}: {
+  run: AgentRunInfo;
+  selected: boolean;
+  currentUser: CurrentUser | null;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  onSelect: () => void;
+}) {
+  const actor = actorForRun(run, currentUser, t);
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-current={selected}
+      className={`flex w-full items-start gap-2 px-3 py-3 text-left text-sm transition-colors hover:bg-muted/50 ${selected ? "bg-primary/5" : ""}`}
+    >
+      <CircleDot className={`mt-0.5 size-3.5 shrink-0 ${selected ? "text-primary" : "text-muted-foreground"}`} />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="truncate font-medium">{actor}</span>
+          <Badge variant="outline" className="shrink-0 text-[10px]">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
+        </div>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
+      </div>
+    </button>
+  );
+}
+
+function EntryListItem({
+  entry,
+  selected,
+  currentUser,
+  t,
+  onSelect,
+}: {
+  entry: AgentActivityEntry;
+  selected: boolean;
+  currentUser: CurrentUser | null;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-current={selected}
+      className={`flex w-full items-start gap-2 px-3 py-3 text-left text-sm transition-colors hover:bg-muted/50 ${selected ? "bg-primary/5" : ""}`}
+    >
+      <ActionIcon action={entry.action} selected={selected} />
+      <div className="min-w-0 flex-1">
+        <span className="block truncate font-medium">{actionTitle(t, entry.action)}</span>
+        <span className="mt-0.5 block truncate text-xs text-muted-foreground">{actorLabel(t, entry, currentUser)}</span>
+      </div>
+    </button>
+  );
+}
+
+function actorForRun(run: AgentRunInfo, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
+  return run.token_kind === "agent"
+    ? (run.model_id ? `${run.harness} · ${run.model_id}` : run.harness)
+    : (currentUser?.subject === run.subject ? currentUser.display_name : t("agent_activity_page.human_actor"));
+}
+
+function RunDetail({
   run,
   entries,
-  currentUser,
   t,
   repoId,
 }: {
   run: AgentRunInfo;
   entries: AgentActivityEntry[];
-  currentUser: CurrentUser | null;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
 }) {
   const [feedback, setFeedback] = useState<AgentRunFeedbackEvent[] | null>(null);
   const [policyEvaluations, setPolicyEvaluations] = useState<AgentRunPolicyEvaluation[] | null>(null);
   const [evidenceError, setEvidenceError] = useState(false);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
 
   useEffect(() => {
     let active = true;
-    Promise.all([
-      listAgentRunFeedback(repoId, run.id),
-      listAgentRunPolicyEvaluations(repoId, run.id),
-    ]).then(([nextFeedback, nextPolicyEvaluations]) => {
-      if (!active) return;
-      setFeedback(nextFeedback);
-      setPolicyEvaluations(nextPolicyEvaluations);
-    }).catch(() => {
-      if (active) setEvidenceError(true);
-    });
-    return () => { active = false; };
+    setFeedback(null);
+    setPolicyEvaluations(null);
+    setEvidenceError(false);
+    Promise.all([listAgentRunFeedback(repoId, run.id), listAgentRunPolicyEvaluations(repoId, run.id)])
+      .then(([nextFeedback, nextPolicyEvaluations]) => {
+        if (!active) return;
+        setFeedback(nextFeedback);
+        setPolicyEvaluations(nextPolicyEvaluations);
+      })
+      .catch(() => {
+        if (active) setEvidenceError(true);
+      });
+    return () => {
+      active = false;
+    };
   }, [repoId, run.id]);
 
-  const actor = run.token_kind === "agent"
-    ? (run.model_id ? `${run.harness} · ${run.model_id}` : run.harness)
-    : (currentUser?.subject === run.subject ? currentUser.display_name : t("agent_activity_page.human_actor"));
+  useEffect(() => {
+    getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
+  }, []);
+
+  const actor = actorForRun(run, currentUser, t);
+
   return (
     <Card className="p-4">
-      <div className="flex items-start gap-3">
-        <CircleDot className="mt-0.5 size-4 shrink-0 text-primary" />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-medium">{actor}</h3>
-            <TokenKindBadge kind={run.token_kind} />
-            <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
-          </div>
-          <p className="mt-1 text-sm text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            {t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}
-          </p>
-          {run.context_pack_id && (
-            <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
-              <div className="font-medium">{t("agent_activity_page.context_pack")}</div>
-              <div className="mt-1 break-all font-mono text-muted-foreground">{run.context_pack_id}</div>
-              {run.context_pack_manifest_hash && (
-                <div className="mt-1 break-all font-mono text-muted-foreground">
-                  {t("agent_activity_page.context_pack_hash")}: {run.context_pack_manifest_hash}
-                </div>
-              )}
-              <div className="mt-1 text-muted-foreground">{t("agent_activity_page.context_pack_hint")}</div>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">{actor}</h3>
+        <TokenKindBadge kind={run.token_kind} />
+        <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
+      </div>
+      <p className="mt-1 text-sm text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
+      <p className="mt-2 text-xs text-muted-foreground">{t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}</p>
+      {run.context_pack_id && (
+        <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
+          <div className="font-medium">{t("agent_activity_page.context_pack")}</div>
+          <div className="mt-1 break-all font-mono text-muted-foreground">{run.context_pack_id}</div>
+          {run.context_pack_manifest_hash && (
+            <div className="mt-1 break-all font-mono text-muted-foreground">
+              {t("agent_activity_page.context_pack_hash")}: {run.context_pack_manifest_hash}
             </div>
           )}
-          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-            <Link to={`/repos/${repoId}/agent-activity?run=${run.id}`} className="text-primary hover:underline">
-              {t("agent_activity_page.open_run_activity")}
-            </Link>
-            <span className="font-mono text-muted-foreground">{run.id.slice(0, 12)}</span>
-          </div>
-          <AgentRunTimeline
-            run={run}
-            entries={entries}
-            feedback={feedback}
-            policyEvaluations={policyEvaluations}
-            error={evidenceError}
-            t={t}
-            repoId={repoId}
-          />
+          <div className="mt-1 text-muted-foreground">{t("agent_activity_page.context_pack_hint")}</div>
         </div>
-      </div>
+      )}
+      <p className="mt-3 font-mono text-xs text-muted-foreground">{run.id}</p>
+      <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} />
     </Card>
   );
 }
@@ -414,13 +489,105 @@ function TimelineDetails({
   return null;
 }
 
+/// The single-entry detail view, moved to the right pane for an entry not
+/// tied to any run -- identical content to what the old flat list rendered
+/// inline per row, just now shown for exactly one selected entry at a time.
+function ActivityEntryDetail({
+  entry,
+  currentUser,
+  t,
+  i18n,
+  repoId,
+}: {
+  entry: AgentActivityEntry;
+  currentUser: CurrentUser | null;
+  t: (key: string, options?: Record<string, unknown>) => string;
+  i18n: { language: string };
+  repoId: string;
+}) {
+  return (
+    <Card className="p-4">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="font-medium">{actionTitle(t, entry.action)}</span>
+        <TokenKindBadge kind={entry.token_kind} />
+        <span className="text-xs text-muted-foreground">{t("agent_activity_page.via_mcp")}</span>
+        <OutcomeBadge outcome={entry.outcome} />
+      </div>
+      <p className="mt-2 flex items-center gap-1.5 text-sm font-medium">
+        {entry.token_kind === "agent" ? <Bot className="size-3.5 text-muted-foreground" /> : <User className="size-3.5 text-muted-foreground" />}
+        {actorLabel(t, entry, currentUser)}
+      </p>
+      <p className="mt-1 text-sm text-muted-foreground">{actionDescription(t, entry.action)}</p>
+
+      {entry.decision_body ? (
+        <div className="mt-3 rounded-lg border bg-muted/20 p-3">
+          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.decision_record")}</p>
+          <p className="mt-1 font-medium">{entry.decision_title}</p>
+          <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{entry.decision_body}</p>
+          {entry.decision_commit_sha && (
+            <Link to={`/repos/${repoId}/commits/${entry.decision_commit_sha}`} className="mt-2 inline-flex font-mono text-xs text-primary hover:underline">
+              {t("agent_activity_page.open_commit")} {entry.decision_commit_sha.slice(0, 12)}
+            </Link>
+          )}
+        </div>
+      ) : null}
+
+      {entry.commit_sha || entry.merge_request_id || entry.repository_change_id || entry.agent_task_id ? (
+        <div className="mt-3 rounded-lg border border-primary/20 bg-primary/5 p-3">
+          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("agent_activity_page.traceability")}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            {entry.commit_sha && (
+              <Link to={`/repos/${repoId}/commits/${entry.commit_sha}`} className="font-mono text-primary hover:underline">
+                {t("agent_activity_page.open_artifact_commit")} {entry.commit_sha.slice(0, 12)}
+              </Link>
+            )}
+            {entry.merge_request_id && (
+              <Link to={`/repos/${repoId}/merge-requests/${entry.merge_request_id}`} className="text-primary hover:underline">
+                {t("agent_activity_page.open_artifact_mr")}
+              </Link>
+            )}
+            {entry.agent_run_id && (
+              <Link to={`/repos/${repoId}/agent-activity?run=${entry.agent_run_id}`} className="text-primary hover:underline">
+                {t("agent_activity_page.open_agent_run")}
+              </Link>
+            )}
+          </div>
+          <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-[auto_1fr] sm:gap-x-3">
+            {entry.repository_change_id && <><span>{t("agent_activity_page.repository_change")}</span><span className="break-all font-mono">{entry.repository_change_id}</span></>}
+            {entry.agent_task_id && <><span>{t("agent_activity_page.agent_task")}</span><span className="break-all font-mono">{entry.agent_task_id}</span></>}
+          </div>
+        </div>
+      ) : null}
+
+      <details className="group mt-3 text-xs text-muted-foreground">
+        <summary className="flex cursor-pointer list-none items-center gap-1 hover:text-foreground">
+          <ChevronDown className="size-3 transition-transform group-open:rotate-180" />
+          {t("agent_activity_page.technical_details")}
+        </summary>
+        <dl className="mt-2 grid gap-1 rounded-md bg-muted/40 p-2 sm:grid-cols-[auto_1fr] sm:gap-x-3">
+          <dt>{t("agent_activity_page.action")}</dt>
+          <dd className="font-mono">{entry.action}</dd>
+          <dt>{t("agent_activity_page.subject")}</dt>
+          <dd className="break-all font-mono">{entry.subject}</dd>
+          <dt>{t("agent_activity_page.resource")}</dt>
+          <dd className="break-all font-mono">{entry.resource_ref}</dd>
+          {entry.model_id && <><dt>{t("agent_activity_page.model")}</dt><dd>{entry.model_id}</dd></>}
+          {entry.session_id && <><dt>{t("agent_activity_page.session")}</dt><dd className="break-all font-mono">{entry.session_id}</dd></>}
+          {entry.agent_run_id && <><dt>{t("agent_activity_page.agent_run")}</dt><dd className="break-all font-mono">{entry.agent_run_id}</dd></>}
+        </dl>
+      </details>
+      <p className="mt-2 text-xs text-muted-foreground">{t("agent_activity_page.performed_at", { date: new Date(entry.created_at).toLocaleString(i18n.language) })}</p>
+    </Card>
+  );
+}
+
 /// A small, deliberately non-exhaustive map from real MCP tool names to
 /// an icon -- unrecognized/future tool names fall back to a generic
 /// dot rather than failing to render, since `action` is free text on
 /// the backend (`agent_provenance.action`, whatever tool name recorded
 /// it), not a closed enum this page can assume it has seen every value of.
-function ActionIcon({ action }: { action: string }) {
-  const className = "size-4 shrink-0 text-muted-foreground mt-0.5";
+function ActionIcon({ action, selected }: { action: string; selected?: boolean }) {
+  const className = `size-4 shrink-0 mt-0.5 ${selected ? "text-primary" : "text-muted-foreground"}`;
   if (action === "propose_file_change") return <GitBranch className={className} />;
   if (action === "open_merge_request") return <GitPullRequest className={className} />;
   if (action === "record_decision") return <Lightbulb className={className} />;

@@ -2110,6 +2110,40 @@ export async function getSpecChange(systemId: string, slug: string): Promise<Spe
   return (await res.json()) as SpecChangeInfo;
 }
 
+/// User-reported: "restore the history from a spec task -- agent actions,
+/// the list of merge requests" had no answer anywhere in the app. This is
+/// the adopted task queue (real `agent_task` rows, not the tasks.md
+/// checklist `SpecChangeInfo.detail.tasks` already carries), grouped by
+/// readable repository, each carrying its own `id` -- the same id
+/// `AgentActivityPage`'s `?task=` filter (below) reads.
+export interface SpecChangeAdoptedTask {
+  id: string;
+  title: string;
+  status: string;
+  claimed_by?: string;
+  completed_at?: string;
+  spec_change_task_id?: string;
+}
+
+export interface SpecChangeRepositoryTasks {
+  repo_id: string;
+  repository_change_id: string;
+  repository_change_status: string;
+  tasks: SpecChangeAdoptedTask[];
+}
+
+export interface SpecChangeTasks {
+  slug: string;
+  repositories: SpecChangeRepositoryTasks[];
+}
+
+/// `GET /systems/{id}/spec/changes/{slug}/tasks`.
+export async function getSpecChangeTasks(systemId: string, slug: string): Promise<SpecChangeTasks> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/tasks`);
+  await expectOk(res, "GET spec change tasks");
+  return (await res.json()) as SpecChangeTasks;
+}
+
 // ------------------------------------------------------------------
 // Backlog item 2: the "about this repository" sidebar.
 // ------------------------------------------------------------------
