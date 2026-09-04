@@ -254,6 +254,31 @@ pub async fn create_repo(
     }
 }
 
+/// `GET /repos/{id}`. User-reported: with no matching single-repo read
+/// route, every page that needs one repository's own real `path`/`org_id`
+/// (the clone-URL dialog chief among them) had to be handed it via
+/// React Router's `location.state` from whatever page linked here --
+/// silent on a direct link, a refresh, or a chain of pages that each
+/// independently fall back to a truncated id-prefix placeholder for
+/// *display* and then pass that same placeholder on as if it were the
+/// real path. `PATCH /repos/{id}` already existed with no `GET`
+/// counterpart at all -- this is that missing, ordinary single-resource
+/// read, not a new concept.
+pub async fn get_repo(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(e);
+    }
+    match state.metadata.get_repository(repo_id).await {
+        Ok(repository) => Json(RepoResponse::from(repository)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 /// `PATCH /repos/{id}` (NF-9/NF-9b, `default_branch` NF-16): flips
 /// visibility and/or archive state, and/or moves the repository's real
 /// default branch (`GitBackend::set_head`, validated against the real

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { getBlob, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
+import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { formatSize } from "@/lib/format";
 import { BlameView } from "@/components/BlameView";
@@ -65,7 +65,35 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const locationState = location.state as { repoPath?: string; orgId?: string } | null;
-  const repoName = locationState?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  // User-reported: the clone-URL dialog showed a broken URL built from
+  // the truncated id-prefix placeholder below -- it had been carried
+  // forward as `location.state.repoPath` by an earlier page that never
+  // had the real path either. When `location.state` doesn't have it,
+  // ask the server for the real thing instead of ever trusting the
+  // placeholder as if it were real.
+  const [fetchedRepo, setFetchedRepo] = useState<{ path: string; org_id?: string } | null>(null);
+  useEffect(() => {
+    if (locationState?.repoPath) return;
+    let cancelled = false;
+    getRepo(repoId)
+      .then((repo) => {
+        if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id });
+      })
+      .catch(() => {
+        // Best-effort: the breadcrumb/clone dialog fall back to the
+        // truncated placeholder below, same as before this fetch existed.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId, locationState?.repoPath]);
+  // Never a truncated placeholder -- `undefined` here is the genuine
+  // "still loading, or the fetch above failed" case, which `CloneUrls`
+  // already renders as its own safe "<clone URL>" placeholder rather
+  // than a URL built from a fake path.
+  const realRepoPath = locationState?.repoPath ?? fetchedRepo?.path;
+  const cloneOrgId = locationState?.orgId ?? fetchedRepo?.org_id;
+  const repoName = realRepoPath ?? `${repoId.slice(0, 8)}…`;
   const path = splatPath ?? "";
   const segments = path ? path.split("/") : [];
   const currentRef = searchParams.get("ref") ?? "";
@@ -362,7 +390,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       )}
 
       {notFoundReason && !error && isEmptyRepoAtRoot && (
-        <EmptyRepoSetup repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
+        <EmptyRepoSetup repoPath={realRepoPath} orgId={cloneOrgId} />
       )}
 
       {!(notFoundReason && isEmptyRepoAtRoot) && !error && (
@@ -558,7 +586,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           <DialogHeader>
             <DialogTitle>{t("repo_browse_page.clone_title", { repoName })}</DialogTitle>
           </DialogHeader>
-          <CloneUrls repoPath={locationState?.repoPath} orgId={locationState?.orgId} />
+          <CloneUrls repoPath={realRepoPath} orgId={cloneOrgId} />
         </DialogContent>
       </Dialog>
     </div>

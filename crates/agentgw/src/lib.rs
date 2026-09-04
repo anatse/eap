@@ -1043,6 +1043,43 @@ impl AgentGateway {
         Ok((target_tip, source_tip))
     }
 
+    /// Mirrors `apps/server::merge_requests::evaluate_merge_gate_for`
+    /// exactly (same field names on the same shared repository traits) --
+    /// unlike the git-tree check below, this needed no duplicated *logic*
+    /// once `metadata::merge_gate` moved out of `apps/server` (2026-09,
+    /// user-reported: this crate's own `mergeability` read was silently
+    /// missing the gate dimension too), only this input-gathering glue.
+    async fn evaluate_merge_gate(&self, mr: &MergeRequest) -> Result<metadata::merge_gate::GateDecision, McpError> {
+        let source_tip_for_gate = self
+            .resolve_branch_tip(mr.source_repo_id, &mr.source_branch)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        let checks = self
+            .check_runs
+            .list_check_runs(mr.source_repo_id, &source_tip_for_gate)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        let rules = self
+            .branch_protection
+            .list_effective_rules(mr.target_repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
+        let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
+        let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
+        let check_state = metadata::merge_gate::aggregate_required_check_state(&checks, required_check_contexts, chrono::Utc::now());
+        let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
+        let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
+        let reviews = self
+            .mr_reviews
+            .list_reviews(mr.id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
+        let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
+        Ok(metadata::merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false))
+    }
+
     /// `openspec/changes/mr-mergeability-status` (REQ-CR-001/002/005/006).
     /// This crate cannot call `apps/server::merge_requests::evaluate_mergeability_for`
     /// (wrong dependency direction, same reason `mr_diff_tips` above
@@ -1054,7 +1091,7 @@ impl AgentGateway {
     /// nothing cached — REQ-CR-001's own rule, not a second one.
     async fn evaluate_mergeability(&self, mr: &MergeRequest) -> Result<MergeabilityInfo, McpError> {
         if mr.status != MergeRequestStatus::Open || mr.is_draft {
-            return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), blocked_by_base: None });
+            return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None });
         }
         if let Some(base_mr_id) = mr.stacked_on_mr_id {
             if let Ok(base_mr) = self.merge_requests.get(base_mr_id).await {
@@ -1062,12 +1099,20 @@ impl AgentGateway {
                     return Ok(MergeabilityInfo {
                         status: "UNKNOWN",
                         conflicting_paths: Vec::new(),
+                        gate_reasons: Vec::new(),
                         blocked_by_base: Some(BlockedByBaseInfo { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
                     });
                 }
             }
         }
-        let unknown = || MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), blocked_by_base: None };
+        // Mirrors `evaluate_mergeability_for`'s own order: the gate before
+        // the git tree merge, matching `merge_one`'s real behavior -- if
+        // the gate would refuse, whether the tree also conflicts is moot.
+        let gate_decision = self.evaluate_merge_gate(mr).await?;
+        if !gate_decision.allowed {
+            return Ok(MergeabilityInfo { status: "GATE_BLOCKED", conflicting_paths: Vec::new(), gate_reasons: gate_decision.reasons, blocked_by_base: None });
+        }
+        let unknown = || MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None };
         let target_tip = match self.resolve_branch_tip(mr.target_repo_id, &mr.target_branch).await {
             Ok(tip) => tip,
             Err(_) => return Ok(unknown()),
@@ -1095,9 +1140,9 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to evaluate mergeability: {e}"), None))?;
         if merge_result.conflicts.is_empty() {
-            Ok(MergeabilityInfo { status: "MERGEABLE", conflicting_paths: Vec::new(), blocked_by_base: None })
+            Ok(MergeabilityInfo { status: "MERGEABLE", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None })
         } else {
-            Ok(MergeabilityInfo { status: "CONFLICT", conflicting_paths: merge_result.conflicts, blocked_by_base: None })
+            Ok(MergeabilityInfo { status: "CONFLICT", conflicting_paths: merge_result.conflicts, gate_reasons: Vec::new(), blocked_by_base: None })
         }
     }
 
@@ -3596,12 +3641,14 @@ pub struct MergeRequestDetail {
 /// mirrors `apps/server::merge_requests::MergeabilityDecision`
 /// field-for-field (see [`AgentGateway::evaluate_mergeability`]'s own doc
 /// for why this crate can't call that function directly). `status` is
-/// one of `"MERGEABLE"`, `"CONFLICT"`, `"UNKNOWN"` -- the same strings
-/// REST's `MergeabilityStatus` serializes to.
+/// one of `"MERGEABLE"`, `"CONFLICT"`, `"GATE_BLOCKED"`, `"UNKNOWN"` --
+/// the same strings REST's `MergeabilityStatus` serializes to.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct MergeabilityInfo {
     pub status: &'static str,
     pub conflicting_paths: Vec<String>,
+    /// Non-empty only when `status == "GATE_BLOCKED"`.
+    pub gate_reasons: Vec<String>,
     pub blocked_by_base: Option<BlockedByBaseInfo>,
 }
 

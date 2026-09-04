@@ -103,7 +103,6 @@ use crate::authn;
 use crate::codeowners;
 use crate::events;
 use crate::history::CommitInfoResponse;
-use crate::merge_gate;
 use crate::outbox;
 use crate::refs;
 use crate::state::AppState;
@@ -117,6 +116,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
+use metadata::merge_gate;
 use metadata::{AgentRunStatus, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -667,6 +667,14 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
 pub enum MergeabilityStatus {
     Mergeable,
     Conflict,
+    /// User-reported: the badge said `MERGEABLE` and `POST .../merge`
+    /// still 409'd with "merge gate blocked: a required check is
+    /// failing" -- the git tree merged cleanly, but the Merge Gate
+    /// (required checks/approvals) refuses. Checked *before* the git
+    /// tree merge, mirroring `merge_one`'s own real order exactly (see
+    /// this enum's own evaluating function) -- if the gate would refuse,
+    /// whether the tree also conflicts is moot.
+    GateBlocked,
     /// The status was not computed at all — a draft, a not-open merge
     /// request, or a real git-level failure resolving either branch. Never
     /// used to mean "conflict" or "clean"; a caller that needs to know
@@ -680,6 +688,10 @@ pub struct MergeabilityDecision {
     pub status: MergeabilityStatus,
     /// Non-empty only when `status == Conflict`.
     pub conflicting_paths: Vec<String>,
+    /// Non-empty only when `status == GateBlocked` -- `merge_gate::
+    /// GateDecision`'s own reasons, verbatim, not collapsed into one
+    /// opaque message.
+    pub gate_reasons: Vec<String>,
     /// Set only when this merge request is stacked on another that has
     /// not merged yet (REQ-CR-006) — checked *before* any git work, since
     /// it is both the cheaper check and the more specific reason: a
@@ -729,7 +741,21 @@ pub(crate) async fn evaluate_mergeability_for(state: &AppState, mr: &MergeReques
     }
 
     if let Some(blocked_by_base) = resolve_stack_block(state, mr).await {
-        return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, conflicting_paths: Vec::new(), blocked_by_base: Some(blocked_by_base) });
+        return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: Some(blocked_by_base) });
+    }
+
+    // Checked before the git tree merge, exactly mirroring `merge_one`'s
+    // own real order (approvals + checks are cheap Postgres reads,
+    // checked before any git work) -- found live: a `MERGEABLE` badge
+    // next to a merge that still 409'd on "a required check is failing",
+    // because this read only ever asked the git tree, never the gate.
+    // `Err` here is a genuine infra failure (checks/rules/reviews
+    // unreachable), not a gate refusal -- propagated, not swallowed into
+    // `Unknown`, since a caller seeing `Unknown` would otherwise wrongly
+    // read it as "draft or not open" rather than "we couldn't tell".
+    let gate_decision = evaluate_merge_gate_for(state, mr).await?;
+    if !gate_decision.allowed {
+        return Ok(MergeabilityDecision { status: MergeabilityStatus::GateBlocked, conflicting_paths: Vec::new(), gate_reasons: gate_decision.reasons, blocked_by_base: None });
     }
 
     let target_tip = match resolve_branch_tip(state.git_backend.as_ref(), mr.target_repo_id, &mr.target_branch).await {
@@ -755,9 +781,9 @@ pub(crate) async fn evaluate_mergeability_for(state: &AppState, mr: &MergeReques
     };
     let merge_result = state.git_backend.merge_trees(mr.target_repo_id, base, target_tip, source_tip, MergeStrategy::Ort).await?;
     if merge_result.conflicts.is_empty() {
-        Ok(MergeabilityDecision { status: MergeabilityStatus::Mergeable, conflicting_paths: Vec::new(), blocked_by_base: None })
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Mergeable, conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None })
     } else {
-        Ok(MergeabilityDecision { status: MergeabilityStatus::Conflict, conflicting_paths: merge_result.conflicts, blocked_by_base: None })
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Conflict, conflicting_paths: merge_result.conflicts, gate_reasons: Vec::new(), blocked_by_base: None })
     }
 }
 

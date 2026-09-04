@@ -31,6 +31,7 @@ pub mod commit_index;
 pub mod external_issue;
 pub mod lfs;
 pub mod mcp_audit;
+pub mod merge_gate;
 pub mod merge_request;
 pub mod mirror;
 pub mod mr_review;

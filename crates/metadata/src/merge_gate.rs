@@ -3,8 +3,19 @@
 //! P2-4 (approvals' storage lives in P2-5's `mr_review`), P2-5
 //! (`required_approvals`), and P2-8 (`mr_status_check`) already made
 //! real. This module is pure decision logic — no I/O, no `AppState` —
-//! `merge_requests::merge_merge_request` is what fetches the rows and
-//! calls [`evaluate`].
+//! `apps/server::merge_requests::merge_merge_request` is what fetches the
+//! rows and calls [`evaluate`].
+//!
+//! **Lives here, not in `apps/server`** (moved 2026-09, user-reported: the
+//! REST `mergeability` badge said `MERGEABLE` while the real merge 409'd
+//! on a required check) precisely because it always was pure decision
+//! logic with zero `AppState` dependency -- `crates/agentgw`'s own MCP
+//! surface needs the identical decision (an agent's `mergeability` read
+//! was silently missing the gate dimension too) and could not previously
+//! reach it (`apps/server` depends on `crates/agentgw`, not the other way
+//! around). One shared implementation here, not a second copy -- the
+//! exact drift this module's own callers already warn about elsewhere
+//! (`apps/server::merge_requests::evaluate_mergeability_for`'s own doc).
 //!
 //! **The combinatorial matrix, precisely: check state × approval state ×
 //! human-approval state × conflict state.** [`evaluate`] takes all four
@@ -39,8 +50,8 @@
 //! No per-repo configuration exists for this window yet — a real,
 //! named follow-up, not a silent limitation.
 
+use crate::{CheckConclusion, CheckRun, CheckStatus};
 use chrono::{DateTime, Duration, Utc};
-use metadata::{CheckConclusion, CheckRun, CheckStatus};
 
 /// No per-repo config surface exists yet for this — see the module doc.
 pub const STALENESS_WINDOW: Duration = Duration::minutes(30);
