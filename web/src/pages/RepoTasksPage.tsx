@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Trash2, Undo2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import {
@@ -51,6 +51,7 @@ export function RepoTasksPage() {
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<AgentTaskInfo | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -114,6 +115,22 @@ export function RepoTasksPage() {
     }
   }
 
+  // User-requested: a free-text filter for a queue that grows over time --
+  // matches title, description and who claimed it, case-insensitive.
+  // Client-side, on top of whatever `filter` (status) already narrowed
+  // server-side, so switching status and typing a query compose rather
+  // than fight each other.
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredTasks = useMemo(
+    () =>
+      (tasks ?? []).filter((task) => {
+        if (!normalizedQuery) return true;
+        const haystack = [task.title, task.description, task.claimed_by].filter(Boolean).join(" ").toLowerCase();
+        return haystack.includes(normalizedQuery);
+      }),
+    [tasks, normalizedQuery],
+  );
+
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-4">
@@ -139,6 +156,16 @@ export function RepoTasksPage() {
           </BreadcrumbList>
         </Breadcrumb>
         <div className="flex items-center gap-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t("repo_tasks_page.search_placeholder")}
+              className="h-8 w-48 pl-8"
+              aria-label={t("repo_tasks_page.search_placeholder")}
+            />
+          </div>
           <Select value={filter} onValueChange={(v) => setFilter(v as StatusFilter)}>
             <SelectTrigger className="h-8 w-36">
               <SelectValue />
@@ -177,7 +204,7 @@ export function RepoTasksPage() {
       {tasks && (
         <Card className="p-0">
           <ul className="divide-y">
-            {tasks.map((task) => (
+            {filteredTasks.map((task) => (
               <li key={task.id} className="flex items-start gap-3 px-4 py-3">
                 <StatusIcon status={task.status} />
                 <div className="min-w-0 flex-1">
@@ -225,6 +252,9 @@ export function RepoTasksPage() {
               </li>
             ))}
             {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_tasks")}</li>}
+            {tasks.length > 0 && filteredTasks.length === 0 && (
+              <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_search_results")}</li>
+            )}
           </ul>
         </Card>
       )}

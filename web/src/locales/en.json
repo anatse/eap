@@ -148,6 +148,8 @@
     }
   },
   "repo_tasks_page": {
+    "search_placeholder": "Search tasks…",
+    "no_search_results": "No task matches your search.",
     "all_statuses": "All statuses",
     "status_open": "open",
     "status_in_progress": "in progress",
