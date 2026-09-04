@@ -94,7 +94,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use config::{AppConfig, IntelligenceBackfillMode};
+use config::AppConfig;
 use events::EventProducer;
 use git::GitBinaryBackend;
 use metadata::{
@@ -107,7 +107,7 @@ use metadata::{
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use std::future::Future;
-use state::{AppState, BackfillProgress, BackfillRegistry};
+use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage};
@@ -207,75 +207,23 @@ impl intelligence::Embedder for LazyEmbedder {
 /// together multiplies their temporary Git/Tantivy/ONNX allocations. The
 /// semaphore keeps that bound meaningful while retaining an explicit operator
 /// escape hatch for larger nodes.
-fn spawn_index_backfill<F>(
-    gate: Arc<tokio::sync::Semaphore>,
-    registry: BackfillRegistry,
-    name: &'static str,
-    reason: &'static str,
-    mode: &'static str,
-    backfill: F,
-)
+fn spawn_index_backfill<F>(gate: Arc<tokio::sync::Semaphore>, name: &'static str, backfill: F)
 where
     F: Future<Output = usize> + Send + 'static,
 {
     tokio::spawn(async move {
-        {
-            let mut entries = registry.write().await;
-            entries.insert(name.to_string(), BackfillProgress {
-                name: name.to_string(),
-                reason: reason.to_string(),
-                mode: mode.to_string(),
-                stage: "queued".to_string(),
-                processed: 0,
-                skipped: 0,
-                failed: 0,
-                error: None,
-                started_at: None,
-                finished_at: None,
-            });
-        }
         let permit = match gate.acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => {
-                let mut entries = registry.write().await;
-                if let Some(entry) = entries.get_mut(name) {
-                    entry.stage = "failed".to_string();
-                    entry.failed = 1;
-                    entry.error = Some("backfill gate closed".to_string());
-                    entry.finished_at = Some(chrono::Utc::now());
-                }
                 tracing::warn!(backfill = name, "index backfill gate was closed before the replay started");
                 return;
             }
         };
-        {
-            let mut entries = registry.write().await;
-            if let Some(entry) = entries.get_mut(name) {
-                entry.stage = "running".to_string();
-                entry.started_at = Some(chrono::Utc::now());
-            }
-        }
         tracing::info!(backfill = name, "index backfill started");
         let indexed = backfill.await;
-        {
-            let mut entries = registry.write().await;
-            if let Some(entry) = entries.get_mut(name) {
-                entry.stage = "finished".to_string();
-                entry.processed = indexed;
-                entry.finished_at = Some(chrono::Utc::now());
-            }
-        }
         tracing::info!(backfill = name, indexed, "index backfill finished");
         drop(permit);
     });
-}
-
-fn backfill_mode_name(mode: IntelligenceBackfillMode) -> &'static str {
-    match mode {
-        IntelligenceBackfillMode::Off => "off",
-        IntelligenceBackfillMode::Missing => "missing",
-        IntelligenceBackfillMode::Full => "full",
-    }
 }
 
 /// Wires the five target trait crates' concrete implementations into an
@@ -484,10 +432,8 @@ async fn build_state(
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
-    let backfill_registry = state::new_backfill_registry();
 
     AppState {
-        backfill_registry,
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
         // no-ops for any repo that isn't a fork (no marker file, no
         // fallback attempted), so this composition root never needs to
@@ -518,7 +464,6 @@ async fn build_state(
         mcp_gateway_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
         agent_run_budget_config: agentgw::AgentRunBudgetConfig::default(),
-        agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig::default(),
         authorizer,
         keycloak,
         // `Arc<PlatformIdentityProvider>` -> `Arc<dyn IdentityProvider>` is
@@ -577,7 +522,6 @@ const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 /// NF-34: real backend selection from `AppConfig::blob_store_*`, matching
 /// `RegionRole::parse`'s own "free text, parsed once, an unrecognized
 /// value is a real loud startup failure" convention.
-#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
     match cfg.blob_store_backend.as_str() {
         "s3" => storage::BlobStoreConfig::S3(storage::S3Config {
@@ -594,7 +538,6 @@ fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
 
 fn main() {
     let cfg = AppConfig::load().expect("failed to load config");
-    cfg.validate().expect("invalid outbox timing configuration");
     let worker_threads = cfg.tokio_worker_threads.max(1);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
@@ -604,7 +547,6 @@ fn main() {
         .block_on(async_main(cfg));
 }
 
-#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 async fn async_main(cfg: AppConfig) {
     // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
     // `validate_proposed_change`) panics ("Could not automatically
@@ -646,7 +588,6 @@ async fn async_main(cfg: AppConfig) {
     let event_producer = EventProducer::new(&cfg.kafka_brokers)
         .await
         .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
-    tracing::info!(kafka_producer_clients = EventProducer::process_publisher_count(), "Kafka publisher initialized");
 
     let keycloak = Arc::new(
         KeycloakJwtVerifier::fetch(&cfg.keycloak_jwks_url, &cfg.keycloak_expected_audience)
@@ -743,10 +684,6 @@ async fn async_main(cfg: AppConfig) {
         cfg.agent_run_budget_high_actions,
     )
     .unwrap_or_else(|error| panic!("invalid Agent Run action-budget configuration: {error}"));
-    state.agent_run_path_policy_config = agentgw::AgentRunPathPolicyConfig::new(
-        cfg.agent_run_allowed_path_globs.split(',').map(str::trim).map(str::to_string).collect(),
-    )
-    .unwrap_or_else(|error| panic!("invalid Agent Run allowed-path configuration: {error}"));
     // The state builder is shared by a large test fixture set and keeps a
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the
@@ -796,15 +733,7 @@ async fn async_main(cfg: AppConfig) {
     // process; not tied to the axum server's lifetime beyond the process
     // itself (a bare background task, matching the log_consumer binary's
     // own "runs until the process exits" shape).
-    outbox::spawn_relay(
-        state.db_pool.clone(),
-        state.event_producer.clone(),
-        config::OutboxTimingConfig {
-            min_idle_interval_ms: cfg.outbox_min_idle_interval_ms,
-            max_idle_interval_ms: cfg.outbox_max_idle_interval_ms,
-            max_delivery_delay_ms: cfg.outbox_max_delivery_delay_ms,
-        },
-    );
+    outbox::spawn_relay(state.db_pool.clone(), state.event_producer.clone(), std::time::Duration::from_millis(500));
     // P1-6: the other end of `notify_policy_changed` — every other node's
     // binding/move/rename writes land here as `Authorizer::invalidate`
     // calls on this process's own cache. One consumer per process, same
@@ -977,7 +906,7 @@ async fn async_main(cfg: AppConfig) {
     // serving `/healthz`/every other route.
     code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone(), state.code_search_batch_bytes);
     let backfill_gate = Arc::new(tokio::sync::Semaphore::new(cfg.index_backfill_concurrency.max(1)));
-    spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "code-search", "startup", "full", code_search_indexer::backfill_all_repositories(
+    spawn_index_backfill(backfill_gate.clone(), "code-search", code_search_indexer::backfill_all_repositories(
         state.metadata.clone(),
         state.git_backend.clone(),
         state.file_content_index.clone(),
@@ -995,11 +924,10 @@ async fn async_main(cfg: AppConfig) {
     // simply never runs -- semantic search over already-indexed history
     // still works if any exists, but nothing new gets embedded.
     if cfg.intelligence_enabled {
-        tracing::info!(mode = ?cfg.intelligence_backfill_mode, "semantic index backfill mode selected");
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-file", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_file_indexer::backfill_all_repositories(
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-file", semantic_file_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.git_backend.clone(),
                 state.embedder.clone(),
@@ -1013,8 +941,8 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-merge-request", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_mr_indexer::backfill_all_merge_requests(
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-merge-request", semantic_mr_indexer::backfill_all_merge_requests(
                 state.metadata.clone(),
                 state.merge_requests.clone(),
                 state.git_backend.clone(),
@@ -1023,8 +951,8 @@ async fn async_main(cfg: AppConfig) {
             ));
         }
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
-        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-specification", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_spec_indexer::backfill_all_repositories(
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-specification", semantic_spec_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
                 state.embedder.clone(),
@@ -1038,20 +966,20 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
         );
-        if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), state.backfill_registry.clone(), "semantic-architecture", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_architecture_indexer::backfill_all_repositories(
+        if cfg.intelligence_backfill_enabled {
+            spawn_index_backfill(backfill_gate.clone(), "semantic-architecture", semantic_architecture_indexer::backfill_all_repositories(
                 state.metadata.clone(),
                 state.db_pool.clone(),
                 state.embedder.clone(),
                 state.vector_index.clone(),
             ));
-            spawn_index_backfill(backfill_gate, state.backfill_registry.clone(), "semantic-decision", "startup", backfill_mode_name(cfg.intelligence_backfill_mode), semantic_decision_indexer::backfill_all(
+            spawn_index_backfill(backfill_gate, "semantic-decision", semantic_decision_indexer::backfill_all(
                 state.db_pool.clone(),
                 state.embedder.clone(),
                 state.vector_index.clone(),
             ));
         } else {
-            tracing::info!(mode = "off", "semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_MODE=off)");
+            tracing::info!("semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_ENABLED=false)");
         }
     } else {
         tracing::info!("intelligence layer disabled (APP_INTELLIGENCE_ENABLED=false): semantic_indexer consumer not started, embedding model will not load");
@@ -1100,8 +1028,7 @@ async fn async_main(cfg: AppConfig) {
             state.mcp_gateway_enabled.clone(),
         )
         .with_rate_limit_config(state.mcp_rate_limit_config)
-        .with_agent_run_budget_config(state.agent_run_budget_config)
-        .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone()),
+        .with_agent_run_budget_config(state.agent_run_budget_config),
     );
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
@@ -1178,8 +1105,6 @@ fn build_app(state: AppState) -> Router {
     let region_forwarding_client = reqwest::Client::new();
     Router::new()
         .route("/healthz", get(healthz))
-        // OpenSpec task 3.3: operational read API for startup replay state.
-        .route("/ops/backfills", get(list_backfills))
         // UI-1a: repo listing + content browse (`repos::list_repos`, `browse.rs`).
         .route("/repos", get(repos::list_repos).post(repos::create_repo))
         // NF-33: import via mirror-then-detach (`repos::import_repo`) --
@@ -1337,7 +1262,6 @@ fn build_app(state: AppState) -> Router {
         .route("/systems/{id}/spec/changes", get(spec_api::get_spec_changes))
         .route("/systems/{id}/spec/changes/{slug}", get(spec_api::get_spec_change))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
-        .route("/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", post(spec_api::merge_change_set))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
         .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
@@ -1463,8 +1387,7 @@ fn build_app(state: AppState) -> Router {
                 state.mcp_gateway_enabled.clone(),
             )
             .with_rate_limit_config(state.mcp_rate_limit_config)
-            .with_agent_run_budget_config(state.agent_run_budget_config)
-            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())),
+            .with_agent_run_budget_config(state.agent_run_budget_config)),
         )
         .route(
             "/{*path}",
@@ -1560,15 +1483,6 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Returns the latest state of every backfill started by this process.  The
-/// endpoint is intentionally small and read-only: durable freshness belongs
-/// to `semantic_projection_coverage`, while this view answers what the
-/// current node is doing right now.
-async fn list_backfills(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Vec<BackfillProgress>> {
-    let entries = state.backfill_registry.read().await;
-    axum::Json(entries.values().cloned().collect())
-}
-
 /// Holds the OTLP providers alive for the process's whole lifetime — see
 /// the call site's own comment for why a plain local binding in `main()`
 /// is exactly the right lifetime. `None` fields (the `cfg.otlp_endpoint`
@@ -1592,7 +1506,6 @@ struct TracingGuards {
 /// continue yet; every trace here starts fresh at this process's own
 /// boundary. A real, scoped-but-deferred future addition, not an
 /// oversight.
-#[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process bootstrap failure -- an invalid environment/config value or an unreachable dependency at startup has no sensible Result-returning caller to hand it to; failing fast and loud here is the correct, established shape for fn main() and everything it calls before the server is actually serving.
 fn init_tracing(cfg: &AppConfig) -> TracingGuards {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithTonicConfig};
@@ -1662,19 +1575,6 @@ fn init_tracing(cfg: &AppConfig) -> TracingGuards {
 }
 
 #[cfg(test)]
-// This crate's own `[lints.clippy]` in `Cargo.toml` (`unwrap_used`,
-// `panic`, `indexing_slicing` -- all `deny`) enforce defensive error
-// handling in the real server, exactly where they belong. This project's
-// own test-writing convention (`self-ident.md`: "drove it ... real
-// Postgres/git", `IMPLEMENTATION_PRINCIPLES.md` §4) is that test setup
-// panics loudly on its own precondition failures by design -- a fixture
-// that cannot build what a test needs should fail fast and visibly, not
-// be defensively handled the way production code must be. Scoped to this
-// module rather than weakened in `Cargo.toml`, so production code keeps
-// the real deny -- the same "narrowly scoped #[allow] with a reason,
-// never a blanket crate-level one" rule from §4a, applied to a blanket
-// crate-level *deny* that reached into test code without meaning to.
-#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::events::RepositoryUpdated;
@@ -1847,7 +1747,6 @@ mod tests {
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
-        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
@@ -1974,7 +1873,6 @@ mod tests {
             .replace("{asset_id}", &id.to_string())
             .replace("{task_id}", &id.to_string())
             .replace("{run_id}", &id.to_string())
-            .replace("{workspace_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -2855,10 +2753,6 @@ mod tests {
 
     async fn try_git_clone(remote_url: &str, target: &std::path::Path) -> bool {
         tokio::process::Command::new("git")
-            .arg("-c")
-            .arg("credential.helper=")
-            .arg("-c")
-            .arg("core.askPass=")
             .arg("clone")
             .arg(remote_url)
             .arg(target)
@@ -2876,13 +2770,6 @@ mod tests {
             // automated test should ever want a real interactive prompt
             // to silently succeed.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS")
-            // Keep the caller's normal Git config available for filters such
-            // as git-lfs. The command-line credential.helper/core.askPass
-            // overrides and the removed askpass variables still make this
-            // subprocess non-interactive without disabling repository-wide
-            // filter configuration needed by a fresh LFS clone.
             .status()
             .await
             .expect("failed to spawn git clone")
@@ -4262,20 +4149,12 @@ mod tests {
         args.push(remote_url);
         args.push(refspec);
         tokio::process::Command::new("git")
-            .arg("-c")
-            .arg("credential.helper=")
-            .arg("-c")
-            .arg("core.askPass=")
             .args(&args)
             .current_dir(cwd)
             // NF-36: same reasoning as `try_git_clone`'s identical env
             // var -- a credential-less push against a repo requiring
             // auth must fail outright, not hang on an interactive prompt.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status()
             .await
             .expect("failed to spawn git push")
@@ -8965,6 +8844,13 @@ mod tests {
     async fn outbox_survives_the_broker_being_unreachable_at_write_time() {
         let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
         let db_pool = test_support::ephemeral_db_pool().await;
+        // This binary reuses one migrated database for its whole process.
+        // Remove leftovers before this test so drain_once exercises this
+        // test's outage row instead of an earlier test's backlog.
+        sqlx::query("DELETE FROM outbox WHERE sent_at IS NULL")
+            .execute(&db_pool)
+            .await
+            .expect("failed to isolate outbox test fixture");
         let repo_id = Uuid::new_v4();
         let updates = vec![("0".repeat(40), "1".repeat(40), "refs/heads/main".to_string())];
         outbox::record_push(&db_pool, repo_id, &updates).await.unwrap();
@@ -10138,515 +10024,6 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         }
 
-        /// Task 1.5 of `openspec/changes/cross-repo-change-set`: a real
-        /// spec change (imported from a real push, same as the sibling
-        /// test above) with a real coordinated workspace and a real,
-        /// stacked merge request against it, all read back over the
-        /// `GET /systems/{id}/spec/changes/{slug}` route this task
-        /// extends. The workspace/branch rows are inserted directly (no
-        /// REST route creates them yet -- that is 1.2's own scope,
-        /// `agentgw::create_workspace` is MCP-only today), but the merge
-        /// request itself is opened through the real
-        /// `MergeRequestRepository::create`, matching this file's own
-        /// "drive the real artifact" convention. No `ready` field is
-        /// asserted anywhere here -- task 1.3 hasn't computed one yet, and
-        /// this route deliberately does not fabricate it (design.md Р4).
-        #[tokio::test]
-        async fn a_changes_workspaces_and_their_merge_request_links_are_readable_over_real_http() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let system_id = create_system_with_reader(&state, "alice").await;
-            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-workspaces")).await;
-            state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
-
-            const PROPOSAL: &str = "# Add release notes
-
-## Why
-Releases need operator-facing notes.
-";
-            const DELTA: &str = "## ADDED Requirements
-
-### Requirement: Releases expose notes
-<!-- id: REQ-REL-003 -->
-Every release MUST expose operator-facing notes.
-
-#### Scenario: Notes are visible
-- **WHEN** an operator opens a release
-- **THEN** the release notes are shown
-";
-            const TASKS: &str = "## Implementation
-
-- [ ] 1.1 Add the release-notes endpoint
-";
-
-            init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
-            let scope_yaml = format!("repositories:\n  - repo_id: {}\n", repo_id.as_uuid());
-            let sha = push_second_commit_with_files(
-                &disk_path,
-                "main",
-                &[
-                    ("openspec/changes/add-release-notes/proposal.md", PROPOSAL),
-                    ("openspec/changes/add-release-notes/tasks.md", TASKS),
-                    ("openspec/changes/add-release-notes/specs/release/spec.md", DELTA),
-                    ("openspec/changes/add-release-notes/scope.yaml", &scope_yaml),
-                ],
-            )
-            .await;
-            let deps = spec_import_deps(&state);
-            let outcome = crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &sha).await).await;
-            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
-
-            // Real spec_change/repository_change rows now exist from the
-            // import above; resolve the change's own id to attach a real
-            // workspace to it -- the REST response never exposes this raw
-            // id (slug is the identity), so this is the one place a test
-            // needs to reach past the API for pure fixture wiring.
-            let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'add-release-notes'")
-                .bind(system_id.as_uuid())
-                .fetch_optional(&state.db_pool)
-                .await
-                .unwrap()
-                .expect("spec_change row for add-release-notes must exist after a successful import");
-            let repository_change_id: Uuid =
-                sqlx::query_scalar("SELECT id FROM repository_change WHERE spec_change_id = $1 AND repo_id = $2").bind(spec_change_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
-
-            let workspace_id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by)                  VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')",
-            )
-            .bind(workspace_id)
-            .bind(system_id.as_uuid())
-            .bind(spec_change_id)
-            .execute(&state.db_pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status)                  VALUES ($1, $2, $3, 'agent/workspace/add-release-notes/w1', 'CREATED')",
-            )
-            .bind(workspace_id)
-            .bind(repository_change_id)
-            .bind(repo_id.as_uuid())
-            .execute(&state.db_pool)
-            .await
-            .unwrap();
-
-            // A real merge request, opened through the real repository, then
-            // linked onto the workspace row the same way 1.2's own
-            // `open_change_set` will (task 1.1's own new columns).
-            let mr = state
-                .merge_requests
-                .create(Uuid::new_v4(), repo_id, "main", repo_id, "agent/workspace/add-release-notes/w1", "Add release notes", "", "alice", false, None)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE agent_workspace_repository SET merge_request_id = $3, mr_status = 'OPENED' WHERE workspace_id = $1 AND repo_id = $2")
-                .bind(workspace_id)
-                .bind(repo_id.as_uuid())
-                .bind(mr.id)
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-
-            let app = build_app(state);
-            let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/add-release-notes")).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert!(body.get("workspaces").is_some(), "the extended response must carry a workspaces field: {body}");
-            let workspaces = body["workspaces"].as_array().expect("workspaces must be an array");
-            assert_eq!(workspaces.len(), 1);
-            assert_eq!(workspaces[0]["workspace_key"], "w1");
-            assert_eq!(workspaces[0]["status"], "READY");
-            let repositories = workspaces[0]["repositories"].as_array().expect("workspace repositories must be an array");
-            assert_eq!(repositories.len(), 1);
-            let workspace_repo = &repositories[0];
-            assert_eq!(workspace_repo["repo_id"], serde_json::json!(repo_id.as_uuid()));
-            assert_eq!(workspace_repo["branch_status"], "CREATED");
-            assert_eq!(workspace_repo["merge_request_id"], serde_json::json!(mr.id));
-            assert_eq!(workspace_repo["mr_status"], "OPENED");
-            assert_eq!(workspace_repo["merge_request_target_branch"], "main", "live merge-request state must be read fresh, not cached");
-            assert_eq!(workspace_repo["merge_request_status"], "open");
-            assert!(body["workspaces"][0]["ready"].is_null(), "task 1.3's aggregate readiness must not be fabricated here");
-        }
-
-        /// Task 1.3 (**REQ-AGENT-SDD-019**), all three scenarios against a
-        /// real two-repository change set: one repository blocks the set and
-        /// is named; a failing required check is reported against its own
-        /// repository with the gate's own reason while the sibling is
-        /// unaffected; and a merge performed outside the set operation shows
-        /// up on the very next read, because nothing about readiness is
-        /// stored.
-        #[tokio::test]
-        async fn change_set_readiness_is_computed_from_the_merge_requests_themselves() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let system_id = create_system_with_reader(&state, "alice").await;
-
-            // Two real repositories, each with a real workspace branch.
-            let mut repos = Vec::new();
-            for index in 0..2 {
-                let (repo_id, disk_path) = create_test_repo(&state, &unique(&format!("readiness-repo-{index}"))).await;
-                init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
-                // A real branch forked from main. `branch_off_with_commit`
-                // lives in a sibling test module and is not reachable here,
-                // so this drives the same real `git` the same way.
-                let work = tempfile::tempdir().unwrap();
-                let dir = work.path().to_str().unwrap();
-                run_git(&["clone", disk_path.to_str().unwrap(), "."], dir).await;
-                run_git(&["config", "user.email", "test@example.com"], dir).await;
-                run_git(&["config", "user.name", "Test"], dir).await;
-                run_git(&["checkout", "-b", "agent/workspace/notes/w1"], dir).await;
-                std::fs::write(work.path().join("w.txt"), b"w\n").unwrap();
-                run_git(&["add", "w.txt"], dir).await;
-                run_git(&["commit", "-m", "workspace change"], dir).await;
-                run_git(&["push", "origin", "agent/workspace/notes/w1"], dir).await;
-                repos.push((repo_id, disk_path));
-            }
-            state.system_repositories.add(system_id, repos[0].0, metadata::SystemRepositoryRole::Spec).await.unwrap();
-
-            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
-                .bind(repos[0].0.as_uuid())
-                .bind(system_id.as_uuid())
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-            let spec_change_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'notes', 'deadbeef')")
-                .bind(spec_change_id)
-                .bind(system_id.as_uuid())
-                .bind(repos[0].0.as_uuid())
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-            let workspace_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')")
-                .bind(workspace_id)
-                .bind(system_id.as_uuid())
-                .bind(spec_change_id)
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-
-            let mut merge_request_ids = Vec::new();
-            for (repo_id, _) in &repos {
-                let repository_change_id = Uuid::new_v4();
-                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'READY')")
-                    .bind(repository_change_id)
-                    .bind(spec_change_id)
-                    .bind(repo_id.as_uuid())
-                    .execute(&state.db_pool)
-                    .await
-                    .unwrap();
-                let mr = state
-                    .merge_requests
-                    .create(Uuid::new_v4(), *repo_id, "main", *repo_id, "agent/workspace/notes/w1", "Notes", "", "alice", false, None)
-                    .await
-                    .unwrap();
-                sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status, merge_request_id, mr_status) VALUES ($1, $2, $3, 'agent/workspace/notes/w1', 'CREATED', $4, 'OPENED')")
-                    .bind(workspace_id)
-                    .bind(repository_change_id)
-                    .bind(repo_id.as_uuid())
-                    .bind(mr.id)
-                    .execute(&state.db_pool)
-                    .await
-                    .unwrap();
-                merge_request_ids.push(mr.id);
-            }
-
-            let app = build_app(state.clone());
-            let read_workspace = |app: axum::Router, alice: String| async move {
-                let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/notes")).await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-                body["workspaces"][0].clone()
-            };
-
-            // Both merge requests are open and nothing blocks them: the set is
-            // READY, and every repository is still named as outstanding --
-            // "ready to merge" is not "merged".
-            let workspace = read_workspace(app.clone(), alice.clone()).await;
-            assert_eq!(workspace["readiness"], "READY", "{workspace}");
-            let outstanding = workspace["outstanding"].as_array().unwrap();
-            assert_eq!(outstanding.len(), 2, "a set that has merged nothing must name both repositories: {workspace}");
-            assert!(outstanding.iter().all(|entry| entry["state"] == "OPEN"), "{workspace}");
-
-            // Scenario 2: a required check fails in the *second* repository
-            // only. Its own gate blocks it, with the gate's own reason; the
-            // first repository is untouched.
-            state
-                .branch_protection
-                .create_rule(Uuid::new_v4(), repos[1].0, "main", false, false, 0, 0, &["ci/build".to_string()], &[])
-                .await
-                .unwrap();
-            let blocked_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[1].0, "agent/workspace/notes/w1").await.unwrap();
-            state
-                .check_runs
-                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Failure), serde_json::json!({}), None, &[])
-                .await
-                .unwrap();
-
-            let workspace = read_workspace(app.clone(), alice.clone()).await;
-            assert_eq!(workspace["readiness"], "BLOCKED", "one failing required check must block the whole set: {workspace}");
-            let outstanding = workspace["outstanding"].as_array().unwrap();
-            let blocked = outstanding.iter().find(|entry| entry["repo_id"] == serde_json::json!(repos[1].0.as_uuid())).unwrap();
-            assert_eq!(blocked["state"], "BLOCKED");
-            assert!(
-                blocked["reasons"].as_array().unwrap().iter().any(|reason| reason.as_str().unwrap_or_default().contains("required check is failing")),
-                "the blocked repository must carry the gate's own reason, not a generic one: {workspace}"
-            );
-            let healthy = outstanding.iter().find(|entry| entry["repo_id"] == serde_json::json!(repos[0].0.as_uuid())).unwrap();
-            assert_eq!(healthy["state"], "OPEN", "the sibling repository's own state must be unchanged by the other's failing check: {workspace}");
-
-            // Scenario 3: merge the first repository's merge request directly,
-            // entirely outside any set operation. Readiness must reflect it on
-            // the very next read -- nothing here is stored, so there is no
-            // stale status able to outvote the merge requests themselves.
-            let source_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[0].0, "agent/workspace/notes/w1").await.unwrap();
-            state.merge_requests.merge_into(merge_request_ids[0], source_tip).await.unwrap();
-
-            let workspace = read_workspace(app.clone(), alice.clone()).await;
-            assert_eq!(workspace["readiness"], "PARTIALLY_MERGED", "a set with one repository merged outside it must never report itself complete: {workspace}");
-            let outstanding = workspace["outstanding"].as_array().unwrap();
-            assert_eq!(outstanding.len(), 1, "the merged repository must drop out of the outstanding list: {workspace}");
-            assert_eq!(outstanding[0]["repo_id"], serde_json::json!(repos[1].0.as_uuid()));
-        }
-
-        /// Task 1.7 (**REQ-AGENT-SDD-022**), all four scenarios against a
-        /// real two-repository change set: an unready set is refused
-        /// without merging anything; the operation stops at the first
-        /// repository it cannot merge; a partly merged set resumes rather
-        /// than restarting; and it is never reported as complete while a
-        /// repository is outstanding.
-        #[tokio::test]
-        async fn merging_a_change_set_stops_at_the_first_failure_and_resumes_without_remerging() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let system_id = create_system_with_reader(&state, "alice").await;
-
-            // Three repositories on purpose: with only two, the failing one
-            // is last and "stops at the first failure" cannot be told apart
-            // from "ran out of repositories" -- the third is what makes the
-            // stop observable.
-            let mut repos = Vec::new();
-            for index in 0..3 {
-                let (repo_id, disk_path) = create_test_repo(&state, &unique(&format!("merge-set-repo-{index}"))).await;
-                init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
-                let work = tempfile::tempdir().unwrap();
-                let dir = work.path().to_str().unwrap();
-                run_git(&["clone", disk_path.to_str().unwrap(), "."], dir).await;
-                run_git(&["config", "user.email", "test@example.com"], dir).await;
-                run_git(&["config", "user.name", "Test"], dir).await;
-                run_git(&["checkout", "-b", "agent/workspace/notes/w1"], dir).await;
-                std::fs::write(work.path().join("w.txt"), b"w\n").unwrap();
-                run_git(&["add", "w.txt"], dir).await;
-                run_git(&["commit", "-m", "workspace change"], dir).await;
-                run_git(&["push", "origin", "agent/workspace/notes/w1"], dir).await;
-                repos.push((repo_id, disk_path));
-            }
-            state.system_repositories.add(system_id, repos[0].0, metadata::SystemRepositoryRole::Spec).await.unwrap();
-
-            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
-                .bind(repos[0].0.as_uuid())
-                .bind(system_id.as_uuid())
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-            let spec_change_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'notes', 'deadbeef')")
-                .bind(spec_change_id)
-                .bind(system_id.as_uuid())
-                .bind(repos[0].0.as_uuid())
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-            let workspace_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'w1', 'agent/workspace', 'READY', 'alice')")
-                .bind(workspace_id)
-                .bind(system_id.as_uuid())
-                .bind(spec_change_id)
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-
-            let mut merge_request_ids = Vec::new();
-            for (position, (repo_id, _)) in repos.iter().enumerate() {
-                let repository_change_id = Uuid::new_v4();
-                // Explicit positions: the merge walks `scope.yaml` order
-                // (migration 0093), so this test's own "first"/"second" mean
-                // the same thing the route means, rather than depending on
-                // how two random UUIDs happen to sort.
-                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status, position) VALUES ($1, $2, $3, 'READY', $4)")
-                    .bind(repository_change_id)
-                    .bind(spec_change_id)
-                    .bind(repo_id.as_uuid())
-                    .bind(i32::try_from(position).unwrap())
-                    .execute(&state.db_pool)
-                    .await
-                    .unwrap();
-                let mr = state
-                    .merge_requests
-                    .create(Uuid::new_v4(), *repo_id, "main", *repo_id, "agent/workspace/notes/w1", "Notes", "", "alice", false, None)
-                    .await
-                    .unwrap();
-                sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status, merge_request_id, mr_status) VALUES ($1, $2, $3, 'agent/workspace/notes/w1', 'CREATED', $4, 'OPENED')")
-                    .bind(workspace_id)
-                    .bind(repository_change_id)
-                    .bind(repo_id.as_uuid())
-                    .bind(mr.id)
-                    .execute(&state.db_pool)
-                    .await
-                    .unwrap();
-                merge_request_ids.push(mr.id);
-            }
-
-            let merge_uri = format!("/systems/{system_id}/spec/changes/notes/workspaces/{workspace_id}/merge");
-            let app = build_app(state.clone());
-
-            // Scenario 1: a failing required check in the *second*
-            // repository makes the set unready. The operation must refuse
-            // outright, name what blocks it, and merge nothing at all --
-            // including the first repository, which on its own is fine.
-            state
-                .branch_protection
-                .create_rule(Uuid::new_v4(), repos[1].0, "main", false, false, 0, 0, &["ci/build".to_string()], &[])
-                .await
-                .unwrap();
-            let blocked_tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repos[1].0, "agent/workspace/notes/w1").await.unwrap();
-            state
-                .check_runs
-                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Failure), serde_json::json!({}), None, &[])
-                .await
-                .unwrap();
-
-            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
-            assert_eq!(status, StatusCode::CONFLICT, "an unready set must be refused: {body}");
-            let first_after_refusal = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
-            assert_eq!(first_after_refusal.status.as_str(), "open", "a refused set must not have merged its healthy repository: {body}");
-
-            // Scenario 2 + 4: clear the check so the set is ready, then make
-            // the *second* repository unmergeable at the Git level only (its
-            // target branch moves under it, so the ref compare-and-swap in
-            // merge_one fails). The operation must merge the first, stop at
-            // the second, and report the set as partly merged -- never
-            // complete.
-            state
-                .check_runs
-                .upsert_check_run(repos[1].0, &blocked_tip, "ci/build", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Success), serde_json::json!({}), None, &[])
-                .await
-                .unwrap();
-            // A conflicting commit on the second repository's own main.
-            let conflict_work = tempfile::tempdir().unwrap();
-            let conflict_dir = conflict_work.path().to_str().unwrap();
-            run_git(&["clone", repos[1].1.to_str().unwrap(), "."], conflict_dir).await;
-            run_git(&["config", "user.email", "test@example.com"], conflict_dir).await;
-            run_git(&["config", "user.name", "Test"], conflict_dir).await;
-            std::fs::write(conflict_work.path().join("w.txt"), b"conflicting\n").unwrap();
-            run_git(&["add", "w.txt"], conflict_dir).await;
-            run_git(&["commit", "-m", "conflicting change on main"], conflict_dir).await;
-            run_git(&["push", "origin", "main"], conflict_dir).await;
-
-            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
-            assert_eq!(status, StatusCode::CONFLICT, "the set could not fully land: {body}");
-            assert_eq!(body["merged"].as_array().unwrap().len(), 1, "exactly the first repository must have merged: {body}");
-            assert_eq!(body["merged"][0], serde_json::json!(repos[0].0.as_uuid()));
-            assert_eq!(body["failed"]["repo_id"], serde_json::json!(repos[1].0.as_uuid()), "{body}");
-            assert_eq!(body["readiness"], "PARTIALLY_MERGED", "a partly merged set must never report itself complete: {body}");
-            assert_eq!(body["outstanding"].as_array().unwrap().len(), 2, "both unmerged repositories must be named: {body}");
-
-            let first = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
-            let second = state.merge_requests.get(merge_request_ids[1]).await.unwrap();
-            let third = state.merge_requests.get(merge_request_ids[2]).await.unwrap();
-            assert_eq!(first.status.as_str(), "merged");
-            assert_eq!(second.status.as_str(), "open", "the repository the operation stopped at must be untouched");
-            // The point of the third repository: it sits *after* the failure
-            // in scope order and is perfectly mergeable, so if the operation
-            // had carried on past the failure it would have merged. It must
-            // not have been attempted at all.
-            assert_eq!(third.status.as_str(), "open", "the operation must stop at the first failure, not carry on to later repositories");
-            let first_merge_commit = first.merge_commit_oid.clone();
-
-            // Scenario 3: resolve the conflict, then run the same call
-            // again. It must skip the already-merged repository -- not
-            // merge it a second time -- and finish the set.
-            run_git(&["rm", "w.txt"], conflict_dir).await;
-            run_git(&["commit", "-m", "make room for the workspace change"], conflict_dir).await;
-            run_git(&["push", "origin", "main"], conflict_dir).await;
-
-            let (status, body) = post_empty_as(&app, Some(&alice), &merge_uri).await;
-            assert_eq!(status, StatusCode::OK, "the resumed set must complete: {body}");
-            assert_eq!(body["merged"].as_array().unwrap().len(), 2, "a resumed call must merge what was left -- and only that: {body}");
-            assert_eq!(body["merged"][0], serde_json::json!(repos[1].0.as_uuid()));
-            assert_eq!(body["merged"][1], serde_json::json!(repos[2].0.as_uuid()));
-            assert_eq!(body["readiness"], "MERGED", "{body}");
-            assert!(body["outstanding"].as_array().unwrap().is_empty(), "{body}");
-
-            let first_again = state.merge_requests.get(merge_request_ids[0]).await.unwrap();
-            assert_eq!(first_again.merge_commit_oid, first_merge_commit, "the already-merged repository must not have been merged a second time");
-        }
-
-        /// Task 1.6 (**REQ-AGENT-SDD-021**): an implementation repository
-        /// reaches its System's specification without knowing where it is
-        /// stored; a repository outside any System is unchanged and never
-        /// gets a System-level answer invented for it; and a repository
-        /// implementing several Systems is refused rather than guessed.
-        #[tokio::test]
-        async fn an_implementation_repository_resolves_its_systems_specification() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let system_id = create_system_with_reader(&state, "alice").await;
-
-            // The System's SPEC repository, carrying a real projection built
-            // by a real push.
-            let (spec_repo, spec_disk) = create_test_repo(&state, &unique("resolve-spec")).await;
-            state.system_repositories.add(system_id, spec_repo, metadata::SystemRepositoryRole::Spec).await.unwrap();
-            init_branch_with_commit(&spec_disk, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
-            let sha = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), spec_repo, "main").await.unwrap();
-            let deps = spec_import_deps(&state);
-            let outcome = crate::spec_import::import(&deps, &push_event(spec_repo, "refs/heads/main", &"0".repeat(40), sha.as_str()).await).await;
-            assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "got {outcome:?}");
-
-            // An implementation repository with no specs of its own.
-            let (impl_repo, _) = create_test_repo(&state, &unique("resolve-impl")).await;
-            state.system_repositories.add(system_id, impl_repo, metadata::SystemRepositoryRole::Implementation).await.unwrap();
-
-            // A repository in no System at all.
-            let (lone_repo, _) = create_test_repo(&state, &unique("resolve-lone")).await;
-
-            let app = build_app(state.clone());
-
-            // Scenario 1: asking the *implementation* repository answers from
-            // the System's specification, without the caller naming it.
-            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec")).await;
-            assert_eq!(status, StatusCode::OK, "an implementation repository must reach its System's specification: {body}");
-            assert_eq!(body["scope"], "SYSTEM", "{body}");
-            assert_eq!(body["system_id"], serde_json::json!(system_id.as_uuid()));
-            assert_eq!(body["capabilities"][0]["key"], "release", "{body}");
-
-            // The same resolution reaches a single requirement by its stable id.
-            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec/requirements/REQ-REL-001")).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["id"], "REQ-REL-001", "{body}");
-
-            // Scenario 3: a repository in no System answers only from its own
-            // (absent) projection -- no System-level answer is invented.
-            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{lone_repo}/spec")).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "a repository outside any System must not be given someone else's specification: {body}");
-
-            // A repository's *own* projection still wins over its System's --
-            // declaring openspec/specs/ is a statement, not something the
-            // System silently overrides.
-            let (status, own) = get_json_as(&app, Some(&alice), &format!("/repos/{spec_repo}/spec")).await;
-            assert_eq!(status, StatusCode::OK, "{own}");
-            assert_eq!(own["capabilities"][0]["key"], "release", "{own}");
-
-            // D12: the same repository may implement several Systems. Their
-            // specifications differ, so the ambiguity is refused, not guessed.
-            let second_system = create_system_with_reader(&state, "alice").await;
-            state.system_repositories.add(second_system, impl_repo, metadata::SystemRepositoryRole::Implementation).await.unwrap();
-            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{impl_repo}/spec")).await;
-            assert_eq!(status, StatusCode::CONFLICT, "a repository implementing several Systems must be refused, not guessed at: {body}");
-        }
-
         /// The other half of 9b-1b's DoD: a broken change file records an
         /// import error without replacing either projection. The oversized
         /// tasks file is generated from the parser's published limit, so
@@ -11205,17 +10582,9 @@ Every release MUST expose operator-facing notes.
             // round-trip can still assert plain equality against `created`.
             assert_eq!(fetched["stacked_on"], serde_json::Value::Null, "an unstacked MR has no parent");
             assert_eq!(fetched["children"], serde_json::json!([]), "a freshly created MR has no children");
-            // `mergeability` (REQ-CR-001): a draft never pays the real
-            // `merge_trees` cost -- `UNKNOWN`, not `MERGEABLE`/`CONFLICT`.
-            assert_eq!(
-                fetched["mergeability"],
-                serde_json::json!({ "status": "UNKNOWN", "conflicting_paths": [], "blocked_by_base": null }),
-                "a draft's mergeability must not be computed"
-            );
             let fetched = fetched.as_object_mut().unwrap();
             fetched.remove("stacked_on");
             fetched.remove("children");
-            fetched.remove("mergeability");
             assert_eq!(serde_json::Value::Object(fetched.clone()), created);
 
             let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
@@ -11525,211 +10894,12 @@ Every release MUST expose operator-facing notes.
             .await;
             let mr_id = created["id"].as_str().unwrap();
 
-            // REQ-CR-001 (`mr-mergeability-status`): the read path reports
-            // the same conflict before the merge is even attempted.
-            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(before["mergeability"]["status"], "CONFLICT", "{before}");
-            assert_eq!(before["mergeability"]["conflicting_paths"], serde_json::json!(["f.txt"]), "{before}");
-
             let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            // REQ-CR-004: the failure names the real files structurally,
-            // not only a text message.
-            assert_eq!(body["conflicting_paths"], serde_json::json!(["f.txt"]), "{body}");
-            assert!(body["reason"].as_str().unwrap().contains("f.txt"), "{body}");
 
             let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(fetched["status"], "open", "a real conflict must leave the MR open, not silently transition it");
-        }
-
-        /// `openspec/changes/mr-mergeability-status`, REQ-CR-002/006: a
-        /// stacked merge request cannot be merged before its own base is
-        /// merged, and a multi-level stack (D on C on B) is bounded by
-        /// checking only the immediate base -- proven by asserting D is
-        /// blocked citing C specifically, even while B (C's own base,
-        /// two levels down) is also still unmerged.
-        #[tokio::test]
-        async fn a_stacked_merge_request_refuses_to_merge_before_its_own_base_and_only_names_its_immediate_base() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let (repo_id, disk_path) = create_test_repo(&state, &unique("stack-order-repo")).await;
-            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
-            branch_off_with_commit(&disk_path, "main", "feature-b", "b.txt", b"b\n").await;
-            branch_off_with_commit(&disk_path, "feature-b", "feature-c", "c.txt", b"c\n").await;
-            branch_off_with_commit(&disk_path, "feature-c", "feature-d", "d.txt", b"d\n").await;
-            let app = build_app(state);
-
-            async fn open_mr(app: &axum::Router, alice: &str, repo_id: RepoId, source_branch: &str, title: &str, stacked_on_mr_id: Option<&str>) -> String {
-                let mut body = serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": source_branch, "target_branch": "main", "title": title });
-                if let Some(parent) = stacked_on_mr_id {
-                    body["stacked_on_mr_id"] = serde_json::json!(parent);
-                }
-                let (status, created) = post_json_as(app, Some(alice), &format!("/repos/{repo_id}/merge-requests"), body).await;
-                assert_eq!(status, StatusCode::CREATED, "{created}");
-                created["id"].as_str().unwrap().to_string()
-            }
-
-            let mr_b = open_mr(&app, &alice, repo_id, "feature-b", "B", None).await;
-            let mr_c = open_mr(&app, &alice, repo_id, "feature-c", "C", Some(&mr_b)).await;
-            let mr_d = open_mr(&app, &alice, repo_id, "feature-d", "D", Some(&mr_c)).await;
-
-            // C: blocked on B, read and at merge time.
-            let (status, c_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(c_detail["mergeability"]["status"], "UNKNOWN", "{c_detail}");
-            assert_eq!(c_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_b), "{c_detail}");
-            assert_eq!(c_detail["mergeability"]["blocked_by_base"]["status"], "open", "{c_detail}");
-            let (status, c_merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}/merge")).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{c_merge_body}");
-            assert_eq!(c_merge_body["blocked_by_base_mr_id"], serde_json::json!(mr_b), "{c_merge_body}");
-            assert_eq!(c_merge_body["conflicting_paths"], serde_json::json!([]), "an order refusal must not also claim a content conflict: {c_merge_body}");
-
-            // D: blocked on C specifically -- not B, even though B is the
-            // one this test happens to merge first below. The multi-level
-            // claim (design.md P6) is that D never needs to know B exists.
-            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(d_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_c), "{d_detail}");
-
-            // Merge B for real. C (its direct child) telescopes onto B's
-            // own real target (`main`) -- the existing retargeting
-            // mechanism, unmodified by this change.
-            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_b}/merge")).await;
-            assert_eq!(status, StatusCode::OK);
-
-            // D is still blocked -- citing C, which has not merged yet,
-            // never B, which just did.
-            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(d_detail["mergeability"]["status"], "UNKNOWN", "{d_detail}");
-            assert_eq!(d_detail["mergeability"]["blocked_by_base"]["merge_request_id"], serde_json::json!(mr_c), "{d_detail}");
-            let (status, d_merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}/merge")).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{d_merge_body}");
-
-            // C is no longer blocked (its base B merged) and its content
-            // does not conflict with the real `main` it was retargeted
-            // onto -- it merges normally.
-            let (status, c_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(c_detail["target_branch"], "main", "{c_detail}");
-            assert_eq!(c_detail["mergeability"]["status"], "MERGEABLE", "{c_detail}");
-            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_c}/merge")).await;
-            assert_eq!(status, StatusCode::OK);
-
-            // D, in turn, telescopes onto C's own real target and now
-            // merges too -- the same one-hop mechanism, one level up.
-            let (status, d_detail) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(d_detail["target_branch"], "main", "{d_detail}");
-            assert_eq!(d_detail["mergeability"]["status"], "MERGEABLE", "{d_detail}");
-            assert!(d_detail["mergeability"]["blocked_by_base"].is_null(), "{d_detail}");
-            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_d}/merge")).await;
-            assert_eq!(status, StatusCode::OK);
-        }
-
-        /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/004: a
-        /// clean merge reads `MERGEABLE`, and the race REQ-CR-004
-        /// explicitly accepts -- a read reports clean, the target moves
-        /// underneath it before the button is pressed -- is caught for
-        /// real at merge time, not silently merged over.
-        #[tokio::test]
-        async fn a_clean_merge_reads_mergeable_and_a_conflict_introduced_after_the_read_is_caught_live_at_merge_time() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let (repo_id, disk_path) = create_test_repo(&state, &unique("race-repo")).await;
-            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
-            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
-            let app = build_app(state);
-
-            let (_, created) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_id}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
-            )
-            .await;
-            let mr_id = created["id"].as_str().unwrap();
-
-            // Read: clean, no conflict yet.
-            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(before["mergeability"]["status"], "MERGEABLE", "{before}");
-
-            // The race: a real push lands on `main`, on the very file the
-            // feature branch also touches, *after* the read above.
-            let work_dir = tempfile::tempdir().unwrap();
-            let dir = work_dir.path().to_str().unwrap();
-            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
-            run_git(&["config", "user.email", "test@example.com"], dir).await;
-            run_git(&["config", "user.name", "Test"], dir).await;
-            std::fs::write(work_dir.path().join("f.txt"), b"raced\n").unwrap();
-            run_git(&["commit", "-am", "raced push"], dir).await;
-            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
-            // ...and the feature branch itself now also disagrees with
-            // that pushed content on the same file -- a real conflict, not
-            // just a fast-forward.
-            let feature_work_dir = tempfile::tempdir().unwrap();
-            let feature_dir = feature_work_dir.path().to_str().unwrap();
-            run_git(&["clone", "--branch", "feature", disk_path.to_str().unwrap(), "."], feature_dir).await;
-            run_git(&["config", "user.email", "test@example.com"], feature_dir).await;
-            run_git(&["config", "user.name", "Test"], feature_dir).await;
-            std::fs::write(feature_work_dir.path().join("f.txt"), b"feature-side\n").unwrap();
-            run_git(&["commit", "-am", "feature-side conflicting edit"], feature_dir).await;
-            run_git(&["push", disk_path.to_str().unwrap(), "feature"], feature_dir).await;
-
-            let (status, merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
-            assert_eq!(status, StatusCode::CONFLICT, "a stale MERGEABLE read must not let a real conflict merge: {merge_body}");
-            assert_eq!(merge_body["conflicting_paths"], serde_json::json!(["f.txt"]), "the race case must still name the real conflicting file: {merge_body}");
-        }
-
-        /// `openspec/changes/mr-mergeability-status`, REQ-CR-005: MCP and
-        /// REST report the same live-computed fact, over real MCP -- not
-        /// the former hardcoded `"not_evaluated_until_merge"`.
-        #[tokio::test]
-        async fn mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-            let (repo_id, disk_path) = create_test_repo(&state, &unique("mcp-mergeability-repo")).await;
-            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
-            branch_off_with_commit(&disk_path, "main", "feature", "f.txt", b"feature version\n").await;
-            let work_dir = tempfile::tempdir().unwrap();
-            let dir = work_dir.path().to_str().unwrap();
-            run_git(&["clone", "--branch", "main", disk_path.to_str().unwrap(), "."], dir).await;
-            run_git(&["config", "user.email", "test@example.com"], dir).await;
-            run_git(&["config", "user.name", "Test"], dir).await;
-            std::fs::write(work_dir.path().join("f.txt"), b"main version\n").unwrap();
-            run_git(&["commit", "-am", "diverge main"], dir).await;
-            run_git(&["push", disk_path.to_str().unwrap(), "main"], dir).await;
-
-            let pool = state.db_pool.clone();
-            let app = build_app(state);
-            let (_, created) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_id}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
-            )
-            .await;
-            let mr_id = created["id"].as_str().unwrap();
-
-            let agent_token = auth::pat::create_agent(&pool, "mergeability-agent", "test agent token", None).await.unwrap();
-            let bearer = format!("Bearer {}", agent_token.token);
-            let session_id = mcp_initialize(&app).await;
-            let feedback = mcp_call_tool(&app, &session_id, Some(&bearer), "get_merge_request_feedback", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
-            let content = &feedback["result"]["structuredContent"];
-            assert_eq!(content["merge_gate"]["merge_conflict_check"], "CONFLICT", "{feedback}");
-            assert_eq!(content["merge_gate"]["allowed"], false, "a real conflict must join the gate's own blockers: {feedback}");
-            assert_eq!(content["mr"]["mergeability"]["status"], "CONFLICT", "{feedback}");
-            assert_eq!(content["mr"]["mergeability"]["conflicting_paths"], serde_json::json!(["f.txt"]), "{feedback}");
-
-            let (status, rest) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(rest["mergeability"], content["mr"]["mergeability"], "REST and MCP must report the identical fact: {rest} vs {feedback}");
         }
 
         #[tokio::test]
@@ -13382,176 +12552,6 @@ Every release MUST expose operator-facing notes.
             assert_eq!(status, StatusCode::OK);
             assert_eq!(fetched_child["target_branch"], "feature-b", "an abandoned (closed, not merged) parent must not retarget its child");
             assert_eq!(fetched_child["stacked_on"]["status"], "closed", "the child's own detail view must surface the parent's real (abandoned) status");
-        }
-
-        /// Task 1.4 of `openspec/changes/cross-repo-change-set`
-        /// (REQ-AGENT-SDD-020): "one hop per repository" when a base
-        /// **change set** merges. `retarget_stacked_children` (proven
-        /// above, single-repo) takes `(parent_mr_id, new_target_repo_id,
-        /// new_target_branch)` with no same-repo restriction on the query
-        /// itself -- only `create_merge_request`'s own validation ties a
-        /// child's `target_repo_id` to its parent's `source_repo_id`,
-        /// which is a *Git* constraint (a branch cannot be targeted from a
-        /// different physical repository), not a same-repository
-        /// restriction on the mechanism. So a cross-repository change set
-        /// is not one new retargeting mechanism -- it is N independent
-        /// same-repository stacks, coordinated only at the workspace/
-        /// change-set level (1.1's own linkage, 1.2's open-side
-        /// orchestration), each retargeting through the exact mechanism
-        /// this test drives twice, once per repository, to prove it
-        /// really does generalize rather than assuming it from reading
-        /// the query. No new production code was needed for this task;
-        /// this test is task 1.4's actual deliverable.
-        #[tokio::test]
-        async fn a_change_sets_two_repositories_each_retarget_independently_when_their_own_base_merges() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-
-            let (repo_a, disk_a) = create_test_repo(&state, &unique("changeset-repo-a")).await;
-            init_branch_with_commit(&disk_a, "main", "f.txt", b"base
-").await;
-            branch_off_with_commit(&disk_a, "main", "base-a", "a1.txt", b"a1
-").await;
-            branch_off_with_commit(&disk_a, "base-a", "dependent-a", "a2.txt", b"a2
-").await;
-
-            let (repo_b, disk_b) = create_test_repo(&state, &unique("changeset-repo-b")).await;
-            init_branch_with_commit(&disk_b, "main", "f.txt", b"base
-").await;
-            branch_off_with_commit(&disk_b, "main", "base-b", "b1.txt", b"b1
-").await;
-            branch_off_with_commit(&disk_b, "base-b", "dependent-b", "b2.txt", b"b2
-").await;
-
-            let app = build_app(state);
-
-            async fn open_stack(app: &axum::Router, alice: &str, repo_id: RepoId, base_branch: &str, dependent_branch: &str) -> (String, String) {
-                let (_, base) = post_json_as(
-                    app,
-                    Some(alice),
-                    &format!("/repos/{repo_id}/merge-requests"),
-                    serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": base_branch, "target_branch": "main", "title": "base" }),
-                )
-                .await;
-                let base_id = base["id"].as_str().unwrap().to_string();
-                let (_, dependent) = post_json_as(
-                    app,
-                    Some(alice),
-                    &format!("/repos/{repo_id}/merge-requests"),
-                    serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": dependent_branch, "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_id }),
-                )
-                .await;
-                (base_id, dependent["id"].as_str().unwrap().to_string())
-            }
-
-            let (base_a_id, dependent_a_id) = open_stack(&app, &alice, repo_a, "base-a", "dependent-a").await;
-            let (base_b_id, dependent_b_id) = open_stack(&app, &alice, repo_b, "base-b", "dependent-b").await;
-
-            // Merge repo A's own base -- repo B's stack must be completely
-            // untouched by it (the two repositories' change-set members
-            // retarget independently, not as a single joint operation).
-            let (status, merged_a) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{base_a_id}/merge")).await;
-            assert_eq!(status, StatusCode::OK, "{merged_a}");
-
-            let (status, fetched_dependent_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{dependent_a_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched_dependent_a["target_branch"], "main", "repo A's dependent must telescope onto its own base's real target");
-
-            let (status, fetched_dependent_b_untouched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched_dependent_b_untouched["target_branch"], "base-b", "merging repo A's base must not retarget repo B's own, independent dependent");
-
-            // Now merge repo B's own base -- proves the second hop, in the
-            // second repository, on its own schedule (a real, independent
-            // Git merge, not a joint transaction).
-            let (status, merged_b) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{base_b_id}/merge")).await;
-            assert_eq!(status, StatusCode::OK, "{merged_b}");
-
-            let (status, fetched_dependent_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched_dependent_b["target_branch"], "main", "repo B's dependent must telescope onto its own base's real target once its own base merges");
-        }
-
-        /// REQ-AGENT-SDD-020's third scenario, at the same two-repository
-        /// scale: a repository whose base was abandoned (closed, not
-        /// merged) is reported via its dependent's own real `stacked_on`
-        /// status, never silently retargeted -- while a *sibling*
-        /// repository in the same change set, whose base did merge,
-        /// telescopes normally. Proves the two repositories' outcomes
-        /// really are independent, not gated on each other.
-        #[tokio::test]
-        async fn a_change_sets_repository_whose_base_did_not_merge_is_reported_while_its_sibling_still_telescopes() {
-            let repo_root = tempfile::tempdir().unwrap();
-            let state = test_state_real_db(repo_root.path()).await;
-            let alice = authenticated_as(&state.db_pool, "alice").await;
-
-            let (repo_a, disk_a) = create_test_repo(&state, &unique("changeset-repo-a")).await;
-            init_branch_with_commit(&disk_a, "main", "f.txt", b"base
-").await;
-            branch_off_with_commit(&disk_a, "main", "base-a", "a1.txt", b"a1
-").await;
-            branch_off_with_commit(&disk_a, "base-a", "dependent-a", "a2.txt", b"a2
-").await;
-
-            let (repo_b, disk_b) = create_test_repo(&state, &unique("changeset-repo-b")).await;
-            init_branch_with_commit(&disk_b, "main", "f.txt", b"base
-").await;
-            branch_off_with_commit(&disk_b, "main", "base-b", "b1.txt", b"b1
-").await;
-            branch_off_with_commit(&disk_b, "base-b", "dependent-b", "b2.txt", b"b2
-").await;
-
-            let app = build_app(state);
-
-            let (_, base_a) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_a}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "base-a", "target_branch": "main", "title": "base" }),
-            )
-            .await;
-            let base_a_id = base_a["id"].as_str().unwrap();
-            let (_, dependent_a) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_a}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "dependent-a", "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_a_id }),
-            )
-            .await;
-            let dependent_a_id = dependent_a["id"].as_str().unwrap();
-
-            let (_, base_b) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_b}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "base-b", "target_branch": "main", "title": "base" }),
-            )
-            .await;
-            let base_b_id = base_b["id"].as_str().unwrap();
-            let (_, dependent_b) = post_json_as(
-                &app,
-                Some(&alice),
-                &format!("/repos/{repo_b}/merge-requests"),
-                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "dependent-b", "target_branch": "", "title": "dependent", "stacked_on_mr_id": base_b_id }),
-            )
-            .await;
-            let dependent_b_id = dependent_b["id"].as_str().unwrap();
-
-            // Repo A's base merges; repo B's base is abandoned (closed).
-            let (status, merged_a) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{base_a_id}/merge")).await;
-            assert_eq!(status, StatusCode::OK, "{merged_a}");
-            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{base_b_id}/close")).await;
-            assert_eq!(status, StatusCode::OK);
-
-            let (status, fetched_dependent_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{dependent_a_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched_dependent_a["target_branch"], "main", "repo A's own base merged, so its dependent must telescope onto main");
-
-            let (status, fetched_dependent_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{dependent_b_id}")).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(fetched_dependent_b["target_branch"], "base-b", "repo B's base was abandoned, not merged -- its dependent must never be retargeted");
-            assert_eq!(fetched_dependent_b["stacked_on"]["status"], "closed", "repo B's dependent must surface its own base's real (abandoned) status, not a guess");
         }
 
         /// The MCP-facing path (the actual "AI agents can keep going"
@@ -17256,14 +16256,14 @@ Every release MUST expose operator-facing notes.
             .await
             .unwrap();
 
-        let passages = [
+        let passages = vec![
             "passage: file src/session.rs\nReject a stale authentication session while allowing a current session to continue.".to_string(),
             "passage: file src/billing.rs\nRender a monthly invoice as a downloadable PDF document.".to_string(),
         ];
         let query = "query: deny sign in with an old session but allow the current one".to_string();
         let embeddings = state.embedder.embed(&[query, passages[0].clone(), passages[1].clone()]).await.unwrap();
-        state.vector_index.upsert_file_embedding(repo_id, "src/session.rs", "source-a", "a".repeat(40).as_str(), state.embedder.model_id(), &embeddings[1]).await.unwrap();
-        state.vector_index.upsert_file_embedding(repo_id, "src/billing.rs", "source-b", "b".repeat(40).as_str(), state.embedder.model_id(), &embeddings[2]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/session.rs", "a".repeat(40).as_str(), state.embedder.model_id(), &embeddings[1]).await.unwrap();
+        state.vector_index.upsert_file_embedding(repo_id, "src/billing.rs", "b".repeat(40).as_str(), state.embedder.model_id(), &embeddings[2]).await.unwrap();
 
         let agent_token = auth::pat::create_agent(&pool, "mcp-semantic-files-agent", "test agent token", None).await.unwrap();
         let bearer = format!("Bearer {}", agent_token.token);
@@ -18401,332 +17401,6 @@ Every release MUST expose operator-facing notes.
     /// and the Merge Gate itself use) refuses to merge it until a real
     /// `mark_ready` call flips that flag -- not a convention this test
     /// merely trusts, a real rejection it drives.
-    /// Seeds a bare repository with `main` plus one extra branch, so a
-    /// coordinated workspace's own branch really exists in Git before a
-    /// merge request is opened against it.
-    async fn seed_bare_repo_with_branch(bare_repo_path: &std::path::Path, extra_branch: &str) {
-        let work_dir = tempfile::tempdir().unwrap();
-        let dir = work_dir.path().to_str().unwrap();
-        run_git(&["init", "--initial-branch=main"], dir).await;
-        run_git(&["config", "user.email", "test@example.com"], dir).await;
-        run_git(&["config", "user.name", "Test"], dir).await;
-        std::fs::write(work_dir.path().join("seed.txt"), b"seed\n").unwrap();
-        run_git(&["add", "seed.txt"], dir).await;
-        run_git(&["commit", "-m", "seed"], dir).await;
-        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], dir).await;
-        run_git(&["checkout", "-b", extra_branch], dir).await;
-        std::fs::write(work_dir.path().join("work.txt"), b"work\n").unwrap();
-        run_git(&["add", "work.txt"], dir).await;
-        run_git(&["commit", "-m", "work"], dir).await;
-        run_git(&["push", bare_repo_path.to_str().unwrap(), extra_branch], dir).await;
-    }
-
-    /// Builds the real fixture task 1.2's own tool needs: a System, two
-    /// implementation repositories each carrying a real workspace branch, a
-    /// real spec change scoping both, and a coordinated workspace with one
-    /// `CREATED` branch row per repository. Returns
-    /// `(system_id, workspace_id, [(repo_id, repository_change_id); 2])`.
-    async fn change_set_fixture(state: &AppState, subject: &str, branch_name: &str) -> (Uuid, Uuid, Vec<(RepoId, Uuid)>) {
-        let system_id = common::OrgId::generate();
-        state
-            .organizations
-            .create_organization(system_id, None, "Change Set System", common::OrgSlug::new(format!("cs_{}", Uuid::new_v4().simple())).unwrap())
-            .await
-            .unwrap();
-        state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
-        bind_and_invalidate(state, system_id, subject, metadata::Role::Owner, metadata::Effect::Allow).await;
-
-        let mut repos = Vec::new();
-        for index in 0..2 {
-            let repo_id = RepoId::generate();
-            state.git_backend.create_repo(repo_id).await.unwrap();
-            state
-                .metadata
-                .create_repository(repo_id, common::RepoPath::new(format!("cs-repo-{index}-{}", Uuid::new_v4().simple())).unwrap(), Some(system_id.as_uuid()), "/tmp/unused")
-                .await
-                .unwrap();
-            seed_bare_repo_with_branch(&state.storage.repo_dir(repo_id), branch_name).await;
-            repos.push(repo_id);
-        }
-
-        // `spec_change.repo_id` is a real FK into `spec_source`, so the SPEC
-        // repository's own projection row has to exist first.
-        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'deadbeef')")
-            .bind(repos[0].as_uuid())
-            .bind(system_id.as_uuid())
-            .execute(&state.db_pool)
-            .await
-            .unwrap();
-        let spec_change_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'add-notes', 'deadbeef')")
-            .bind(spec_change_id)
-            .bind(system_id.as_uuid())
-            .bind(repos[0].as_uuid())
-            .execute(&state.db_pool)
-            .await
-            .unwrap();
-
-        let workspace_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, $4, 'agent/workspace', 'READY', $5)",
-        )
-        .bind(workspace_id)
-        .bind(system_id.as_uuid())
-        .bind(spec_change_id)
-        .bind(format!("w-{}", Uuid::new_v4().simple()))
-        .bind(subject)
-        .execute(&state.db_pool)
-        .await
-        .unwrap();
-
-        let mut members = Vec::new();
-        for repo_id in &repos {
-            let repository_change_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'READY')")
-                .bind(repository_change_id)
-                .bind(spec_change_id)
-                .bind(repo_id.as_uuid())
-                .execute(&state.db_pool)
-                .await
-                .unwrap();
-            sqlx::query(
-                "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status) VALUES ($1, $2, $3, $4, 'CREATED')",
-            )
-            .bind(workspace_id)
-            .bind(repository_change_id)
-            .bind(repo_id.as_uuid())
-            .bind(branch_name)
-            .execute(&state.db_pool)
-            .await
-            .unwrap();
-            members.push((*repo_id, repository_change_id));
-        }
-        (system_id.as_uuid(), workspace_id, members)
-    }
-
-    /// Task 1.2 / REQ-AGENT-SDD-018's first two scenarios: one merge request
-    /// per implementation repository, each reachable from its own
-    /// `repository_change`, and a repeat call that returns the same set
-    /// rather than opening a second merge request anywhere.
-    #[tokio::test]
-    async fn mcp_open_change_set_opens_one_merge_request_per_repository_and_is_idempotent() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
-        let pool = state.db_pool.clone();
-        let subject = "cs-agent";
-        let (system_id, workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/add-notes/w1").await;
-        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
-        let bearer = format!("Bearer {}", agent_token.token);
-        let app = build_app(state);
-
-        let session_id = mcp_initialize(&app).await;
-        let opened = mcp_call_tool(
-            &app,
-            &session_id,
-            Some(&bearer),
-            "open_change_set",
-            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
-        )
-        .await;
-        let structured = &opened["result"]["structuredContent"];
-        assert_eq!(structured["status"], serde_json::json!("READY"), "every repository opened, so the set is READY: {opened}");
-        assert_eq!(structured["system_id"], serde_json::json!(system_id));
-        let repositories = structured["repositories"].as_array().unwrap_or_else(|| panic!("expected repositories, got {opened}"));
-        assert_eq!(repositories.len(), 2);
-
-        let mut first_ids = Vec::new();
-        for entry in repositories {
-            assert_eq!(entry["mr_status"], serde_json::json!("OPENED"), "{opened}");
-            let mr_id = entry["merge_request_id"].as_str().expect("each repository must record its own merge request").to_string();
-            // REQ-AGENT-SDD-018: reachable from its own repository_change.
-            let expected = members.iter().find(|(repo, _)| repo.as_uuid().to_string() == entry["repo_id"].as_str().unwrap()).unwrap().1;
-            assert_eq!(entry["repository_change_id"], serde_json::json!(expected));
-            first_ids.push(mr_id);
-        }
-        assert_ne!(first_ids[0], first_ids[1], "the two repositories must get two distinct merge requests");
-
-        // Idempotent: the same call again returns exactly the same set.
-        let session_id = mcp_initialize(&app).await;
-        let again = mcp_call_tool(
-            &app,
-            &session_id,
-            Some(&bearer),
-            "open_change_set",
-            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
-        )
-        .await;
-        let repeated: Vec<String> = again["result"]["structuredContent"]["repositories"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["merge_request_id"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(repeated, first_ids, "a repeat call must return the same merge requests: {again}");
-
-        // Scoped to this fixture's own repositories: the ephemeral database
-        // is shared by every test in this binary, so a global count would be
-        // measuring other tests' merge requests too.
-        let fixture_repos: Vec<Uuid> = members.iter().map(|(repo, _)| repo.as_uuid()).collect();
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE target_repo_id = ANY($1)")
-            .bind(&fixture_repos)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(total, 2, "a repeat call must not have opened a second merge request anywhere");
-    }
-
-    /// REQ-AGENT-SDD-018's third scenario: opening succeeds in one
-    /// repository and fails in another, and the set reports `PARTIAL` with
-    /// each repository's own outcome rather than a success that isn't true.
-    #[tokio::test]
-    async fn mcp_open_change_set_reports_partial_when_one_repository_cannot_open() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
-        let pool = state.db_pool.clone();
-        let subject = "cs-agent-partial";
-        let (_system_id, workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/add-notes/w1").await;
-
-        // The second repository's branch never got created -- the real state
-        // `create_workspace` records when one repository fails, and the exact
-        // precondition a merge request there cannot satisfy.
-        sqlx::query("UPDATE agent_workspace_repository SET status = 'FAILED', error = 'no baseline' WHERE workspace_id = $1 AND repo_id = $2")
-            .bind(workspace_id)
-            .bind(members[1].0.as_uuid())
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
-        let bearer = format!("Bearer {}", agent_token.token);
-        let app = build_app(state);
-
-        let session_id = mcp_initialize(&app).await;
-        let opened = mcp_call_tool(
-            &app,
-            &session_id,
-            Some(&bearer),
-            "open_change_set",
-            serde_json::json!({ "workspace_id": workspace_id, "title": "Add notes across the system" }),
-        )
-        .await;
-        let structured = &opened["result"]["structuredContent"];
-        assert_eq!(structured["status"], serde_json::json!("PARTIAL"), "one repository failed, so the set must not claim success: {opened}");
-
-        let repositories = structured["repositories"].as_array().unwrap();
-        let succeeded = repositories.iter().find(|entry| entry["repo_id"].as_str().unwrap() == members[0].0.as_uuid().to_string()).unwrap();
-        let failed = repositories.iter().find(|entry| entry["repo_id"].as_str().unwrap() == members[1].0.as_uuid().to_string()).unwrap();
-        assert_eq!(succeeded["mr_status"], serde_json::json!("OPENED"), "the healthy repository still opened: {opened}");
-        assert!(succeeded["merge_request_id"].as_str().is_some());
-        assert_eq!(failed["mr_status"], serde_json::json!("FAILED"));
-        assert!(failed["merge_request_id"].is_null(), "a failed repository must record no merge request: {opened}");
-        assert!(
-            failed["mr_error"].as_str().unwrap_or_default().contains("branch was never created"),
-            "the failure must say why, not just that it failed: {opened}"
-        );
-
-        let fixture_repos: Vec<Uuid> = members.iter().map(|(repo, _)| repo.as_uuid()).collect();
-        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE target_repo_id = ANY($1)")
-            .bind(&fixture_repos)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(total, 1, "the failing repository must not have left a merge request behind");
-    }
-
-    /// The open side of REQ-AGENT-SDD-020: a dependent set stacks on a base
-    /// set one repository at a time, each on that repository's own base
-    /// merge request -- which is what makes 1.4's already-proven
-    /// per-repository retargeting apply to a whole set.
-    #[tokio::test]
-    async fn mcp_open_change_set_stacks_each_repository_on_its_own_base_merge_request() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
-        let pool = state.db_pool.clone();
-        let subject = "cs-agent-stack";
-        let (_system_id, base_workspace_id, members) = change_set_fixture(&state, subject, "agent/workspace/base/w1").await;
-
-        // A second workspace over the same change and repositories, with its
-        // own branch -- the dependent set.
-        let dependent_workspace_id = Uuid::new_v4();
-        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM agent_workspace WHERE id = $1").bind(base_workspace_id).fetch_one(&pool).await.unwrap();
-        let system_uuid: Uuid = sqlx::query_scalar("SELECT system_id FROM agent_workspace WHERE id = $1").bind(base_workspace_id).fetch_one(&pool).await.unwrap();
-        sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'dependent', 'agent/workspace', 'READY', $4)")
-            .bind(dependent_workspace_id)
-            .bind(system_uuid)
-            .bind(spec_change_id)
-            .bind(subject)
-            .execute(&pool)
-            .await
-            .unwrap();
-        for (repo_id, repository_change_id) in &members {
-            // A real dependent branch, forked from the base branch so the
-            // stack is a real Git stack, not just two rows.
-            let work_dir = tempfile::tempdir().unwrap();
-            let dir = work_dir.path().to_str().unwrap();
-            let bare = state.storage.repo_dir(*repo_id);
-            run_git(&["clone", bare.to_str().unwrap(), "."], dir).await;
-            run_git(&["config", "user.email", "test@example.com"], dir).await;
-            run_git(&["config", "user.name", "Test"], dir).await;
-            run_git(&["checkout", "-b", "agent/workspace/dependent/w1", "origin/agent/workspace/base/w1"], dir).await;
-            std::fs::write(work_dir.path().join("dependent.txt"), b"dependent\n").unwrap();
-            run_git(&["add", "dependent.txt"], dir).await;
-            run_git(&["commit", "-m", "dependent"], dir).await;
-            run_git(&["push", "origin", "agent/workspace/dependent/w1"], dir).await;
-
-            sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status) VALUES ($1, $2, $3, 'agent/workspace/dependent/w1', 'CREATED')")
-                .bind(dependent_workspace_id)
-                .bind(repository_change_id)
-                .bind(repo_id.as_uuid())
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-
-        let agent_token = auth::pat::create_agent(&pool, subject, "change set agent", None).await.unwrap();
-        let bearer = format!("Bearer {}", agent_token.token);
-        let app = build_app(state);
-
-        let session_id = mcp_initialize(&app).await;
-        let base = mcp_call_tool(&app, &session_id, Some(&bearer), "open_change_set", serde_json::json!({ "workspace_id": base_workspace_id, "title": "Base set" })).await;
-        assert_eq!(base["result"]["structuredContent"]["status"], serde_json::json!("READY"), "{base}");
-
-        let session_id = mcp_initialize(&app).await;
-        let dependent = mcp_call_tool(
-            &app,
-            &session_id,
-            Some(&bearer),
-            "open_change_set",
-            serde_json::json!({ "workspace_id": dependent_workspace_id, "stacked_on_workspace_id": base_workspace_id, "title": "Dependent set" }),
-        )
-        .await;
-        assert_eq!(dependent["result"]["structuredContent"]["status"], serde_json::json!("READY"), "{dependent}");
-
-        // Each dependent merge request must target *its own repository's*
-        // base branch, and be stacked on that repository's own base MR --
-        // never on another repository's.
-        for entry in dependent["result"]["structuredContent"]["repositories"].as_array().unwrap() {
-            let repo_uuid = Uuid::parse_str(entry["repo_id"].as_str().unwrap()).unwrap();
-            let mr_id = Uuid::parse_str(entry["merge_request_id"].as_str().unwrap()).unwrap();
-            type MrRow = (String, Option<Uuid>);
-            let (target_branch, stacked_on): MrRow =
-                sqlx::query_as("SELECT target_branch, stacked_on_mr_id FROM merge_request WHERE id = $1").bind(mr_id).fetch_one(&pool).await.unwrap();
-            assert_eq!(target_branch, "agent/workspace/base/w1", "a dependent must target its own repository's base branch: {dependent}");
-            let base_mr_here: Uuid = sqlx::query_scalar("SELECT merge_request_id FROM agent_workspace_repository WHERE workspace_id = $1 AND repo_id = $2")
-                .bind(base_workspace_id)
-                .bind(repo_uuid)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(stacked_on, Some(base_mr_here), "each dependent must stack on its own repository's base merge request, not another's");
-        }
-    }
-
     #[tokio::test]
     async fn mcp_open_merge_request_tool_defaults_to_an_unmergeable_draft() {
         let repo_root = tempfile::tempdir().unwrap();
@@ -21906,4 +20580,3 @@ Every release MUST expose operator-facing notes.
         }
     }
 }
-
