@@ -1991,6 +1991,12 @@ export interface SpecChangeTaskInfo {
   number: string | null;
   text: string;
   done: boolean;
+  /// The real `spec_change_task` row id once this line has been read back
+  /// from the store (absent only for output the pure markdown parser
+  /// produces on its own, which this REST response never is) -- joins
+  /// against `SpecChangeAdoptedTask.spec_change_task_id` below to fold the
+  /// real per-repository agent-task status into this same checklist line.
+  id?: string;
 }
 
 export interface SpecRepositoryChangeInfo {

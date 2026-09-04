@@ -586,6 +586,7 @@
     "proposal": "Предложение",
     "deltas": "Изменения требований",
     "implementation_tasks": "Задачи реализации",
+    "implementation_tasks_note": "У каждого пункта — свой запуск агента и merge request, если задача принята в реальную очередь репозитория.",
     "capabilities": "Возможности",
     "no_capabilities_declared": "Возможности не объявлены.",
     "no_capabilities_ever_parsed": "Ни одна проекция для этого репозитория ещё не была успешно разобрана.",

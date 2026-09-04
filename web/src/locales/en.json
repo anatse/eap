@@ -578,6 +578,7 @@
     "proposal": "Proposal",
     "deltas": "Requirement changes",
     "implementation_tasks": "Implementation tasks",
+    "implementation_tasks_note": "Each line's own agent run and merge request, once adopted into a repository's real queue.",
     "capabilities": "Capabilities",
     "no_capabilities_declared": "No capabilities declared.",
     "no_capabilities_ever_parsed": "No projection has ever parsed successfully for this repository.",

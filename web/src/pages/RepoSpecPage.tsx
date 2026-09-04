@@ -11,6 +11,7 @@ import {
   type SpecChangeInfo,
   type SpecChangeSummaryInfo,
   type SpecChangeTasks,
+  type SpecChangeAdoptedTask,
   type AgentActivityEntry,
   getSpec,
   getSpecStatus,
@@ -562,6 +563,23 @@ function SpecChangeDetail({
   const { t } = useTranslation();
   const doneTasks = detail.tasks.filter((task) => task.done).length;
   const taskProgress = getChangeTaskProgress({ task_count: detail.tasks.length, completed_task_count: doneTasks });
+  // User-reported: "restore the history from a spec task -- agent actions,
+  // the list of MRs" -- but a separate "Adopted tasks" box next to this
+  // same checklist went unnoticed ("не понял где находится adopted
+  // tasks? Задачи реализации в спеке - это просто список"). Fold the real
+  // per-repository queue (`adoptedTasks`, real `agent_task` rows) straight
+  // into the "Задачи реализации" list itself instead, joined by the real
+  // `spec_change_task` id both sides carry.
+  const adoptedByTaskId = new Map<string, { repoId: string; task: SpecChangeAdoptedTask }[]>();
+  for (const repo of adoptedTasks?.repositories ?? []) {
+    for (const task of repo.tasks) {
+      if (!task.spec_change_task_id) continue;
+      const existing = adoptedByTaskId.get(task.spec_change_task_id);
+      const entry = { repoId: repo.repo_id, task };
+      if (existing) existing.push(entry);
+      else adoptedByTaskId.set(task.spec_change_task_id, [entry]);
+    }
+  }
   return (
     <div className="flex flex-col gap-3 text-xs">
       <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted-foreground">
@@ -600,45 +618,6 @@ function SpecChangeDetail({
         ) : <p className="mt-2 text-muted-foreground">{t("repo_spec_page.no_agent_actions")}</p>}
       </div>
 
-      {/* User-reported: "restore the history from a spec task -- agent
-          actions, the list of MRs". `adoptedTasks` is the real runtime
-          queue (one row per implementation repository, real agent_task
-          ids), not the tasks.md checklist above -- each links straight
-          into the (now two-pane) Agent Activity page, filtered to
-          exactly that task. */}
-      {adoptedTasks && adoptedTasks.repositories.some((repo) => repo.tasks.length > 0) && (
-        <div className="rounded-lg border bg-muted/20 p-3">
-          <div className="flex flex-wrap items-center gap-2 font-medium">
-            <ListChecks className="size-4 text-muted-foreground" />
-            {t("repo_spec_page.adopted_tasks", { defaultValue: "Adopted tasks" })}
-          </div>
-          <p className="mt-1 text-muted-foreground">
-            {t("repo_spec_page.adopted_tasks_note", { defaultValue: "The real, per-repository queue -- each task's own agent runs, commits and merge requests." })}
-          </p>
-          <div className="mt-2 flex flex-col gap-3">
-            {adoptedTasks.repositories
-              .filter((repo) => repo.tasks.length > 0)
-              .map((repo) => (
-                <div key={repo.repo_id}>
-                  <div className="mb-1 flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground">{repo.repo_id}</div>
-                  <ul className="flex flex-col gap-1.5">
-                    {repo.tasks.map((task) => (
-                      <li key={task.id} className="flex flex-wrap items-center gap-2">
-                        <AdoptedTaskStatusIcon status={task.status} />
-                        <span>{task.title}</span>
-                        <Badge variant="outline" className="text-[10px]">{task.status}</Badge>
-                        <Link to={`/repos/${repo.repo_id}/agent-activity?task=${encodeURIComponent(task.id)}`} className="text-primary hover:underline">
-                          {t("repo_spec_page.open_in_agent_activity")}
-                        </Link>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-          </div>
-        </div>
-      )}
-
       {detail.proposal && (
         <div>
           <div className="mb-1 font-medium">{t("repo_spec_page.proposal")}</div>
@@ -673,13 +652,32 @@ function SpecChangeDetail({
       {detail.tasks.length > 0 && (
         <div>
           <div className="mb-1 font-medium">{t("repo_spec_page.implementation_tasks")}</div>
-          <ul className="flex flex-col gap-1">
-            {detail.tasks.map((task, index) => (
-              <li key={`${task.number ?? "task"}-${index}`} className="flex items-start gap-1.5">
-                {task.done ? <CheckCircle2 className="mt-0.5 size-3.5 text-emerald-600" /> : <GitCommit className="mt-0.5 size-3.5 text-muted-foreground" />}
-                <span className={task.done ? "text-muted-foreground line-through" : ""}>{task.number && `${task.number} `}{task.text}</span>
-              </li>
-            ))}
+          <p className="mb-2 text-muted-foreground">{t("repo_spec_page.implementation_tasks_note")}</p>
+          <ul className="flex flex-col gap-1.5">
+            {detail.tasks.map((task, index) => {
+              const adopted = task.id ? adoptedByTaskId.get(task.id) : undefined;
+              return (
+                <li key={`${task.number ?? "task"}-${index}`} className="flex flex-col gap-1">
+                  <div className="flex items-start gap-1.5">
+                    {task.done ? <CheckCircle2 className="mt-0.5 size-3.5 text-emerald-600" /> : <GitCommit className="mt-0.5 size-3.5 text-muted-foreground" />}
+                    <span className={task.done ? "text-muted-foreground line-through" : ""}>{task.number && `${task.number} `}{task.text}</span>
+                  </div>
+                  {adopted && adopted.length > 0 && (
+                    <ul className="ml-5 flex flex-col gap-1">
+                      {adopted.map(({ repoId, task: adoptedTask }) => (
+                        <li key={adoptedTask.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                          <AdoptedTaskStatusIcon status={adoptedTask.status} />
+                          <Badge variant="outline" className="text-[10px]">{adoptedTask.status}</Badge>
+                          <Link to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(adoptedTask.id)}`} className="text-primary hover:underline">
+                            {t("repo_spec_page.open_in_agent_activity")}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
