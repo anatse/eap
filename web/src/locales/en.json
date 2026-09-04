@@ -271,6 +271,7 @@
     "mark_ready": "Mark ready",
     "merge": "Merge",
     "close": "Close",
+    "delete_branch_on_merge": "Delete source branch on merge",
     "mergeability_mergeable": "Mergeable",
     "mergeability_conflict_badge": "Conflicts",
     "mergeability_conflict_title": "This request has merge conflicts",

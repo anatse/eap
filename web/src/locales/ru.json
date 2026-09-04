@@ -271,6 +271,7 @@
     "mark_ready": "Пометить готовым",
     "merge": "Смёржить",
     "close": "Закрыть",
+    "delete_branch_on_merge": "Удалить исходную ветку при слиянии",
     "mergeability_mergeable": "Можно смёржить",
     "mergeability_conflict_badge": "Конфликты",
     "mergeability_conflict_title": "В этом запросе есть конфликты слияния",
