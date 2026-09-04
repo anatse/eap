@@ -2767,6 +2767,10 @@ mod tests {
 
     async fn try_git_clone(remote_url: &str, target: &std::path::Path) -> bool {
         tokio::process::Command::new("git")
+            .arg("-c")
+            .arg("credential.helper=")
+            .arg("-c")
+            .arg("core.askPass=")
             .arg("clone")
             .arg(remote_url)
             .arg(target)
@@ -2784,6 +2788,8 @@ mod tests {
             // automated test should ever want a real interactive prompt
             // to silently succeed.
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
             .status()
             .await
             .expect("failed to spawn git clone")
@@ -4163,12 +4169,18 @@ mod tests {
         args.push(remote_url);
         args.push(refspec);
         tokio::process::Command::new("git")
+            .arg("-c")
+            .arg("credential.helper=")
+            .arg("-c")
+            .arg("core.askPass=")
             .args(&args)
             .current_dir(cwd)
             // NF-36: same reasoning as `try_git_clone`'s identical env
             // var -- a credential-less push against a repo requiring
             // auth must fail outright, not hang on an interactive prompt.
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
             .status()
             .await
             .expect("failed to spawn git push")
