@@ -137,27 +137,15 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// first cut caused real, intermittent test failures under `cargo
 /// test`'s real parallelism.
 ///
-/// **`cache_dir` is a fixed path, deliberately not derived from any
-/// caller's own `repo_root`.** A first cut derived it from `repo_root`'s
-/// parent — harmless for the common case (every plain-tempdir test
-/// resolves to the same `/tmp`), but a real, second bug: the multi-node
-/// chaos tests use `shared_fs_repo_root()` (the real sshfs-mounted
-/// filesystem, P1-10), and since `OnceLock::get_or_init` only ever runs
-/// its closure once, whichever test happened to call this function
-/// *first* decided the cache location for the entire process — if that
-/// was a shared-fs test, every other test's model load silently paid a
-/// real network/sshfs round trip for a "cache" that gained nothing from
-/// being on that filesystem at all. Anchored to this crate's own source
-/// location instead (`CARGO_MANIFEST_DIR`, resolved at compile time),
-/// the same real workspace-relative pattern
-/// `intelligence`'s own test module already uses for the identical
-/// reason.
-fn shared_embedder_with_options(intra_threads: usize, batch_size: usize) -> Arc<dyn intelligence::Embedder> {
+/// The configured bundle path is passed explicitly so the process's
+/// singleton cannot silently fall back to a repository-specific or
+/// Hugging Face cache. The model files must already be present locally;
+/// the loader fails closed when the bundle is incomplete.
+fn shared_embedder_with_options(model_dir: &Path, intra_threads: usize, batch_size: usize) -> Arc<dyn intelligence::Embedder> {
     static EMBEDDER: OnceLock<Arc<dyn intelligence::Embedder>> = OnceLock::new();
     EMBEDDER
         .get_or_init(|| {
-            let cache_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-cache");
-            Arc::new(intelligence::FastEmbedEmbedder::new_with_options(cache_dir, intra_threads, batch_size).expect("failed to load the embedding model"))
+            Arc::new(intelligence::FastEmbedEmbedder::new_with_options(model_dir.to_path_buf(), intra_threads, batch_size).expect("failed to load the offline embedding model bundle"))
         })
         .clone()
 }
@@ -183,6 +171,7 @@ fn shared_embedder_with_options(intra_threads: usize, batch_size: usize) -> Arc<
 /// this struct is the "lazy" half, and benefits every caller, disabled or
 /// not.
 struct LazyEmbedder {
+    model_dir: PathBuf,
     intra_threads: usize,
     batch_size: usize,
 }
@@ -190,7 +179,7 @@ struct LazyEmbedder {
 #[async_trait::async_trait]
 impl intelligence::Embedder for LazyEmbedder {
     async fn embed(&self, texts: &[String]) -> common::Result<Vec<Vec<f32>>> {
-        shared_embedder_with_options(self.intra_threads, self.batch_size).embed(texts).await
+        shared_embedder_with_options(&self.model_dir, self.intra_threads, self.batch_size).embed(texts).await
     }
 
     fn dimensions(&self) -> usize {
@@ -428,7 +417,7 @@ async fn build_state(
     // nothing, and a real deployment with `intelligence_enabled = false`
     // (see `main()`'s own gate on `semantic_indexer::spawn_consumer`
     // below) never triggers it in the background either.
-    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { intra_threads: 1, batch_size: 1 });
+    let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { model_dir: PathBuf::from("./data/embedding-model"), intra_threads: 1, batch_size: 1 });
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
@@ -694,7 +683,7 @@ async fn async_main(cfg: AppConfig) {
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the
     // operator-selected ONNX thread cap.
-    state.embedder = Arc::new(LazyEmbedder { intra_threads: cfg.embedding_intra_threads, batch_size: cfg.embedding_batch_size });
+    state.embedder = Arc::new(LazyEmbedder { model_dir: PathBuf::from(&cfg.embedding_model_dir), intra_threads: cfg.embedding_intra_threads, batch_size: cfg.embedding_batch_size });
     state.code_search_batch_bytes = cfg.code_search_batch_bytes;
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
@@ -20610,3 +20599,4 @@ mod tests {
         }
     }
 }
+
