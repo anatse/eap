@@ -247,12 +247,12 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         change_slug: &str,
         author_subject: &str,
     ) -> Result<Vec<AgentTask>> {
-        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, spec_change_task_id, repository_change_id) \
+        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id) \
              SELECT gen_random_uuid(), $3, \
                     'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
                     CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
                     'Adopted from OpenSpec change ' || $4 || ': ' || sct.text, \
-                    'normal', $5, sct.id, $2 \
+                    'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2 \
              FROM spec_change_task sct \
              WHERE sct.spec_change_id = $1 \
              ON CONFLICT (spec_change_task_id, repository_change_id) \
