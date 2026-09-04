@@ -1262,6 +1262,7 @@ fn build_app(state: AppState) -> Router {
         // date prefix is metadata, not identity.
         .route("/systems/{id}/spec/changes", get(spec_api::get_spec_changes))
         .route("/systems/{id}/spec/changes/{slug}", get(spec_api::get_spec_change))
+        .route("/systems/{id}/spec/changes/{slug}/tasks", get(spec_api::get_spec_change_tasks))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
@@ -1748,6 +1749,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}", body: None },
+        RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}/tasks", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },

@@ -10,10 +10,12 @@ import {
   type SpecRequirementInfo,
   type SpecChangeInfo,
   type SpecChangeSummaryInfo,
+  type SpecChangeTasks,
   type AgentActivityEntry,
   getSpec,
   getSpecStatus,
   getSpecChange,
+  getSpecChangeTasks,
   getSpecCapability,
   getSpecChanges,
   isNotFound,
@@ -364,6 +366,26 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<SpecChangeInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
+
+  // User-reported: "restore the history from a spec task" -- the real
+  // adopted queue (agent_task rows, with their own runs/commits/MRs),
+  // loaded lazily alongside `detail` only once this row is actually
+  // opened, same reasoning as `detail`'s own lazy load below.
+  useEffect(() => {
+    if (!expanded || adoptedTasks !== null) return;
+    let cancelled = false;
+    void getSpecChangeTasks(systemId, change.slug).then((result) => {
+      if (!cancelled) setAdoptedTasks(result);
+    }).catch(() => {
+      // Non-fatal: the tasks.md checklist above already renders without
+      // this. A silently empty section is preferable to a second error
+      // banner competing with `detail`'s own.
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [expanded, systemId, change.slug, adoptedTasks]);
 
   // Newer servers include completed_task_count in the compact history
   // response. During a rolling deployment an older server does not; load
@@ -436,7 +458,7 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
         <div className="mt-3 flex flex-col gap-3 border-t pt-3">
           {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
           {!error && detail === null && <Skeleton className="h-24 w-full rounded-lg" />}
-          {detail && <SpecChangeDetail detail={detail} agentActivity={relatedAgentActions(agentActivity, change)} />}
+          {detail && <SpecChangeDetail detail={detail} agentActivity={relatedAgentActions(agentActivity, change)} adoptedTasks={adoptedTasks} />}
         </div>
       )}
     </Card>
@@ -521,7 +543,22 @@ function relatedAgentActions(activity: AgentActivityEntry[], change: SpecChangeS
   return activity.filter((entry) => entry.resource_ref === change.created_from_sha || entry.decision_commit_sha === change.created_from_sha);
 }
 
-function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; agentActivity: AgentActivityEntry[] }) {
+function AdoptedTaskStatusIcon({ status }: { status: string }) {
+  if (status === "done") return <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />;
+  if (status === "in_progress") return <LoaderCircle className="size-3.5 shrink-0 text-amber-600" />;
+  if (status === "cancelled") return <AlertTriangle className="size-3.5 shrink-0 text-muted-foreground" />;
+  return <Circle className="size-3.5 shrink-0 text-muted-foreground" />;
+}
+
+function SpecChangeDetail({
+  detail,
+  agentActivity,
+  adoptedTasks,
+}: {
+  detail: SpecChangeInfo;
+  agentActivity: AgentActivityEntry[];
+  adoptedTasks: SpecChangeTasks | null;
+}) {
   const { t } = useTranslation();
   const doneTasks = detail.tasks.filter((task) => task.done).length;
   const taskProgress = getChangeTaskProgress({ task_count: detail.tasks.length, completed_task_count: doneTasks });
@@ -562,6 +599,45 @@ function SpecChangeDetail({ detail, agentActivity }: { detail: SpecChangeInfo; a
           </ul>
         ) : <p className="mt-2 text-muted-foreground">{t("repo_spec_page.no_agent_actions")}</p>}
       </div>
+
+      {/* User-reported: "restore the history from a spec task -- agent
+          actions, the list of MRs". `adoptedTasks` is the real runtime
+          queue (one row per implementation repository, real agent_task
+          ids), not the tasks.md checklist above -- each links straight
+          into the (now two-pane) Agent Activity page, filtered to
+          exactly that task. */}
+      {adoptedTasks && adoptedTasks.repositories.some((repo) => repo.tasks.length > 0) && (
+        <div className="rounded-lg border bg-muted/20 p-3">
+          <div className="flex flex-wrap items-center gap-2 font-medium">
+            <ListChecks className="size-4 text-muted-foreground" />
+            {t("repo_spec_page.adopted_tasks", { defaultValue: "Adopted tasks" })}
+          </div>
+          <p className="mt-1 text-muted-foreground">
+            {t("repo_spec_page.adopted_tasks_note", { defaultValue: "The real, per-repository queue -- each task's own agent runs, commits and merge requests." })}
+          </p>
+          <div className="mt-2 flex flex-col gap-3">
+            {adoptedTasks.repositories
+              .filter((repo) => repo.tasks.length > 0)
+              .map((repo) => (
+                <div key={repo.repo_id}>
+                  <div className="mb-1 flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground">{repo.repo_id}</div>
+                  <ul className="flex flex-col gap-1.5">
+                    {repo.tasks.map((task) => (
+                      <li key={task.id} className="flex flex-wrap items-center gap-2">
+                        <AdoptedTaskStatusIcon status={task.status} />
+                        <span>{task.title}</span>
+                        <Badge variant="outline" className="text-[10px]">{task.status}</Badge>
+                        <Link to={`/repos/${repo.repo_id}/agent-activity?task=${encodeURIComponent(task.id)}`} className="text-primary hover:underline">
+                          {t("repo_spec_page.open_in_agent_activity")}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
 
       {detail.proposal && (
         <div>

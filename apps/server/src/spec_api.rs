@@ -732,6 +732,95 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
     }
 }
 
+/// `GET /systems/{id}/spec/changes/{slug}/tasks` — user-reported (2026-09):
+/// "restore the history from a spec task -- agent actions, the list of
+/// merge requests" had no answer anywhere a human could reach: the
+/// adopted queue (`agent_task`, with its real `id`, status and links to
+/// `agent_activity`/`agent_run`) existed and was correct, but only the
+/// MCP tool `list_change_tasks` could read it. This is that same read,
+/// over REST, grouped by readable repository -- same shape and same ACL
+/// posture (a repository the caller cannot read is skipped, not merely
+/// filtered from an already-fetched list, so System-level standing can
+/// never be used to enumerate a task list from a repository the caller
+/// has no access to).
+///
+/// **Named, deliberate duplication** of `agentgw::AgentGateway::list_change_tasks`'s
+/// own query shape, not a second implementation of the rule: both read
+/// straight through the same `state.spec`/`state.agent_tasks` store
+/// methods, the same reasoning `list_change_workspaces` above already
+/// documents for `get_workspace`/`get_workspace_context`.
+pub async fn get_spec_change_tasks(State(state): State<AppState>, headers: HeaderMap, Path((id, slug)): Path<(Uuid, String)>) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authorize_system_read(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+
+    let repository_changes = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(e),
+    };
+
+    let mut repositories = Vec::with_capacity(repository_changes.len());
+    for repository_change in repository_changes {
+        if state.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_err() {
+            continue;
+        }
+        let tasks = match state.agent_tasks.list_for_repo(repository_change.repo_id, None).await {
+            Ok(rows) => rows,
+            Err(e) => return error_response(e),
+        };
+        let tasks = tasks
+            .into_iter()
+            .filter(|task| task.repository_change_id == Some(repository_change.id))
+            .map(|task| SpecChangeAdoptedTaskResponse {
+                id: task.id,
+                title: task.title,
+                status: task.status.as_str(),
+                claimed_by: task.claimed_by,
+                completed_at: task.completed_at,
+                spec_change_task_id: task.spec_change_task_id,
+            })
+            .collect();
+        repositories.push(SpecChangeRepositoryTasksResponse {
+            repo_id: repository_change.repo_id.as_uuid(),
+            repository_change_id: repository_change.id,
+            repository_change_status: repository_change.status.as_str().to_string(),
+            tasks,
+        });
+    }
+
+    Json(SpecChangeTasksResponse { slug, repositories }).into_response()
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeAdoptedTaskResponse {
+    pub id: Uuid,
+    pub title: String,
+    pub status: &'static str,
+    pub claimed_by: Option<String>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Present for a task adopted from the change's own tasks.md; absent
+    /// for a manually-created queue item that happens to share this
+    /// `repository_change` -- never invented, since a manual task has no
+    /// real spec-document counterpart to point at.
+    pub spec_change_task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeRepositoryTasksResponse {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub repository_change_status: String,
+    pub tasks: Vec<SpecChangeAdoptedTaskResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeTasksResponse {
+    pub slug: String,
+    pub repositories: Vec<SpecChangeRepositoryTasksResponse>,
+}
+
 /// Reads every `agent_workspace` opened against `(system_id, slug)`, each
 /// with its per-repository branch and merge-request state.
 ///
