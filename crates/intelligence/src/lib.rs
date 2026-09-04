@@ -1492,14 +1492,31 @@ mod tests {
     mod semantic_index {
         use super::*;
 
-        /// A real cache dir under this workspace's own `target/`
-        /// (gitignored, persists across local test runs the same way
-        /// build artifacts already do) -- the ~130 MB model downloads
-        /// once, real test runs after that pay no network cost, the
-        /// same "spike once, cache after" experience confirmed by hand
-        /// before writing this crate's own `FastEmbedEmbedder`.
-        fn test_cache_dir() -> std::path::PathBuf {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-test-cache")
+        /// Tests use an explicitly provisioned local bundle. They never
+        /// create or populate a fastembed cache, and the real inference
+        /// tests are run with `--ignored` in the isolated verification when
+        /// the operator supplies `APP_EMBEDDING_MODEL_DIR`.
+        fn test_model_dir() -> Option<std::path::PathBuf> {
+            let dir = std::env::var_os("APP_EMBEDDING_MODEL_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-test-cache"));
+            let required = [
+                "tokenizer.json",
+                "config.json",
+                "special_tokens_map.json",
+                "tokenizer_config.json",
+            ];
+            let onnx = dir.join("onnx/model.onnx").is_file() || dir.join("model.onnx").is_file();
+            (onnx && required.iter().all(|file| dir.join(file).is_file())).then_some(dir)
+        }
+
+        #[test]
+        fn fast_embed_embedder_rejects_missing_local_bundle_without_network_fallback() {
+            let missing = std::env::temp_dir().join(format!("egp-missing-embedding-model-{}", std::process::id()));
+            let error = FastEmbedEmbedder::new(missing).expect_err("a missing bundle must fail before model initialization");
+            let message = format!("{error:?}");
+            assert!(message.contains("embedding model bundle is incomplete"));
+            assert!(message.contains("the ONNX model"));
         }
 
         /// Real model, real inference, no mocking -- confirms the exact
@@ -1508,8 +1525,9 @@ mod tests {
         /// input actually produces different vectors (not, say, a
         /// constant placeholder).
         #[tokio::test]
+        #[ignore = "requires an explicitly provisioned offline model bundle"]
         async fn fast_embed_embedder_produces_real_384_dim_vectors_that_distinguish_different_sentences() {
-            let embedder = FastEmbedEmbedder::new(test_cache_dir()).unwrap();
+            let embedder = FastEmbedEmbedder::new(test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference")).unwrap();
             assert_eq!(embedder.dimensions(), 384);
 
             let texts = vec!["fix a null pointer bug in the authentication middleware".to_string(), "add support for exporting reports as PDF".to_string()];
@@ -1532,8 +1550,9 @@ mod tests {
         /// below, which deliberately stays decoupled from any real model's
         /// output; this test is exactly about what a real model produces.
         #[tokio::test]
+        #[ignore = "requires an explicitly provisioned offline model bundle"]
         async fn a_russian_query_is_nearer_its_own_russian_commit_message_than_an_unrelated_english_one() {
-            let embedder = FastEmbedEmbedder::new(test_cache_dir()).unwrap();
+            let embedder = FastEmbedEmbedder::new(test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference")).unwrap();
 
             let russian_query = "исправление ошибки авторизации".to_string();
             let russian_commit_message = "исправлена ошибка null pointer в middleware авторизации".to_string();
