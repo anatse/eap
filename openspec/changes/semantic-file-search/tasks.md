@@ -8,7 +8,7 @@
 
 - [x] 2.1 Add `semantic_search_files` over MCP.
 - [x] 2.2 Enforce repository read authorization before vector access.
-- [ ] 2.3 Add semantic sources for Merge Requests, ADRs and OpenSpec documents.
+- [x] 2.3 Add semantic sources for Merge Requests, ADRs and OpenSpec documents. — **GPT-5.6-terra**
 
 ## 3. Verification
 
