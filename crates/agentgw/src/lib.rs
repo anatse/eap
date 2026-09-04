@@ -2410,6 +2410,34 @@ pub struct RepositoryChangeOutput {
     pub spec_change_id: Uuid,
     pub repo_id: Uuid,
     pub status: String,
+    pub task_count: usize,
+    pub completed_task_count: usize,
+    pub artifact_count: usize,
+    pub verified_artifact_count: usize,
+    pub merge_request_count: usize,
+    pub merged_merge_request_count: usize,
+    pub blockers: Vec<String>,
+}
+
+fn lifecycle_blockers(progress: &spec::RepositoryChangeProgress) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if progress.task_count == 0 {
+        blockers.push("no adopted agent tasks".to_string());
+    } else if progress.completed_task_count < progress.task_count {
+        blockers.push(format!("{} of {} adopted tasks are not done", progress.task_count - progress.completed_task_count, progress.task_count));
+    }
+    if progress.artifact_count == 0 {
+        blockers.push("no implementation commit is linked to this change".to_string());
+    }
+    if progress.verified_artifact_count < progress.artifact_count {
+        blockers.push(format!("{} of {} implementation commits lack a successful check", progress.artifact_count - progress.verified_artifact_count, progress.artifact_count));
+    }
+    if progress.merge_request_count == 0 {
+        blockers.push("no Merge Request is linked to this change".to_string());
+    } else if progress.merged_merge_request_count < progress.merge_request_count {
+        blockers.push(format!("{} of {} linked Merge Requests are not merged", progress.merge_request_count - progress.merged_merge_request_count, progress.merge_request_count));
+    }
+    blockers
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -4830,6 +4858,15 @@ impl AgentGateway {
             .list_repository_changes(params.system_id, &params.slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut lifecycle = Vec::with_capacity(repository_changes.len());
+        for row in repository_changes {
+            lifecycle.push(
+                self.spec
+                    .reconcile_repository_change(params.system_id, &params.slug, row.repo_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to reconcile repository change: {e}"), None))?,
+            );
+        }
         let snapshots = self
             .spec
             .list_change_snapshots(params.system_id, &params.slug)
@@ -4857,14 +4894,25 @@ impl AgentGateway {
                 .into_iter()
                 .map(|task| SpecChangeTaskOutput { section: task.section, number: task.number, text: task.text, done: task.done })
                 .collect(),
-            scope: repository_changes.iter().map(|repository_change| repository_change.repo_id.as_uuid()).collect(),
-            repository_changes: repository_changes
+            scope: lifecycle.iter().map(|progress| progress.repository_change.repo_id.as_uuid()).collect(),
+            repository_changes: lifecycle
                 .into_iter()
-                .map(|repository_change| RepositoryChangeOutput {
+                .map(|progress| {
+                    let blockers = lifecycle_blockers(&progress);
+                    let repository_change = progress.repository_change;
+                    RepositoryChangeOutput {
                     id: repository_change.id,
                     spec_change_id: repository_change.spec_change_id,
                     repo_id: repository_change.repo_id.as_uuid(),
                     status: repository_change.status.as_str().to_string(),
+                    task_count: progress.task_count,
+                    completed_task_count: progress.completed_task_count,
+                    artifact_count: progress.artifact_count,
+                    verified_artifact_count: progress.verified_artifact_count,
+                    merge_request_count: progress.merge_request_count,
+                    merged_merge_request_count: progress.merged_merge_request_count,
+                    blockers,
+                    }
                 })
                 .collect(),
             snapshots: snapshots
