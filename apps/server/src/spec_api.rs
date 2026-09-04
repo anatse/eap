@@ -307,6 +307,15 @@ pub struct SpecRepositoryChangeResponse {
     pub spec_change_id: Uuid,
     pub repo_id: Uuid,
     pub status: spec::RepositoryChangeStatus,
+    pub task_count: usize,
+    pub completed_task_count: usize,
+    pub artifact_count: usize,
+    pub verified_artifact_count: usize,
+    pub merge_request_count: usize,
+    pub merged_merge_request_count: usize,
+    /// Human-actionable reasons why the lifecycle cannot advance further.
+    /// These are derived from the same durable counts as `status`.
+    pub blockers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -380,8 +389,43 @@ fn change_summary_response(c: spec::StoredChangeSummary) -> SpecChangeSummaryRes
     }
 }
 
-fn repository_change_response(c: spec::StoredRepositoryChange) -> SpecRepositoryChangeResponse {
-    SpecRepositoryChangeResponse { id: c.id, spec_change_id: c.spec_change_id, repo_id: c.repo_id.as_uuid(), status: c.status }
+fn lifecycle_blockers(progress: &spec::RepositoryChangeProgress) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if progress.task_count == 0 {
+        blockers.push("no adopted agent tasks".to_string());
+    } else if progress.completed_task_count < progress.task_count {
+        blockers.push(format!("{} of {} adopted tasks are not done", progress.task_count - progress.completed_task_count, progress.task_count));
+    }
+    if progress.artifact_count == 0 {
+        blockers.push("no implementation commit is linked to this change".to_string());
+    }
+    if progress.verified_artifact_count < progress.artifact_count {
+        blockers.push(format!("{} of {} implementation commits lack a successful check", progress.artifact_count - progress.verified_artifact_count, progress.artifact_count));
+    }
+    if progress.merge_request_count == 0 {
+        blockers.push("no Merge Request is linked to this change".to_string());
+    } else if progress.merged_merge_request_count < progress.merge_request_count {
+        blockers.push(format!("{} of {} linked Merge Requests are not merged", progress.merge_request_count - progress.merged_merge_request_count, progress.merge_request_count));
+    }
+    blockers
+}
+
+fn repository_change_response(progress: spec::RepositoryChangeProgress) -> SpecRepositoryChangeResponse {
+    let c = progress.repository_change;
+    let blockers = lifecycle_blockers(&progress);
+    SpecRepositoryChangeResponse {
+        id: c.id,
+        spec_change_id: c.spec_change_id,
+        repo_id: c.repo_id.as_uuid(),
+        status: c.status,
+        task_count: progress.task_count,
+        completed_task_count: progress.completed_task_count,
+        artifact_count: progress.artifact_count,
+        verified_artifact_count: progress.verified_artifact_count,
+        merge_request_count: progress.merge_request_count,
+        merged_merge_request_count: progress.merged_merge_request_count,
+        blockers,
+    }
 }
 
 fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotResponse {
@@ -390,7 +434,7 @@ fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotRespons
 
 fn change_response(
     c: spec::StoredChange,
-    repository_changes: Vec<spec::StoredRepositoryChange>,
+    repository_changes: Vec<spec::RepositoryChangeProgress>,
     snapshots: Vec<spec::StoredChangeSnapshot>,
     workspaces: Vec<SpecChangeWorkspaceResponse>,
 ) -> SpecChangeResponse {
@@ -666,6 +710,13 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
             };
+            let mut lifecycle = Vec::with_capacity(repository_changes.len());
+            for row in repository_changes {
+                match state.spec.reconcile_repository_change(system_id.as_uuid(), &slug, row.repo_id).await {
+                    Ok(progress) => lifecycle.push(progress),
+                    Err(e) => return error_response(e),
+                }
+            }
             let snapshots = match state.spec.list_change_snapshots(system_id.as_uuid(), &slug).await {
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
@@ -674,7 +725,7 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
                 Ok(rows) => rows,
                 Err(e) => return error_response(Error::Other(format!("failed to read coordinated workspaces: {e}"))),
             };
-            Json(change_response(change, repository_changes, snapshots, workspaces)).into_response()
+            Json(change_response(change, lifecycle, snapshots, workspaces)).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such spec change").into_response(),
         Err(e) => error_response(e),
