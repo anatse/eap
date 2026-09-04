@@ -438,7 +438,7 @@ fn change_response(
     snapshots: Vec<spec::StoredChangeSnapshot>,
     workspaces: Vec<SpecChangeWorkspaceResponse>,
 ) -> SpecChangeResponse {
-    let scope = repository_changes.iter().map(|change| change.repo_id.as_uuid()).collect();
+    let scope = repository_changes.iter().map(|change| change.repository_change.repo_id.as_uuid()).collect();
     SpecChangeResponse {
         source_repo_id: c.source_repo_id.as_uuid(),
         slug: c.slug,
