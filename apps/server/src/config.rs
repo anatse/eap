@@ -341,6 +341,10 @@ pub struct AppConfig {
     /// real deployment knob (`APP_EMBEDDING_INTRA_THREADS`), not a fixed
     /// production limit.
     pub embedding_intra_threads: usize,
+    /// Read-only directory containing the complete local embedding model
+    /// bundle. The server never downloads model files; provision this path
+    /// in the image or mount it as a volume before enabling intelligence.
+    pub embedding_model_dir: String,
     /// Maximum number of texts passed to one ONNX inference batch. Small
     /// batches avoid retaining large memory patterns when source-file
     /// lengths vary; operators can raise this when throughput is preferred.
@@ -454,6 +458,7 @@ impl Default for AppConfig {
             index_backfill_concurrency: 1,
             tokio_worker_threads: default_tokio_worker_threads(),
             embedding_intra_threads: default_embedding_intra_threads(),
+            embedding_model_dir: "./data/embedding-model".to_string(),
             embedding_batch_size: 1,
             search_index_dir: "./data/search-index".to_string(),
             // 8 MiB: small enough to keep a single batch's transient
@@ -548,6 +553,7 @@ mod tests {
         assert_eq!(cfg.index_backfill_concurrency, 1);
         assert!(cfg.tokio_worker_threads >= 1);
         assert!(cfg.embedding_intra_threads >= 1);
+        assert_eq!(cfg.embedding_model_dir, "./data/embedding-model");
         assert!(cfg.embedding_batch_size >= 1);
         assert_eq!(cfg.code_search_batch_bytes, 8 * 1024 * 1024);
     }
@@ -579,6 +585,7 @@ mod tests {
             jail.set_env("APP_INDEX_BACKFILL_CONCURRENCY", "3");
             jail.set_env("APP_TOKIO_WORKER_THREADS", "6");
             jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
+            jail.set_env("APP_EMBEDDING_MODEL_DIR", "/opt/platform/models/multilingual-e5-small");
             jail.set_env("APP_EMBEDDING_BATCH_SIZE", "7");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
@@ -598,6 +605,7 @@ mod tests {
             assert_eq!(cfg.index_backfill_concurrency, 3);
             assert_eq!(cfg.tokio_worker_threads, 6);
             assert_eq!(cfg.embedding_intra_threads, 2);
+            assert_eq!(cfg.embedding_model_dir, "/opt/platform/models/multilingual-e5-small");
             assert_eq!(cfg.embedding_batch_size, 7);
             Ok(())
         });
