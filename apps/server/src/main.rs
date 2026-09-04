@@ -1974,6 +1974,7 @@ mod tests {
             .replace("{asset_id}", &id.to_string())
             .replace("{task_id}", &id.to_string())
             .replace("{run_id}", &id.to_string())
+            .replace("{workspace_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
             // fine for this sweep, which only ever checks the 401 an
             // unauthenticated request gets, well before any handler
@@ -2877,8 +2878,11 @@ mod tests {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            // Keep the caller's normal Git config available for filters such
+            // as git-lfs. The command-line credential.helper/core.askPass
+            // overrides and the removed askpass variables still make this
+            // subprocess non-interactive without disabling repository-wide
+            // filter configuration needed by a fresh LFS clone.
             .status()
             .await
             .expect("failed to spawn git clone")
@@ -21902,3 +21906,4 @@ Every release MUST expose operator-facing notes.
         }
     }
 }
+
