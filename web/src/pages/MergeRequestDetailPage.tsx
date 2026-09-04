@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
   closeMergeRequest,
+  deleteBranch,
+  getCurrentUser,
   getMergeRequest,
   getMrComments,
   getMrCommits,
@@ -17,6 +19,7 @@ import {
   type CheckRunInfo,
   type CommitComment,
   type CommitInfo,
+  type CurrentUser,
   type MergeRequestDetail,
   type MrDiff,
   type MrReviewInfo,
@@ -30,8 +33,19 @@ import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+/// User-requested: "delete branch on merge" must remember its own value
+/// per user + repository, not reset to unchecked on every visit. No
+/// backend user-preference store exists (nor is one warranted for one
+/// checkbox) -- `localStorage`, keyed by the real subject and this repo,
+/// the same convention `RepoBrowsePage`'s own remembered tree-pane width
+/// already established for a lighter-weight per-viewer preference.
+function deleteBranchPrefKey(subject: string, repoId: string): string {
+  return `mr_delete_branch_on_merge:${subject}:${repoId}`;
+}
 
 const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "destructive"> = {
   open: "default",
@@ -92,6 +106,31 @@ export function MergeRequestDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [reviewPending, setReviewPending] = useState(false);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [deleteBranchOnMerge, setDeleteBranchOnMerge] = useState(false);
+
+  useEffect(() => {
+    getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    try {
+      setDeleteBranchOnMerge(window.localStorage.getItem(deleteBranchPrefKey(currentUser.subject, repoId)) === "true");
+    } catch {
+      // localStorage can throw (private mode, blocked site data) -- default stays unchecked.
+    }
+  }, [currentUser, repoId]);
+
+  function setDeleteBranchPref(value: boolean) {
+    setDeleteBranchOnMerge(value);
+    if (!currentUser) return;
+    try {
+      window.localStorage.setItem(deleteBranchPrefKey(currentUser.subject, repoId), String(value));
+    } catch {
+      // best-effort persistence only -- the checkbox itself still works this session either way.
+    }
+  }
 
   async function load() {
     setError(null);
@@ -324,7 +363,7 @@ export function MergeRequestDetailPage() {
           )}
 
           {mr.status === "open" && (
-            <div className="mb-4 flex gap-2">
+            <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
               {mr.is_draft && (
                 <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => markMergeRequestReady(repoId, mrId))}>
                   {t("mr_detail_page.mark_ready")}
@@ -333,7 +372,19 @@ export function MergeRequestDetailPage() {
               <Button
                 size="sm"
                 disabled={actionPending || mr.is_draft || mr.mergeability?.status === "CONFLICT" || mr.mergeability?.status === "GATE_BLOCKED" || !!mr.mergeability?.blocked_by_base}
-                onClick={() => void runAction(() => mergeMergeRequest(repoId, mrId))}
+                onClick={() =>
+                  void runAction(async () => {
+                    await mergeMergeRequest(repoId, mrId);
+                    if (deleteBranchOnMerge) {
+                      try {
+                        await deleteBranch(mr.source_repo_id, mr.source_branch);
+                      } catch {
+                        // Best-effort: the merge already landed -- a branch-protection
+                        // rejection or a race here must not read as a failed merge.
+                      }
+                    }
+                  })
+                }
               >
                 <GitMerge className="size-3.5" />
                 {t("mr_detail_page.merge")}
@@ -341,6 +392,10 @@ export function MergeRequestDetailPage() {
               <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => closeMergeRequest(repoId, mrId))}>
                 {t("mr_detail_page.close")}
               </Button>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Checkbox checked={deleteBranchOnMerge} onCheckedChange={(v) => setDeleteBranchPref(v === true)} />
+                {t("mr_detail_page.delete_branch_on_merge")}
+              </label>
             </div>
           )}
 

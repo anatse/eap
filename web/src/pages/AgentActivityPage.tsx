@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, ShieldCheck, User, XCircle } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser } from "@/api";
@@ -7,7 +7,11 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+
+const RUN_STATUSES = ["created", "running", "waiting_feedback", "waiting_human", "completed", "failed", "cancelled", "timed_out"] as const;
 
 /// Phase 7, 7E -- the web UI's own view over `GET /repos/{id}/agent-activity`
 /// (`agent_activity.rs`), the same `agent_provenance` rows the MCP tool
@@ -39,6 +43,8 @@ export function AgentActivityPage() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
 
   const query = new URLSearchParams(location.search);
   const focusAction = query.get("action");
@@ -93,6 +99,26 @@ export function AgentActivityPage() {
     [runs, focusTask, focusRun, hasFocus],
   );
   const otherEntries = useMemo(() => (filteredEntries ?? []).filter((entry) => !entry.agent_run_id), [filteredEntries]);
+
+  // User-reported: the list "grows and it's already hard to find
+  // something" -- a free-text search plus a run-status filter, applied
+  // only to what the left pane renders (never to `selection` itself, so
+  // typing a query that would hide the currently open item doesn't blank
+  // the right pane).
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const searchedRuns = useMemo(
+    () =>
+      (filteredRuns ?? []).filter(
+        (run) => (statusFilter === "all" || run.status === statusFilter) && (normalizedQuery === "" || runSearchText(run, currentUser, t).includes(normalizedQuery)),
+      ),
+    [filteredRuns, statusFilter, normalizedQuery, currentUser, t],
+  );
+  const searchedOtherEntries = useMemo(
+    () => otherEntries.filter((entry) => normalizedQuery === "" || entrySearchText(entry, currentUser, t).includes(normalizedQuery)),
+    [otherEntries, normalizedQuery, currentUser, t],
+  );
+  const hasAnyToSearch = (filteredRuns?.length ?? 0) > 0 || otherEntries.length > 0;
+  const hasSearchResults = searchedRuns.length > 0 || searchedOtherEntries.length > 0;
 
   // Auto-select something as soon as data + any URL filter are known, so
   // the right pane is never blank on a first load -- but only once, and
@@ -176,15 +202,50 @@ export function AgentActivityPage() {
           )}
 
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-            {/* Left pane: everything selectable. */}
-            <div className="flex w-full shrink-0 flex-col gap-4 lg:w-80">
-              {filteredRuns && filteredRuns.length > 0 && (
+            {/* Left pane: everything selectable. `lg:sticky` + its own
+                `max-h`/`overflow-y-auto` (RepoBrowsePage's own tree-pane
+                precedent) is what makes this scroll independently of the
+                right pane -- found live: without a height constraint on
+                both sides, the taller pane just grew the whole row, and
+                scrolling carried both away from each other, in opposite
+                directions, with nothing to anchor either. */}
+            <div className="flex w-full shrink-0 flex-col gap-4 lg:w-80 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
+              {hasAnyToSearch && (
+                <div className="flex flex-col gap-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder={t("agent_activity_page.search_placeholder")}
+                      className="pl-8"
+                      aria-label={t("agent_activity_page.search_placeholder")}
+                    />
+                  </div>
+                  {filteredRuns && filteredRuns.length > 0 && (
+                    <Select value={statusFilter} onValueChange={setStatusFilter}>
+                      <SelectTrigger className="w-full" aria-label={t("agent_activity_page.all_statuses")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">{t("agent_activity_page.all_statuses")}</SelectItem>
+                        {RUN_STATUSES.map((status) => (
+                          <SelectItem key={status} value={status}>
+                            {t(`agent_activity_page.statuses.${status}`)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </div>
+              )}
+              {searchedRuns.length > 0 && (
                 <section aria-labelledby="agent-runs-heading">
                   <h2 id="agent-runs-heading" className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                     {t("agent_activity_page.runs_title")}
                   </h2>
                   <Card className="divide-y p-0">
-                    {filteredRuns.map((run) => (
+                    {searchedRuns.map((run) => (
                       <RunListItem
                         key={run.id}
                         run={run}
@@ -197,13 +258,13 @@ export function AgentActivityPage() {
                   </Card>
                 </section>
               )}
-              {otherEntries.length > 0 && (
+              {searchedOtherEntries.length > 0 && (
                 <section aria-labelledby="other-activity-heading">
                   <h2 id="other-activity-heading" className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                     {t("agent_activity_page.other_activity")}
                   </h2>
                   <Card className="divide-y p-0">
-                    {otherEntries.map((entry) => (
+                    {searchedOtherEntries.map((entry) => (
                       <EntryListItem
                         key={entryKey(entry)}
                         entry={entry}
@@ -216,18 +277,24 @@ export function AgentActivityPage() {
                   </Card>
                 </section>
               )}
-              {(filteredRuns?.length ?? 0) === 0 && otherEntries.length === 0 && (
+              {!hasAnyToSearch && (
                 <p className="px-1 py-6 text-center text-sm text-muted-foreground">
                   {hasFocus || focusTask || focusRun ? t("agent_activity_page.focused_activity_not_found") : t("agent_activity_page.no_activity_yet")}
                 </p>
               )}
+              {hasAnyToSearch && !hasSearchResults && (
+                <p className="px-1 py-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.no_search_results")}</p>
+              )}
             </div>
 
-            {/* Right pane: detail for whatever is selected on the left. */}
-            <div className="min-w-0 flex-1">
+            {/* Right pane: detail for whatever is selected on the left --
+                independently scrollable for the same reason as the left
+                pane above (a long run timeline must not carry the run
+                list away with it). */}
+            <div className="min-w-0 flex-1 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
               {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} />}
               {selectedEntry && <ActivityEntryDetail entry={selectedEntry} currentUser={currentUser} t={t} i18n={i18n} repoId={repoId} />}
-              {!selectedRun && !selectedEntry && ((filteredRuns?.length ?? 0) > 0 || otherEntries.length > 0) && (
+              {!selectedRun && !selectedEntry && hasAnyToSearch && (
                 <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint")}</Card>
               )}
             </div>
@@ -240,6 +307,24 @@ export function AgentActivityPage() {
 
 function entryKey(entry: AgentActivityEntry): string {
   return `${entry.action}-${entry.resource_ref}-${entry.created_at}`;
+}
+
+/// Free-text search fields for one run/entry, lowercased and joined --
+/// covers everything a person would plausibly type to relocate a specific
+/// item in a growing list: who acted, what they did, and the real
+/// artifacts (commit/MR/model) it's linked to.
+function runSearchText(run: AgentRunInfo, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
+  return [actorForRun(run, currentUser, t), run.summary, run.harness, run.model_id, run.id, t(`agent_activity_page.statuses.${run.status}`)]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+function entrySearchText(entry: AgentActivityEntry, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
+  return [actionTitle(t, entry.action), actorLabel(t, entry, currentUser), entry.model_id, entry.commit_sha, entry.merge_request_id, entry.outcome, entry.resource_ref]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
 }
 
 function RunListItem({

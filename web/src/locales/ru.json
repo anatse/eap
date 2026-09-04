@@ -59,6 +59,10 @@
     "something_went_wrong": "Что-то пошло не так",
     "not_found": "Не найдено"
   },
+  "markdown": {
+    "copy_code": "Скопировать код",
+    "copied": "Скопировано"
+  },
   "repo_nav": {
     "code": "Код",
     "history": "История",
@@ -267,6 +271,7 @@
     "mark_ready": "Пометить готовым",
     "merge": "Смёржить",
     "close": "Закрыть",
+    "delete_branch_on_merge": "Удалить исходную ветку при слиянии",
     "mergeability_mergeable": "Можно смёржить",
     "mergeability_conflict_badge": "Конфликты",
     "mergeability_conflict_title": "В этом запросе есть конфликты слияния",
@@ -400,6 +405,9 @@
     "show_all_activity": "Показать всю активность",
     "other_activity": "Не привязано к запуску",
     "select_hint": "Выберите элемент слева, чтобы увидеть его детали здесь.",
+    "search_placeholder": "Поиск по активности…",
+    "all_statuses": "Все статусы",
+    "no_search_results": "Ничего не найдено по запросу.",
     "runs_title": "Запуски агентов",
     "runs_description": "Один запуск объединяет задачу, агента и его наблюдаемые действия.",
     "open_agent_run": "Открыть запуск",

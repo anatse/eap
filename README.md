@@ -225,3 +225,11 @@ Agent Gateway tools today, in seven groups:
 
 Diff, blame, review-read tools, and any way to self-merge are real,
 named follow-up, not built yet.
+
+## License
+
+[Business Source License 1.1](LICENSE) — no production use is granted
+(Additional Use Grant: None); non-production testing, evaluation, and
+development are free. Converts to Apache-2.0 on the Change Date
+(2030-09-04). The same license shape MariaDB, Sentry, and CockroachDB
+ship under. Contact the copyright holder for a production license.

@@ -59,6 +59,10 @@
     "something_went_wrong": "Something went wrong",
     "not_found": "Not found"
   },
+  "markdown": {
+    "copy_code": "Copy code",
+    "copied": "Copied"
+  },
   "repo_nav": {
     "code": "Code",
     "history": "History",
@@ -267,6 +271,7 @@
     "mark_ready": "Mark ready",
     "merge": "Merge",
     "close": "Close",
+    "delete_branch_on_merge": "Delete source branch on merge",
     "mergeability_mergeable": "Mergeable",
     "mergeability_conflict_badge": "Conflicts",
     "mergeability_conflict_title": "This request has merge conflicts",
@@ -400,6 +405,9 @@
     "show_all_activity": "Show all activity",
     "other_activity": "Not tied to a run",
     "select_hint": "Select an item on the left to see its detail here.",
+    "search_placeholder": "Search activity…",
+    "all_statuses": "All statuses",
+    "no_search_results": "No activity matches your search.",
     "runs_title": "Agent runs",
     "runs_description": "One run connects the task, agent, and its observed actions.",
     "open_agent_run": "Open run",
