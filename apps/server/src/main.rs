@@ -12618,6 +12618,249 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(fetched["target_branch"], "feature-b", "the MCP tool must also derive target_branch from the parent's own source_branch");
         }
+
+        // ------------------------------------------------------------------
+        // Agent-run reconciliation on merge-request merge/close: user-reported
+        // (2026-09) -- a run that opens a merge request and transitions itself
+        // to waiting_feedback/waiting_human to await review had nothing that
+        // ever brought it back once the human's review actually happened
+        // through the web UI. Confirmed live: every waiting_feedback run on
+        // the dogfood repo already had its own merge request merged.
+        // ------------------------------------------------------------------
+
+        /// Real end-to-end path: REST creates the run, REST transitions it
+        /// running -> waiting_feedback, the real `propose_file_change` +
+        /// `open_merge_request` MCP tools do the actual work under this
+        /// run's own identity (`agent_run_id`, exactly as a real agent
+        /// would -- `propose_file_change` is also what persists the run's
+        /// own immutable risk-policy baseline `open_merge_request` requires),
+        /// then a real human merges through the ordinary REST path -- a
+        /// different code path than the run's own agent identity. The run
+        /// must land on `completed`, not stay parked forever.
+        #[tokio::test]
+        async fn merging_the_only_linked_merge_request_auto_completes_a_waiting_feedback_run() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            // A second, separate PAT for the same subject, as a raw
+            // `Bearer` header -- the MCP transport (`create_agent_run`
+            // below) only accepts `Bearer`, while the REST calls in this
+            // test (which `alice` above is for) only accept `Basic`. Same
+            // subject either way, so ownership checks downstream still see
+            // one consistent identity.
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("reconcile-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            // The REST `POST /repos/{id}/agent-runs` route creates a run but
+            // never computes/persists its risk-policy baseline -- only the
+            // MCP `create_agent_run` tool does that (found live: skipping it
+            // here made `open_merge_request` below fail with "Agent Run has
+            // no persisted risk policy decision"). Real agents only ever
+            // reach this through MCP, so this is the faithful path anyway.
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let session_id = mcp_initialize(&app).await;
+            let proposed = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "feature-a", "files": [{ "path": "src/a.txt", "content": "a\n" }], "message": "a", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(proposed["result"]["structuredContent"]["branch"], "feature-a", "{proposed}");
+            let opened = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "feature-a", "target_branch": "main", "title": "A", "is_draft": false }),
+            )
+            .await;
+            let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened}")).to_string();
+
+            let (status, waiting) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"),
+                serde_json::json!({ "status": "waiting_feedback", "summary": "awaiting review" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{waiting}");
+            assert_eq!(waiting["status"], "waiting_feedback");
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            let (status, fetched_run) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_run["status"], "completed", "a run whose only linked merge request just merged must be auto-completed, not left waiting forever: {fetched_run}");
+            assert_eq!(fetched_run["outcome"], "completed");
+        }
+
+        /// `waiting_human` already has a direct edge to `completed` in the
+        /// state machine (unlike `waiting_feedback`'s own two-hop hand-off) --
+        /// proven as its own path, not just inferred from the test above.
+        #[tokio::test]
+        async fn merging_the_only_linked_merge_request_auto_completes_a_waiting_human_run() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            // A second, separate PAT for the same subject, as a raw
+            // `Bearer` header -- the MCP transport (`create_agent_run`
+            // below) only accepts `Bearer`, while the REST calls in this
+            // test (which `alice` above is for) only accept `Basic`. Same
+            // subject either way, so ownership checks downstream still see
+            // one consistent identity.
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("reconcile-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            // The REST `POST /repos/{id}/agent-runs` route creates a run but
+            // never computes/persists its risk-policy baseline -- only the
+            // MCP `create_agent_run` tool does that (found live: skipping it
+            // here made `open_merge_request` below fail with "Agent Run has
+            // no persisted risk policy decision"). Real agents only ever
+            // reach this through MCP, so this is the faithful path anyway.
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let session_id = mcp_initialize(&app).await;
+            let proposed = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "feature-a", "files": [{ "path": "src/a.txt", "content": "a\n" }], "message": "a", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(proposed["result"]["structuredContent"]["branch"], "feature-a", "{proposed}");
+            let opened = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "feature-a", "target_branch": "main", "title": "A", "is_draft": false }),
+            )
+            .await;
+            let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened}")).to_string();
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "waiting_human" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            let (status, fetched_run) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_run["status"], "completed");
+        }
+
+        /// The core safety net: a run coordinating several merge requests
+        /// (a cross-repo change set's own real shape) must not complete
+        /// the moment the first one lands -- only once *none* of them are
+        /// still open. Also proves `close` (not just `merge`) triggers
+        /// reconciliation, by resolving the second MR via close rather
+        /// than merge.
+        #[tokio::test]
+        async fn a_run_with_a_still_open_sibling_merge_request_is_not_completed_early() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            // A second, separate PAT for the same subject, as a raw
+            // `Bearer` header -- the MCP transport (`create_agent_run`
+            // below) only accepts `Bearer`, while the REST calls in this
+            // test (which `alice` above is for) only accept `Basic`. Same
+            // subject either way, so ownership checks downstream still see
+            // one consistent identity.
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("reconcile-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            // The REST `POST /repos/{id}/agent-runs` route creates a run but
+            // never computes/persists its risk-policy baseline -- only the
+            // MCP `create_agent_run` tool does that (found live: skipping it
+            // here made `open_merge_request` below fail with "Agent Run has
+            // no persisted risk policy decision"). Real agents only ever
+            // reach this through MCP, so this is the faithful path anyway.
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let session_id = mcp_initialize(&app).await;
+            let proposed_a = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "feature-a", "files": [{ "path": "src/a.txt", "content": "a\n" }], "message": "a", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(proposed_a["result"]["structuredContent"]["branch"], "feature-a", "{proposed_a}");
+            let proposed_b = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "feature-b", "files": [{ "path": "src/b.txt", "content": "b\n" }], "message": "b", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(proposed_b["result"]["structuredContent"]["branch"], "feature-b", "{proposed_b}");
+            let opened_a = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "feature-a", "target_branch": "main", "title": "A", "is_draft": false }),
+            )
+            .await;
+            let mr_a_id = opened_a["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened_a}")).to_string();
+            let opened_b = mcp_call_tool(
+                &app,
+                &session_id,
+                Some(&agent_bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "source_branch": "feature-b", "target_branch": "main", "title": "B", "is_draft": false }),
+            )
+            .await;
+            let mr_b_id = opened_b["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a real mr id, got {opened_b}")).to_string();
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "waiting_feedback" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, merged_a) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_a_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged_a}");
+
+            let (status, fetched_after_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_after_a["status"], "waiting_feedback", "MR B is still open -- this run must not complete yet: {fetched_after_a}");
+
+            let (status, closed_b) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_b_id}/close")).await;
+            assert_eq!(status, StatusCode::OK, "{closed_b}");
+
+            let (status, fetched_after_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_after_b["status"], "completed", "both of this run's merge requests are now terminal (merged, closed) -- it must complete: {fetched_after_b}");
+        }
     }
 
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one

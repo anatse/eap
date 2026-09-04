@@ -117,7 +117,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
-use metadata::{MergeRequest, MergeRequestStatus, MrReview, ReviewState};
+use metadata::{AgentRunStatus, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -518,6 +518,109 @@ async fn record_provenance_outcome(db_pool: &sqlx::PgPool, mr_id: Uuid, outcome:
     }
 }
 
+/// User-reported (2026-09): an agent run that opens a merge request and
+/// transitions itself to `waiting_feedback`/`waiting_human` to await a
+/// reviewer has nothing that ever brings it back once that review
+/// actually happens through the web UI, as opposed to the same agent's
+/// own MCP session polling and transitioning itself -- confirmed live
+/// via a real audit: every `waiting_feedback` run on the dogfood repo
+/// had its own merge request already merged, forever. Runs after both
+/// `merge_one` and `close_merge_request`, right alongside
+/// `record_provenance_outcome` above (same "the real action already
+/// happened, this is bookkeeping" posture, best-effort/log-and-continue).
+///
+/// A run only completes once *none* of its own linked merge requests
+/// (`agent_provenance.resource_ref` for its own `open_merge_request`
+/// actions) are still open -- one run can coordinate several (a
+/// cross-repo change set), and completing on the first of several to
+/// land would be premature.
+///
+/// `WaitingFeedback` has no direct edge to `Completed` in the state
+/// machine (`metadata::AgentRunStatus::can_transition_to`'s own
+/// "feedback loop" design, see its `lifecycle_allows_feedback_loop_and_
+/// rejects_terminal_reopen` test: feedback resumes the run, it doesn't
+/// finish it by itself) -- reconciliation states the truth in two real,
+/// recorded transitions (waiting_feedback -> running -> completed), not
+/// a shortcut edge added just for this one caller. `WaitingHuman` already
+/// allows a direct edge to `Completed`, so that path is one hop.
+///
+/// Both transitions are called with the run's own `subject` (`transition`
+/// enforces the caller is the run's owner) -- this is the platform
+/// reacting on the owner's behalf to an external signal (the review the
+/// run was itself waiting on), not a new privileged bypass of that check.
+async fn reconcile_agent_runs_waiting_on(state: &AppState, mr_id: Uuid) {
+    let run_ids: Vec<Uuid> = match sqlx::query_scalar(
+        "SELECT DISTINCT agent_run_id FROM agent_provenance WHERE action = 'open_merge_request' AND resource_ref = $1 AND agent_run_id IS NOT NULL",
+    )
+    .bind(mr_id.to_string())
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(error = %e, mr_id = %mr_id, "failed to look up agent runs linked to this merge request for reconciliation");
+            return;
+        }
+    };
+    for run_id in run_ids {
+        reconcile_one_agent_run(state, run_id).await;
+    }
+}
+
+async fn reconcile_one_agent_run(state: &AppState, run_id: Uuid) {
+    let run = match state.agent_runs.get(run_id).await {
+        Ok(run) => run,
+        Err(e) => {
+            tracing::error!(error = %e, run_id = %run_id, "failed to load agent run for merge-request reconciliation");
+            return;
+        }
+    };
+    if !matches!(run.status, AgentRunStatus::WaitingFeedback | AgentRunStatus::WaitingHuman) {
+        return;
+    }
+
+    let still_open: i64 = match sqlx::query_scalar(
+        "SELECT count(*) FROM merge_request WHERE status = 'open' AND id::text IN (SELECT resource_ref FROM agent_provenance WHERE agent_run_id = $1 AND action = 'open_merge_request')",
+    )
+    .bind(run_id)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::error!(error = %e, run_id = %run_id, "failed to check this run's own merge requests' status for reconciliation");
+            return;
+        }
+    };
+    if still_open > 0 {
+        return;
+    }
+
+    let subject = run.subject.clone();
+    let resumed = if run.status == AgentRunStatus::WaitingFeedback {
+        match state
+            .agent_runs
+            .transition(run_id, &subject, AgentRunStatus::Running, Some("Feedback received: every merge request this run opened reached a terminal state."), None)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, run_id = %run_id, "failed to auto-resume agent run from waiting_feedback during merge-request reconciliation");
+                return;
+            }
+        }
+    } else {
+        run
+    };
+    if let Err(e) = state
+        .agent_runs
+        .transition(run_id, &resumed.subject, AgentRunStatus::Completed, Some("Auto-completed: every merge request this run opened has reached a terminal state (merged/closed)."), Some("completed"))
+        .await
+    {
+        tracing::error!(error = %e, run_id = %run_id, "failed to auto-complete agent run during merge-request reconciliation");
+    }
+}
+
 /// Gathers the Merge Gate's real inputs for one merge request — required
 /// check state at the source tip, the effective branch-protection rule for
 /// the target, and this MR's own reviews — and returns the gate's decision.
@@ -671,6 +774,7 @@ pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderM
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request closed");
             record_provenance_outcome(&state.db_pool, mr_id, "closed").await;
+            reconcile_agent_runs_waiting_on(&state, mr_id).await;
             publish_mr_updated(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
@@ -873,6 +977,7 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
         Ok(merged) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
+            reconcile_agent_runs_waiting_on(state, mr_id).await;
             publish_mr_updated(state, &merged).await;
             // Stacking: telescope every open child stacked on this MR
             // onto its own real target. Log-and-continue on failure, same
