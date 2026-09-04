@@ -49,6 +49,7 @@ use metadata::{CommitIndexRepository, IndexedCommit, MergeRequest, MergeRequestR
 use protobuf::Message;
 use scip::types::{Index, SymbolRole};
 use sqlx::PgPool;
+use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -419,9 +420,8 @@ impl RationaleGraph {
 /// broker"). Model-agnostic text embedding, swappable behind this trait
 /// the same way `BlobStore`/`SecretStore` are swappable elsewhere in
 /// this workspace. The one real impl today, [`FastEmbedEmbedder`], is a
-/// local ONNX model -- decided directly with the user over an
-/// external-API-key alternative (no network call once the model is
-/// cached, no per-query cost).
+/// local ONNX model loaded from an operator-provided bundle -- there is no
+/// network fallback and no per-query external API cost.
 #[async_trait]
 pub trait Embedder: Send + Sync {
     /// One embedding vector per input text, same order.
@@ -481,20 +481,23 @@ pub struct FastEmbedEmbedder {
 }
 
 impl FastEmbedEmbedder {
-    /// `cache_dir`: where the model + tokenizer land on first run.
-    pub fn new(cache_dir: std::path::PathBuf) -> Result<Self> {
+    /// `model_dir`: a read-only local bundle containing the ONNX model and
+    /// tokenizer files. The bundle is deliberately supplied by the image or
+    /// a mounted volume; this constructor never contacts Hugging Face and
+    /// never creates a cache as a side effect.
+    pub fn new(model_dir: std::path::PathBuf) -> Result<Self> {
         let threads = std::thread::available_parallelism().map(|parallelism| parallelism.get().min(4)).unwrap_or(1);
-        Self::new_with_intra_threads(cache_dir, threads)
+        Self::new_with_intra_threads(model_dir, threads)
     }
 
-    /// Constructs the model with an explicit ONNX Runtime intra-op thread
+    /// Constructs the model from a local bundle with an explicit ONNX Runtime intra-op thread
     /// cap.  `fastembed` otherwise uses every CPU available to the process;
     /// on a 72-core host that creates a large thread/allocator footprint and
     /// makes a background backfill look like a memory leak.  The server
     /// supplies this from `APP_EMBEDDING_INTRA_THREADS` so deployments can
     /// choose the throughput/memory trade-off for their own node size.
-    pub fn new_with_intra_threads(cache_dir: std::path::PathBuf, intra_threads: usize) -> Result<Self> {
-        Self::new_with_options(cache_dir, intra_threads, 1)
+    pub fn new_with_intra_threads(model_dir: std::path::PathBuf, intra_threads: usize) -> Result<Self> {
+        Self::new_with_options(model_dir, intra_threads, 1)
     }
 
     /// Constructs the model with both ONNX thread and inference batch caps.
@@ -503,12 +506,48 @@ impl FastEmbedEmbedder {
     /// is shaped by each dynamic batch, retaining a high-water mark when file
     /// lengths vary. The server exposes this as a deployment setting so a
     /// larger node may trade memory headroom for throughput deliberately.
-    pub fn new_with_options(cache_dir: std::path::PathBuf, intra_threads: usize, batch_size: usize) -> Result<Self> {
-        let options = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small).with_cache_dir(cache_dir);
-        let options = options.with_intra_threads(intra_threads.max(1));
-        let model = fastembed::TextEmbedding::try_new(options).map_err(|e| Error::Other(format!("failed to load the embedding model: {e}")))?;
+    pub fn new_with_options(model_dir: std::path::PathBuf, intra_threads: usize, batch_size: usize) -> Result<Self> {
+        let model = load_local_embedding_model(&model_dir, intra_threads.max(1))?;
         Ok(Self { model: Arc::new(std::sync::Mutex::new(model)), batch_size: batch_size.max(1) })
     }
+}
+
+/// Loads the fixed multilingual-E5 bundle without using fastembed's
+/// Hugging-Face-backed constructor. A portable bundle keeps the model at
+/// `onnx/model.onnx` (with `model.onnx` accepted for simple image layers) and
+/// the four tokenizer JSON files at its root. Every file is read explicitly,
+/// so a partial mount fails with the missing filename instead of triggering a
+/// hidden network download.
+fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<fastembed::TextEmbedding> {
+    fn read_required(model_dir: &Path, candidates: &[&str], label: &str) -> Result<Vec<u8>> {
+        for relative in candidates {
+            let path = model_dir.join(relative);
+            match std::fs::read(&path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(Error::Other(format!("failed to read embedding model bundle file {}: {error}", path.display()))),
+            }
+        }
+        Err(Error::Other(format!(
+            "embedding model bundle is incomplete at {}: missing {label} (expected one of {})",
+            model_dir.display(),
+            candidates.join(", ")
+        )))
+    }
+
+    let model = fastembed::UserDefinedEmbeddingModel::new(
+        read_required(model_dir, &["onnx/model.onnx", "model.onnx"], "the ONNX model")?,
+        fastembed::TokenizerFiles {
+            tokenizer_file: read_required(model_dir, &["tokenizer.json"], "tokenizer.json")?,
+            config_file: read_required(model_dir, &["config.json"], "config.json")?,
+            special_tokens_map_file: read_required(model_dir, &["special_tokens_map.json"], "special_tokens_map.json")?,
+            tokenizer_config_file: read_required(model_dir, &["tokenizer_config.json"], "tokenizer_config.json")?,
+        },
+    )
+    .with_pooling(fastembed::Pooling::Mean);
+    let options = fastembed::InitOptionsUserDefined::new().with_intra_threads(intra_threads);
+    fastembed::TextEmbedding::try_new_from_user_defined(model, options)
+        .map_err(|error| Error::Other(format!("failed to load the local embedding model bundle at {}: {error}", model_dir.display())))
 }
 
 #[async_trait]
