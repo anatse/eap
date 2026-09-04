@@ -142,17 +142,18 @@ FROM scratch
 
 COPY --from=builder /rootfs/ /
 
-# HOME=/tmp: `crates/intelligence`'s embedding-model loader (`hf-hub`,
-# fastembed's HuggingFace Hub client) resolves its own cache directory
-# from `$HOME` and panics at boot if it's unset -- found by hand, running
-# the built image for real. `/tmp` always exists and is writable (see
-# above); nothing else in this image reads `$HOME` for anything else.
+# The embedding model is loaded only from `APP_EMBEDDING_MODEL_DIR`; the bundle
+# is provisioned in the image or mounted read-only and is never downloaded
+# by the server. `HOME=/tmp` remains available for runtime tooling that
+# expects a writable temporary home.
 ENV PATH=/usr/bin:/usr/local/bin:/bin \
     HOME=/tmp \
     APP_BIND_ADDR=0.0.0.0:8080 \
     APP_SSH_BIND_ADDR=0.0.0.0:2233 \
     APP_REPO_ROOT=/data/repos \
-    APP_SSH_HOST_KEY_PATH=/data/ssh_host_key
+    APP_SSH_HOST_KEY_PATH=/data/ssh_host_key \
+    APP_EMBEDDING_MODEL_DIR=/data/embedding-model
 
 EXPOSE 8080 2233
 ENTRYPOINT ["/usr/local/bin/server"]
+

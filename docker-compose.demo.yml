@@ -266,8 +266,18 @@ services:
       # provide -- see DEMO.md's "What's not included" section. Every
       # other feature works normally.
       APP_VALIDATION_IMAGE_ALLOWLIST: ""
+      # Semantic indexing is opt-in in the packaged demo until the local
+      # model bundle is provisioned. Set APP_INTELLIGENCE_ENABLED=true
+      # after placing the files described in DEMO.md.
+      APP_INTELLIGENCE_ENABLED: "${APP_INTELLIGENCE_ENABLED:-false}"
+      APP_INTELLIGENCE_BACKFILL_MODE: "${APP_INTELLIGENCE_BACKFILL_MODE:-off}"
+      APP_EMBEDDING_MODEL_DIR: /opt/platform/models/multilingual-e5-small
     volumes:
       - egp_repo_data:/data
+      # The model is never downloaded by the server. Mount a complete
+      # multilingual-e5-small bundle read-only; an empty default directory
+      # keeps the demo usable with intelligence disabled.
+      - ${APP_EMBEDDING_MODEL_HOST_DIR:-./data/embedding-model}:/opt/platform/models/multilingual-e5-small:ro
     # No container-level healthcheck: the runtime image is `FROM scratch`
     # -- it does have a minimal BusyBox `sh` and a real `curl` (the git
     # hooks need them, see Dockerfile's own doc), but no `HEALTHCHECK`
@@ -334,3 +344,4 @@ volumes:
   egp_redpanda_data:
   egp_repo_data:
   egp_liquibase_lib:
+

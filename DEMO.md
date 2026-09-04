@@ -25,16 +25,19 @@ This is the packaged, "just try it" version: two real container images
   ~400 MB, `server` ~90-140 MB, Keycloak+Vault+Postgres the rest) — a
   real, published sizing formula for larger repo counts lives in
   `docs/sizing.md`. The commonly-quoted "~4 GB" figure elsewhere is a
-  *safety margin* for a real Docker image pull plus the one-time ~130 MB
-  embedding-model download on first `git push` (disk and network, not
-  RAM) landing at the same time — not a steady-state RAM requirement.
-  Disk: a few GB free, plus outbound internet access on first run to pull
-  images and that embedding model.
+  *safety margin* for a real Docker image pull and the infrastructure images
+  landing at the same time — not a steady-state RAM requirement.
+  Disk: a few GB free for images and repository data. Semantic indexing
+  additionally requires a locally provisioned embedding bundle; the server
+  never downloads it at runtime.
 
 ## Quick start
 
 ```sh
 docker compose -f docker-compose.demo.yml up -d --build
+
+# Optional semantic indexing: provision the offline bundle first, then run
+# with APP_INTELLIGENCE_ENABLED=true and APP_EMBEDDING_MODEL_HOST_DIR set.
 ```
 
 The first run builds the `server`/`web` images locally and pulls
@@ -87,6 +90,26 @@ personal access tokens, forking, and the full audit log.
 - **Multi-node / geo-replication** features (`APP_REGION_ROLE`, read
   replicas) — this bundle runs a single `server` instance.
 
+## Offline embedding bundle
+
+The packaged demo defaults to `APP_INTELLIGENCE_ENABLED=false`, so it starts
+without requiring model files. To demonstrate semantic search, provision the
+`multilingual-e5-small` bundle on the host and start with:
+
+```sh
+export APP_EMBEDDING_MODEL_HOST_DIR=/absolute/path/to/multilingual-e5-small
+export APP_INTELLIGENCE_ENABLED=true
+export APP_INTELLIGENCE_BACKFILL_MODE=off
+docker compose -f docker-compose.demo.yml up -d --build
+```
+
+The directory must contain `onnx/model.onnx` (or `model.onnx`) and
+`tokenizer.json`, `config.json`, `special_tokens_map.json`, and
+`tokenizer_config.json`. The configured container path is
+`/opt/platform/models/multilingual-e5-small`. A missing or incomplete bundle
+is reported as an actionable startup/inference error; there is no
+Hugging Face or other network fallback.
+
 ## Configuring
 
 Everything below is set via `environment:` in `docker-compose.demo.yml`.
@@ -104,6 +127,7 @@ only the published image has no source to do at all).
 | Ports (web/API/SSH/Postgres/Keycloak/Kafka/Vault) | `web/nginx.conf`'s `listen`, and each service's own bound port | Changing a port means updating it in the service's own bind, `server`'s `APP_KEYCLOAK_JWKS_URL`/`APP_GIT_CLONE_BASE_URL`, and `web`'s matching `environment:` variable (above) — no rebuild needed for that last one any more. See "Why host networking?" for why these have to stay in lock-step. |
 | Demo login / seeded content | `demo/seed-demo-data.sh` | Edit and re-run (`docker compose -f docker-compose.demo.yml run --rm seed`) to change what gets seeded. It's idempotent — re-running after the `demo` org already exists is a no-op. |
 | Passwords/secrets (Postgres, Vault root token, Keycloak admin) | `docker-compose.demo.yml`'s `environment:` blocks | These are fixed **dev-mode defaults**, identical to the ones the contributor dev stack uses (`./docker-compose.yml`) — fine for a local demo, not for anything internet-facing. If you expose this beyond your own machine, change them. |
+| Offline embedding bundle | `APP_EMBEDDING_MODEL_HOST_DIR` mounted read-only into `server` | Required only when `APP_INTELLIGENCE_ENABLED=true`; keep the bundle outside the repository and provision it through image or volume. |
 | Data persistence | Named volumes `egp_postgres_data`, `egp_redpanda_data`, `egp_repo_data` | `docker compose -f docker-compose.demo.yml down` keeps them (restart picks up where you left off); add `-v` to wipe everything and start fresh. |
 
 ## Why host networking?
@@ -214,3 +238,4 @@ repo-creation hooks git runs, and the exact files those actually need
 docker compose -f docker-compose.demo.yml down       # stop, keep data
 docker compose -f docker-compose.demo.yml down -v     # stop, wipe all data
 ```
+
