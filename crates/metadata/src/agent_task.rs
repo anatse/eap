@@ -476,6 +476,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adoption_preserves_done_source_tasks_and_reconciles_existing_open_rows() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        let source_task_id = Uuid::new_v4();
+
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id).bind(format!("adoption-sync-{system_id}")).bind(system_id.simple().to_string()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')")
+            .bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'adoption-sync', 'sha')")
+            .bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Implementation', '1.1', 'Sync task', false, 0)")
+            .bind(source_task_id).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let first = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        assert_eq!(first[0].status, AgentTaskStatus::Open);
+        sqlx::query("UPDATE spec_change_task SET done = true WHERE id = $1").bind(source_task_id).execute(&pool).await.unwrap();
+        let reconciled = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        assert_eq!(reconciled[0].status, AgentTaskStatus::Done);
+        assert!(reconciled[0].completed_at.is_some());
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        assert_eq!(repeated[0].status, AgentTaskStatus::Done);
+        assert_eq!(repeated[0].id, reconciled[0].id);
+    }
+
+    #[tokio::test]
     async fn create_then_get_round_trips_every_field_with_defaults() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
