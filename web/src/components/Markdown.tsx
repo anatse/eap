@@ -1,7 +1,9 @@
 import { useEffect, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { isValidElement } from "react";
+import { Check, Copy } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { highlightCode } from "@/highlight";
 import { MermaidDiagram } from "@/components/MermaidDiagram";
@@ -18,6 +20,38 @@ function MarkdownAnchor({ href, children, repoId, basePath, refName, repoPath, .
     return <Link to={markdownContext} state={repoPath ? { repoPath } : undefined}>{children}</Link>;
   }
   return <a href={href} {...props}>{children}</a>;
+}
+
+/// User-reported: fenced code blocks had no way to copy the code short of
+/// selecting it by hand. Wraps whatever rendered block (the plain
+/// pre-shiki fallback, the shiki-highlighted markup, or an untagged
+/// fence) in a `relative` box with a small button that fades in on
+/// hover/focus -- `code` is always the raw text, independent of whatever
+/// markup `children` renders as, so the copy is exact even once shiki
+/// has replaced the DOM.
+function CodeBlock({ code, children }: { code: string; children: ReactNode }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <div className="group/code relative my-2">
+      {children}
+      <button
+        type="button"
+        onClick={() => {
+          void navigator.clipboard.writeText(code).then(() => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1500);
+          });
+        }}
+        className="absolute right-2 top-2 rounded-md border bg-background/90 p-1.5 text-muted-foreground opacity-0 shadow-sm transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/code:opacity-100"
+        aria-label={copied ? t("markdown.copied") : t("markdown.copy_code")}
+        title={copied ? t("markdown.copied") : t("markdown.copy_code")}
+      >
+        {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+      </button>
+    </div>
+  );
 }
 
 /// Real shiki syntax highlighting for a fenced code block (the same
@@ -44,15 +78,21 @@ function HighlightedCode({ code, lang }: { code: string; lang: string }) {
 
   if (html === null) {
     return (
-      <pre className="my-2 overflow-x-auto rounded-md bg-muted p-3 text-xs">
-        <code>{code}</code>
-      </pre>
+      <CodeBlock code={code}>
+        <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">
+          <code>{code}</code>
+        </pre>
+      </CodeBlock>
     );
   }
   // shiki's own `codeToHtml` output -- real, sanitized-by-construction
   // syntax-highlighted markup, the same trust this file's own Mermaid
   // rendering and `RepoBrowsePage`'s blob viewer already place in it.
-  return <div className="my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:p-3 [&_pre]:text-xs" dangerouslySetInnerHTML={{ __html: html }} />;
+  return (
+    <CodeBlock code={code}>
+      <div className="[&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:p-3 [&_pre]:text-xs" dangerouslySetInnerHTML={{ __html: html }} />
+    </CodeBlock>
+  );
 }
 
 /// Overrides `pre` rather than `code`: a fenced code block renders as
@@ -73,6 +113,11 @@ function PreRenderer({ children }: { children?: ReactNode }) {
     if (lang) {
       return <HighlightedCode code={codeText(child.props.children)} lang={lang} />;
     }
+    return (
+      <CodeBlock code={codeText(child.props.children)}>
+        <pre>{children}</pre>
+      </CodeBlock>
+    );
   }
   return <pre>{children}</pre>;
 }
@@ -100,7 +145,7 @@ function PreRenderer({ children }: { children?: ReactNode }) {
 export function Markdown({ children, className, repoId, basePath = "", refName = "", repoPath }: { children: string; className?: string; repoId?: string; basePath?: string; refName?: string; repoPath?: string }) {
   return (
     <div
-      className={`leading-relaxed [&_a]:underline [&_a]:underline-offset-2 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_li]:my-0.5 [&_p]:my-1.5 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 first:[&_p]:mt-0 last:[&_p]:mb-0 [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_table]:text-sm [&_thead]:border-b [&_th]:h-9 [&_th]:px-2.5 [&_th]:text-left [&_th]:font-medium [&_tbody_tr]:border-b [&_td]:px-2.5 [&_td]:py-1.5 [&_pre_code]:rounded-none [&_pre_code]:bg-transparent [&_pre_code]:p-0 ${className ?? ""}`}
+      className={`leading-relaxed [&_a]:text-blue-700 [&_a]:underline [&_a]:underline-offset-2 dark:[&_a]:text-blue-400 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_li]:my-0.5 [&_ol]:my-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-1.5 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 first:[&_p]:mt-0 last:[&_p]:mb-0 [&_h1]:mt-6 [&_h1]:mb-3 [&_h1]:border-b [&_h1]:pb-2 [&_h1]:text-2xl [&_h1]:font-semibold first:[&_h1]:mt-0 [&_h2]:mt-5 [&_h2]:mb-2 [&_h2]:border-b [&_h2]:pb-1 [&_h2]:text-xl [&_h2]:font-semibold first:[&_h2]:mt-0 [&_h3]:mt-4 [&_h3]:mb-2 [&_h3]:text-lg [&_h3]:font-semibold [&_h4]:mt-3 [&_h4]:mb-1 [&_h4]:text-base [&_h4]:font-semibold [&_h5]:mt-2 [&_h5]:mb-1 [&_h5]:text-sm [&_h5]:font-semibold [&_h6]:mt-2 [&_h6]:mb-1 [&_h6]:text-sm [&_h6]:font-semibold [&_h6]:text-muted-foreground [&_table]:my-3 [&_table]:w-full [&_table]:border-collapse [&_table]:text-sm [&_thead]:border-b [&_th]:h-9 [&_th]:px-2.5 [&_th]:text-left [&_th]:font-medium [&_tbody_tr]:border-b [&_td]:px-2.5 [&_td]:py-1.5 [&_pre_code]:rounded-none [&_pre_code]:bg-transparent [&_pre_code]:p-0 ${className ?? ""}`}
     >
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: PreRenderer, a: (props) => <MarkdownAnchor {...props} repoId={repoId} basePath={basePath} refName={refName} repoPath={repoPath} /> }}>
         {children}

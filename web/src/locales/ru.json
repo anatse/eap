@@ -59,6 +59,10 @@
     "something_went_wrong": "Что-то пошло не так",
     "not_found": "Не найдено"
   },
+  "markdown": {
+    "copy_code": "Скопировать код",
+    "copied": "Скопировано"
+  },
   "repo_nav": {
     "code": "Код",
     "history": "История",

@@ -225,3 +225,8 @@ Agent Gateway tools today, in seven groups:
 
 Diff, blame, review-read tools, and any way to self-merge are real,
 named follow-up, not built yet.
+
+## License
+
+Evaluation and testing only — see [`LICENSE`](LICENSE). Production and
+commercial use require a separate agreement with the copyright holder.

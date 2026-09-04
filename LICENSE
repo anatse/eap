@@ -1,0 +1,57 @@
+Enterprise Git Platform — Evaluation and Testing License
+
+Copyright (c) 2026 Anatoly Sementsov. All rights reserved.
+
+1. Grant of rights
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to use, copy, modify, merge, and run the Software,
+   subject to the restrictions below, solely for:
+
+   - non-production testing and evaluation,
+   - internal development, demonstration, and research, and
+   - security research and code review.
+
+2. Restrictions
+
+   a. Production and commercial use. The Software, in whole or in part,
+      MAY NOT be deployed, operated, or relied upon in production, and
+      MAY NOT be used for any commercial or revenue-generating purpose,
+      without a separate written agreement with the copyright holder.
+
+   b. Hosting as a service. The Software MAY NOT be offered to third
+      parties as a hosted or managed service (SaaS or otherwise), and
+      MAY NOT be made available for use by anyone outside the licensee's
+      own organization or the individual exercising this license.
+
+   c. Redistribution. Redistribution of the Software, in source or
+      binary form, with or without modification, is permitted only for
+      the testing and evaluation purposes described in Section 1, and
+      only if this license notice, unmodified, is included with every
+      copy.
+
+   d. No sublicensing. This license does not grant, and no recipient of
+      the Software may grant to any other party, rights beyond those
+      granted in Section 1.
+
+3. No patent grant
+
+   No patent rights are granted, expressly or by implication, under
+   this license.
+
+4. Disclaimer of warranty
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDER BE
+   LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+5. Commercial licensing
+
+   To use the Software for production or commercial purposes, contact
+   the copyright holder to negotiate a separate license.

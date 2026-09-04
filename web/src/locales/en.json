@@ -59,6 +59,10 @@
     "something_went_wrong": "Something went wrong",
     "not_found": "Not found"
   },
+  "markdown": {
+    "copy_code": "Copy code",
+    "copied": "Copied"
+  },
   "repo_nav": {
     "code": "Code",
     "history": "History",
