@@ -1292,15 +1292,18 @@ impl SpecStore {
             })
             .collect();
 
-        type TaskRow = (Option<String>, Option<String>, String, bool, i32);
+        type TaskRow = (Uuid, Option<String>, Option<String>, String, bool, i32);
         let task_rows: Vec<TaskRow> = sqlx::query_as(
-            "SELECT section, number, text, done, position FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position",
+            "SELECT id, section, number, text, done, position FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position",
         )
         .bind(id)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read spec_change_task: {e}")))?;
-        let tasks = task_rows.into_iter().map(|(section, number, text, done, _position)| ChangeTask { section, number, text, done }).collect();
+        let tasks = task_rows
+            .into_iter()
+            .map(|(task_id, section, number, text, done, _position)| ChangeTask { section, number, text, done, id: Some(task_id) })
+            .collect();
 
         Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, deltas, tasks }))
     }
@@ -1842,7 +1845,7 @@ mod tests {
             system_id,
             &[ParsedChangeInput {
                 slug: "lifecycle-test".to_string(), title: Some("Updated".to_string()), proposal: None, created_from_sha: "new-sha".to_string(), archived_at: None,
-                repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![ChangeTask { section: Some("Implementation".to_string()), number: Some("1.1".to_string()), text: "Updated lifecycle".to_string(), done: true }],
+                repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![ChangeTask { section: Some("Implementation".to_string()), number: Some("1.1".to_string()), text: "Updated lifecycle".to_string(), done: true, id: None }],
             }],
         ).await.unwrap();
         let row = store.list_repository_changes(system_id, "lifecycle-test").await.unwrap().pop().unwrap();

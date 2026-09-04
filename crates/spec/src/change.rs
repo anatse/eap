@@ -139,6 +139,19 @@ pub struct ChangeTask {
     pub number: Option<String>,
     pub text: String,
     pub done: bool,
+    /// User-reported: the checklist a human reads (this type) and the
+    /// real, adopted `agent_task` queue an implementation repository
+    /// runs against were two disconnected views of the same fact, with
+    /// no way for a caller to line one item up with the other. `None`
+    /// from the pure parser (`parse_tasks`, no database involved --
+    /// there is no stable id to give yet); `Some(spec_change_task.id)`
+    /// when read back from the store (`SpecStore::get_change`), the same
+    /// id `agent_task.spec_change_task_id` points at once a task is
+    /// adopted -- see `apps/server::spec_api::SpecChangeAdoptedTaskResponse`'s
+    /// own `spec_change_task_id`, the field this is meant to be joined
+    /// against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +308,7 @@ pub fn parse_tasks(content: &str) -> Result<Vec<ChangeTask>, ChangeParseError> {
         if tasks.len() >= MAX_TASKS {
             return Err(ChangeParseError::TooManyTasks { limit: MAX_TASKS, actual: tasks.len() + 1 });
         }
-        tasks.push(ChangeTask { section: section.clone(), number, text, done });
+        tasks.push(ChangeTask { section: section.clone(), number, text, done, id: None });
     }
     Ok(tasks)
 }
