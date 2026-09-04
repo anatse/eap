@@ -166,8 +166,8 @@ export function AgentActivityPage() {
                     <span className="font-mono">{focusResourceRef}</span>
                   </>
                 )}
-                {focusTask && <span>{t("agent_activity_page.filtered_by_task", { defaultValue: "Filtered to one specification task" })}</span>}
-                {focusRun && !focusTask && !hasFocus && <span>{t("agent_activity_page.filtered_by_run", { defaultValue: "Filtered to one agent run" })}</span>}
+                {focusTask && <span>{t("agent_activity_page.filtered_by_task")}</span>}
+                {focusRun && !focusTask && !hasFocus && <span>{t("agent_activity_page.filtered_by_run")}</span>}
                 <Link to={`/repos/${repoId}/agent-activity`} className="text-primary hover:underline">
                   {t("agent_activity_page.show_all_activity")}
                 </Link>
@@ -200,7 +200,7 @@ export function AgentActivityPage() {
               {otherEntries.length > 0 && (
                 <section aria-labelledby="other-activity-heading">
                   <h2 id="other-activity-heading" className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    {t("agent_activity_page.other_activity", { defaultValue: "Not tied to a run" })}
+                    {t("agent_activity_page.other_activity")}
                   </h2>
                   <Card className="divide-y p-0">
                     {otherEntries.map((entry) => (
@@ -228,7 +228,7 @@ export function AgentActivityPage() {
               {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} />}
               {selectedEntry && <ActivityEntryDetail entry={selectedEntry} currentUser={currentUser} t={t} i18n={i18n} repoId={repoId} />}
               {!selectedRun && !selectedEntry && ((filteredRuns?.length ?? 0) > 0 || otherEntries.length > 0) && (
-                <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint", { defaultValue: "Select an item on the left to see its detail here." })}</Card>
+                <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint")}</Card>
               )}
             </div>
           </div>
