@@ -10611,6 +10611,10 @@ mod tests {
             let fetched = fetched.as_object_mut().unwrap();
             fetched.remove("stacked_on");
             fetched.remove("children");
+            // The detail route also exposes the live mergeability decision;
+            // it is intentionally absent from the flat POST/list response.
+            assert_eq!(fetched["mergeability"]["status"], "UNKNOWN");
+            fetched.remove("mergeability");
             assert_eq!(serde_json::Value::Object(fetched.clone()), created);
 
             let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
