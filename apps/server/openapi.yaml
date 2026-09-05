@@ -1463,6 +1463,13 @@ paths:
           schema:
             type: string
             enum: [open, in_progress, done, cancelled]
+        - name: merge_request_id
+          in: query
+          required: false
+          description: Narrow to the tasks linked to one merge request (backlog item 10) — backs the MR detail page's own Tasks tab. Combines with status.
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: The tasks.
@@ -5709,6 +5716,11 @@ components:
           type: string
           enum: [low, normal, high, urgent]
           description: Defaults to normal.
+        merge_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Ties this task to a merge request in this same repository (backlog item 10) — a reviewer's concrete follow-up, not just a comment. evaluateMergeGate refuses to merge while this task (or any other tied to it) is still open.
     PatchTaskRequest:
       type: object
       properties:
@@ -5769,6 +5781,11 @@ components:
           format: uuid
           nullable: true
           description: System change execution row, when this queue item was adopted.
+        merge_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Set when this task is a reviewer follow-up tied to one specific merge request (backlog item 10).
     SpecChangeAdoptionResponse:
       type: object
       required: [repo_id, repository_change_id, repository_change_status, tasks]

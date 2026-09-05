@@ -1077,7 +1077,25 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
         let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
         let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
-        Ok(metadata::merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false))
+        let mut decision = metadata::merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
+
+        // Backlog item 10 (tasks/improve_25-08.md): mirrors
+        // `apps/server::merge_requests::evaluate_merge_gate_for`'s own
+        // identical append -- this crate cannot call that function (wrong
+        // dependency direction), so the check is duplicated here against
+        // the same shared `agent_tasks` repository, same reasoning as
+        // this method's own doc comment above.
+        let linked_tasks = self
+            .agent_tasks
+            .list_for_merge_request(mr.id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
+        for task in linked_tasks.into_iter().filter(|t| !matches!(t.status, metadata::AgentTaskStatus::Done | metadata::AgentTaskStatus::Cancelled)) {
+            decision.allowed = false;
+            decision.reasons.push(format!("linked task not yet closed: {}", task.title));
+        }
+
+        Ok(decision)
     }
 
     /// `openspec/changes/mr-mergeability-status` (REQ-CR-001/002/005/006).
@@ -4658,6 +4676,9 @@ pub struct AgentTaskOutput {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub spec_change_task_id: Option<Uuid>,
     pub repository_change_id: Option<Uuid>,
+    /// Backlog item 10 (tasks/improve_25-08.md): set when this task is a
+    /// reviewer follow-up tied to one specific merge request.
+    pub merge_request_id: Option<Uuid>,
 }
 
 impl From<AgentTask> for AgentTaskOutput {
@@ -4676,6 +4697,7 @@ impl From<AgentTask> for AgentTaskOutput {
             created_at: t.created_at,
             spec_change_task_id: t.spec_change_task_id,
             repository_change_id: t.repository_change_id,
+            merge_request_id: t.merge_request_id,
         }
     }
 }
@@ -4693,6 +4715,13 @@ pub struct CreateTaskParams {
     /// One of `low`, `normal`, `high`, `urgent`. Defaults to `normal`.
     #[serde(default = "default_task_priority")]
     pub priority: String,
+    /// Backlog item 10 (tasks/improve_25-08.md): ties this task to a
+    /// merge request in the same repo. Mirrors REST's `create_task`
+    /// linking, checked with the same `owned_mr` scoping every other MR
+    /// lookup here uses (any status accepted -- linking a task to an
+    /// already-merged/closed MR is harmless bookkeeping, not an error).
+    #[serde(default)]
+    pub merge_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
@@ -7619,10 +7648,13 @@ impl AgentGateway {
         let priority = AgentTaskPriority::parse(&params.priority).map_err(|_| {
             McpError::invalid_request(format!("priority must be one of low/normal/high/urgent, got {:?}", params.priority), None)
         })?;
+        if let Some(mr_id) = params.merge_request_id {
+            self.owned_mr(repo_id, mr_id).await?;
+        }
 
         let task = self
             .agent_tasks
-            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject)
+            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id)
             .await
             .map_err(Self::map_task_error)?;
         Ok(Json(task.into()))

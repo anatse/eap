@@ -81,6 +81,10 @@ pub struct AgentTaskResponse {
     pub updated_at: DateTime<Utc>,
     pub spec_change_task_id: Option<Uuid>,
     pub repository_change_id: Option<Uuid>,
+    /// Backlog item 10 (tasks/improve_25-08.md): set when this task is a
+    /// reviewer follow-up tied to one specific merge request, not just an
+    /// ordinary queue entry.
+    pub merge_request_id: Option<Uuid>,
 }
 
 impl From<AgentTask> for AgentTaskResponse {
@@ -100,6 +104,7 @@ impl From<AgentTask> for AgentTaskResponse {
             updated_at: t.updated_at,
             spec_change_task_id: t.spec_change_task_id,
             repository_change_id: t.repository_change_id,
+            merge_request_id: t.merge_request_id,
         }
     }
 }
@@ -117,6 +122,13 @@ pub struct CreateTaskRequest {
     pub description: String,
     #[serde(default = "default_priority")]
     pub priority: String,
+    /// Backlog item 10 (tasks/improve_25-08.md): ties this task to one
+    /// merge request in this same repo -- a reviewer's concrete follow-up,
+    /// not just a comment. `merge_requests::evaluate_merge_gate_for`
+    /// refuses to merge that MR while this task (or any other tied to it)
+    /// is still open.
+    #[serde(default)]
+    pub merge_request_id: Option<Uuid>,
 }
 
 fn default_priority() -> String {
@@ -139,8 +151,18 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(p) => p,
         Err(response) => return response,
     };
+    if let Some(mr_id) = req.merge_request_id {
+        // Same scoping check `merge_requests.rs::get_owned` uses -- a task
+        // must not be linkable to an MR the caller only reached by guessing
+        // a UUID from a different repo.
+        match state.merge_requests.get(mr_id).await {
+            Ok(mr) if mr.target_repo_id == repo_id => {}
+            Ok(_) => return (StatusCode::BAD_REQUEST, "merge_request_id does not belong to this repository").into_response(),
+            Err(e) => return error_response(e),
+        }
+    }
 
-    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject).await {
+    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id).await {
         Ok(task) => (StatusCode::CREATED, Json(AgentTaskResponse::from(task))).into_response(),
         Err(e) => error_response(e),
     }
@@ -149,11 +171,16 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
 #[derive(Debug, Deserialize)]
 pub struct ListTasksQuery {
     pub status: Option<String>,
+    /// Backlog item 10 (tasks/improve_25-08.md): narrow to the tasks
+    /// linked to one merge request -- backs the MR detail page's own
+    /// Tasks tab. Combines with `status` (both apply).
+    pub merge_request_id: Option<Uuid>,
 }
 
 /// `GET /repos/{id}/tasks` -- `read`. `?status=open` (or
-/// `in_progress`/`done`/`cancelled`) narrows to one state; omitted lists
-/// every task regardless of state.
+/// `in_progress`/`done`/`cancelled`) narrows to one state; `?merge_request_id=`
+/// narrows to one linked MR (both may be combined); either omitted lists
+/// every task regardless of that dimension.
 pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<ListTasksQuery>) -> Response {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
@@ -164,6 +191,18 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         Some(Err(_)) => return (StatusCode::BAD_REQUEST, "status must be one of open/in_progress/done/cancelled").into_response(),
         None => None,
     };
+    if let Some(mr_id) = query.merge_request_id {
+        let tasks = match state.agent_tasks.list_for_merge_request(mr_id).await {
+            Ok(tasks) => tasks,
+            Err(e) => return error_response(e),
+        };
+        // Defense in depth: `create_task` already refuses to link a task to
+        // an MR outside this repo, so this filter should never trim
+        // anything in practice -- but the route is repo-scoped and must
+        // stay that way even if that invariant is ever violated.
+        let tasks: Vec<_> = tasks.into_iter().filter(|t| t.repo_id == repo_id && status.is_none_or(|s| t.status == s)).collect();
+        return Json(tasks.into_iter().map(AgentTaskResponse::from).collect::<Vec<_>>()).into_response();
+    }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
         Ok(tasks) => Json(tasks.into_iter().map(AgentTaskResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),

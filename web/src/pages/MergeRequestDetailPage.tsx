@@ -1,9 +1,30 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, CircleDot, GitCommitHorizontal, GitMerge, Layers, Loader2, MessageSquare, XCircle } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  CircleCheck,
+  CircleDashed,
+  CircleDot,
+  CircleX,
+  GitCommitHorizontal,
+  GitMerge,
+  Layers,
+  ListTodo,
+  Loader2,
+  MessageSquare,
+  Play,
+  Plus,
+  Undo2,
+  XCircle,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import {
+  cancelTask,
+  claimTask,
   closeMergeRequest,
+  completeTask,
+  createTask,
   deleteBranch,
   getCurrentUser,
   getMergeRequest,
@@ -12,10 +33,13 @@ import {
   getMrDiff,
   listCheckRuns,
   listReviews,
+  listTasksForMergeRequest,
   markMergeRequestReady,
   mergeMergeRequest,
   MergeFailureError,
+  releaseTask,
   submitReview,
+  type AgentTaskInfo,
   type CheckRunInfo,
   type CommitComment,
   type CommitInfo,
@@ -34,8 +58,12 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbP
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 
 /// User-requested: "delete branch on merge" must remember its own value
 /// per user + repository, not reset to unchecked on every visit. No
@@ -58,7 +86,7 @@ const CHECK_ICON: Record<string, React.ReactNode> = {
   failure: <XCircle className="size-3.5 text-red-600" />,
 };
 
-const TABS = ["overview", "diff", "commits", "builds"] as const;
+const TABS = ["overview", "diff", "commits", "builds", "tasks"] as const;
 type Tab = (typeof TABS)[number];
 
 function firstLine(message: string): string {
@@ -102,12 +130,21 @@ export function MergeRequestDetailPage() {
   const [commits, setCommits] = useState<CommitInfo[] | null>(null);
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);
+  const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [reviewPending, setReviewPending] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [deleteBranchOnMerge, setDeleteBranchOnMerge] = useState(false);
+  // Backlog item 10 (tasks/improve_25-08.md): the create-task dialog is
+  // shared between the Tasks tab's own "New task" button (empty prefill)
+  // and each comment's "Convert to task" action (prefilled from that
+  // comment's own body) -- one dialog, two entry points, matching
+  // `RepoBranchesPage`'s own "same dialog, a null default vs. a specific
+  // row's own value" shape for `CreateBranchDialog`.
+  const [createTaskOpen, setCreateTaskOpen] = useState(false);
+  const [createTaskPrefill, setCreateTaskPrefill] = useState<{ title: string; description: string }>({ title: "", description: "" });
 
   useEffect(() => {
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
@@ -135,22 +172,37 @@ export function MergeRequestDetailPage() {
   async function load() {
     setError(null);
     try {
-      const [mrData, reviewsData, commitsData, commentsData] = await Promise.all([
+      const [mrData, reviewsData, commitsData, commentsData, tasksData] = await Promise.all([
         getMergeRequest(repoId, mrId),
         listReviews(repoId, mrId),
         getMrCommits(repoId, mrId),
         getMrComments(repoId, mrId),
+        listTasksForMergeRequest(repoId, mrId),
       ]);
       setMr(mrData);
       setReviews(reviewsData);
       setCommits(commitsData);
       setComments(commentsData);
+      setTasks(tasksData);
       const diffData = await getMrDiff(repoId, mrId);
       setDiff(diffData);
       setCheckRuns(await listCheckRuns(repoId, diffData.source_oid));
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function reloadTasks() {
+    setTasks(await listTasksForMergeRequest(repoId, mrId));
+    // A task closing/opening changes whether the gate blocks the merge --
+    // re-fetch the MR detail too so the mergeability badge/alert stay
+    // truthful without a manual page refresh.
+    setMr(await getMergeRequest(repoId, mrId));
+  }
+
+  function openCreateTaskDialog(prefill: { title: string; description: string } = { title: "", description: "" }) {
+    setCreateTaskPrefill(prefill);
+    setCreateTaskOpen(true);
   }
 
   useEffect(() => {
@@ -414,6 +466,10 @@ export function MergeRequestDetailPage() {
                 {t("mr_detail_page.tab_builds")}
                 {checkRuns && checkRuns.length > 0 ? ` (${checkRuns.length})` : ""}
               </TabsTrigger>
+              <TabsTrigger value="tasks">
+                {t("mr_detail_page.tab_tasks")}
+                {tasks && tasks.length > 0 ? ` (${tasks.length})` : ""}
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="overview">
@@ -426,6 +482,12 @@ export function MergeRequestDetailPage() {
                 checkRuns={checkRuns}
                 reviewPending={reviewPending}
                 onReview={(state) => void submit(state)}
+                onConvertToTask={(comment) =>
+                  openCreateTaskDialog({
+                    title: firstLine(comment.body).slice(0, 120),
+                    description: comment.file_path ? `${comment.file_path}:${comment.line}\n\n${comment.body}` : comment.body,
+                  })
+                }
               />
             </TabsContent>
 
@@ -447,7 +509,20 @@ export function MergeRequestDetailPage() {
             <TabsContent value="builds">
               <CheckRunsPanel checkRuns={checkRuns} />
             </TabsContent>
+
+            <TabsContent value="tasks">
+              <TasksTab repoId={repoId} tasks={tasks} onReload={reloadTasks} onNewTask={() => openCreateTaskDialog()} />
+            </TabsContent>
           </Tabs>
+
+          <CreateMrTaskDialog
+            repoId={repoId}
+            mrId={mrId}
+            open={createTaskOpen}
+            initial={createTaskPrefill}
+            onOpenChange={setCreateTaskOpen}
+            onCreated={reloadTasks}
+          />
         </>
       )}
     </div>
@@ -495,6 +570,7 @@ function OverviewTab({
   checkRuns,
   reviewPending,
   onReview,
+  onConvertToTask,
 }: {
   repoId: string;
   mr: MergeRequestDetail;
@@ -504,6 +580,7 @@ function OverviewTab({
   checkRuns: CheckRunInfo[] | null;
   reviewPending: boolean;
   onReview: (state: "approved" | "changes_requested") => void;
+  onConvertToTask: (comment: CommitComment) => void;
 }) {
   const { t } = useTranslation();
   const activity = buildActivity(commits, comments, checkRuns, reviews);
@@ -534,7 +611,7 @@ function OverviewTab({
         {activity && activity.length > 0 && (
           <ul className="flex flex-col gap-3">
             {activity.map((event) => (
-              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} event={event} />
+              <ActivityRow key={`${event.kind}-${activityKey(event)}`} repoId={repoId} event={event} onConvertToTask={onConvertToTask} />
             ))}
           </ul>
         )}
@@ -556,7 +633,7 @@ function activityKey(event: ActivityEvent): string {
   }
 }
 
-function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }) {
+function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event: ActivityEvent; onConvertToTask: (comment: CommitComment) => void }) {
   const { t, i18n } = useTranslation();
   const at = new Date(event.at);
 
@@ -597,6 +674,9 @@ function ActivityRow({ repoId, event }: { repoId: string; event: ActivityEvent }
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
         </div>
+        <Button variant="ghost" size="sm" title={t("mr_detail_page.convert_to_task")} onClick={() => onConvertToTask(event.comment)}>
+          <ListTodo className="size-3.5" />
+        </Button>
         <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
           {at.toLocaleString(i18n.language)}
         </span>
@@ -683,5 +763,209 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
         {commits.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("mr_detail_page.no_commits_ahead")}</li>}
       </ul>
     </Card>
+  );
+}
+
+/// Backlog item 10 (tasks/improve_25-08.md): "показывать список таких
+/// задач в MR отдельно" -- a dedicated list, separate from the combined
+/// Activity feed, of every `agent_task` linked to this merge request.
+/// Row actions mirror `RepoTasksPage`'s own claim/complete/release/cancel
+/// buttons exactly (same backing store, same state machine); no edit/
+/// delete here -- those stay a `RepoTasksPage`-only capability, this tab
+/// is about tracking a linked follow-up through to closed, not managing
+/// the task queue in general.
+function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; tasks: AgentTaskInfo[] | null; onReload: () => Promise<void>; onNewTask: () => void }) {
+  const { t } = useTranslation();
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(taskId: string, action: (repoId: string, taskId: string) => Promise<AgentTaskInfo>) {
+    setError(null);
+    setPending(taskId);
+    try {
+      await action(repoId, taskId);
+      await onReload();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  if (tasks === null) {
+    return (
+      <div className="flex flex-col gap-2">
+        {[...Array(2)].map((_, i) => (
+          <Skeleton key={i} className="h-16 w-full rounded-lg" />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex justify-end">
+        <Button size="sm" variant="outline" onClick={onNewTask}>
+          <Plus className="size-3.5" />
+          {t("mr_detail_page.new_task")}
+        </Button>
+      </div>
+
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      <Card className="p-0">
+        <ul className="divide-y">
+          {tasks.map((task) => (
+            <li key={task.id} className="flex items-start gap-3 px-4 py-3">
+              <TaskStatusIcon status={task.status} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{task.title}</span>
+                  {task.claimed_by && (
+                    <span className="text-xs text-muted-foreground">
+                      {t("mr_detail_page.claimed_by")} <span className="font-mono">{task.claimed_by}</span>
+                    </span>
+                  )}
+                </div>
+                {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {task.status === "open" && (
+                  <Button variant="ghost" size="sm" title={t("mr_detail_page.claim")} disabled={pending === task.id} onClick={() => void run(task.id, claimTask)}>
+                    <Play className="size-3.5" />
+                  </Button>
+                )}
+                {task.status === "in_progress" && (
+                  <>
+                    <Button variant="ghost" size="sm" title={t("mr_detail_page.complete")} disabled={pending === task.id} onClick={() => void run(task.id, completeTask)}>
+                      <CircleCheck className="size-3.5" />
+                    </Button>
+                    <Button variant="ghost" size="sm" title={t("mr_detail_page.release")} disabled={pending === task.id} onClick={() => void run(task.id, releaseTask)}>
+                      <Undo2 className="size-3.5" />
+                    </Button>
+                  </>
+                )}
+                {(task.status === "open" || task.status === "in_progress") && (
+                  <Button variant="ghost" size="sm" title={t("mr_detail_page.cancel")} disabled={pending === task.id} onClick={() => void run(task.id, cancelTask)}>
+                    <CircleX className="size-3.5" />
+                  </Button>
+                )}
+              </div>
+            </li>
+          ))}
+          {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("mr_detail_page.no_tasks")}</li>}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
+function TaskStatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
+  switch (status) {
+    case "open":
+      return <CircleDashed className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
+    case "in_progress":
+      return <Loader2 className="mt-0.5 size-4 shrink-0 text-blue-600" />;
+    case "done":
+      return <CircleCheck className="mt-0.5 size-4 shrink-0 text-green-600" />;
+    case "cancelled":
+      return <CircleX className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
+  }
+}
+
+/// Shared by the Tasks tab's own "New task" button (empty `initial`) and
+/// each comment's "Convert to task" action (`initial` prefilled from that
+/// comment's own body) -- see `MergeRequestDetailPage`'s own state comment
+/// for why this is one dialog, not two.
+function CreateMrTaskDialog({
+  repoId,
+  mrId,
+  open,
+  initial,
+  onOpenChange,
+  onCreated,
+}: {
+  repoId: string;
+  mrId: string;
+  open: boolean;
+  initial: { title: string; description: string };
+  onOpenChange: (open: boolean) => void;
+  onCreated: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(initial.title);
+  const [description, setDescription] = useState(initial.description);
+  const [priority, setPriority] = useState<AgentTaskInfo["priority"]>("normal");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setTitle(initial.title);
+      setDescription(initial.description);
+      setPriority("normal");
+      setError(null);
+    }
+    // `initial` is a fresh object per open -- comparing its own fields, not
+    // its identity, is what actually matters here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initial.title, initial.description]);
+
+  async function submit() {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await createTask(repoId, title.trim(), description, priority, mrId);
+      onOpenChange(false);
+      await onCreated();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("mr_detail_page.create_task_dialog.title")}</DialogTitle>
+        </DialogHeader>
+        <div className="flex flex-col gap-3">
+          <Input placeholder={t("mr_detail_page.create_task_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Textarea
+            placeholder={t("mr_detail_page.create_task_dialog.description_placeholder")}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="min-h-20"
+          />
+          <Select value={priority} onValueChange={(v) => setPriority(v as AgentTaskInfo["priority"])}>
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="low">{t("repo_tasks_page.priority_low")}</SelectItem>
+              <SelectItem value="normal">{t("repo_tasks_page.priority_normal")}</SelectItem>
+              <SelectItem value="high">{t("repo_tasks_page.priority_high")}</SelectItem>
+              <SelectItem value="urgent">{t("repo_tasks_page.priority_urgent")}</SelectItem>
+            </SelectContent>
+          </Select>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+        <DialogFooter>
+          <Button onClick={() => void submit()} disabled={submitting || !title.trim()}>
+            {submitting ? t("mr_detail_page.create_task_dialog.creating") : t("mr_detail_page.create_task_dialog.create")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -283,6 +283,7 @@
     "tab_diff": "Дифф",
     "tab_commits": "Коммиты",
     "tab_builds": "Сборки",
+    "tab_tasks": "Задачи",
     "description": "Описание",
     "no_description": "Без описания.",
     "activity": "Активность",
@@ -296,7 +297,22 @@
     "requested_changes": "запросил(а) изменения",
     "no_commits_ahead": "Нет коммитов впереди целевой ветки.",
     "committed": "закоммитил(а)",
-    "view_commit": "Просмотреть коммит {{sha}}"
+    "view_commit": "Просмотреть коммит {{sha}}",
+    "convert_to_task": "Преобразовать в задачу",
+    "new_task": "Новая задача",
+    "no_tasks": "К этому merge request не привязано ни одной задачи.",
+    "claim": "Взять в работу",
+    "complete": "Завершить",
+    "release": "Освободить",
+    "cancel": "Отменить",
+    "claimed_by": "В работе у",
+    "create_task_dialog": {
+      "title": "Новая задача",
+      "title_placeholder": "Название",
+      "description_placeholder": "Описание",
+      "create": "Создать",
+      "creating": "Создание…"
+    }
   },
   "repo_access_page": {
     "direct_on_this_repo": "Напрямую на этом репозитории",
