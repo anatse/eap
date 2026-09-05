@@ -30,7 +30,9 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
   const [blockDirectPush, setBlockDirectPush] = useState(false);
   const [blockForcePush, setBlockForcePush] = useState(true);
   const [requiredApprovals, setRequiredApprovals] = useState(0);
+  const [requiredHumanApprovals, setRequiredHumanApprovals] = useState(0);
   const [allowedPushers, setAllowedPushers] = useState("");
+  const [requiredCheckContexts, setRequiredCheckContexts] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   async function load() {
@@ -52,19 +54,23 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
     setSubmitting(true);
     setError(null);
     try {
-      const allowedPushersList = allowedPushers
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
+      const splitList = (s: string) =>
+        s
+          .split(",")
+          .map((v) => v.trim())
+          .filter((v) => v.length > 0);
       await createBranchProtectionRule(repoId, {
         pattern: pattern.trim(),
         blockDirectPush,
         blockForcePush,
         requiredApprovals,
-        allowedPushers: allowedPushersList,
+        requiredHumanApprovals,
+        allowedPushers: splitList(allowedPushers),
+        requiredCheckContexts: splitList(requiredCheckContexts),
       });
       setPattern("");
       setAllowedPushers("");
+      setRequiredCheckContexts("");
       await load();
     } catch (e) {
       setError(String(e));
@@ -104,9 +110,17 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
               {r.required_approvals > 0 && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.approvals", { count: r.required_approvals })}</span>
               )}
+              {r.required_human_approvals > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("branch_protection_panel.human_approvals", { count: r.required_human_approvals })}</span>
+              )}
               {r.allowed_pushers.length > 0 && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs" title={r.allowed_pushers.join(", ")}>
                   {t("branch_protection_panel.restricted_to_pushers", { count: r.allowed_pushers.length })}
+                </span>
+              )}
+              {r.required_check_contexts.length > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs" title={r.required_check_contexts.join(", ")}>
+                  {t("branch_protection_panel.required_checks", { count: r.required_check_contexts.length })}
                 </span>
               )}
               <Button variant="ghost" size="sm" title={t("branch_protection_panel.remove_rule")} onClick={() => void remove(r.id)}>
@@ -131,6 +145,14 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
               {d.block_force_push && <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.no_force_push")}</span>}
               {d.required_approvals > 0 && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.approvals", { count: d.required_approvals })}</span>
+              )}
+              {d.required_human_approvals > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("branch_protection_panel.human_approvals", { count: d.required_human_approvals })}</span>
+              )}
+              {d.required_check_contexts.length > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs" title={d.required_check_contexts.join(", ")}>
+                  {t("branch_protection_panel.required_checks", { count: d.required_check_contexts.length })}
+                </span>
               )}
               {d.shadowed_by_repo_rule && (
                 <Badge variant="outline" className="text-[10px]">
@@ -162,11 +184,27 @@ export function BranchProtectionPanel({ repoId }: { repoId: string }) {
             className="h-7 w-16"
           />
         </label>
+        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          {t("branch_protection_panel.human_approvals_required")}
+          <Input
+            type="number"
+            min={0}
+            value={requiredHumanApprovals}
+            onChange={(e) => setRequiredHumanApprovals(Math.max(0, Number(e.target.value)))}
+            className="h-7 w-16"
+          />
+        </label>
         <Input
           placeholder={t("branch_protection_panel.allowed_pushers_placeholder")}
           value={allowedPushers}
           onChange={(e) => setAllowedPushers(e.target.value)}
           className="w-72"
+        />
+        <Input
+          placeholder={t("branch_protection_panel.required_check_contexts_placeholder")}
+          value={requiredCheckContexts}
+          onChange={(e) => setRequiredCheckContexts(e.target.value)}
+          className="w-72 font-mono"
         />
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !pattern.trim()}>
           <ShieldPlus className="size-3.5" />
