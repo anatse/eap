@@ -23,10 +23,11 @@ fn default_embedding_intra_threads() -> usize {
 /// recovery of absent projections while avoiding an operator-surprising full
 /// replay on every ordinary restart. Freshness/coverage checks that make the
 /// distinction between `missing` and `full` exact are added by task 3.2.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum IntelligenceBackfillMode {
     Off,
+    #[default]
     Missing,
     Full,
 }
@@ -77,12 +78,6 @@ impl OutboxTimingConfig {
             ));
         }
         Ok(())
-    }
-}
-
-impl Default for IntelligenceBackfillMode {
-    fn default() -> Self {
-        Self::Missing
     }
 }
 
