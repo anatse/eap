@@ -425,7 +425,6 @@ async fn build_state(
     let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
 
     AppState {
-        backfill_registry: state::new_backfill_registry(),
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
         // no-ops for any repo that isn't a fork (no marker file, no
         // fallback attempted), so this composition root never needs to
@@ -517,6 +516,20 @@ const REPO_ADDRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 /// NF-34: real backend selection from `AppConfig::blob_store_*`, matching
 /// `RegionRole::parse`'s own "free text, parsed once, an unrecognized
 /// value is a real loud startup failure" convention.
+///
+/// Backlog item 6 (`tasks/impove_05_09.md`): `panic`/`unwrap_used` are
+/// crate-wide `deny`s (`Cargo.toml`'s own `[lints.clippy]`) aimed at
+/// request-handling code, where a panic is a live incident. This
+/// function, `main`, `async_main`, and `audit::spawn_consumer_with_offset_reset`
+/// are the one real exception this codebase has always relied on: boot-
+/// time misconfiguration (`main`'s own doc comments on each site explain
+/// exactly what's unrecoverable and why) should fail loudly before the
+/// process ever starts serving a single request, not limp along with a
+/// half-built `AppState`. Explicitly allowed here rather than silently
+/// exempted — see `authn.rs`'s own `#[allow(clippy::result_large_err)]`
+/// doc for this codebase's general policy on when a deny gets a
+/// documented, scoped override instead of a real refactor.
+#[allow(clippy::panic, clippy::unwrap_used)]
 fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
     match cfg.blob_store_backend.as_str() {
         "s3" => storage::BlobStoreConfig::S3(storage::S3Config {
@@ -531,8 +544,23 @@ fn blob_store_config_from(cfg: &AppConfig) -> storage::BlobStoreConfig {
     }
 }
 
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
 fn main() {
     let cfg = AppConfig::load().expect("failed to load config");
+    // Backlog item 6 (`tasks/impove_05_09.md`): `AppConfig::validate`
+    // (the outbox timing range checks) existed but was never actually
+    // called anywhere -- a real gap only clippy's own dead-code lint
+    // surfaced, once this file's test module could finally compile far
+    // enough to be checked (see this module's own doc for why it
+    // couldn't before). A bad `APP_OUTBOX_*` value should fail loudly
+    // here, same as every other startup precondition in this function,
+    // not silently misbehave once the relay actually starts running.
+    if let Err(error) = cfg.validate() {
+        panic!("invalid configuration: {error}");
+    }
     let worker_threads = cfg.tokio_worker_threads.max(1);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
@@ -542,6 +570,10 @@ fn main() {
         .block_on(async_main(cfg));
 }
 
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
 async fn async_main(cfg: AppConfig) {
     // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
     // `validate_proposed_change`) panics ("Could not automatically
@@ -1278,6 +1310,14 @@ fn build_app(state: AppState) -> Router {
         .route("/systems/{id}/spec/changes/{slug}/tasks", get(spec_api::get_spec_change_tasks))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
+        // Backlog item 6 (tasks/impove_05_09.md): task 1.7's own
+        // `merge_change_set` was fully implemented and documented in
+        // openapi.yaml (`mergeChangeSet`) but never actually registered
+        // as a route -- a real gap only clippy's dead-code lint surfaced,
+        // once this crate's own compile chain could finally reach this
+        // far (see `main.rs`'s own test-module doc for why it couldn't
+        // before).
+        .route("/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", post(spec_api::merge_change_set))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
         .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
         // P1-13: paginated audit-event query API (`audit.rs`).
@@ -1533,6 +1573,10 @@ struct TracingGuards {
 /// continue yet; every trace here starts fresh at this process's own
 /// boundary. A real, scoped-but-deferred future addition, not an
 /// oversight.
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
 fn init_tracing(cfg: &AppConfig) -> TracingGuards {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithTonicConfig};
@@ -1601,7 +1645,24 @@ fn init_tracing(cfg: &AppConfig) -> TracingGuards {
     TracingGuards { _tracer_provider: Some(tracer_provider), _logger_provider: Some(logger_provider) }
 }
 
+// Backlog item 6 (tasks/impove_05_09.md): every other module's own test
+// block in this crate (~35 of them) already carries this exact allow with
+// a comment pointing back *here* for the explanation -- this project's
+// test setup panics loudly on its own precondition failures by design
+// (a fixture that can't create its own tempdir, a response the test
+// itself just asserted was `StatusCode::OK` failing to parse as the JSON
+// shape it expects, ...); that is the *correct* behavior for a test, not
+// a live incident `[lints.clippy]`'s crate-wide `deny` was written to
+// catch in real request-handling code. This module -- the one every
+// other one's comment names -- never actually had the allow applied to
+// itself, which nothing could catch: `cargo clippy -p server` failing
+// early enough to reach this file's own ~20k lines of test code required
+// its dependencies (`agentgw`, `intelligence`) to compile clean first,
+// which they didn't until backlog items 6 and 10's own fixes landed
+// (`tasks/impove_05_09.md`) -- so this gap was invisible behind two
+// upstream compile failures for as long as they existed.
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::events::RepositoryUpdated;
@@ -1778,6 +1839,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}/tasks", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", body: Some("{}") },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/requirement-ids", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
@@ -10676,6 +10738,61 @@ mod tests {
         }
     }
 
+    /// Backlog item 6 (tasks/impove_05_09.md): `spec_api::merge_change_set`
+    /// (task 1.7, REQ-AGENT-SDD-022) was fully implemented and documented
+    /// in openapi.yaml (`mergeChangeSet`) but never actually registered as
+    /// a route -- a real gap only clippy's own dead-code lint surfaced,
+    /// once this crate's test target could finally compile far enough to
+    /// be checked at all. This proves the wiring itself: a real HTTP call
+    /// against a real System reaches the real handler (not axum's own
+    /// route-not-found, and not an auth rejection), which is as far as a
+    /// minimal fixture can prove without building out a full coordinated
+    /// change set (spec change + snapshot + agent_workspace rows across
+    /// several repositories) just to test routing.
+    mod merge_change_set_routing_test {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}_{}", Uuid::new_v4().simple())
+        }
+
+        async fn create_system_org(state: &AppState, owner: &str) -> common::OrgId {
+            let id = common::OrgId::generate();
+            state.organizations.create_organization(id, None, "System", common::OrgSlug::new(unique("system")).unwrap()).await.unwrap();
+            state.organizations.update_project_fields(id, metadata::OrgKind::System, None).await.unwrap();
+            bind_and_invalidate(state, id, owner, metadata::Role::Owner, metadata::Effect::Allow).await;
+            id
+        }
+
+        #[tokio::test]
+        async fn the_route_is_wired_and_reaches_the_real_handler() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let system_id = create_system_org(&state, "alice").await;
+            let app = build_app(state);
+
+            let (status, body) = post_empty_as(
+                &app,
+                Some(&alice),
+                &format!("/systems/{}/spec/changes/nonexistent-slug/workspaces/{}/merge", system_id.as_uuid(), Uuid::new_v4()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "a real 404 from the handler's own logic, not axum's route-not-found, proves the route is really wired: {body}");
+            assert!(body.as_str().unwrap_or_default().contains("nonexistent-slug"), "the handler's own real not-found message should be visible: {body}");
+
+            // Unauthenticated -> 401, same authz gate every other System
+            // write route uses.
+            let (status, _) = post_empty_as(
+                &app,
+                None,
+                &format!("/systems/{}/spec/changes/nonexistent-slug/workspaces/{}/merge", system_id.as_uuid(), Uuid::new_v4()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
     // ------------------------------------------------------------------
     // P2-4 — Merge Request lifecycle: schema + REST API + real merge.
     //
@@ -17034,7 +17151,7 @@ mod tests {
             .await
             .unwrap();
 
-        let passages = vec![
+        let passages = [
             "passage: file src/session.rs\nReject a stale authentication session while allowing a current session to continue.".to_string(),
             "passage: file src/billing.rs\nRender a monthly invoice as a downloadable PDF document.".to_string(),
         ];

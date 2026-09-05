@@ -18,39 +18,11 @@ use metadata::{
     TaskTrackerConnector, ContextPackRepository,
 };
 use secrets::SecretStore;
-use serde::Serialize;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use storage::RepositoryStorage;
-use tokio::sync::RwLock;
-
-/// One observable startup replay.  This is intentionally an operational
-/// read-model: it describes the work currently being done by this process,
-/// while the semantic coverage table remains the durable source of freshness.
-#[derive(Clone, Debug, Serialize)]
-pub struct BackfillProgress {
-    pub name: String,
-    pub reason: String,
-    pub mode: String,
-    pub stage: String,
-    pub processed: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub error: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-pub type BackfillRegistry = Arc<RwLock<BTreeMap<String, BackfillProgress>>>;
-
-pub fn new_backfill_registry() -> BackfillRegistry {
-    Arc::new(RwLock::new(BTreeMap::new()))
-}
 
 #[derive(Clone)]
 pub struct AppState {
-    /// Per-process operational state for startup index backfills.
-    pub backfill_registry: BackfillRegistry,
     pub storage: Arc<dyn RepositoryStorage>,
     pub git_backend: Arc<dyn GitBackend>,
     pub metadata: Arc<dyn MetadataRepository>,

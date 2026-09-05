@@ -84,6 +84,12 @@ pub fn spawn_consumer_from_latest(brokers: &str, db_pool: PgPool, group_id: &str
     spawn_consumer_with_offset_reset(brokers, db_pool, group_id, "latest")
 }
 
+/// Backlog item 6 (`tasks/impove_05_09.md`): boot-time wiring failure
+/// (the Kafka client itself can't be constructed) -- see
+/// `main.rs::blob_store_config_from`'s own doc for why this codebase
+/// allows `panic`/`unwrap_used` here rather than silencing the deny
+/// project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
 fn spawn_consumer_with_offset_reset(brokers: &str, db_pool: PgPool, group_id: &str, offset_reset: &str) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
