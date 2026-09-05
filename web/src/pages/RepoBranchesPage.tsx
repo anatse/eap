@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, GitBranch, GitBranchPlus, Plus, Star, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { type BranchInfo, createBranch, deleteBranch, listBranches, setDefaultBranch } from "@/api";
+import { BranchGraphView } from "@/components/BranchGraphView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -12,6 +13,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 /// UI-15: branch management (`GET/POST/DELETE /repos/{id}/branches`,
 /// `PATCH /repos/{id}` for `default_branch`), all over `NF-16`'s new
@@ -37,7 +39,9 @@ export function RepoBranchesPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const viewMode = searchParams.get("view") === "graph" ? "graph" : "list";
 
   const [branches, setBranches] = useState<BranchInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,8 +105,8 @@ export function RepoBranchesPage() {
   const defaultBranchName = branches?.find((b) => b.is_default)?.name;
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-8">
-      <div className="mb-4 flex items-center justify-between gap-4">
+    <div className={`mx-auto px-4 py-8 ${viewMode === "graph" ? "max-w-6xl" : "max-w-3xl"}`}>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
             <BreadcrumbItem>
@@ -124,10 +128,18 @@ export function RepoBranchesPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="size-3.5" />
-          {t("repo_branches_page.new_branch")}
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          <Tabs value={viewMode} onValueChange={(v) => setSearchParams(v === "graph" ? { view: "graph" } : {}, { state: location.state })}>
+            <TabsList>
+              <TabsTrigger value="list">{t("repo_branches_page.view_list")}</TabsTrigger>
+              <TabsTrigger value="graph">{t("repo_branches_page.view_graph")}</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus className="size-3.5" />
+            {t("repo_branches_page.new_branch")}
+          </Button>
+        </div>
       </div>
 
       {error && (
@@ -138,7 +150,9 @@ export function RepoBranchesPage() {
         </Alert>
       )}
 
-      {branches === null && !error && (
+      {viewMode === "graph" && <BranchGraphView repoId={repoId} />}
+
+      {viewMode === "list" && branches === null && !error && (
         <div className="flex flex-col gap-2">
           {[...Array(2)].map((_, i) => (
             <Skeleton key={i} className="h-14 w-full rounded-lg" />
@@ -146,7 +160,7 @@ export function RepoBranchesPage() {
         </div>
       )}
 
-      {branches && (
+      {viewMode === "list" && branches && (
         <Card className="p-0">
           <ul className="divide-y">
             {branches.map((b) => (

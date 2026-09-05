@@ -66,7 +66,6 @@
   "repo_nav": {
     "code": "Код",
     "history": "История",
-    "graph": "Граф",
     "branches": "Ветки",
     "releases": "Релизы",
     "tasks": "Задачи",
@@ -104,6 +103,9 @@
     "set_as_default": "Сделать веткой по умолчанию",
     "delete_branch": "Удалить ветку",
     "no_branches": "Веток нет.",
+    "view_list": "Список",
+    "view_graph": "Граф",
+    "branch_graph": "Граф веток",
     "create_dialog": {
       "title": "Новая ветка",
       "name_placeholder": "Имя ветки",
@@ -342,7 +344,9 @@
     "committed": "закоммитил(а)",
     "view_commit": "Просмотреть коммит {{sha}}",
     "loading": "Загрузка…",
-    "load_more": "Показать ещё"
+    "load_more": "Показать ещё",
+    "view_list": "Список",
+    "view_graph": "Граф"
   },
   "commit_diff_page": {
     "comments_only_in_mr": "Комментарии к строкам доступны в Merge Request. Просмотр отдельного коммита доступен только для чтения."

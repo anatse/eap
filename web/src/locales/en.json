@@ -66,7 +66,6 @@
   "repo_nav": {
     "code": "Code",
     "history": "History",
-    "graph": "Graph",
     "branches": "Branches",
     "releases": "Releases",
     "tasks": "Tasks",
@@ -104,6 +103,9 @@
     "set_as_default": "Set as default",
     "delete_branch": "Delete branch",
     "no_branches": "No branches.",
+    "view_list": "List",
+    "view_graph": "Graph",
+    "branch_graph": "Branch graph",
     "create_dialog": {
       "title": "New branch",
       "name_placeholder": "Branch name",
@@ -342,7 +344,9 @@
     "committed": "committed",
     "view_commit": "View commit {{sha}}",
     "loading": "Loading…",
-    "load_more": "Load more"
+    "load_more": "Load more",
+    "view_list": "List",
+    "view_graph": "Graph"
   },
   "commit_diff_page": {
     "comments_only_in_mr": "Inline comments are available in Merge Requests. This commit view is read-only."

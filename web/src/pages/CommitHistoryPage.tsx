@@ -3,6 +3,7 @@ import { AlertCircle, GitCommitHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 import { getCommits, isNotFound, type CommitInfo } from "@/api";
+import { CommitGraphView } from "@/components/CommitGraphView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { RefSwitcher } from "@/components/RefSwitcher";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,11 +18,21 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 function firstLine(message: string): string {
   return message.split("\n")[0];
 }
 
+/// Backlog item 10 (tasks/impove_05_09.md): the branch/commit network
+/// graph lives here, as a view-mode toggle on History, not as its own
+/// top-level nav item -- user-reported: a separate "Graph" button read
+/// as an unrelated feature; it's the same commit history, just drawn as
+/// a DAG instead of a flat list. `view=graph` is its own query param
+/// (not folded into `ref`) since the graph mode ignores `ref` entirely
+/// (it always merges every branch/tag tip at once -- see
+/// `CommitGraphView`'s own doc) and the ref switcher is hidden in that
+/// mode rather than left inertly visible.
 export function CommitHistoryPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
@@ -30,6 +41,7 @@ export function CommitHistoryPage() {
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const currentRef = searchParams.get("ref") ?? "";
   const refQuery = currentRef ? `?ref=${encodeURIComponent(currentRef)}` : "";
+  const viewMode = searchParams.get("view") === "graph" ? "graph" : "list";
 
   const [commits, setCommits] = useState<CommitInfo[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
@@ -47,7 +59,9 @@ export function CommitHistoryPage() {
 
   // A ref change is a new history, not a continuation -- reset and
   // refetch page one rather than appending onto the previous ref's list.
+  // Skipped entirely in graph mode: CommitGraphView fetches its own data.
   useEffect(() => {
+    if (viewMode !== "list") return;
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -75,7 +89,7 @@ export function CommitHistoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [repoId, currentRef]);
+  }, [repoId, currentRef, viewMode]);
 
   async function loadMore() {
     if (!nextCursor) return;
@@ -100,8 +114,8 @@ export function CommitHistoryPage() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
-      <div className="mb-4 flex items-center justify-between gap-4">
+    <div className={`mx-auto px-4 py-8 ${viewMode === "graph" ? "max-w-5xl" : "max-w-4xl"}`}>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
             <BreadcrumbItem>
@@ -123,18 +137,28 @@ export function CommitHistoryPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <div className="shrink-0">
-          <RefSwitcher
-            repoId={repoId}
-            currentRef={currentRef}
-            // See RepoBrowsePage's identical comment: `setSearchParams`
-            // doesn't carry `location.state` forward on its own.
-            onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
-          />
+        <div className="flex shrink-0 items-center gap-2">
+          <Tabs value={viewMode} onValueChange={(v) => setSearchParams(v === "graph" ? { view: "graph" } : {}, { state: location.state })}>
+            <TabsList>
+              <TabsTrigger value="list">{t("commit_history_page.view_list")}</TabsTrigger>
+              <TabsTrigger value="graph">{t("commit_history_page.view_graph")}</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          {viewMode === "list" && (
+            <RefSwitcher
+              repoId={repoId}
+              currentRef={currentRef}
+              // See RepoBrowsePage's identical comment: `setSearchParams`
+              // doesn't carry `location.state` forward on its own.
+              onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
+            />
+          )}
         </div>
       </div>
 
-      {error && (
+      {viewMode === "graph" && <CommitGraphView repoId={repoId} repoName={repoName} />}
+
+      {viewMode === "list" && error && (
         <Alert variant="destructive" className="mb-4">
           <AlertCircle />
           <AlertTitle>{t("common.something_went_wrong")}</AlertTitle>
@@ -142,7 +166,7 @@ export function CommitHistoryPage() {
         </Alert>
       )}
 
-      {notFoundReason && !error && (
+      {viewMode === "list" && notFoundReason && !error && (
         <Alert className="mb-4">
           <AlertCircle />
           <AlertTitle>{t("commit_history_page.not_found")}</AlertTitle>
@@ -150,7 +174,7 @@ export function CommitHistoryPage() {
         </Alert>
       )}
 
-      {loading && (
+      {viewMode === "list" && loading && (
         <div className="flex flex-col gap-2">
           {[...Array(5)].map((_, i) => (
             <Skeleton key={i} className="h-14 w-full rounded-lg" />
@@ -158,7 +182,7 @@ export function CommitHistoryPage() {
         </div>
       )}
 
-      {!loading && !error && !notFoundReason && (
+      {viewMode === "list" && !loading && !error && !notFoundReason && (
         <Card className="p-0">
           <ul className="divide-y">
             {commits.map((commit) => (
@@ -201,7 +225,7 @@ export function CommitHistoryPage() {
         </Card>
       )}
 
-      {!loading && nextCursor && (
+      {viewMode === "list" && !loading && nextCursor && (
         <div className="mt-4 flex justify-center">
           <Button variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
             {loadingMore ? t("commit_history_page.loading") : t("commit_history_page.load_more")}
