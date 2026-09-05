@@ -28,6 +28,8 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
   const [blockDirectPush, setBlockDirectPush] = useState(false);
   const [blockForcePush, setBlockForcePush] = useState(true);
   const [requiredApprovals, setRequiredApprovals] = useState(0);
+  const [requiredHumanApprovals, setRequiredHumanApprovals] = useState(0);
+  const [requiredCheckContexts, setRequiredCheckContexts] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   async function load() {
@@ -47,8 +49,20 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
     setSubmitting(true);
     setError(null);
     try {
-      await createOrgBranchProtectionDefault(orgId, { pattern: pattern.trim(), blockDirectPush, blockForcePush, requiredApprovals });
+      const requiredCheckContextsList = requiredCheckContexts
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      await createOrgBranchProtectionDefault(orgId, {
+        pattern: pattern.trim(),
+        blockDirectPush,
+        blockForcePush,
+        requiredApprovals,
+        requiredHumanApprovals,
+        requiredCheckContexts: requiredCheckContextsList,
+      });
       setPattern("");
+      setRequiredCheckContexts("");
       await load();
     } catch (e) {
       setError(String(e));
@@ -97,6 +111,14 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
               {d.required_approvals > 0 && (
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("org_branch_protection_defaults_panel.approvals", { count: d.required_approvals })}</span>
               )}
+              {d.required_human_approvals > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t("branch_protection_panel.human_approvals", { count: d.required_human_approvals })}</span>
+              )}
+              {d.required_check_contexts.length > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs" title={d.required_check_contexts.join(", ")}>
+                  {t("branch_protection_panel.required_checks", { count: d.required_check_contexts.length })}
+                </span>
+              )}
               <Button variant="ghost" size="sm" title={t("org_branch_protection_defaults_panel.remove_default")} onClick={() => void remove(d.id)}>
                 <Trash2 className="size-3.5" />
               </Button>
@@ -126,6 +148,22 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
             className="h-7 w-16"
           />
         </label>
+        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          {t("branch_protection_panel.human_approvals_required")}
+          <Input
+            type="number"
+            min={0}
+            value={requiredHumanApprovals}
+            onChange={(e) => setRequiredHumanApprovals(Math.max(0, Number(e.target.value)))}
+            className="h-7 w-16"
+          />
+        </label>
+        <Input
+          placeholder={t("branch_protection_panel.required_check_contexts_placeholder")}
+          value={requiredCheckContexts}
+          onChange={(e) => setRequiredCheckContexts(e.target.value)}
+          className="w-72 font-mono"
+        />
         <Button size="sm" onClick={() => void submit()} disabled={submitting || !pattern.trim()}>
           <ShieldPlus className="size-3.5" />
           {t("org_branch_protection_defaults_panel.add_default")}

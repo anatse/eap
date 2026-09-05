@@ -76,7 +76,11 @@
     "webhooks": "Webhooks",
     "agent_activity": "Agent activity",
     "access": "Access",
+    "branch_protection": "Branch protection",
     "fork": "Fork"
+  },
+  "repo_branch_protection_page": {
+    "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
   },
   "repo_browse_page": {
     "clone_title": "Clone {{repoName}}",
@@ -689,7 +693,13 @@
     "overridden": "overridden by this repo's own rule",
     "pattern_placeholder": "Pattern (e.g. main, release/*)",
     "allowed_pushers_placeholder": "Allowed pushers (comma-separated, e.g. alice, team:release-managers)",
-    "add_rule": "Add rule"
+    "add_rule": "Add rule",
+    "human_approvals_one": "{{count}} human approval required",
+    "human_approvals_other": "{{count}} human approvals required",
+    "human_approvals_required": "Human approvals required",
+    "required_checks_one": "{{count}} required check",
+    "required_checks_other": "{{count}} required checks",
+    "required_check_contexts_placeholder": "Required checks (comma-separated, e.g. ci/build, architecture/conformance)"
   },
   "org_repos_panel": {
     "title": "Repositories",

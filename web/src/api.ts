@@ -138,7 +138,17 @@ export interface BranchProtectionRule {
   block_direct_push: boolean;
   block_force_push: boolean;
   required_approvals: number;
+  /// Backlog item 2 (tasks/impove_05_09.md): a human's own approval,
+  /// separate from `required_approvals` (which a bot/agent review can
+  /// also satisfy) -- real Merge Gate enforcement, not just recorded
+  /// (`mr_review::required_human_approvals_satisfied`).
+  required_human_approvals: number;
   allowed_pushers: string[];
+  /// Backlog item 2: the actual "merge gate" setting -- which CI check
+  /// contexts (e.g. `ci/build`, `architecture/conformance`) must report
+  /// success before a merge into a matching branch is allowed. Empty
+  /// means every reported check counts (the legacy default).
+  required_check_contexts: string[];
 }
 
 export interface OrgBranchProtectionDefault {
@@ -148,7 +158,9 @@ export interface OrgBranchProtectionDefault {
   block_direct_push: boolean;
   block_force_push: boolean;
   required_approvals: number;
+  required_human_approvals: number;
   allowed_pushers: string[];
+  required_check_contexts: string[];
 }
 
 /// One entry of `GET /repos/{id}/branch-protection`'s own `inherited`
@@ -1316,7 +1328,9 @@ export async function createBranchProtectionRule(
     blockDirectPush?: boolean;
     blockForcePush?: boolean;
     requiredApprovals?: number;
+    requiredHumanApprovals?: number;
     allowedPushers?: string[];
+    requiredCheckContexts?: string[];
   },
 ): Promise<BranchProtectionRule> {
   const res = await apiMutate(`/repos/${repoId}/branch-protection`, "POST", {
@@ -1324,7 +1338,9 @@ export async function createBranchProtectionRule(
     block_direct_push: opts.blockDirectPush ?? false,
     block_force_push: opts.blockForcePush ?? true,
     required_approvals: opts.requiredApprovals ?? 0,
+    required_human_approvals: opts.requiredHumanApprovals ?? 0,
     allowed_pushers: opts.allowedPushers ?? [],
+    required_check_contexts: opts.requiredCheckContexts ?? [],
   });
   await expectOk(res, "POST branch protection");
   return (await res.json()) as BranchProtectionRule;
@@ -1349,14 +1365,24 @@ export async function listOrgBranchProtectionDefaults(orgId: string): Promise<Or
 /// identical pattern (backlog item 6).
 export async function createOrgBranchProtectionDefault(
   orgId: string,
-  opts: { pattern: string; blockDirectPush?: boolean; blockForcePush?: boolean; requiredApprovals?: number; allowedPushers?: string[] },
+  opts: {
+    pattern: string;
+    blockDirectPush?: boolean;
+    blockForcePush?: boolean;
+    requiredApprovals?: number;
+    requiredHumanApprovals?: number;
+    allowedPushers?: string[];
+    requiredCheckContexts?: string[];
+  },
 ): Promise<OrgBranchProtectionDefault> {
   const res = await apiMutate(`/orgs/${orgId}/branch-protection-defaults`, "POST", {
     pattern: opts.pattern,
     block_direct_push: opts.blockDirectPush ?? false,
     block_force_push: opts.blockForcePush ?? true,
     required_approvals: opts.requiredApprovals ?? 0,
+    required_human_approvals: opts.requiredHumanApprovals ?? 0,
     allowed_pushers: opts.allowedPushers ?? [],
+    required_check_contexts: opts.requiredCheckContexts ?? [],
   });
   await expectOk(res, "POST org branch protection default");
   return (await res.json()) as OrgBranchProtectionDefault;

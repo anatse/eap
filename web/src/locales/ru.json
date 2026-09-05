@@ -76,7 +76,11 @@
     "webhooks": "Вебхуки",
     "agent_activity": "Активность агентов",
     "access": "Доступ",
+    "branch_protection": "Защита веток",
     "fork": "Форкнуть"
+  },
+  "repo_branch_protection_page": {
+    "description": "Правила, которые блокируют слияние в подходящие ветки — обязательные одобрения, обязательные одобрения от людей, обязательные CI-проверки и кто может пушить напрямую. Это и есть реальная настройка Merge Gate."
   },
   "repo_browse_page": {
     "clone_title": "Клонировать {{repoName}}",
@@ -707,7 +711,17 @@
     "overridden": "переопределено собственным правилом репозитория",
     "pattern_placeholder": "Шаблон (например, main, release/*)",
     "allowed_pushers_placeholder": "Разрешённые отправители (через запятую, например alice, team:release-managers)",
-    "add_rule": "Добавить правило"
+    "add_rule": "Добавить правило",
+    "human_approvals_one": "требуется {{count}} человеческое одобрение",
+    "human_approvals_few": "требуется {{count}} человеческих одобрения",
+    "human_approvals_many": "требуется {{count}} человеческих одобрений",
+    "human_approvals_other": "требуется {{count}} человеческого одобрения",
+    "human_approvals_required": "Требуется одобрений от людей",
+    "required_checks_one": "{{count}} обязательная проверка",
+    "required_checks_few": "{{count}} обязательные проверки",
+    "required_checks_many": "{{count}} обязательных проверок",
+    "required_checks_other": "{{count}} обязательной проверки",
+    "required_check_contexts_placeholder": "Обязательные проверки (через запятую, например ci/build, architecture/conformance)"
   },
   "org_repos_panel": {
     "title": "Репозитории",
