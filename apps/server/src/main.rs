@@ -11483,6 +11483,120 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
+        // Backlog item 10 (tasks/improve_25-08.md): a task linked to a
+        // merge request blocks its merge exactly like a failing required
+        // check -- same "read and action must never disagree" contract the
+        // checks/approvals tests above already prove.
+        // ------------------------------------------------------------------
+
+        #[tokio::test]
+        async fn merge_is_blocked_by_an_open_linked_task_and_allowed_once_it_is_done() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state.clone());
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "MERGEABLE", "no linked task yet: {before}");
+
+            let (status, task) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Fix the off-by-one on line 42", "merge_request_id": mr_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{task}");
+            let task_id = task["id"].as_str().unwrap().to_string();
+            assert_eq!(task["merge_request_id"], mr_id);
+
+            let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(after["mergeability"]["status"], "GATE_BLOCKED", "an open linked task must block the merge: {after}");
+            let reasons = after["mergeability"]["gate_reasons"].as_array().unwrap_or_else(|| panic!("gate_reasons should be a real array: {after}"));
+            assert!(
+                reasons.iter().any(|r| r.as_str().unwrap_or_default().contains("Fix the off-by-one on line 42")),
+                "the real linked task's own title should be visible: {after}"
+            );
+
+            let (status, merge_body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{merge_body}");
+
+            // Completing the task un-blocks the merge -- the read and the
+            // action must agree on this transition too, not just the
+            // initial blocked state.
+            post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim")).await;
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/complete")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "a completed linked task should unblock the merge: {merged}");
+        }
+
+        #[tokio::test]
+        async fn merge_is_blocked_by_an_open_linked_task_but_allowed_once_it_is_cancelled() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("gate-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state.clone());
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            let (_, task) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Never mind", "merge_request_id": mr_id }),
+            )
+            .await;
+            let task_id = task["id"].as_str().unwrap().to_string();
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/cancel")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "a cancelled linked task is terminal too, not just a completed one: {merged}");
+        }
+
+        /// `create_task` must refuse to link a task to a merge request on a
+        /// different repository -- the same cross-tenant scoping
+        /// `merge_requests.rs::get_owned` enforces on every MR lookup.
+        #[tokio::test]
+        async fn creating_a_task_linked_to_a_merge_request_on_another_repo_is_rejected() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("repo-a")).await;
+            let (repo_b, disk_b) = create_test_repo(&state, &unique("repo-b")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_a, "main", "feature", "g.txt", b"new\n").await;
+            init_branch_with_commit(&disk_b, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_a).await;
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_b}/tasks"),
+                serde_json::json!({ "title": "Cross-repo", "merge_request_id": mr_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        // ------------------------------------------------------------------
         // Phase 8, 8d-4f -- `architecture/conformance` tied to the real
         // Merge Gate, end to end. `run_and_publish` is called directly
         // (a plain function call, not through Kafka) -- 8d-4d/8d-4e's own
@@ -17929,6 +18043,70 @@ mod tests {
         assert!(!completed_structured["completed_at"].is_null());
     }
 
+    /// Backlog item 10 (tasks/improve_25-08.md), MCP surface: `create_task`
+    /// accepts `merge_request_id` and scopes it with the same `owned_mr`
+    /// cross-tenant check every other MR lookup here uses -- a same-repo
+    /// link succeeds, a different repo's MR is rejected.
+    #[tokio::test]
+    async fn mcp_create_task_tool_links_a_task_to_a_merge_request_in_the_same_repo_only() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Task MR Org", common::OrgSlug::new(format!("mcp_task_mr_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-task-mr-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-mr-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        let other_repo_id = RepoId::generate();
+        state.git_backend.create_repo(other_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(other_repo_id, common::RepoPath::new(format!("mcp-task-mr-other-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+        let other_mr = state.merge_requests.create(Uuid::new_v4(), other_repo_id, "main", other_repo_id, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-task-mr-agent", "task agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "Fix the off-by-one", "merge_request_id": mr.id }),
+        )
+        .await;
+        assert_eq!(created["result"]["structuredContent"]["merge_request_id"], serde_json::json!(mr.id), "got {created}");
+
+        let session_id = mcp_initialize(&app).await;
+        let rejected = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "Cross-repo", "merge_request_id": other_mr.id }),
+        )
+        .await;
+        assert!(rejected.get("error").is_some(), "linking to another repo's MR must be rejected: {rejected}");
+    }
+
     /// The queue's own core guarantee, proven over real MCP with two
     /// distinct agent identities: two callers racing to `claim_task` the
     /// same task never both succeed.
@@ -17955,7 +18133,7 @@ mod tests {
             .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-race-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
             .await
             .unwrap();
-        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice").await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice", None).await.unwrap();
 
         let bearer_a = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-a", "a", None).await.unwrap().token);
         let bearer_b = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-b", "b", None).await.unwrap().token);
@@ -20616,6 +20794,36 @@ mod tests {
 
             let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?status=bogus")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        /// Backlog item 10 (tasks/improve_25-08.md): `?merge_request_id=`
+        /// narrows the same repo-scoped list to one MR's own linked tasks
+        /// -- what the MR detail page's Tasks tab calls. The MR row itself
+        /// is created directly against the trait (bypassing real git
+        /// branches, which aren't what this test is about -- same fixture
+        /// shape `architecture_conformance_trigger.rs`'s own tests use).
+        #[tokio::test]
+        async fn list_filters_by_merge_request_id_query_param() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+            let app = build_app(state);
+
+            let (_, linked) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Linked", "merge_request_id": mr.id }),
+            )
+            .await;
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Unlinked" })).await;
+
+            let (status, filtered) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?merge_request_id={}", mr.id)).await;
+            assert_eq!(status, StatusCode::OK, "{filtered}");
+            let ids: Vec<&str> = filtered.as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, vec![linked["id"].as_str().unwrap()], "the unlinked task must not appear: {filtered}");
         }
 
         #[tokio::test]

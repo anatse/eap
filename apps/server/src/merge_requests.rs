@@ -651,7 +651,21 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
     let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
     let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
 
-    Ok(merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false))
+    let mut decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
+
+    // Backlog item 10 (tasks/improve_25-08.md): a reviewer's own linked
+    // follow-up task blocks the merge exactly like a failing required
+    // check or a missing approval -- appended here, not folded into
+    // `merge_gate::evaluate` itself, mirroring how `resolve_stack_block`
+    // is already a separate layer around the pure gate function rather
+    // than a parameter to it.
+    let linked_tasks = state.agent_tasks.list_for_merge_request(mr.id).await?;
+    for task in linked_tasks.into_iter().filter(|t| !matches!(t.status, metadata::AgentTaskStatus::Done | metadata::AgentTaskStatus::Cancelled)) {
+        decision.allowed = false;
+        decision.reasons.push(format!("linked task not yet closed: {}", task.title));
+    }
+
+    Ok(decision)
 }
 
 /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006. Whether

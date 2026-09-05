@@ -1000,16 +1000,32 @@ export interface AgentTaskInfo {
   author_subject: string;
   created_at: string;
   updated_at: string;
+  /// Backlog item 10: set when this task is a reviewer follow-up tied to
+  /// one specific merge request, not just an ordinary queue entry.
+  merge_request_id?: string;
 }
 
-export async function listTasks(repoId: string, status?: AgentTaskInfo["status"]): Promise<AgentTaskInfo[]> {
-  const qs = status ? `?status=${status}` : "";
+export async function listTasks(repoId: string, status?: AgentTaskInfo["status"], mergeRequestId?: string): Promise<AgentTaskInfo[]> {
+  const params = new URLSearchParams();
+  if (status) params.set("status", status);
+  if (mergeRequestId) params.set("merge_request_id", mergeRequestId);
+  const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks${qs}`), "GET tasks");
   return (await res.json()) as AgentTaskInfo[];
 }
 
-export async function createTask(repoId: string, title: string, description: string, priority: AgentTaskInfo["priority"]): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority });
+/// Backlog item 10: every task linked to one merge request, any status --
+/// backs the MR detail page's own Tasks tab.
+export const listTasksForMergeRequest = (repoId: string, mergeRequestId: string) => listTasks(repoId, undefined, mergeRequestId);
+
+export async function createTask(
+  repoId: string,
+  title: string,
+  description: string,
+  priority: AgentTaskInfo["priority"],
+  mergeRequestId?: string,
+): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority, merge_request_id: mergeRequestId });
   await expectOk(res, "POST task");
   return (await res.json()) as AgentTaskInfo;
 }

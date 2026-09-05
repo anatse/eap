@@ -283,6 +283,7 @@
     "tab_diff": "Diff",
     "tab_commits": "Commits",
     "tab_builds": "Builds",
+    "tab_tasks": "Tasks",
     "description": "Description",
     "no_description": "No description.",
     "activity": "Activity",
@@ -296,7 +297,22 @@
     "requested_changes": "requested changes",
     "no_commits_ahead": "No commits ahead of the target branch.",
     "committed": "committed",
-    "view_commit": "View commit {{sha}}"
+    "view_commit": "View commit {{sha}}",
+    "convert_to_task": "Convert to task",
+    "new_task": "New task",
+    "no_tasks": "No tasks linked to this merge request.",
+    "claim": "Claim",
+    "complete": "Complete",
+    "release": "Release",
+    "cancel": "Cancel",
+    "claimed_by": "Claimed by",
+    "create_task_dialog": {
+      "title": "New task",
+      "title_placeholder": "Title",
+      "description_placeholder": "Description",
+      "create": "Create",
+      "creating": "Creating…"
+    }
   },
   "repo_access_page": {
     "direct_on_this_repo": "Direct on this repository",
