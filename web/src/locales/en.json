@@ -90,6 +90,7 @@
   },
   "repo_branches_page": {
     "new_branch": "New branch",
+    "new_branch_from_here": "New branch from here",
     "default": "default",
     "ahead": "{{count}} commit(s) not on {{base}}",
     "behind": "{{count}} commit(s) behind {{base}}",
