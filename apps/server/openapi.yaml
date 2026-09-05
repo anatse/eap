@@ -4458,6 +4458,121 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/requested-reviewers:
+    get:
+      operationId: listRequestedReviewers
+      summary: List a merge request's requested reviewers (backlog item 4) -- who is expected to review, distinct from GET .../reviews (who has).
+      description: >
+        Seeded from the target repository's own default-reviewer list
+        (backlog item 3) when the merge request is opened, and
+        separately addable. Requires `read` on the target repository —
+        the same bar `GET .../reviews`/`POST .../reviews` already set
+        (requesting a review is the same class of participation).
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: This merge request's requested-reviewer subjects, oldest-requested first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestedReviewersResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: addRequestedReviewer
+      summary: Request a specific reviewer on a merge request.
+      description: Requires `read` on the target repository. Idempotent -- requesting an already-requested subject is still a 201 with the unchanged list.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddRequestedReviewerRequest"
+      responses:
+        "201":
+          description: The full, updated list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestedReviewersResponse"
+        "400":
+          description: Empty subject.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/requested-reviewers/{subject}:
+    delete:
+      operationId: removeRequestedReviewer
+      summary: Un-request a reviewer from a merge request.
+      description: Requires `read` on the target repository. Idempotent -- removing a subject not on the list is still a 204.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: subject
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed (or was never on the list).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
   /repos/{id}/merge-requests/{mr_id}/diff:
     get:
       operationId: getMergeRequestDiff
@@ -7225,6 +7340,22 @@ components:
         submitted_at:
           type: string
           format: date-time
+    RequestedReviewersResponse:
+      type: object
+      required: [subjects]
+      properties:
+        subjects:
+          type: array
+          items:
+            type: string
+          description: This merge request's requested-reviewer subjects, oldest-requested first.
+    AddRequestedReviewerRequest:
+      type: object
+      required: [subject]
+      properties:
+        subject:
+          type: string
+          description: A Keycloak sub or PAT-owning subject to request as a reviewer on this merge request.
     CodeownersForMrResponse:
       type: object
       required: [required_reviewers, routed, codeowners_file_found]

@@ -673,6 +673,20 @@
     "role_maintainer": "мейнтейнер",
     "add": "Добавить"
   },
+  "mr_reviewers_panel": {
+    "title": "Ревьюверы",
+    "no_reviewers": "Ревьюверы пока не запрошены.",
+    "approved": "одобрено",
+    "changes_requested": "запрошены изменения",
+    "pending": "ожидается",
+    "remove": "Удалить",
+    "request_review": "Запросить ревью",
+    "search_users_placeholder": "Поиск пользователей по имени или email…",
+    "loading": "Загрузка…",
+    "no_matching_users": "Совпадений не найдено.",
+    "use_as_raw_subject_prefix": "Использовать",
+    "use_as_raw_subject_suffix": "как есть (raw subject)"
+  },
   "default_reviewers_panel": {
     "description": "Автоматически предлагаются ревьюверами на каждый новый merge request в этом репозитории.",
     "no_reviewers": "Дефолтные ревьюверы не заданы.",

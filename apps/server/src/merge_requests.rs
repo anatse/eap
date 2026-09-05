@@ -386,6 +386,7 @@ pub async fn create_merge_request(
             tracing::info!(actor = %claims.subject, mr_id = %mr.id, target_repo_id = %target_repo_id, source_repo_id = %source_repo_id, "merge request opened");
             publish_mr_opened(&state, &mr).await;
             mark_source_branch_dirty_for_conformance(&state, source_repo_id, &req.source_branch, &source_sha).await;
+            seed_requested_reviewers_from_repo_defaults(&state, mr.id, target_repo_id).await;
             (StatusCode::CREATED, Json(MergeRequestResponse::from(mr))).into_response()
         }
         Err(e) => error_response(e),
@@ -430,6 +431,33 @@ async fn mark_source_branch_dirty_for_conformance(state: &AppState, source_repo_
             }
         }
         Err(e) => tracing::error!(error = %e, repo_id = %source_repo_id, "failed to check whether repo is bound to an architecture model while opening a merge request"),
+    }
+}
+
+/// Backlog item 4 (tasks/impove_05_09.md), the consumption half of
+/// backlog item 3's own `repo_default_reviewers` setting: a newly-opened
+/// merge request starts with every one of its *target* repo's default
+/// reviewers already on its own requested-reviewer list -- scoped to
+/// `target_repo_id`, not `source_repo_id` (the same repo `branch_protection`'s
+/// own `required_approvals`/`required_check_contexts` are scoped to,
+/// since reviewers are a property of "who reviews changes landing in
+/// this repo," not of wherever the change happened to be authored --
+/// relevant for a cross-fork MR, where the two repos differ). Best-effort,
+/// same posture as `mark_source_branch_dirty_for_conformance` right
+/// above: a failure here must not fail MR creation, which has already
+/// succeeded by the time this runs.
+async fn seed_requested_reviewers_from_repo_defaults(state: &AppState, mr_id: Uuid, target_repo_id: RepoId) {
+    let defaults = match state.repo_default_reviewers.list(target_repo_id).await {
+        Ok(defaults) => defaults,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %target_repo_id, mr_id = %mr_id, "failed to read repo default reviewers while opening a merge request");
+            return;
+        }
+    };
+    for subject in defaults {
+        if let Err(e) = state.mr_requested_reviewers.add(mr_id, &subject).await {
+            tracing::error!(error = %e, mr_id = %mr_id, subject = %subject, "failed to seed a default reviewer onto a newly-opened merge request");
+        }
     }
 }
 
@@ -1175,6 +1203,78 @@ pub async fn list_reviews(State(state): State<AppState>, headers: HeaderMap, Pat
     }
     match state.mr_reviews.list_reviews(mr_id).await {
         Ok(reviews) => Json(reviews.into_iter().map(MrReviewResponse::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ------------------------------------------------------------------
+// Backlog item 4 (tasks/impove_05_09.md): requested reviewers -- who is
+// *expected* to review, distinct from `mr_reviews` above (who *has*).
+// `Action::Read` for all three, the identical bar `submit_review`'s own
+// doc already sets for review *submission* itself -- requesting a
+// review is the same class of participation, not a structural change to
+// the repository.
+// ------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct RequestedReviewersResponse {
+    pub subjects: Vec<String>,
+}
+
+pub async fn list_requested_reviewers(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.mr_requested_reviewers.list(mr_id).await {
+        Ok(subjects) => Json(RequestedReviewersResponse { subjects }).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddRequestedReviewerRequest {
+    pub subject: String,
+}
+
+pub async fn add_requested_reviewer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<AddRequestedReviewerRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    if req.subject.trim().is_empty() {
+        return error_response(Error::InvalidInput("subject must not be empty".to_string()));
+    }
+    if let Err(e) = state.mr_requested_reviewers.add(mr_id, req.subject.trim()).await {
+        return error_response(e);
+    }
+    match state.mr_requested_reviewers.list(mr_id).await {
+        Ok(subjects) => (StatusCode::CREATED, Json(RequestedReviewersResponse { subjects })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn remove_requested_reviewer(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id, subject)): Path<(Uuid, Uuid, String)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.mr_requested_reviewers.remove(mr_id, &subject).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
 }

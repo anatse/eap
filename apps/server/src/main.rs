@@ -102,7 +102,7 @@ use metadata::{
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
     PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
-    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoDefaultReviewerRepository, PostgresRepoStarRepository,
+    MrRequestedReviewerRepository, PostgresMrRequestedReviewerRepository, PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoDefaultReviewerRepository, PostgresRepoStarRepository,
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoDefaultReviewerRepository, RepoStarRepository,
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
@@ -257,6 +257,7 @@ async fn build_state(
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
     let repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository> = Arc::new(PostgresRepoDefaultReviewerRepository::new(db_pool.clone()));
+    let mr_requested_reviewers: Arc<dyn MrRequestedReviewerRepository> = Arc::new(PostgresMrRequestedReviewerRepository::new(db_pool.clone()));
     let mirrors: Arc<dyn MirrorRepository> = Arc::new(PostgresMirrorRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
@@ -440,6 +441,7 @@ async fn build_state(
         branch_protection,
         repo_stars,
         repo_default_reviewers,
+        mr_requested_reviewers,
         mirrors,
         merge_requests,
         mr_reviews,
@@ -1318,6 +1320,16 @@ fn build_app(state: AppState) -> Router {
             get(merge_requests::list_reviews).post(merge_requests::submit_review),
         )
         .route("/repos/{id}/merge-requests/{mr_id}/codeowners", get(merge_requests::get_codeowners_for_mr))
+        // Backlog item 4: requested reviewers, distinct from the actual
+        // reviews above (`merge_requests.rs`'s own module section doc).
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/requested-reviewers",
+            get(merge_requests::list_requested_reviewers).post(merge_requests::add_requested_reviewer),
+        )
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/requested-reviewers/{subject}",
+            axum::routing::delete(merge_requests::remove_requested_reviewer),
+        )
         // UI-4a: real diff content for an MR (`merge_requests::get_mr_diff`).
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
         // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
@@ -1840,6 +1852,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: Some(r#"{"state":"approved"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/codeowners", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/requested-reviewers", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/requested-reviewers", body: Some(r#"{"subject":"alice"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/merge-requests/{mr_id}/requested-reviewers/{subject}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
@@ -12301,6 +12316,68 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        /// Backlog item 4 (tasks/impove_05_09.md): a newly-opened merge
+        /// request starts with its target repo's own default reviewers
+        /// (backlog item 3) already on its requested-reviewer list --
+        /// the consumption half of that setting, proven together with
+        /// its own read/write/idempotent REST surface.
+        #[tokio::test]
+        async fn a_new_mr_is_seeded_with_the_target_repos_default_reviewers_and_the_list_is_addable_and_idempotent() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+
+            // Seed two repo-level default reviewers directly against the
+            // trait -- this test is about consumption, not about
+            // `default_reviewers.rs`'s own REST surface (already proven
+            // separately).
+            state.repo_default_reviewers.add(repo_id, "carol").await.unwrap();
+            state.repo_default_reviewers.add(repo_id, "dave").await.unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            let (status, seeded) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers")).await;
+            assert_eq!(status, StatusCode::OK, "{seeded}");
+            assert_eq!(seeded["subjects"], serde_json::json!(["carol", "dave"]), "seeded from the target repo's own defaults, oldest-added first");
+
+            // A specific reviewer can still be added on top of the seeded
+            // defaults, even one who isn't a repo-wide default at all.
+            let (status, after_add) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers"),
+                serde_json::json!({ "subject": "erin" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{after_add}");
+            assert_eq!(after_add["subjects"], serde_json::json!(["carol", "dave", "erin"]));
+
+            // Idempotent: requesting an already-requested subject is a
+            // 201 with the unchanged list, not a conflict.
+            let (status, unchanged) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers"),
+                serde_json::json!({ "subject": "carol" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{unchanged}");
+            assert_eq!(unchanged["subjects"], serde_json::json!(["carol", "dave", "erin"]));
+
+            let (status, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers/dave")).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (_, after_remove) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers")).await;
+            assert_eq!(after_remove["subjects"], serde_json::json!(["carol", "erin"]));
+
+            // Idempotent: removing an already-removed subject is still 204.
+            let (status, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/requested-reviewers/dave")).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
         }
 
         #[tokio::test]
