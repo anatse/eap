@@ -149,6 +149,8 @@
     }
   },
   "repo_tasks_page": {
+    "search_placeholder": "Поиск по задачам…",
+    "no_search_results": "Ничего не найдено по запросу.",
     "all_statuses": "Все статусы",
     "status_open": "открыта",
     "status_in_progress": "в работе",
