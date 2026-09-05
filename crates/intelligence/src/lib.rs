@@ -1513,7 +1513,15 @@ mod tests {
         #[test]
         fn fast_embed_embedder_rejects_missing_local_bundle_without_network_fallback() {
             let missing = std::env::temp_dir().join(format!("egp-missing-embedding-model-{}", std::process::id()));
-            let error = FastEmbedEmbedder::new(missing).expect_err("a missing bundle must fail before model initialization");
+            // Not `.expect_err(...)`: that requires the `Ok` type (here
+            // `FastEmbedEmbedder`, whose fields wrap `fastembed`/`ort`
+            // types that don't implement `Debug`) to be `Debug` too, since
+            // it has to be able to print an unexpected `Ok` in its own
+            // panic message.
+            let error = match FastEmbedEmbedder::new(missing) {
+                Err(e) => e,
+                Ok(_) => panic!("a missing bundle must fail before model initialization"),
+            };
             let message = format!("{error:?}");
             assert!(message.contains("embedding model bundle is incomplete"));
             assert!(message.contains("the ONNX model"));
