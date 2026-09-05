@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitGraph, GitPullRequest, History, ListTodo, Lock, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
@@ -285,6 +285,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <History className="size-3.5 text-muted-foreground" />
             {t("repo_nav.history")}
+          </Link>
+          <Link
+            to={`/repos/${repoId}/graph`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <GitGraph className="size-3.5 text-muted-foreground" />
+            {t("repo_nav.graph")}
           </Link>
           <Link
             to={`/repos/${repoId}/branches`}

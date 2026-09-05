@@ -370,6 +370,21 @@ pub trait GitBackend: Send + Sync {
     /// commit's own parent, not with an offset this method has no concept
     /// of.
     async fn commit_log_page(&self, id: RepoId, start: Oid, limit: usize) -> Result<Vec<CommitInfo>>;
+    /// Backlog item 10 (`tasks/impove_05_09.md`): the primitive behind a
+    /// Bitbucket-style branch/commit network graph — one newest-first,
+    /// merged, commit-time-ordered walk across every tip in `tips` at
+    /// once. `gix::Repository::rev_walk` already accepts a slice of
+    /// starting oids, so a multi-branch graph is not a separate
+    /// algorithm from `commit_log_page`'s single-tip walk, just a longer
+    /// starting slice — the two share their walk implementation.
+    /// Deliberately no cursor, unlike `commit_log_page`: a graph view
+    /// shows "the last `limit` commits across the whole repo," and
+    /// resuming a multi-tip time-ordered walk from a single oid cursor
+    /// would silently drop any other tip's commits newer than that oid
+    /// — worse than the caller simply asking for a bigger `limit`.
+    /// `tips` empty returns `Ok(vec![])` (an empty repository has no
+    /// commits to graph, not an error).
+    async fn commit_graph_page(&self, id: RepoId, tips: Vec<Oid>, limit: usize) -> Result<Vec<CommitInfo>>;
     /// Implemented for UI-2a — full-file blame of `path` as it exists at
     /// `commit`, one [`BlameLine`] per line, in file order. `Ok(None)` when
     /// `path` doesn't exist at `commit` — the same "absence is normal, not
