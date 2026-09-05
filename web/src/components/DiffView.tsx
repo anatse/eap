@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { DiffFileTree } from "@/components/DiffFileTree";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const KIND_LABEL: Record<FileChange["kind"], string> = {
   added: "added",
@@ -249,6 +250,7 @@ interface HunkRowsProps {
 }
 
 function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, allowComments, activeComposeLine, onToggleCompose, onSubmitComment }: HunkRowsProps) {
+  const usersBySub = useUserDirectory();
   let oldNum = hunk.old_start;
   let newNum = hunk.new_start;
   let oldIdx = 0;
@@ -326,7 +328,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                   ))}
                   {threadComments.map((c) => (
                     <div key={c.id} className="mb-2 rounded-md border p-2 text-xs">
-                      <p className="mb-1 font-mono font-medium">{c.author_subject}</p>
+                      <p className="mb-1 font-medium">{resolveDisplayName(usersBySub, c.author_subject)}</p>
                       <p className="whitespace-pre-wrap">{c.body}</p>
                     </div>
                   ))}

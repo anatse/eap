@@ -1,17 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { listRepoPermissions, listUsers, type RepoPermissionInfo, type UserInfo } from "@/api";
+import { listRepoPermissions, type RepoPermissionInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-
-function userLabel(u: UserInfo): string {
-  return u.display_name ?? u.username;
-}
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 function scopeBadge(t: (key: string, opts?: Record<string, unknown>) => string, perm: RepoPermissionInfo) {
   switch (perm.scope) {
@@ -69,30 +66,20 @@ export function RepoAccessPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  // Backlog item 1 (tasks/impove_05_09.md): the shared, app-root directory
+  // (`App.tsx`'s own `UserDirectoryProvider`) replaces this page's former
+  // separate `listUsers` fetch -- one fetch for the whole app instead of
+  // one per page, same resolved-name data either way.
+  const usersBySub = useUserDirectory();
 
   const [permissions, setPermissions] = useState<RepoPermissionInfo[] | null>(null);
-  const [users, setUsers] = useState<UserInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     void listRepoPermissions(repoId)
       .then(setPermissions)
       .catch((e: unknown) => setError(String(e)));
-    // Best-effort, same "degrade to raw subjects, never fatal" reasoning
-    // `RoleBindingsPanel` already established -- a resolved-name hint is
-    // a nicety, not something this view's own correctness depends on.
-    // Backlog item 8: `limit: 100` (the server's own hard cap) rather
-    // than the new default of 20 -- this is a bulk display-name
-    // resolver for whatever subjects `permissions` already lists, not a
-    // search picker, so it should still try to resolve as many as it
-    // reasonably can in one call.
-    void listUsers({ limit: 100 })
-      .then((page) => setUsers(page.items))
-      .catch(() => setUsers([]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId]);
-
-  const usersBySub = useMemo(() => new Map((users ?? []).map((u) => [u.sub, u])), [users]);
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -145,21 +132,18 @@ export function RepoAccessPage() {
       {permissions && (
         <Card className="p-0">
           <ul className="divide-y">
-            {permissions.map((perm, i) => {
-              const resolved = usersBySub.get(perm.subject);
-              return (
-                <li key={`${perm.subject}-${perm.role}-${perm.org_path}-${i}`} className="flex items-center gap-3 px-4 py-3 text-sm">
-                  <ShieldCheck className="size-4 shrink-0 text-muted-foreground" />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-mono">{perm.subject}</div>
-                    {resolved && <div className="truncate text-xs text-muted-foreground">{userLabel(resolved)}</div>}
-                  </div>
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, perm.role)}</span>
-                  <span className={`text-xs ${perm.effect === "deny" ? "text-destructive" : "text-muted-foreground"}`}>{effectLabel(t, perm.effect)}</span>
-                  {scopeBadge(t, perm)}
-                </li>
-              );
-            })}
+            {permissions.map((perm, i) => (
+              <li key={`${perm.subject}-${perm.role}-${perm.org_path}-${i}`} className="flex items-center gap-3 px-4 py-3 text-sm">
+                <ShieldCheck className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate">{resolveDisplayName(usersBySub, perm.subject)}</div>
+                  <div className="truncate font-mono text-xs text-muted-foreground">{perm.subject}</div>
+                </div>
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, perm.role)}</span>
+                <span className={`text-xs ${perm.effect === "deny" ? "text-destructive" : "text-muted-foreground"}`}>{effectLabel(t, perm.effect)}</span>
+                {scopeBadge(t, perm)}
+              </li>
+            ))}
             {permissions.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_access_page.no_standing")}</li>}
           </ul>
         </Card>

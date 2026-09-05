@@ -23,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const STATUS_FILTERS = ["all", "open", "in_progress", "done", "cancelled"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
@@ -47,6 +48,7 @@ export function RepoTasksPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const usersBySub = useUserDirectory();
 
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -215,7 +217,7 @@ export function RepoTasksPage() {
                     </Badge>
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
-                        {t("repo_tasks_page.claimed_by")} <span className="font-mono">{task.claimed_by}</span>
+                        {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
                       </span>
                     )}
                   </div>

@@ -18,6 +18,7 @@ import {
   verifyReleaseAsset,
 } from "@/api";
 import { formatSize } from "@/lib/format";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -47,6 +48,7 @@ export function RepoReleasesPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const usersBySub = useUserDirectory();
 
   const [releases, setReleases] = useState<ReleaseInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -152,7 +154,7 @@ export function RepoReleasesPage() {
                     {r.prerelease && <Badge variant="secondary">{t("repo_releases_page.prerelease")}</Badge>}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {t("repo_releases_page.released_by", { author: r.author_subject, date: new Date(r.created_at).toLocaleString(i18n.language) })} ·{" "}
+                    {t("repo_releases_page.released_by", { author: resolveDisplayName(usersBySub, r.author_subject), date: new Date(r.created_at).toLocaleString(i18n.language) })} ·{" "}
                     <span className="font-mono">{r.target_commit.slice(0, 12)}</span>
                   </p>
                   {r.body && <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{r.body}</p>}
