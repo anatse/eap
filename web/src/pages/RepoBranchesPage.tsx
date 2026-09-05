@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, GitBranch, Plus, Star, Trash2 } from "lucide-react";
+import { AlertCircle, GitBranch, GitBranchPlus, Plus, Star, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { type BranchInfo, createBranch, deleteBranch, listBranches, setDefaultBranch } from "@/api";
@@ -42,6 +42,13 @@ export function RepoBranchesPage() {
   const [branches, setBranches] = useState<BranchInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  // User-requested (backlog item 7): branch creation reachable as a
+  // button *from* a specific existing branch, not only the standalone
+  // header button + manually finding it again in the "from" dropdown.
+  // `null` means the header button's own default (the repo's default
+  // branch); a real branch name means "this row's own button was
+  // clicked", pre-filling that exact branch as the source.
+  const [createFromBranch, setCreateFromBranch] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [pendingDefault, setPendingDefault] = useState<string | null>(null);
 
@@ -164,6 +171,9 @@ export function RepoBranchesPage() {
                     </span>
                   </span>
                 )}
+                <Button variant="ghost" size="sm" title={t("repo_branches_page.new_branch_from_here")} onClick={() => setCreateFromBranch(shortName(b.name))}>
+                  <GitBranchPlus className="size-3.5" />
+                </Button>
                 {!b.is_default && (
                   <Button
                     variant="ghost"
@@ -187,7 +197,19 @@ export function RepoBranchesPage() {
         </Card>
       )}
 
-      <CreateBranchDialog repoId={repoId} branches={branches ?? []} defaultFrom={defaultBranchName ? shortName(defaultBranchName) : ""} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
+      <CreateBranchDialog
+        repoId={repoId}
+        branches={branches ?? []}
+        defaultFrom={createFromBranch ?? (defaultBranchName ? shortName(defaultBranchName) : "")}
+        open={createOpen || createFromBranch !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCreateOpen(false);
+            setCreateFromBranch(null);
+          }
+        }}
+        onCreated={load}
+      />
     </div>
   );
 }

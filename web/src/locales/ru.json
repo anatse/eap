@@ -90,6 +90,7 @@
   },
   "repo_branches_page": {
     "new_branch": "Новая ветка",
+    "new_branch_from_here": "Новая ветка отсюда",
     "default": "по умолчанию",
     "ahead": "{{count}} коммит(ов) не в {{base}}",
     "behind": "отстаёт от {{base}} на {{count}} коммит(ов)",
