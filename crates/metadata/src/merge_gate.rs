@@ -129,6 +129,47 @@ pub fn aggregate_required_check_state(checks: &[CheckRun], required_contexts: &[
     aggregate_check_state(&required, now)
 }
 
+/// Backlog item 7 (`tasks/impove_05_09.md`, user-reported): which specific
+/// required context(s) are responsible for `aggregate_required_check_state`'s
+/// current non-passing verdict, so a caller's reason text can name them --
+/// "a required check is failing" doesn't tell anyone which one to go
+/// look at once a repo has more than one required context. Always empty
+/// for an empty `required_contexts` (an unscoped evaluation covers every
+/// reported check with no fixed name to blame) and for a `Passing`/
+/// `NoChecks` verdict (nothing to name).
+///
+/// Mirrors `aggregate_required_check_state`'s own precedence exactly —
+/// missing context(s) first (a check that never reported is a stronger
+/// fact than one that's merely failing), then failing, stale, pending —
+/// so this function's result is always consistent with what that one
+/// already decided, never a second, independently-computed opinion that
+/// could drift from it.
+pub fn blocking_check_contexts(checks: &[CheckRun], required_contexts: &[String], now: DateTime<Utc>) -> Vec<String> {
+    if required_contexts.is_empty() {
+        return Vec::new();
+    }
+
+    let missing: Vec<String> = required_contexts.iter().filter(|context| !checks.iter().any(|check| check.context == **context)).cloned().collect();
+    if !missing.is_empty() {
+        return missing;
+    }
+
+    let context_has = |context: &str, pred: fn(&CheckRun, DateTime<Utc>) -> bool| checks.iter().any(|check| check.context == context && pred(check, now));
+    let is_failing = |check: &CheckRun, _now: DateTime<Utc>| check.status == CheckStatus::Completed && check.conclusion != Some(CheckConclusion::Success);
+    let is_stale = |check: &CheckRun, now: DateTime<Utc>| matches!(check.status, CheckStatus::Queued | CheckStatus::InProgress) && now - check.updated_at > STALENESS_WINDOW;
+    let is_pending = |check: &CheckRun, now: DateTime<Utc>| matches!(check.status, CheckStatus::Queued | CheckStatus::InProgress) && now - check.updated_at <= STALENESS_WINDOW;
+
+    let failing: Vec<String> = required_contexts.iter().filter(|context| context_has(context, is_failing)).cloned().collect();
+    if !failing.is_empty() {
+        return failing;
+    }
+    let stale: Vec<String> = required_contexts.iter().filter(|context| context_has(context, is_stale)).cloned().collect();
+    if !stale.is_empty() {
+        return stale;
+    }
+    required_contexts.iter().filter(|context| context_has(context, is_pending)).cloned().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateDecision {
     pub allowed: bool,
@@ -150,7 +191,14 @@ pub struct GateDecision {
 /// `required_human_approvals` counts only human-authored ones) that can
 /// fail independently, same reasoning as `has_conflict` staying its own
 /// parameter rather than collapsing into `approvals_satisfied`.
-pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approvals_satisfied: bool, has_conflict: bool) -> GateDecision {
+/// `blocking_check_contexts` (backlog item 7, `tasks/impove_05_09.md`,
+/// user-reported): the specific required context(s) `check_state` is
+/// blaming, from [`blocking_check_contexts`] — empty whenever
+/// `check_state` is `Passing`/`NoChecks`, or whenever the caller evaluated
+/// against an unscoped (no named required contexts) check set, in which
+/// case the reason falls back to its old, un-named phrasing rather than
+/// claiming a name it doesn't have.
+pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approvals_satisfied: bool, has_conflict: bool, blocking_check_contexts: &[String]) -> GateDecision {
     let mut reasons = Vec::new();
 
     if has_conflict {
@@ -162,12 +210,17 @@ pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approv
     if !human_approvals_satisfied {
         reasons.push("required human approvals are not yet satisfied (an agent review does not count toward this repository's human-approval minimum)".to_string());
     }
+    let names = || blocking_check_contexts.join(", ");
     match check_state {
         CheckState::Passing | CheckState::NoChecks => {}
-        CheckState::Failing => reasons.push("a required check is failing".to_string()),
-        CheckState::Pending => reasons.push("a required check is still pending".to_string()),
-        CheckState::Stale => reasons.push("a required check is stale (stuck pending past the staleness window)".to_string()),
-        CheckState::Missing => reasons.push("a required check has not reported a result".to_string()),
+        CheckState::Failing if blocking_check_contexts.is_empty() => reasons.push("a required check is failing".to_string()),
+        CheckState::Failing => reasons.push(format!("required check(s) failing: {}", names())),
+        CheckState::Pending if blocking_check_contexts.is_empty() => reasons.push("a required check is still pending".to_string()),
+        CheckState::Pending => reasons.push(format!("required check(s) still pending: {}", names())),
+        CheckState::Stale if blocking_check_contexts.is_empty() => reasons.push("a required check is stale (stuck pending past the staleness window)".to_string()),
+        CheckState::Stale => reasons.push(format!("required check(s) stale (stuck pending past the staleness window): {}", names())),
+        CheckState::Missing if blocking_check_contexts.is_empty() => reasons.push("a required check has not reported a result".to_string()),
+        CheckState::Missing => reasons.push(format!("required check(s) have not reported a result: {}", names())),
     }
 
     GateDecision { allowed: reasons.is_empty(), reasons }
@@ -271,6 +324,96 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // blocking_check_contexts -- backlog item 7: naming exactly which
+    // required context(s) are at fault, in the same precedence order
+    // aggregate_required_check_state itself already uses.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn no_named_contexts_when_the_evaluation_is_unscoped() {
+        let now = Utc::now();
+        let checks = vec![check(CheckStatus::Completed, Some(CheckConclusion::Failure), now)];
+        assert_eq!(blocking_check_contexts(&checks, &[], now), Vec::<String>::new(), "an empty required_contexts has no fixed name to blame");
+    }
+
+    #[test]
+    fn no_named_contexts_when_everything_required_is_passing() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        build.context = "ci/build".to_string();
+        let required = vec!["ci/build".to_string()];
+        assert_eq!(blocking_check_contexts(&[build], &required, now), Vec::<String>::new());
+    }
+
+    #[test]
+    fn names_every_required_context_that_never_reported_at_all() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        build.context = "ci/build".to_string();
+        let required = vec!["ci/build".to_string(), "ci/security".to_string(), "ci/lint".to_string()];
+        assert_eq!(
+            blocking_check_contexts(&[build], &required, now),
+            vec!["ci/security".to_string(), "ci/lint".to_string()],
+            "both never-reported contexts must be named, not just the first"
+        );
+    }
+
+    #[test]
+    fn names_only_the_actually_failing_required_context_not_an_innocent_passing_one() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        build.context = "ci/build".to_string();
+        let mut security = check(CheckStatus::Completed, Some(CheckConclusion::Failure), now);
+        security.context = "ci/security".to_string();
+        let required = vec!["ci/build".to_string(), "ci/security".to_string()];
+        assert_eq!(blocking_check_contexts(&[build, security], &required, now), vec!["ci/security".to_string()]);
+    }
+
+    #[test]
+    fn missing_takes_precedence_over_a_simultaneously_failing_context() {
+        // Matches aggregate_required_check_state's own precedence: a
+        // context that never reported at all is a stronger fact than one
+        // that reported and failed.
+        let now = Utc::now();
+        let mut security = check(CheckStatus::Completed, Some(CheckConclusion::Failure), now);
+        security.context = "ci/security".to_string();
+        let required = vec!["ci/build".to_string(), "ci/security".to_string()];
+        assert_eq!(blocking_check_contexts(&[security], &required, now), vec!["ci/build".to_string()], "ci/build never reported -- that outranks ci/security's own real failure");
+    }
+
+    #[test]
+    fn names_a_stale_required_context_when_nothing_is_outright_failing() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::Queued, None, now - Duration::hours(2));
+        build.context = "ci/build".to_string();
+        let mut lint = check(CheckStatus::Completed, Some(CheckConclusion::Success), now);
+        lint.context = "ci/lint".to_string();
+        let required = vec!["ci/build".to_string(), "ci/lint".to_string()];
+        assert_eq!(blocking_check_contexts(&[build, lint], &required, now), vec!["ci/build".to_string()]);
+    }
+
+    #[test]
+    fn names_a_merely_pending_required_context_as_a_last_resort() {
+        let now = Utc::now();
+        let mut build = check(CheckStatus::InProgress, None, now - Duration::minutes(5));
+        build.context = "ci/build".to_string();
+        let required = vec!["ci/build".to_string()];
+        assert_eq!(blocking_check_contexts(&[build], &required, now), vec!["ci/build".to_string()]);
+    }
+
+    #[test]
+    fn evaluate_names_the_blocking_contexts_in_its_reason_text() {
+        let decision = evaluate(CheckState::Failing, true, true, false, &["ci/security".to_string(), "ci/lint".to_string()]);
+        assert_eq!(decision.reasons, vec!["required check(s) failing: ci/security, ci/lint".to_string()]);
+    }
+
+    #[test]
+    fn evaluate_falls_back_to_the_unnamed_reason_when_no_contexts_are_given() {
+        let decision = evaluate(CheckState::Failing, true, true, false, &[]);
+        assert_eq!(decision.reasons, vec!["a required check is failing".to_string()]);
+    }
+
+    // ------------------------------------------------------------------
     // evaluate -- the full combinatorial matrix: 5 check states x 2
     // approval states x 2 human-approval states x 2 conflict states = 40
     // cells, every one asserted.
@@ -279,7 +422,7 @@ mod tests {
     #[test]
     fn the_only_allowed_cell_is_passing_or_no_checks_with_both_approval_kinds_satisfied_and_no_conflict() {
         for check_state in [CheckState::Passing, CheckState::NoChecks] {
-            let decision = evaluate(check_state, true, true, false);
+            let decision = evaluate(check_state, true, true, false, &[]);
             assert!(decision.allowed, "{check_state:?} + satisfied + no conflict should be allowed: {decision:?}");
             assert!(decision.reasons.is_empty());
         }
@@ -296,7 +439,7 @@ mod tests {
                         checked += 1;
                         let allowed_cell =
                             matches!(check_state, CheckState::Passing | CheckState::NoChecks) && approvals_satisfied && human_approvals_satisfied && !has_conflict;
-                        let decision = evaluate(check_state, approvals_satisfied, human_approvals_satisfied, has_conflict);
+                        let decision = evaluate(check_state, approvals_satisfied, human_approvals_satisfied, has_conflict, &[]);
                         assert_eq!(
                             decision.allowed, allowed_cell,
                             "check_state={check_state:?} approvals_satisfied={approvals_satisfied} human_approvals_satisfied={human_approvals_satisfied} has_conflict={has_conflict}: expected allowed={allowed_cell}, got {decision:?}"
@@ -313,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_blocked_decision_can_carry_more_than_one_simultaneous_reason() {
-        let decision = evaluate(CheckState::Failing, false, false, true);
+        let decision = evaluate(CheckState::Failing, false, false, true, &[]);
         assert_eq!(decision.reasons.len(), 4, "all four independent problems should be named at once, not just the first found: {decision:?}");
     }
 
@@ -323,7 +466,7 @@ mod tests {
         // agent's own review, but required_human_approvals=1 (the repo
         // opted into the stricter per-repo knob) is not -- the two
         // dimensions are independent, so this must still block.
-        let decision = evaluate(CheckState::Passing, true, false, false);
+        let decision = evaluate(CheckState::Passing, true, false, false, &[]);
         assert!(!decision.allowed);
         assert_eq!(decision.reasons.len(), 1);
         assert!(decision.reasons[0].contains("human approvals"));

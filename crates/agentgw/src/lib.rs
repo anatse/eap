@@ -1067,7 +1067,12 @@ impl AgentGateway {
         let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
         let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
         let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
-        let check_state = metadata::merge_gate::aggregate_required_check_state(&checks, required_check_contexts, chrono::Utc::now());
+        let now = chrono::Utc::now();
+        let check_state = metadata::merge_gate::aggregate_required_check_state(&checks, required_check_contexts, now);
+        // Backlog item 7 (tasks/impove_05_09.md, user-reported): mirrors
+        // `apps/server::merge_requests::evaluate_merge_gate_for`'s own
+        // identical naming of the specific blocking context(s).
+        let blocking_check_contexts = metadata::merge_gate::blocking_check_contexts(&checks, required_check_contexts, now);
         let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
         let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
         let reviews = self
@@ -1077,7 +1082,7 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None))?;
         let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
         let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
-        let mut decision = metadata::merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
+        let mut decision = metadata::merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false, &blocking_check_contexts);
 
         // Backlog item 10 (tasks/improve_25-08.md): mirrors
         // `apps/server::merge_requests::evaluate_merge_gate_for`'s own
