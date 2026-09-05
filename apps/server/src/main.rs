@@ -11543,6 +11543,57 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT, "{merge_body}");
         }
 
+        /// Backlog item 7 (tasks/impove_05_09.md, user-reported): with more
+        /// than one required check context configured, the gate's own
+        /// reason must name the actually-failing one (`ci/security`), not
+        /// a generic "a required check is failing" that gives no clue
+        /// which of several to go look at -- and must not name the
+        /// innocent, still-passing `ci/build` alongside it.
+        #[tokio::test]
+        async fn gate_blocked_reason_names_the_specific_failing_required_check() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("named-gate-reason-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let source_sha = branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            // Created directly against the trait, same as this module's
+            // other gate tests (e.g.
+            // merge_is_blocked_when_required_approvals_are_not_yet_satisfied)
+            // -- this org-less fixture repo has no owner, so the REST
+            // route's own admin check isn't what this test is about.
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["ci/build".to_string(), "ci/security".to_string()], &[])
+                .await
+                .unwrap();
+            let app = build_app(state);
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/build", "status": "completed", "conclusion": "success" }),
+            )
+            .await;
+            post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{source_sha}/check-runs"),
+                serde_json::json!({ "context": "ci/security", "status": "completed", "conclusion": "failure" }),
+            )
+            .await;
+
+            let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(after["mergeability"]["status"], "GATE_BLOCKED", "{after}");
+            let reasons = after["mergeability"]["gate_reasons"].as_array().unwrap_or_else(|| panic!("gate_reasons should be a real array: {after}"));
+            assert!(reasons.iter().any(|r| r.as_str().unwrap_or_default().contains("ci/security")), "the real failing context's own name must be in the reason: {after}");
+            assert!(!reasons.iter().any(|r| r.as_str().unwrap_or_default().contains("ci/build")), "the still-passing context must not be named as a blocker: {after}");
+        }
+
         #[tokio::test]
         async fn merge_is_blocked_by_a_stale_pending_check() {
             let repo_root = tempfile::tempdir().unwrap();

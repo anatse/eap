@@ -716,14 +716,19 @@ pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest)
     let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
     let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
     let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
-    let check_state = merge_gate::aggregate_required_check_state(&checks, required_check_contexts, Utc::now());
+    let now = Utc::now();
+    let check_state = merge_gate::aggregate_required_check_state(&checks, required_check_contexts, now);
+    // Backlog item 7 (tasks/impove_05_09.md, user-reported): name the
+    // specific required context(s) responsible, not just "a required
+    // check is failing" with no way to tell which one out of several.
+    let blocking_check_contexts = merge_gate::blocking_check_contexts(&checks, required_check_contexts, now);
     let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
     let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
     let reviews = state.mr_reviews.list_reviews(mr.id).await?;
     let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
     let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
 
-    let mut decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false);
+    let mut decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false, &blocking_check_contexts);
 
     // Backlog item 10 (tasks/improve_25-08.md): a reviewer's own linked
     // follow-up task blocks the merge exactly like a failing required
