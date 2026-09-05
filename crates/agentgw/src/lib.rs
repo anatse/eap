@@ -1842,6 +1842,17 @@ impl AgentGateway {
 
     /// Repository-scoped packs deliberately keep their v1 contract. V2 is
     /// selected only by an explicit authoritative System/change/workspace.
+    ///
+    /// Backlog item 6 (`tasks/impove_05_09.md`): each of these 8 parameters
+    /// is independently meaningful domain data pulled from a distinct
+    /// source (the MCP call's own params, the run row, the caller's
+    /// claims) -- bundling them into one params struct used by exactly
+    /// this single call site would move the parameter count without
+    /// reducing real complexity, the same "genuinely better shape is a
+    /// real refactor, deliberately out of scope for a lint cleanup"
+    /// reasoning `authn.rs`'s own `authenticate` doc gives for its
+    /// `clippy::result_large_err` allow.
+    #[allow(clippy::too_many_arguments)]
     async fn build_context_pack(&self, repo_id: RepoId, run_id: Uuid, run_system_id: Option<Uuid>, source_sha: &str, source_ref: &str, claims: &Claims, retrieval_results: &[ContextRetrievalInput]) -> Result<metadata::NewContextPack, McpError> {
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read repository identity: {e}"), None))?;
         let spec = self.spec.get_specs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read specification projection: {e}"), None))?;
@@ -1880,6 +1891,9 @@ impl AgentGateway {
         Ok(metadata::NewContextPack { id: Uuid::new_v4(), run_id, repo_id, source_sha: source_sha.to_string(), manifest, manifest_hash })
     }
 
+    /// Backlog item 6 (`tasks/impove_05_09.md`): see `build_context_pack`'s
+    /// own identical note -- same reasoning, same deliberate allow.
+    #[allow(clippy::too_many_arguments)]
     async fn build_multi_context_pack(&self, anchor_repo_id: RepoId, run_id: Uuid, system_id: Uuid, spec_change_id: Uuid, workspace_id: Option<Uuid>, claims: &Claims, retrieval_results: &[ContextRetrievalInput]) -> Result<metadata::NewContextPack, McpError> {
         let mut system_claims = claims.clone(); system_claims.agent_scope.repo_ids = None;
         self.authorizer.enforce(&system_claims, Resource::Organization(OrgId::new(system_id)), Action::Read).await
