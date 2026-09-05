@@ -48,6 +48,23 @@ export default defineConfig(({ mode }) => {
       // shadcn/ui's own generated components import via `@/lib/utils` etc.
       alias: { '@': path.resolve(import.meta.dirname, './src') },
     },
+    optimizeDeps: {
+      // User-reported, 2026-09-05: shiki (`src/highlight.ts`) resolves
+      // each theme/language grammar via its own runtime `import()` with a
+      // computed specifier, which Vite's dependency crawler can't see
+      // ahead of time -- so the first time a dev session actually
+      // exercises a given theme, Vite discovers it mid-session and
+      // re-optimizes, which can invalidate a chunk hash the browser
+      // already holds a reference to ("error loading dynamically
+      // imported module"). The two themes this app ever asks for
+      // (`highlight.ts`'s own "github-dark"/"github-light") are a fixed,
+      // closed set -- pre-bundling both here means that specific
+      // rediscovery can't happen for a theme switch. Language grammars
+      // are left to their normal lazy discovery: a fenced code block's
+      // language is arbitrary user-written text, not a closed set worth
+      // enumerating here.
+      include: ['shiki', 'shiki/dist/themes/github-dark.mjs', 'shiki/dist/themes/github-light.mjs'],
+    },
     server: {
       // UI-1b: `127.0.0.1`, not Vite's own default (`localhost`, which
       // resolves to `::1` here and leaves the server unreachable at

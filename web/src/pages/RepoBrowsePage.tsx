@@ -135,6 +135,10 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const [entries, setEntries] = useState<TreeEntry[] | null>(null);
   const [blob, setBlob] = useState<BlobContent | null>(null);
   const [highlighted, setHighlighted] = useState<string | null>(null);
+  // Set only when the *separate* syntax-highlighting effect below fails --
+  // deliberately never routed through the page-wide `error` state (see
+  // that effect's own doc for why).
+  const [highlightFailed, setHighlightFailed] = useState(false);
   // The backend's own real reason text (e.g. "this repository has no
   // commits yet (HEAD is unborn)" vs. "path not found, or not a
   // directory") -- surfaced directly rather than collapsed into one
@@ -195,9 +199,6 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             setNotFoundReason(result.reason);
           } else {
             setBlob(result);
-            if (!result.is_binary && result.content !== undefined) {
-              setHighlighted(await highlight(result.content, path));
-            }
           }
         }
       } catch (e) {
@@ -211,6 +212,42 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
       cancelled = true;
     };
   }, [repoId, mode, path, currentRef]);
+
+  // Syntax highlighting, kept out of the fetch effect above and gated on
+  // actually being shown: a markdown file's default view renders through
+  // `<Markdown>` (its own fenced code blocks highlight themselves,
+  // independently, via `highlightCode`) and never touches `highlighted`
+  // at all -- so highlighting it here was pure wasted work on every
+  // markdown-to-markdown navigation (e.g. clicking a README link), and a
+  // real user-reported bug: shiki's `codeToHtml` lazy-loads its
+  // theme/grammar as a dynamically-imported module Vite hadn't yet
+  // discovered, and a mid-session re-optimize invalidating that chunk's
+  // hash turned into a rejected promise that used to land in the *page-
+  // wide* `error` state above -- blanking the entire tree+content layout
+  // (including the already-successfully-fetched blob) over a highlight
+  // that was never going to be rendered in the first place. Failing here
+  // now only ever falls back to plain, unhighlighted text for the one
+  // view that actually needed it ("Source" mode / a non-markdown file).
+  useEffect(() => {
+    setHighlighted(null);
+    setHighlightFailed(false);
+    if (!blob || blob.is_binary || blob.content === undefined) return;
+    if (isMarkdown && !showSource) return;
+    let cancelled = false;
+    highlight(blob.content, path)
+      .then((html) => {
+        if (!cancelled) setHighlighted(html);
+      })
+      .catch(() => {
+        // Best-effort enhancement, same posture as `LinkedCommitMessage`'s
+        // own task-reference lookup: a failure just falls back to plain
+        // text below, never a page-wide error.
+        if (!cancelled) setHighlightFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [blob, isMarkdown, showSource, path]);
 
   return (
     // GitVerse-style full-width layout (user-requested, tasks/gitvers.png):
@@ -534,6 +571,13 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                           >
                             {blob.content ?? ""}
                           </Markdown>
+                        ) : highlightFailed ? (
+                          // Syntax highlighting itself failed (e.g. a
+                          // stale dev-server module chunk) -- the raw
+                          // content, already fetched successfully, is
+                          // still real and worth showing plain rather
+                          // than hiding it behind that failure.
+                          <pre className="overflow-x-auto p-4 text-sm">{blob.content}</pre>
                         ) : highlighted === null ? (
                           <div className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_browse_page.loading_preview")}</div>
                         ) : (
