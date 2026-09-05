@@ -66,6 +66,7 @@
   "repo_nav": {
     "code": "Код",
     "history": "История",
+    "graph": "Граф",
     "branches": "Ветки",
     "releases": "Релизы",
     "tasks": "Задачи",
@@ -344,6 +345,16 @@
   },
   "commit_diff_page": {
     "comments_only_in_mr": "Комментарии к строкам доступны в Merge Request. Просмотр отдельного коммита доступен только для чтения."
+  },
+  "repo_graph_page": {
+    "title": "Граф",
+    "loading": "Загрузка…",
+    "no_commits_yet": "Пока нет коммитов.",
+    "truncated_notice": "Показаны последние {{count}} коммитов. Более старая история не отображается.",
+    "load_more": "Загрузить больше истории",
+    "default_branch": "ветка по умолчанию",
+    "tag": "тег",
+    "view_commit": "Открыть коммит {{sha}}"
   },
   "repo_mirrors_page": {
     "new_mirror": "Новое зеркало",

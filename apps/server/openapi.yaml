@@ -627,6 +627,43 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks read on this repository.
+  /repos/{id}/commit-graph:
+    get:
+      operationId: getCommitGraph
+      summary: Branch/commit network graph data (backlog item 10, tasks/impove_05_09.md).
+      description: >
+        Every branch and tag tip merged into one newest-first-by-commit-time
+        walk (not one page per ref), each commit annotated with the refs
+        pointing directly at it. `limit` defaults to 300, capped at 1000, and
+        is not cursor-paginated — a caller wanting more history re-requests
+        with a larger `limit`. Layout (lanes/columns) is left to the client.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 300
+      responses:
+        "200":
+          description: A window of the repository's combined commit graph.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitGraphResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
   /repos/{id}/blame:
     get:
       operationId: getBlame
@@ -5541,6 +5578,42 @@ components:
             NF-16. Whether this ref is the repository's real, current
             default branch — resolved fresh on every call, never stale.
             Always false for a tag.
+    RefLabelResponse:
+      type: object
+      required: [name, is_default, is_tag]
+      properties:
+        name:
+          type: string
+          description: The short ref name (refs/heads/ or refs/tags/ stripped).
+        is_default:
+          type: boolean
+        is_tag:
+          type: boolean
+    CommitGraphNode:
+      allOf:
+        - $ref: "#/components/schemas/CommitInfoResponse"
+        - type: object
+          required: [refs]
+          properties:
+            refs:
+              type: array
+              items:
+                $ref: "#/components/schemas/RefLabelResponse"
+              description: Every branch/tag pointing directly at this commit — empty for most nodes.
+    CommitGraphResponse:
+      type: object
+      required: [commits, truncated]
+      properties:
+        commits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommitGraphNode"
+        truncated:
+          type: boolean
+          description: >-
+            True when the repository's combined history (every branch/tag
+            tip merged into one walk) is longer than the requested `limit`
+            — this is a window onto recent activity, not the full graph.
     BranchResponse:
       type: object
       required: [name, target, is_default, ahead, behind]

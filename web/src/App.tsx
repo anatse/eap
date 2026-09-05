@@ -8,6 +8,7 @@ import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitDiffPage } from "@/pages/CommitDiffPage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
+import { RepoGraphPage } from "@/pages/RepoGraphPage";
 import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
 import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
@@ -115,6 +116,7 @@ function App() {
           <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
           <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
           <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
+          <Route path="/repos/:repoId/graph" element={<RepoGraphPage />} />
           <Route path="/repos/:repoId/commits/:sha" element={<CommitDiffPage />} />
           <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
           <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />

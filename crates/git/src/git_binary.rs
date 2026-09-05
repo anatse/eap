@@ -605,6 +605,46 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
     }
 }
 
+/// Shared body of `commit_log_page` (one tip) and `commit_graph_page`
+/// (many tips) -- `gix::Repository::rev_walk` already takes a slice of
+/// starting oids and merges them into one newest-first-by-commit-time
+/// walk, so "many tips" is not a separate algorithm, just a longer
+/// `starts` slice.
+fn walk_commits_newest_first(repo: &gix::Repository, starts: Vec<gix::ObjectId>, limit: usize) -> Result<Vec<CommitInfo>> {
+    let walk = repo
+        .rev_walk(starts)
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst));
+
+    let mut commits = Vec::new();
+    for info in walk.all().map_err(|e| Error::Other(format!("failed to start the commit walk: {e}")))?.take(limit) {
+        let info = info.map_err(|e| Error::Other(format!("commit walk failed: {e}")))?;
+        let commit = info.object().map_err(|e| Error::Other(format!("failed to load commit {}: {e}", info.id)))?;
+
+        let author = commit.author().map_err(|e| Error::Other(format!("commit {} has a malformed author: {e}", info.id)))?;
+        let committer = commit.committer().map_err(|e| Error::Other(format!("commit {} has a malformed committer: {e}", info.id)))?;
+        let author_time = author.time().map_err(|e| Error::Other(format!("commit {} has a malformed author timestamp: {e}", info.id)))?;
+        let committer_time =
+            committer.time().map_err(|e| Error::Other(format!("commit {} has a malformed committer timestamp: {e}", info.id)))?;
+        let message = commit.message_raw_sloppy().to_string();
+
+        let parents: Vec<Oid> = info.parent_ids().map(|id| Oid::new(id.to_string())).collect::<Result<Vec<_>>>()?;
+
+        commits.push(CommitInfo {
+            oid: Oid::new(info.id.to_string())?,
+            parents,
+            author: Signature { name: author.name.to_string(), email: author.email.to_string() },
+            author_time: chrono::DateTime::from_timestamp(author_time.seconds, 0)
+                .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range author timestamp", info.id)))?,
+            committer: Signature { name: committer.name.to_string(), email: committer.email.to_string() },
+            committer_time: chrono::DateTime::from_timestamp(committer_time.seconds, 0)
+                .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range committer timestamp", info.id)))?,
+            message,
+        });
+    }
+
+    Ok(commits)
+}
+
 #[async_trait]
 impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     async fn create_repo(&self, id: RepoId) -> Result<()> {
@@ -927,38 +967,21 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         let start_id = gix::ObjectId::from_hex(start.as_str().as_bytes())
             .map_err(|e| Error::InvalidInput(format!("invalid oid {start}: {e}")))?;
-        let walk = repo
-            .rev_walk([start_id])
-            .sorting(gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst));
+        walk_commits_newest_first(&repo, vec![start_id], limit)
+    }
 
-        let mut commits = Vec::new();
-        for info in walk.all().map_err(|e| Error::Other(format!("failed to start the commit walk from {start}: {e}")))?.take(limit) {
-            let info = info.map_err(|e| Error::Other(format!("commit walk from {start} failed: {e}")))?;
-            let commit = info.object().map_err(|e| Error::Other(format!("failed to load commit {}: {e}", info.id)))?;
-
-            let author = commit.author().map_err(|e| Error::Other(format!("commit {} has a malformed author: {e}", info.id)))?;
-            let committer = commit.committer().map_err(|e| Error::Other(format!("commit {} has a malformed committer: {e}", info.id)))?;
-            let author_time = author.time().map_err(|e| Error::Other(format!("commit {} has a malformed author timestamp: {e}", info.id)))?;
-            let committer_time =
-                committer.time().map_err(|e| Error::Other(format!("commit {} has a malformed committer timestamp: {e}", info.id)))?;
-            let message = commit.message_raw_sloppy().to_string();
-
-            let parents: Vec<Oid> = info.parent_ids().map(|id| Oid::new(id.to_string())).collect::<Result<Vec<_>>>()?;
-
-            commits.push(CommitInfo {
-                oid: Oid::new(info.id.to_string())?,
-                parents,
-                author: Signature { name: author.name.to_string(), email: author.email.to_string() },
-                author_time: chrono::DateTime::from_timestamp(author_time.seconds, 0)
-                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range author timestamp", info.id)))?,
-                committer: Signature { name: committer.name.to_string(), email: committer.email.to_string() },
-                committer_time: chrono::DateTime::from_timestamp(committer_time.seconds, 0)
-                    .ok_or_else(|| Error::Other(format!("commit {} has an out-of-range committer timestamp", info.id)))?,
-                message,
-            });
+    async fn commit_graph_page(&self, id: RepoId, tips: Vec<Oid>, limit: usize) -> Result<Vec<CommitInfo>> {
+        if tips.is_empty() {
+            return Ok(Vec::new());
         }
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
 
-        Ok(commits)
+        let start_ids: Vec<gix::ObjectId> = tips
+            .iter()
+            .map(|t| gix::ObjectId::from_hex(t.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {t}: {e}"))))
+            .collect::<Result<Vec<_>>>()?;
+        walk_commits_newest_first(&repo, start_ids, limit)
     }
 
     async fn blame(&self, id: RepoId, commit: Oid, path: &str) -> Result<Option<Vec<BlameLine>>> {
@@ -3963,6 +3986,74 @@ mod tests {
         let (backend, id, oids) = ui2a_fixture_repo().await;
         let page = backend.commit_log_page(id, oids[4].clone(), 2).await.unwrap();
         assert_eq!(page.len(), 2, "a limit of 2 against a 5-commit history must stop at exactly 2, not walk the rest");
+    }
+
+    /// Two branches, `main` and `feature`, diverging at a shared `c1` --
+    /// the minimal fixture that actually exercises "many tips at once"
+    /// rather than degenerating to a single-tip `commit_log_page` call.
+    async fn diverging_branches_fixture() -> (GitBinaryBackend<LocalFilesystemRepositoryStorage>, RepoId, String, String, String) {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(w.join("f.txt"), b"c1\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::write(w.join("f.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2 on main"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        run_git(&["checkout", "-b", "feature", &c1], w).await;
+        std::fs::write(w.join("f.txt"), b"c3\n").unwrap();
+        run_git(&["commit", "-am", "c3 on feature"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], w).await;
+        let c3 = rev_parse(w, "feature").await;
+
+        std::mem::forget(root);
+        std::mem::forget(work);
+        (backend, id, c1, c2, c3)
+    }
+
+    #[tokio::test]
+    async fn commit_graph_page_merges_multiple_tips_into_one_newest_first_walk() {
+        let (backend, id, c1, c2, c3) = diverging_branches_fixture().await;
+        let tips = vec![Oid::new(c2.clone()).unwrap(), Oid::new(c3.clone()).unwrap()];
+
+        let page = backend.commit_graph_page(id, tips, 10).await.unwrap();
+        let oids: Vec<String> = page.iter().map(|c| c.oid.as_str().to_string()).collect();
+
+        assert_eq!(oids.len(), 3, "c1, c2, and c3 -- each real commit exactly once, not once per tip that can reach it");
+        assert!(oids.contains(&c1), "the shared ancestor must appear even though it is nobody's own tip");
+        assert!(oids.contains(&c2) && oids.contains(&c3), "both diverging tips must be present");
+        assert_eq!(oids[0], c2, "c2 and c3 have the same parent and are pushed in that order, so c2 (committed second overall) sorts first by commit time");
+        assert_eq!(*oids.last().unwrap(), c1, "the shared ancestor is the oldest commit and must sort last");
+    }
+
+    #[tokio::test]
+    async fn commit_graph_page_with_no_tips_is_an_empty_result_not_an_error() {
+        let (backend, id, ..) = diverging_branches_fixture().await;
+        let page = backend.commit_graph_page(id, vec![], 10).await.unwrap();
+        assert!(page.is_empty(), "no tips to walk from means no commits to graph, not a walk-start error");
+    }
+
+    #[tokio::test]
+    async fn commit_graph_page_never_returns_more_than_the_requested_limit() {
+        let (backend, id, _c1, c2, c3) = diverging_branches_fixture().await;
+        let tips = vec![Oid::new(c2).unwrap(), Oid::new(c3).unwrap()];
+        let page = backend.commit_graph_page(id, tips, 2).await.unwrap();
+        assert_eq!(page.len(), 2, "a limit of 2 across a merged 3-commit graph must still stop at exactly 2");
     }
 
     #[tokio::test]

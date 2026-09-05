@@ -1122,6 +1122,8 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/commits", get(history::get_commits))
         .route("/repos/{id}/refs", get(history::get_refs))
         .route("/repos/{id}/blame", get(history::get_blame))
+        // Backlog item 10 (tasks/impove_05_09.md): branch/commit network graph.
+        .route("/repos/{id}/commit-graph", get(history::get_commit_graph))
         // UI-2d: a single commit's own real diff (`history::get_commit_diff`).
         .route("/repos/{id}/commits/{sha}/diff", get(history::get_commit_diff))
         // P1-7: branch protection admin API (`branch_protection.rs`).
@@ -1695,6 +1697,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/refs", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/blame", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/commit-graph", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/fork", body: Some(r#"{"path":"x"}"#) },
         RouteSpec { method: "POST", path: "/pats", body: Some(r#"{"name":"x"}"#) },
         RouteSpec { method: "GET", path: "/pats", body: None },
@@ -20263,6 +20266,86 @@ mod tests {
 
         // Unauthenticated -> 401.
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/refs")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Backlog item 10 (tasks/impove_05_09.md): the branch/commit network
+    /// graph endpoint must (1) merge diverging branches into one walk
+    /// rather than only showing whichever branch `ref`/HEAD would resolve
+    /// to, (2) attach ref labels (branch, default branch, tag) to the
+    /// exact commits they point at, and (3) report `truncated` honestly
+    /// when `limit` cuts the walk short.
+    #[tokio::test]
+    async fn get_commit_graph_merges_branches_and_labels_refs() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("graphtest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        std::fs::write(work.path().join("f.txt"), b"c1\n").unwrap();
+        run_git(&["add", "f.txt"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+        run_git(&["tag", "v1.0.0"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "v1.0.0"], w).await;
+
+        std::fs::write(work.path().join("f.txt"), b"c2\n").unwrap();
+        run_git(&["commit", "-am", "c2 on main"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        run_git(&["checkout", "-b", "feature", &c1], w).await;
+        std::fs::write(work.path().join("f.txt"), b"c3\n").unwrap();
+        run_git(&["commit", "-am", "c3 on feature"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "feature"], w).await;
+        let c3 = rev_parse(w, "feature").await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commit-graph")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let commits = body["commits"].as_array().unwrap();
+        let oids: Vec<&str> = commits.iter().map(|c| c["oid"].as_str().unwrap()).collect();
+        assert_eq!(oids.len(), 3, "c1 (shared), c2 (main), c3 (feature) -- each real commit exactly once: {oids:?}");
+        assert!(oids.contains(&c1.as_str()) && oids.contains(&c2.as_str()) && oids.contains(&c3.as_str()));
+        assert_eq!(body["truncated"], false);
+
+        let by_oid = |oid: &str| commits.iter().find(|c| c["oid"] == oid).unwrap();
+        let c1_refs: Vec<&str> = by_oid(&c1)["refs"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert!(c1_refs.contains(&"v1.0.0"), "c1 must carry its own tag label: {c1_refs:?}");
+        let c1_tag = by_oid(&c1)["refs"].as_array().unwrap().iter().find(|r| r["name"] == "v1.0.0").unwrap();
+        assert_eq!(c1_tag["is_tag"], true);
+        assert_eq!(c1_tag["is_default"], false, "a tag is never the default branch");
+
+        let c2_refs = by_oid(&c2)["refs"].as_array().unwrap();
+        assert_eq!(c2_refs.len(), 1, "c2 (main's tip) must carry exactly the main branch label: {c2_refs:?}");
+        assert_eq!(c2_refs[0]["name"], "main");
+        assert_eq!(c2_refs[0]["is_tag"], false);
+        assert_eq!(c2_refs[0]["is_default"], true, "main is this repo's real default branch");
+
+        let c3_refs = by_oid(&c3)["refs"].as_array().unwrap();
+        assert_eq!(c3_refs.len(), 1);
+        assert_eq!(c3_refs[0]["name"], "feature");
+        assert_eq!(c3_refs[0]["is_default"], false);
+
+        // limit=2 across a merged 3-commit graph must stop at exactly 2 and
+        // honestly report that the window was cut short.
+        let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/commit-graph?limit=2")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(body["truncated"], true);
+
+        // Unauthenticated -> 401.
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/commit-graph")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 

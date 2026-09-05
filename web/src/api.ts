@@ -807,6 +807,33 @@ export async function getRefs(repoId: string): Promise<RefInfo[]> {
   return (await res.json()) as RefInfo[];
 }
 
+export interface RefLabel {
+  name: string;
+  is_default: boolean;
+  is_tag: boolean;
+}
+
+export interface CommitGraphNode extends CommitInfo {
+  refs: RefLabel[];
+}
+
+export interface CommitGraphPage {
+  commits: CommitGraphNode[];
+  truncated: boolean;
+}
+
+/// Backlog item 10 (tasks/impove_05_09.md)'s `GET /repos/{id}/commit-graph`
+/// -- every branch/tag tip merged into one newest-first walk, each commit
+/// carrying the refs that point directly at it. No cursor (see the
+/// backend's own doc on `GitBackend::commit_graph_page`) -- a caller
+/// wanting more history just passes a bigger `limit`.
+export async function getCommitGraph(repoId: string, limit?: number): Promise<CommitGraphPage> {
+  const qs = limit ? `?limit=${limit}` : "";
+  const res = await apiFetch(`/repos/${repoId}/commit-graph${qs}`);
+  await expectOk(res, "GET commit graph");
+  return (await res.json()) as CommitGraphPage;
+}
+
 /// UI-15/NF-16: one branch, with real ahead/behind counts against the
 /// repository's real current default (`0`/`0` for the default itself).
 export interface BranchInfo {

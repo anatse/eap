@@ -5,6 +5,12 @@
 //! and `GitBackend::blame` (both new, this task) plus the already-HTTP-exposed
 //! `list_refs` to real routes.
 //!
+//! **Backlog item 10 (`tasks/impove_05_09.md`):** `GET /repos/{id}/commit-graph`
+//! — the same commit metadata as `GET /repos/{id}/commits`, but merged
+//! across every branch/tag tip at once (`GitBackend::commit_graph_page`)
+//! and annotated with the ref labels pointing at each commit, for a
+//! Bitbucket-style branch/commit network graph.
+//!
 //! **`Action::Read`-gated, same as `browse.rs`** — browsing a repository's
 //! history is exactly as privileged as browsing its content.
 //!
@@ -206,16 +212,9 @@ pub async fn get_refs(State(state): State<AppState>, headers: HeaderMap, Path(id
             return (StatusCode::INTERNAL_SERVER_ERROR, "failed to list refs").into_response();
         }
     };
-    // Resolved once for the whole response, not per ref -- `resolve_head`
-    // opens the repo and walks HEAD's own reference chain, real work this
-    // response has no reason to repeat once per entry.
-    let default_branch_ref = match state.git_backend.resolve_head(repo_id).await {
-        Ok(Some(branch)) => Some(format!("refs/heads/{branch}")),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(error = %e, repo_id = %repo_id, "resolve_head failed while listing refs");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to resolve the default branch").into_response();
-        }
+    let default_branch_ref = match resolve_default_branch_ref(&state, repo_id).await {
+        Ok(name) => name,
+        Err(response) => return response,
     };
     let refs: Vec<RefResponse> = refs
         .into_iter()
@@ -317,4 +316,125 @@ pub async fn get_commit_diff(State(state): State<AppState>, headers: HeaderMap, 
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute the commit diff").into_response()
         }
     }
+}
+
+/// Resolved once per response, not once per ref — `resolve_head` opens the
+/// repo and walks HEAD's own reference chain, real work no caller here has
+/// a reason to repeat per entry. Shared by `get_refs` and `get_commit_graph`,
+/// the two handlers that both need to mark exactly one `refs/heads/*` name
+/// as the repository's real default branch.
+#[allow(clippy::result_large_err)]
+async fn resolve_default_branch_ref(state: &AppState, repo_id: RepoId) -> Result<Option<String>, Response> {
+    match state.git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => Ok(Some(format!("refs/heads/{branch}"))),
+        Ok(None) => Ok(None),
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "resolve_head failed");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "failed to resolve the default branch").into_response())
+        }
+    }
+}
+
+const DEFAULT_GRAPH_LIMIT: usize = 300;
+const MAX_GRAPH_LIMIT: usize = 1000;
+
+#[derive(Debug, Deserialize)]
+pub struct CommitGraphQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RefLabelResponse {
+    pub name: String,
+    pub is_default: bool,
+    pub is_tag: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitGraphNode {
+    #[serde(flatten)]
+    pub commit: CommitInfoResponse,
+    /// Every branch/tag that points directly at this commit — empty for
+    /// the overwhelming majority of nodes, since most commits are nobody's
+    /// tip.
+    pub refs: Vec<RefLabelResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitGraphResponse {
+    pub commits: Vec<CommitGraphNode>,
+    /// `true` when the repository's real combined history (every branch
+    /// and tag tip merged into one walk) is longer than the requested
+    /// `limit` — i.e. this is a window onto the most recent activity, not
+    /// the repo's entire graph. There is deliberately no cursor to page
+    /// past this (see `GitBackend::commit_graph_page`'s own doc) — a
+    /// caller wanting more history re-requests with a larger `limit`.
+    pub truncated: bool,
+}
+
+/// `GET /repos/{id}/commit-graph` — backlog item 10 (`tasks/impove_05_09.md`):
+/// the data behind a Bitbucket-style branch/commit network graph. Walks
+/// every branch and tag tip at once via `GitBackend::commit_graph_page`
+/// (one merged, newest-first-by-commit-time result, not one page per ref),
+/// and attaches each commit its own branch/tag labels so a frontend can
+/// draw both the DAG and the ref markers from a single response. Pure
+/// presentation (lane/column layout) is deliberately left to the frontend,
+/// same "backend returns primitives, UI computes layout" split this
+/// codebase already draws for diffs and blame.
+pub async fn get_commit_graph(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<CommitGraphQuery>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(e);
+    }
+
+    let refs = match state.git_backend.list_refs(repo_id).await {
+        Ok(refs) => refs,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "list_refs failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to list refs").into_response();
+        }
+    };
+    let default_branch_ref = match resolve_default_branch_ref(&state, repo_id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+
+    // Several branches/tags can share the same tip -- dedup so a fork-heavy
+    // repo doesn't pay for the same commit-time walk work twice.
+    let mut seen = std::collections::HashSet::new();
+    let tips: Vec<Oid> = refs.iter().filter(|r| seen.insert(r.target.clone())).map(|r| r.target.clone()).collect();
+
+    let limit = query.limit.unwrap_or(DEFAULT_GRAPH_LIMIT).clamp(1, MAX_GRAPH_LIMIT);
+    let mut commits = match state.git_backend.commit_graph_page(repo_id, tips, limit + 1).await {
+        Ok(commits) => commits,
+        Err(e) => {
+            tracing::error!(error = %e, repo_id = %repo_id, "commit_graph_page failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load the commit graph").into_response();
+        }
+    };
+    let truncated = commits.len() > limit;
+    commits.truncate(limit);
+
+    // oid -> every ref pointing at exactly that commit.
+    let mut labels: std::collections::HashMap<String, Vec<RefLabelResponse>> = std::collections::HashMap::new();
+    for r in refs {
+        let is_tag = r.name.starts_with("refs/tags/");
+        let is_default = default_branch_ref.as_deref() == Some(r.name.as_str());
+        let name = r.name.strip_prefix("refs/heads/").or_else(|| r.name.strip_prefix("refs/tags/")).unwrap_or(&r.name).to_string();
+        labels.entry(r.target.to_string()).or_default().push(RefLabelResponse { name, is_default, is_tag });
+    }
+
+    let commits: Vec<CommitGraphNode> = commits
+        .into_iter()
+        .map(|c| {
+            let refs = labels.remove(c.oid.as_str()).unwrap_or_default();
+            CommitGraphNode { commit: CommitInfoResponse::from(c), refs }
+        })
+        .collect();
+
+    Json(CommitGraphResponse { commits, truncated }).into_response()
 }

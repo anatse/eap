@@ -66,6 +66,7 @@
   "repo_nav": {
     "code": "Code",
     "history": "History",
+    "graph": "Graph",
     "branches": "Branches",
     "releases": "Releases",
     "tasks": "Tasks",
@@ -344,6 +345,16 @@
   },
   "commit_diff_page": {
     "comments_only_in_mr": "Inline comments are available in Merge Requests. This commit view is read-only."
+  },
+  "repo_graph_page": {
+    "title": "Graph",
+    "loading": "Loading…",
+    "no_commits_yet": "No commits yet.",
+    "truncated_notice": "Showing the most recent {{count}} commits. Older history is not shown.",
+    "load_more": "Load more history",
+    "default_branch": "default branch",
+    "tag": "tag",
+    "view_commit": "View commit {{sha}}"
   },
   "repo_mirrors_page": {
     "new_mirror": "New mirror",
