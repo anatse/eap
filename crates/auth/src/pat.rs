@@ -242,6 +242,28 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
         .collect())
 }
 
+/// Backlog item 1 (tasks/impove_05_09.md), the display-name follow-up: a
+/// `personal_access_token.subject` is always minted from a real Keycloak
+/// `sub` at the time (§0006's own doc: "the caller must already hold a
+/// valid Keycloak JWT to mint one") -- but that Keycloak account can be
+/// deleted later (no FK enforces otherwise, by the same migration's own
+/// deliberate choice), orphaning the PAT with a subject `GET /users`
+/// will never resolve again. Found live: a real dogfood PAT's own
+/// subject 404s against Keycloak's own Admin API directly, confirmed by
+/// hand, not assumed. The PAT's own self-chosen `name` (set once at
+/// mint time, e.g. "mcp-task-agent") is the best remaining source of a
+/// human-readable label for exactly that case -- one row per distinct
+/// subject, its newest PAT's name (a subject may have minted several
+/// over time; the latest is the least likely to be stale).
+pub async fn latest_named_subjects(pool: &PgPool) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT DISTINCT ON (subject) subject, name FROM personal_access_token ORDER BY subject, created_at DESC")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to list named PAT subjects: {e}")))?;
+    Ok(rows)
+}
+
 /// `(id, subject, name, kind, created_at, expires_at, revoked_at)`.
 #[allow(clippy::type_complexity)]
 type PatSummaryRow =

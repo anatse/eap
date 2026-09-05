@@ -157,6 +157,43 @@ pub struct MeResponse {
     pub realm_roles: Vec<String>,
 }
 
+/// Backlog item 1 (tasks/impove_05_09.md), the display-name follow-up:
+/// a `personal_access_token.subject` is always minted from a real
+/// Keycloak `sub` at the time, but that Keycloak account can be deleted
+/// later (no FK enforces otherwise -- `0006-personal-access-token.sql`'s
+/// own deliberate choice), permanently orphaning the PAT with a subject
+/// `GET /users` will never resolve again. Found live: a real dogfood
+/// PAT's own subject 404s against Keycloak's Admin API directly. The
+/// PAT's own self-chosen `name` (set once at mint time) is the best
+/// remaining source of a human-readable label for exactly that case --
+/// this is the frontend's own fallback source once `GET /users` comes up
+/// empty for a subject, not a replacement for it (a real Keycloak name
+/// always wins when both exist).
+///
+/// Same posture as `list_users` above: any authenticated caller, no
+/// further authorization -- a self-chosen PAT label is identity
+/// metadata, not a capability grant, and gating it would make the
+/// directory it feeds unusable for anyone who isn't already an org admin
+/// somewhere.
+#[derive(Debug, Serialize)]
+pub struct PatIdentityResponse {
+    pub subject: String,
+    pub name: String,
+}
+
+pub async fn list_pat_identities(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authn::authenticate(&state, &headers).await {
+        return response;
+    }
+    match auth::pat::latest_named_subjects(&state.db_pool).await {
+        Ok(pairs) => Json(pairs.into_iter().map(|(subject, name)| PatIdentityResponse { subject, name }).collect::<Vec<_>>()).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list PAT-named subjects");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list PAT identities").into_response()
+        }
+    }
+}
+
 /// Authentication only, no further authorization check -- any valid
 /// token may read its own identity, the same posture `list_users` above
 /// already has for identity metadata in general.

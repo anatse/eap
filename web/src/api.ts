@@ -1272,6 +1272,23 @@ export async function listUsers(opts?: { search?: string; offset?: number; limit
   return (await res.json()) as UserPage;
 }
 
+/// Backlog item 1 (tasks/impove_05_09.md) follow-up: a subject `GET
+/// /users` can never resolve because its own Keycloak account was
+/// deleted (found live -- an orphaned PAT's subject 404s against
+/// Keycloak's own Admin API directly) still has one real fallback
+/// source of a human-readable label: the newest PAT it ever minted own
+/// self-chosen name. See `@/lib/userDirectory`'s own `UserDirectoryProvider`
+/// for where this actually gets merged in.
+export interface PatIdentityInfo {
+  subject: string;
+  name: string;
+}
+
+export async function listPatIdentities(): Promise<PatIdentityInfo[]> {
+  const res = await expectOk(await apiFetch("/pat-identities"), "GET pat-identities");
+  return (await res.json()) as PatIdentityInfo[];
+}
+
 /// `GET /orgs/{id}/task-reference-patterns` (UI-8c) -- requires `admin`
 /// on the org, same as role bindings.
 export async function listTaskReferencePatterns(orgId: string): Promise<TaskReferencePatternInfo[]> {
