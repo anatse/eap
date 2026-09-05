@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser } from "@/api";
+import { getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -10,6 +10,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const RUN_STATUSES = ["created", "running", "waiting_feedback", "waiting_human", "completed", "failed", "cancelled", "timed_out"] as const;
 
@@ -37,6 +38,7 @@ export function AgentActivityPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const usersBySub = useUserDirectory();
 
   const [entries, setEntries] = useState<AgentActivityEntry[] | null>(null);
   const [runs, setRuns] = useState<AgentRunInfo[] | null>(null);
@@ -66,9 +68,13 @@ export function AgentActivityPage() {
   }, [repoId]);
 
   useEffect(() => {
-    // This is only used to put a friendly name on human activity rows. Agent
-    // rows use their token kind/model and never expose a UUID as the actor
-    // headline; the raw subject remains available in technical details.
+    // This is only used to put a friendly name on human activity rows
+    // for the *current* user without waiting on the user directory fetch
+    // (`useUserDirectory` above) -- every other human actor resolves
+    // through that directory instead (`actorForRun`/`actorLabel`). Agent
+    // rows use their token kind/model and never expose a UUID as the
+    // actor headline; the raw subject remains available in technical
+    // details.
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
   }, []);
 
@@ -109,13 +115,13 @@ export function AgentActivityPage() {
   const searchedRuns = useMemo(
     () =>
       (filteredRuns ?? []).filter(
-        (run) => (statusFilter === "all" || run.status === statusFilter) && (normalizedQuery === "" || runSearchText(run, currentUser, t).includes(normalizedQuery)),
+        (run) => (statusFilter === "all" || run.status === statusFilter) && (normalizedQuery === "" || runSearchText(run, currentUser, t, usersBySub).includes(normalizedQuery)),
       ),
-    [filteredRuns, statusFilter, normalizedQuery, currentUser, t],
+    [filteredRuns, statusFilter, normalizedQuery, currentUser, t, usersBySub],
   );
   const searchedOtherEntries = useMemo(
-    () => otherEntries.filter((entry) => normalizedQuery === "" || entrySearchText(entry, currentUser, t).includes(normalizedQuery)),
-    [otherEntries, normalizedQuery, currentUser, t],
+    () => otherEntries.filter((entry) => normalizedQuery === "" || entrySearchText(entry, currentUser, t, usersBySub).includes(normalizedQuery)),
+    [otherEntries, normalizedQuery, currentUser, t, usersBySub],
   );
   const hasAnyToSearch = (filteredRuns?.length ?? 0) > 0 || otherEntries.length > 0;
   const hasSearchResults = searchedRuns.length > 0 || searchedOtherEntries.length > 0;
@@ -313,15 +319,15 @@ function entryKey(entry: AgentActivityEntry): string {
 /// covers everything a person would plausibly type to relocate a specific
 /// item in a growing list: who acted, what they did, and the real
 /// artifacts (commit/MR/model) it's linked to.
-function runSearchText(run: AgentRunInfo, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
-  return [actorForRun(run, currentUser, t), run.summary, run.harness, run.model_id, run.id, t(`agent_activity_page.statuses.${run.status}`)]
+function runSearchText(run: AgentRunInfo, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string, usersBySub: Map<string, UserInfo>): string {
+  return [actorForRun(run, currentUser, usersBySub), run.summary, run.harness, run.model_id, run.id, t(`agent_activity_page.statuses.${run.status}`)]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
 }
 
-function entrySearchText(entry: AgentActivityEntry, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
-  return [actionTitle(t, entry.action), actorLabel(t, entry, currentUser), entry.model_id, entry.commit_sha, entry.merge_request_id, entry.outcome, entry.resource_ref]
+function entrySearchText(entry: AgentActivityEntry, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string, usersBySub: Map<string, UserInfo>): string {
+  return [actionTitle(t, entry.action), actorLabel(t, entry, currentUser, usersBySub), entry.model_id, entry.commit_sha, entry.merge_request_id, entry.outcome, entry.resource_ref]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -340,7 +346,8 @@ function RunListItem({
   t: (key: string, options?: Record<string, unknown>) => string;
   onSelect: () => void;
 }) {
-  const actor = actorForRun(run, currentUser, t);
+  const usersBySub = useUserDirectory();
+  const actor = actorForRun(run, currentUser, usersBySub);
   return (
     <button
       type="button"
@@ -373,6 +380,7 @@ function EntryListItem({
   t: (key: string, options?: Record<string, unknown>) => string;
   onSelect: () => void;
 }) {
+  const usersBySub = useUserDirectory();
   return (
     <button
       type="button"
@@ -383,16 +391,16 @@ function EntryListItem({
       <ActionIcon action={entry.action} selected={selected} />
       <div className="min-w-0 flex-1">
         <span className="block truncate font-medium">{actionTitle(t, entry.action)}</span>
-        <span className="mt-0.5 block truncate text-xs text-muted-foreground">{actorLabel(t, entry, currentUser)}</span>
+        <span className="mt-0.5 block truncate text-xs text-muted-foreground">{actorLabel(t, entry, currentUser, usersBySub)}</span>
       </div>
     </button>
   );
 }
 
-function actorForRun(run: AgentRunInfo, currentUser: CurrentUser | null, t: (key: string, options?: Record<string, unknown>) => string): string {
-  return run.token_kind === "agent"
-    ? (run.model_id ? `${run.harness} · ${run.model_id}` : run.harness)
-    : (currentUser?.subject === run.subject ? currentUser.display_name : t("agent_activity_page.human_actor"));
+function actorForRun(run: AgentRunInfo, currentUser: CurrentUser | null, usersBySub: Map<string, UserInfo>): string {
+  if (run.token_kind === "agent") return run.model_id ? `${run.harness} · ${run.model_id}` : run.harness;
+  if (currentUser?.subject === run.subject) return currentUser.display_name;
+  return resolveDisplayName(usersBySub, run.subject);
 }
 
 function RunDetail({
@@ -434,7 +442,8 @@ function RunDetail({
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
   }, []);
 
-  const actor = actorForRun(run, currentUser, t);
+  const usersBySub = useUserDirectory();
+  const actor = actorForRun(run, currentUser, usersBySub);
 
   return (
     <Card className="p-4">
@@ -590,6 +599,7 @@ function ActivityEntryDetail({
   i18n: { language: string };
   repoId: string;
 }) {
+  const usersBySub = useUserDirectory();
   return (
     <Card className="p-4">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -600,7 +610,7 @@ function ActivityEntryDetail({
       </div>
       <p className="mt-2 flex items-center gap-1.5 text-sm font-medium">
         {entry.token_kind === "agent" ? <Bot className="size-3.5 text-muted-foreground" /> : <User className="size-3.5 text-muted-foreground" />}
-        {actorLabel(t, entry, currentUser)}
+        {actorLabel(t, entry, currentUser, usersBySub)}
       </p>
       <p className="mt-1 text-sm text-muted-foreground">{actionDescription(t, entry.action)}</p>
 
@@ -692,6 +702,7 @@ function actorLabel(
   t: (key: string, options?: Record<string, unknown>) => string,
   entry: AgentActivityEntry,
   currentUser: CurrentUser | null,
+  usersBySub: Map<string, UserInfo>,
 ) {
   if (entry.token_kind === "agent") {
     return entry.model_id
@@ -699,7 +710,7 @@ function actorLabel(
       : t("agent_activity_page.agent_actor");
   }
   if (currentUser?.subject === entry.subject) return currentUser.display_name;
-  return t("agent_activity_page.human_actor");
+  return resolveDisplayName(usersBySub, entry.subject);
 }
 
 function TokenKindBadge({ kind }: { kind: string }) {

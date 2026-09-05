@@ -3,6 +3,7 @@ import { AlertCircle, GitBranch } from "lucide-react";
 import { Route, Routes } from "react-router";
 import { handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
 import { AppHeader } from "@/components/AppHeader";
+import { UserDirectoryProvider } from "@/components/UserDirectoryProvider";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitDiffPage } from "@/pages/CommitDiffPage";
@@ -105,34 +106,36 @@ function App() {
   }
 
   return (
-    <main className="min-h-screen bg-muted/30">
-      <AppHeader onSignOut={handleSignOut} />
-      <Routes>
-        <Route path="/" element={<RepoListPage />} />
-        <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
-        <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
-        <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
-        <Route path="/repos/:repoId/commits/:sha" element={<CommitDiffPage />} />
-        <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
-        <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
-        <Route path="/repos/:repoId/architecture" element={<RepoArchitecturePage />} />
-        <Route path="/repos/:repoId/spec" element={<RepoSpecPage />} />
-        <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
-        <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
-        <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
-        <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
-        <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
-        <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
-        <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
-        <Route path="/orgs" element={<OrgsPage />} />
-        <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
-        <Route path="/search" element={<SearchPage />} />
-        <Route path="/cluster" element={<ClusterPage />} />
-        <Route path="/ssh-keys" element={<SshKeysPage />} />
-        <Route path="/agent-grants" element={<AgentGrantsPage />} />
-        <Route path="/mcp-setup" element={<McpSetupPage />} />
-      </Routes>
-    </main>
+    <UserDirectoryProvider>
+      <main className="min-h-screen bg-muted/30">
+        <AppHeader onSignOut={handleSignOut} />
+        <Routes>
+          <Route path="/" element={<RepoListPage />} />
+          <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
+          <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
+          <Route path="/repos/:repoId/commits" element={<CommitHistoryPage />} />
+          <Route path="/repos/:repoId/commits/:sha" element={<CommitDiffPage />} />
+          <Route path="/repos/:repoId/merge-requests" element={<MergeRequestListPage />} />
+          <Route path="/repos/:repoId/merge-requests/:mrId" element={<MergeRequestDetailPage />} />
+          <Route path="/repos/:repoId/architecture" element={<RepoArchitecturePage />} />
+          <Route path="/repos/:repoId/spec" element={<RepoSpecPage />} />
+          <Route path="/repos/:repoId/mirrors" element={<RepoMirrorsPage />} />
+          <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
+          <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
+          <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
+          <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
+          <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
+          <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
+          <Route path="/orgs" element={<OrgsPage />} />
+          <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
+          <Route path="/search" element={<SearchPage />} />
+          <Route path="/cluster" element={<ClusterPage />} />
+          <Route path="/ssh-keys" element={<SshKeysPage />} />
+          <Route path="/agent-grants" element={<AgentGrantsPage />} />
+          <Route path="/mcp-setup" element={<McpSetupPage />} />
+        </Routes>
+      </main>
+    </UserDirectoryProvider>
   );
 }
 

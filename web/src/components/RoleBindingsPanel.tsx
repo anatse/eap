@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, ChevronsUpDown, Trash2, UserPlus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { createRoleBinding, deleteRoleBinding, listRoleBindings, listUsers, type RoleBindingInfo, type UserInfo } from "@/api";
@@ -8,6 +8,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const ROLES = ["reader", "developer", "maintainer", "owner"];
 
@@ -73,8 +74,14 @@ function effectLabel(t: (key: string) => string, effect: string): string {
 /// search.
 export function RoleBindingsPanel({ orgId }: { orgId: string }) {
   const { t } = useTranslation();
+  // Backlog item 1 (tasks/impove_05_09.md): the shared, app-root
+  // directory (`App.tsx`'s own `UserDirectoryProvider`) replaces this
+  // panel's own former bulk `resolveUsers` fetch -- one fetch for the
+  // whole app instead of one per page/panel. The live search picker
+  // below still needs its own real server-side `listUsers` calls (a
+  // fixed snapshot can't answer "search Keycloak as you type").
+  const usersBySub = useUserDirectory();
   const [bindings, setBindings] = useState<RoleBindingInfo[] | null>(null);
-  const [resolveUsers, setResolveUsers] = useState<UserInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [subject, setSubject] = useState("");
   const [selectedUser, setSelectedUser] = useState<UserInfo | null>(null);
@@ -101,19 +108,8 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
 
   useEffect(() => {
     void load();
-    // Best-effort: a failure here degrades the picker to its own raw-
-    // subject escape hatch (see this component's own doc), not a fatal
-    // panel error -- role administration must not hard-depend on
-    // Keycloak's Admin API being reachable. `limit: 100` (the server's
-    // own hard cap): this is a bulk resolver for whatever bindings are
-    // already listed, not the live picker below.
-    void listUsers({ limit: 100 })
-      .then((page) => setResolveUsers(page.items))
-      .catch(() => setResolveUsers([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
-
-  const usersBySub = useMemo(() => new Map(resolveUsers.map((u) => [u.sub, u])), [resolveUsers]);
 
   // A fresh query starts back at the first page -- a stale, larger
   // `pickerLimit` left over from an earlier "load more" click must not
@@ -202,22 +198,19 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
 
       {bindings && (
         <ul className="mb-3 divide-y rounded-lg border">
-          {bindings.map((b) => {
-            const resolved = usersBySub.get(b.subject);
-            return (
-              <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-mono">{b.subject}</div>
-                  {resolved && <div className="truncate text-xs text-muted-foreground">{userLabel(resolved)}</div>}
-                </div>
-                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, b.role)}</span>
-                <span className="text-xs text-muted-foreground">{effectLabel(t, b.effect)}</span>
-                <Button variant="ghost" size="sm" title={t("role_bindings_panel.remove_binding")} onClick={() => void remove(b.id)}>
-                  <Trash2 className="size-3.5" />
-                </Button>
-              </li>
-            );
-          })}
+          {bindings.map((b) => (
+            <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+              <div className="min-w-0 flex-1">
+                <div className="truncate">{resolveDisplayName(usersBySub, b.subject)}</div>
+                <div className="truncate font-mono text-xs text-muted-foreground">{b.subject}</div>
+              </div>
+              <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, b.role)}</span>
+              <span className="text-xs text-muted-foreground">{effectLabel(t, b.effect)}</span>
+              <Button variant="ghost" size="sm" title={t("role_bindings_panel.remove_binding")} onClick={() => void remove(b.id)}>
+                <Trash2 className="size-3.5" />
+              </Button>
+            </li>
+          ))}
           {bindings.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("role_bindings_panel.no_bindings")}</li>}
         </ul>
       )}

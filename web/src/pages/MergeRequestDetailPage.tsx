@@ -64,6 +64,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 /// User-requested: "delete branch on merge" must remember its own value
 /// per user + repository, not reset to unchecked on every visit. No
@@ -123,6 +124,11 @@ export function MergeRequestDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
   const activeTab: Tab = (TABS as readonly string[]).includes(searchParams.get("tab") ?? "") ? (searchParams.get("tab") as Tab) : "overview";
+  // Called unconditionally here, not as `useDisplayName(mr.author_subject)`
+  // down in the `{mr && (...)}` render below -- `mr` starts `null` while
+  // this page's own data loads, and a hook can never be called
+  // conditionally (React's own rules-of-hooks, caught live by oxlint).
+  const usersBySub = useUserDirectory();
 
   const [mr, setMr] = useState<MergeRequestDetail | null>(null);
   const [diff, setDiff] = useState<MrDiff | null>(null);
@@ -308,9 +314,9 @@ export function MergeRequestDetailPage() {
               <h1 className="text-lg font-medium">
                 {mr.title} {mr.is_draft && <span className="text-sm font-normal text-muted-foreground">{t("mr_detail_page.draft")}</span>}
               </h1>
-              <p className="mt-1 font-mono text-xs text-muted-foreground">
-                {mr.author_subject} {t("mr_detail_page.wants_to_merge")} <span className="font-medium">{mr.source_branch}</span> {t("mr_detail_page.into")}{" "}
-                <span className="font-medium">{mr.target_branch}</span>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {resolveDisplayName(usersBySub, mr.author_subject)} {t("mr_detail_page.wants_to_merge")} <span className="font-mono font-medium">{mr.source_branch}</span> {t("mr_detail_page.into")}{" "}
+                <span className="font-mono font-medium">{mr.target_branch}</span>
               </p>
               {mr.stacked_on && (
                 <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -635,6 +641,7 @@ function activityKey(event: ActivityEvent): string {
 
 function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event: ActivityEvent; onConvertToTask: (comment: CommitComment) => void }) {
   const { t, i18n } = useTranslation();
+  const usersBySub = useUserDirectory();
   const at = new Date(event.at);
 
   if (event.kind === "commit") {
@@ -664,7 +671,7 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
         <MessageSquare className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <p className="mb-0.5">
-            <span className="font-mono text-xs font-medium">{event.comment.author_subject}</span>
+            <span className="text-xs font-medium">{resolveDisplayName(usersBySub, event.comment.author_subject)}</span>
             {event.comment.file_path && (
               <span className="text-xs text-muted-foreground">
                 {" "}
@@ -711,7 +718,7 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
         <XCircle className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
       )}
       <div className="min-w-0 flex-1">
-        <span className="font-mono text-xs font-medium">{event.review.reviewer_subject}</span>
+        <span className="text-xs font-medium">{resolveDisplayName(usersBySub, event.review.reviewer_subject)}</span>
         <span className="text-muted-foreground">{event.review.state === "approved" ? ` ${t("mr_detail_page.approved")}` : ` ${t("mr_detail_page.requested_changes")}`}</span>
       </div>
       <span className="shrink-0 text-xs text-muted-foreground" title={at.toISOString()}>
@@ -776,6 +783,7 @@ function CommitsTab({ repoId, commits }: { repoId: string; commits: CommitInfo[]
 /// the task queue in general.
 function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; tasks: AgentTaskInfo[] | null; onReload: () => Promise<void>; onNewTask: () => void }) {
   const { t } = useTranslation();
+  const usersBySub = useUserDirectory();
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -827,7 +835,7 @@ function TasksTab({ repoId, tasks, onReload, onNewTask }: { repoId: string; task
                   <span className="font-medium">{task.title}</span>
                   {task.claimed_by && (
                     <span className="text-xs text-muted-foreground">
-                      {t("mr_detail_page.claimed_by")} <span className="font-mono">{task.claimed_by}</span>
+                      {t("mr_detail_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
                     </span>
                   )}
                 </div>

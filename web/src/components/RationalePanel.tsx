@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { getRationale, type Rationale } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 function AuthorKindBadge({ kind }: { kind: "human" | "agent" }) {
   return (
@@ -30,6 +31,7 @@ function AuthorKindBadge({ kind }: { kind: "human" | "agent" }) {
 /// an MR, and reference no task, and an empty panel on every one of them
 /// would be noise, not signal.
 export function RationalePanel({ repoId, sha }: { repoId: string; sha: string }) {
+  const usersBySub = useUserDirectory();
   const [rationale, setRationale] = useState<Rationale | null>(null);
 
   useEffect(() => {
@@ -100,7 +102,7 @@ export function RationalePanel({ repoId, sha }: { repoId: string; sha: string })
                   </span>
                 )}
                 <span className="ml-auto text-xs text-muted-foreground" title={new Date(d.created_at).toISOString()}>
-                  {d.author_subject} · {new Date(d.created_at).toLocaleString()}
+                  {resolveDisplayName(usersBySub, d.author_subject)} · {new Date(d.created_at).toLocaleString()}
                 </span>
               </div>
               <p className="whitespace-pre-wrap text-muted-foreground">{d.body}</p>
