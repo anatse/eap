@@ -1370,6 +1370,36 @@ export async function deleteBranchProtectionRule(repoId: string, ruleId: string)
   await expectOk(res, "DELETE branch protection");
 }
 
+/// Backlog item 3 (tasks/impove_05_09.md): the repo-scoped
+/// default-reviewer list -- subjects auto-suggested as reviewers on
+/// every new merge request against this repo.
+export interface DefaultReviewersResponse {
+  subjects: string[];
+}
+
+/// `GET /repos/{id}/default-reviewers` -- requires `read` on the repo.
+export async function listDefaultReviewers(repoId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/default-reviewers`), "GET default reviewers");
+  return ((await res.json()) as DefaultReviewersResponse).subjects;
+}
+
+/// `POST /repos/{id}/default-reviewers` -- requires `admin` on the repo.
+/// Idempotent: adding an already-listed subject is a no-op, not a
+/// conflict. Returns the full, updated list.
+export async function addDefaultReviewer(repoId: string, subject: string): Promise<string[]> {
+  const res = await apiMutate(`/repos/${repoId}/default-reviewers`, "POST", { subject });
+  await expectOk(res, "POST default reviewer");
+  return ((await res.json()) as DefaultReviewersResponse).subjects;
+}
+
+/// `DELETE /repos/{id}/default-reviewers/{subject}` -- requires `admin`
+/// on the repo. Idempotent: removing a never-listed subject is still a
+/// 204.
+export async function removeDefaultReviewer(repoId: string, subject: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/default-reviewers/${encodeURIComponent(subject)}`, "DELETE");
+  await expectOk(res, "DELETE default reviewer");
+}
+
 /// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.
 export async function listOrgBranchProtectionDefaults(orgId: string): Promise<OrgBranchProtectionDefault[]> {
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/branch-protection-defaults`), "GET org branch protection defaults");

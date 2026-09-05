@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
 import { BranchProtectionPanel } from "@/components/BranchProtectionPanel";
+import { DefaultReviewersPanel } from "@/components/DefaultReviewersPanel";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 
@@ -54,8 +55,13 @@ export function RepoBranchProtectionPage() {
 
       <p className="mb-4 text-sm text-muted-foreground">{t("repo_branch_protection_page.description")}</p>
 
-      <Card className="p-0">
+      <Card className="mb-4 p-0">
         <BranchProtectionPanel repoId={repoId} />
+      </Card>
+
+      <h2 className="mb-2 text-sm font-medium">{t("repo_nav.default_reviewers")}</h2>
+      <Card className="p-0">
+        <DefaultReviewersPanel repoId={repoId} />
       </Card>
     </div>
   );

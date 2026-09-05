@@ -77,6 +77,7 @@
     "agent_activity": "Активность агентов",
     "access": "Доступ",
     "branch_protection": "Защита веток",
+    "default_reviewers": "Дефолтные ревьюверы",
     "fork": "Форкнуть"
   },
   "repo_branch_protection_page": {
@@ -671,6 +672,17 @@
     "use_as_raw_subject_suffix": "как есть",
     "role_maintainer": "мейнтейнер",
     "add": "Добавить"
+  },
+  "default_reviewers_panel": {
+    "description": "Автоматически предлагаются ревьюверами на каждый новый merge request в этом репозитории.",
+    "no_reviewers": "Дефолтные ревьюверы не заданы.",
+    "remove": "Удалить",
+    "add_reviewer": "Добавить ревьювера",
+    "search_users_placeholder": "Поиск пользователей по имени или email…",
+    "loading": "Загрузка…",
+    "no_matching_users": "Совпадений не найдено.",
+    "use_as_raw_subject_prefix": "Использовать",
+    "use_as_raw_subject_suffix": "как есть (raw subject)"
   },
   "org_branch_protection_defaults_panel": {
     "title": "Правила защиты веток по умолчанию",

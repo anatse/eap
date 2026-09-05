@@ -26,6 +26,7 @@ mod audit;
 mod authn;
 mod backup;
 mod branch_protection;
+mod default_reviewers;
 mod branches;
 mod browse;
 mod commit_comments;
@@ -101,8 +102,8 @@ use metadata::{
     MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
     PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository,
     PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
-    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoStarRepository,
-    PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoStarRepository,
+    PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoDefaultReviewerRepository, PostgresRepoStarRepository,
+    PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoDefaultReviewerRepository, RepoStarRepository,
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
 use std::future::Future;
@@ -255,6 +256,7 @@ async fn build_state(
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
+    let repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository> = Arc::new(PostgresRepoDefaultReviewerRepository::new(db_pool.clone()));
     let mirrors: Arc<dyn MirrorRepository> = Arc::new(PostgresMirrorRepository::new(db_pool.clone()));
     let merge_requests: Arc<dyn MergeRequestRepository> = Arc::new(PostgresMergeRequestRepository::new(db_pool.clone()));
     let mr_reviews: Arc<dyn MrReviewRepository> = Arc::new(PostgresMrReviewRepository::new(db_pool.clone()));
@@ -437,6 +439,7 @@ async fn build_state(
         system_repositories,
         branch_protection,
         repo_stars,
+        repo_default_reviewers,
         mirrors,
         merge_requests,
         mr_reviews,
@@ -1130,6 +1133,13 @@ fn build_app(state: AppState) -> Router {
             get(branch_protection::list_rules).post(branch_protection::create_rule),
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
+        // Backlog item 3: repo-scoped default-reviewer list
+        // (`default_reviewers.rs`).
+        .route(
+            "/repos/{id}/default-reviewers",
+            get(default_reviewers::list_default_reviewers).post(default_reviewers::add_default_reviewer),
+        )
+        .route("/repos/{id}/default-reviewers/{subject}", axum::routing::delete(default_reviewers::remove_default_reviewer))
         // Backlog item 6: org-level branch-protection defaults, inherited
         // down the org tree unless a repository declares its own rule for
         // the identical pattern (`branch_protection.rs`'s own module doc).
@@ -1760,6 +1770,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/orgs/{id}/branch-protection-defaults", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/branch-protection-defaults", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/branch-protection-defaults/{rule_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/default-reviewers", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/default-reviewers", body: Some(r#"{"subject":"alice"}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/default-reviewers/{subject}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/branches", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branches", body: Some(r#"{"name":"x","from":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branches/{name}", body: None },
@@ -4966,6 +4979,65 @@ mod tests {
 
         let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
         assert!(listed_after["rules"].as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    /// Backlog item 3 (tasks/impove_05_09.md): the repo-scoped
+    /// default-reviewer list, over the real REST API -- `admin` to
+    /// change it, `read` (not `admin`) to see it (every contributor
+    /// benefits from seeing who's expected to review), idempotent
+    /// add/remove, and the list round-trips oldest-added first.
+    #[tokio::test]
+    async fn default_reviewers_admin_api_round_trips_and_read_only_needs_read() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(&app, Some(&alice), "/orgs", serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") })).await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id })).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        // mallory holds no standing anywhere in this org tree -- refused
+        // even the read-only list, since `read` is still a real bar, not
+        // "public to anyone with a token."
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/repos/{repo_id}/default-reviewers")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no read standing on this repo");
+        let (status, _) = post_json_as(&app, Some(&mallory), &format!("/repos/{repo_id}/default-reviewers"), serde_json::json!({ "subject": "carol" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+
+        let (status, empty) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers")).await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["subjects"], serde_json::json!([]));
+
+        let (status, after_alice) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers"), serde_json::json!({ "subject": "alice" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{after_alice}");
+        assert_eq!(after_alice["subjects"], serde_json::json!(["alice"]));
+        let (status, after_bob) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers"), serde_json::json!({ "subject": "bob" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{after_bob}");
+        assert_eq!(after_bob["subjects"], serde_json::json!(["alice", "bob"]), "oldest-added first");
+
+        // Idempotent: re-adding an already-listed subject is a 201 with
+        // the unchanged list, not a conflict.
+        let (status, unchanged) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers"), serde_json::json!({ "subject": "alice" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{unchanged}");
+        assert_eq!(unchanged["subjects"], serde_json::json!(["alice", "bob"]));
+
+        let status_del = delete_as(&app, Some(&mallory), &format!("/repos/{repo_id}/default-reviewers/alice")).await.0;
+        assert_eq!(status_del, StatusCode::FORBIDDEN, "mallory still holds no admin standing on this repo");
+
+        let (status_del2, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers/alice")).await;
+        assert_eq!(status_del2, StatusCode::NO_CONTENT);
+        let (_, after_remove) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers")).await;
+        assert_eq!(after_remove["subjects"], serde_json::json!(["bob"]));
+
+        // Idempotent: removing an already-removed subject is still 204.
+        let (status_del3, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/default-reviewers/alice")).await;
+        assert_eq!(status_del3, StatusCode::NO_CONTENT);
     }
 
     /// Backlog item 6: org-level branch-protection defaults, over the real

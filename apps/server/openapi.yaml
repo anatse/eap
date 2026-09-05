@@ -804,6 +804,99 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such rule on this repository.
+  /repos/{id}/default-reviewers:
+    get:
+      operationId: listDefaultReviewers
+      summary: List a repository's default merge-request reviewers (backlog item 3).
+      description: >
+        Requires `read` on the repository -- every contributor benefits
+        from seeing who's expected to review, not just whoever can
+        change the setting.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: This repository's own default-reviewer subjects, oldest-added first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DefaultReviewersResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    post:
+      operationId: addDefaultReviewer
+      summary: Add a subject to a repository's default-reviewer list.
+      description: >
+        Requires `admin` on the repository, the same bar
+        `branch-protection` already sets for this repo's own MR-settings
+        page. Idempotent: adding an already-listed subject is a 201 with
+        the unchanged list, not a conflict.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddDefaultReviewerRequest"
+      responses:
+        "201":
+          description: The full, updated list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DefaultReviewersResponse"
+        "400":
+          description: Empty subject.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /repos/{id}/default-reviewers/{subject}:
+    delete:
+      operationId: removeDefaultReviewer
+      summary: Remove a subject from a repository's default-reviewer list.
+      description: Requires `admin` on the repository. Idempotent -- removing a subject not on the list is still a 204.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: subject
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed (or was never on the list).
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
   /orgs/{id}/branch-protection-defaults:
     get:
       operationId: listOrgBranchProtectionDefaults
@@ -6806,6 +6899,22 @@ components:
           type: array
           items:
             type: string
+    AddDefaultReviewerRequest:
+      type: object
+      required: [subject]
+      properties:
+        subject:
+          type: string
+          description: A Keycloak sub or PAT-owning subject to add to this repository's default-reviewer list. Not validated against Keycloak/PATs at add time -- same posture branch-protection's own allowed_pushers already takes.
+    DefaultReviewersResponse:
+      type: object
+      required: [subjects]
+      properties:
+        subjects:
+          type: array
+          items:
+            type: string
+          description: This repository's default-reviewer subjects, oldest-added first.
     OrgBranchProtectionDefaultResponse:
       type: object
       required: [id, org_id, pattern, block_direct_push, block_force_push, required_approvals, required_human_approvals, allowed_pushers]

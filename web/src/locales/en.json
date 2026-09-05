@@ -77,6 +77,7 @@
     "agent_activity": "Agent activity",
     "access": "Access",
     "branch_protection": "Branch protection",
+    "default_reviewers": "Default reviewers",
     "fork": "Fork"
   },
   "repo_branch_protection_page": {
@@ -657,6 +658,17 @@
     "use_as_raw_subject_suffix": "as a raw subject",
     "role_maintainer": "maintainer",
     "add": "Add"
+  },
+  "default_reviewers_panel": {
+    "description": "Automatically suggested as reviewers on every new merge request against this repository.",
+    "no_reviewers": "No default reviewers set.",
+    "remove": "Remove",
+    "add_reviewer": "Add reviewer",
+    "search_users_placeholder": "Search users by name or email…",
+    "loading": "Loading…",
+    "no_matching_users": "No matching users.",
+    "use_as_raw_subject_prefix": "Use",
+    "use_as_raw_subject_suffix": "as a raw subject"
   },
   "org_branch_protection_defaults_panel": {
     "title": "Branch protection defaults",
