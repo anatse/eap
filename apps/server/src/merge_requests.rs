@@ -99,6 +99,7 @@
 //! correct new target to pick — the child's own detail view just surfaces
 //! the parent's real status, so the abandonment is visible, not silent.
 
+use crate::architecture_conformance_scheduler::mark_dirty;
 use crate::authn;
 use crate::codeowners;
 use crate::events;
@@ -371,9 +372,10 @@ pub async fn create_merge_request(
     if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &target_branch).await {
         return error_response(e);
     }
-    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), source_repo_id, &req.source_branch).await {
-        return error_response(e);
-    }
+    let source_sha = match resolve_branch_tip(state.git_backend.as_ref(), source_repo_id, &req.source_branch).await {
+        Ok(sha) => sha,
+        Err(e) => return error_response(e),
+    };
 
     match state
         .merge_requests
@@ -383,9 +385,51 @@ pub async fn create_merge_request(
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr.id, target_repo_id = %target_repo_id, source_repo_id = %source_repo_id, "merge request opened");
             publish_mr_opened(&state, &mr).await;
+            mark_source_branch_dirty_for_conformance(&state, source_repo_id, &req.source_branch, &source_sha).await;
             (StatusCode::CREATED, Json(MergeRequestResponse::from(mr))).into_response()
         }
         Err(e) => error_response(e),
+    }
+}
+
+/// User-reported live bug: a merge request opened the normal way (push
+/// the branch, *then* open the MR from the UI) never became mergeable --
+/// `architecture/conformance`'s own `GET .../{mr_id}` reason stayed "a
+/// required check has not reported a result" forever, for every MR, with
+/// no way to tell which check or why.
+///
+/// Root cause: `architecture_conformance_trigger.rs::handle` is the
+/// *only* call site of `architecture_conformance_scheduler::mark_dirty`
+/// -- and it runs once, synchronously with the push itself. At that
+/// moment this MR does not exist yet (the real workflow is push-then-open,
+/// never the reverse), so its own `find_open_by_source` lookup finds
+/// nothing and the branch is never marked dirty. Opening the MR itself
+/// emits no new `RepositoryUpdated` event (it's a metadata-only write, no
+/// ref changes) -- so there was never a second chance for the branch to
+/// be reconsidered. `architecture_conformance_scheduler::run_once`'s own
+/// periodic sweep does not fill this gap either: it only ever re-checks
+/// each bound repo's *default* branch tip, never a feature branch, so no
+/// amount of waiting resolves this on its own.
+///
+/// The fix mirrors the trigger's own real logic (`mark_dirty`, same
+/// scheduler module) at the one other moment a branch gains an "audience"
+/// worth checking: right here, when an MR is actually opened against it.
+/// `spawn_debounce_flusher`'s existing 3s tick + 2s coalesce window then
+/// picks it up almost immediately -- no code path change needed in the
+/// scheduler itself. Best-effort: a failure here must not fail MR
+/// creation (the MR is already committed) -- the next real push to this
+/// branch, or a future retry of this same gap, still has a path to
+/// resolve it; logged so it's visible rather than silently repeating
+/// this exact bug on this MR forever.
+async fn mark_source_branch_dirty_for_conformance(state: &AppState, source_repo_id: RepoId, source_branch: &str, source_sha: &Oid) {
+    match state.architecture.get_model(source_repo_id).await {
+        Ok(None) => {} // not a bound repo -- same "nothing to check" posture as the trigger's own doc
+        Ok(Some(_)) => {
+            if let Err(e) = mark_dirty(&state.db_pool, source_repo_id, source_branch, source_sha.as_str()).await {
+                tracing::error!(error = %e, repo_id = %source_repo_id, branch = %source_branch, "failed to mark newly-opened MR's source branch dirty for architecture conformance");
+            }
+        }
+        Err(e) => tracing::error!(error = %e, repo_id = %source_repo_id, "failed to check whether repo is bound to an architecture model while opening a merge request"),
     }
 }
 

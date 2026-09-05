@@ -11592,6 +11592,63 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "the default (blocking off) must leave the merge allowed despite the real finding: {body}");
         }
 
+        /// User-reported live bug: opening a merge request the normal way
+        /// (push the branch, *then* open the MR) left `architecture/
+        /// conformance` permanently unreported -- `mark_dirty` was only
+        /// ever called from the push-event trigger, at a moment the MR
+        /// (and thus its "audience") did not exist yet, and the periodic
+        /// sweep only ever re-checks the default branch, never a feature
+        /// one. Proves the fix: opening the MR itself now marks the
+        /// source branch dirty, so the very next debounce flush (proxied
+        /// here by calling `flush_dirty` directly with `Duration::ZERO`,
+        /// the same real function `spawn_debounce_flusher` ticks on a 3s
+        /// timer in production -- see architecture_conformance_trigger.rs's
+        /// own tests for this exact `Duration::ZERO` idiom) produces a
+        /// real check run and unblocks the merge, with no push-after-open
+        /// workaround needed.
+        #[tokio::test]
+        async fn opening_a_merge_request_marks_its_source_branch_dirty_so_conformance_reports_without_a_second_push() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("conformance-audience-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            // A model row just has to exist for the repo to count as
+            // "bound" (`get_model`'s own `Ok(Some(_))` branch) -- real
+            // production population is `architecture_import`'s own
+            // separate consumer, not exercised here (same direct-seed
+            // idiom other tests in this file already use, e.g. `state.
+            // architecture.replace_model(repo_id, None, "deadbeef", &
+            // architecture::Model::default())`); this test is about the
+            // check actually reporting at all, not any L2/L3 finding.
+            state.architecture.replace_model(repo_id, None, "deadbeef", &architecture::Model::default()).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["architecture/conformance".to_string()], &[]).await.unwrap();
+            let app = build_app(state.clone());
+
+            // Before the MR exists, the branch is genuinely not dirty --
+            // a flush right now must have nothing to do.
+            let deps = conformance_deps(&state).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            let feature_sha = common::Oid::new(rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/feature").await).unwrap();
+            let checks_before = state.check_runs.list_check_runs(repo_id, &feature_sha).await.unwrap();
+            assert!(checks_before.is_empty(), "sanity: nothing should have reported before the MR (and thus the audience) existed");
+
+            let mr_id = open_mr(&app, &alice, repo_id).await;
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "GATE_BLOCKED", "no check has reported yet: {before}");
+
+            // The one real fix under test: opening the MR must itself have
+            // marked the source branch dirty, so this flush (which would
+            // otherwise have nothing new to claim) now finds real work.
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+
+            let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(after["mergeability"]["status"], "MERGEABLE", "opening the MR should have been enough to get architecture/conformance to actually report, with no second push: {after}");
+        }
+
         // ------------------------------------------------------------------
         // Phase 8, 8b -- the web editor's own write route, end to end over
         // real HTTP. `1b-W1`..`1b-W6`, `S-22`, `S-23`.
