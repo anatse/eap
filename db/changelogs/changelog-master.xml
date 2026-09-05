@@ -106,4 +106,5 @@
     <include file="0092-agent-workspace-merge-request.sql" relativeToChangelogFile="true"/>
     <include file="0093-repository-change-position.sql" relativeToChangelogFile="true"/>
     <include file="0094-agent-task-merge-request-link.sql" relativeToChangelogFile="true"/>
+    <include file="0095-repo-default-reviewer.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

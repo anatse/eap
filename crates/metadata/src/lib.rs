@@ -37,6 +37,7 @@ pub mod mirror;
 pub mod mr_review;
 pub mod organization;
 pub mod release;
+pub mod repo_default_reviewer;
 pub mod repo_star;
 pub mod role_binding;
 pub mod risk_policy;
@@ -70,6 +71,7 @@ pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirror
 pub use mr_review::{required_approvals_satisfied, required_human_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
 pub use organization::{Organization, OrganizationRepository, OrgKind, PostgresOrganizationRepository};
 pub use release::{PostgresReleaseRepository, Release, ReleaseAsset, ReleaseRepository};
+pub use repo_default_reviewer::{PostgresRepoDefaultReviewerRepository, RepoDefaultReviewerRepository};
 pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
