@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { listUsers, type UserInfo } from "@/api";
+import { listPatIdentities, listUsers, type UserInfo } from "@/api";
 import { UserDirectoryContext } from "@/lib/userDirectory";
 
 /// `GET /users`'s own hard per-request cap (`users.rs::MAX_LIMIT`) --
@@ -30,7 +30,30 @@ export function UserDirectoryProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     listAllUsers()
-      .then((users) => setUsersBySub(new Map(users.map((u) => [u.sub, u]))))
+      .then((users) => {
+        const bySub = new Map(users.map((u) => [u.sub, u]));
+        // Backlog item 1 (tasks/impove_05_09.md) follow-up: a subject
+        // whose own Keycloak account was later deleted has no entry
+        // above at all (found live -- a real dogfood PAT's subject
+        // 404s against Keycloak's own Admin API directly), so it would
+        // otherwise fall all the way back to a raw, unreadable UUID.
+        // `listPatIdentities`'s own PAT-chosen name is a real, if
+        // weaker, fallback for exactly that case -- merged in only for
+        // subjects `GET /users` didn't already resolve, since a real
+        // Keycloak name is always the better answer when one exists.
+        listPatIdentities()
+          .then((identities) => {
+            for (const { subject, name } of identities) {
+              if (!bySub.has(subject)) bySub.set(subject, { sub: subject, username: name, display_name: name });
+            }
+            setUsersBySub(new Map(bySub));
+          })
+          .catch(() => {
+            // Best-effort, same reasoning as the outer catch below --
+            // resolve what Keycloak alone already gave us either way.
+            setUsersBySub(bySub);
+          });
+      })
       .catch(() => {
         // Best-effort: every subject-displaying place already falls back
         // to the raw subject when it can't be resolved

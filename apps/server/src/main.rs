@@ -1272,6 +1272,7 @@ fn build_app(state: AppState) -> Router {
         .route("/agent-tools", get(agent_tools::list_agent_tools))
         // NF-26: real Keycloak user lookup, for UI-17's user picker.
         .route("/users", get(users::list_users))
+        .route("/pat-identities", get(users::list_pat_identities))
         .route("/me", get(users::get_me))
         // P1-14: webhook admin CRUD + delivery log (`webhooks.rs`).
         .route(
@@ -1803,6 +1804,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/audit-events", body: None },
         RouteSpec { method: "GET", path: "/agent-tools", body: None },
         RouteSpec { method: "GET", path: "/users", body: None },
+        RouteSpec { method: "GET", path: "/pat-identities", body: None },
         RouteSpec { method: "GET", path: "/me", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/webhooks", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/webhooks", body: Some(r#"{"url":"http://x","secret":"x"}"#) },
@@ -9659,6 +9661,29 @@ mod tests {
         let (status, me_bob) = get_json_as(&app, Some(&bob), "/me").await;
         assert_eq!(status, StatusCode::OK, "{me_bob}");
         assert_eq!(me_bob["subject"], "bob");
+    }
+
+    /// Backlog item 1 (tasks/impove_05_09.md) follow-up: `GET
+    /// /pat-identities` is the fallback source for a subject `GET /users`
+    /// can never resolve (an orphaned PAT whose own Keycloak account was
+    /// deleted -- found live against the real dogfood deployment).
+    /// `authenticated_as` mints a real PAT named `"test"` for whatever
+    /// subject it's given, so this exercises the real
+    /// `auth::pat::latest_named_subjects` query end to end, not a mock.
+    #[tokio::test]
+    async fn list_pat_identities_returns_the_newest_pat_name_per_subject() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        // A second, newer PAT for the same subject -- proves "newest
+        // name wins," not just "a name exists."
+        auth::pat::create(&state.db_pool, "alice", "alice's second token", None).await.unwrap();
+        let app = build_app(state);
+
+        let (status, identities) = get_json_as(&app, Some(&alice), "/pat-identities").await;
+        assert_eq!(status, StatusCode::OK, "{identities}");
+        let alice_entry = identities.as_array().unwrap().iter().find(|e| e["subject"] == "alice").unwrap_or_else(|| panic!("expected an entry for alice: {identities}"));
+        assert_eq!(alice_entry["name"], "alice's second token", "the newest PAT's own name should win");
     }
 
     /// Backlog item 8: real users created directly against the real dev

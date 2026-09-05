@@ -3646,6 +3646,36 @@ paths:
           description: limit above 100.
         "401":
           description: Missing or invalid credentials.
+  /pat-identities:
+    get:
+      operationId: listPatIdentities
+      summary: Best-effort display names for subjects Keycloak no longer knows (backlog item 1 follow-up).
+      description: >
+        Every `personal_access_token.subject` was minted from a real
+        Keycloak `sub` at the time, but that Keycloak account can be
+        deleted later (no FK enforces otherwise), orphaning the PAT with
+        a subject `GET /users` will never resolve again. Returns one
+        `(subject, name)` pair per distinct subject that has ever minted
+        a PAT — its newest PAT's own self-chosen name — as a fallback
+        source for exactly that case; a real Keycloak name from `GET
+        /users` should always be preferred when one exists. Same posture
+        as `GET /users`: authentication only, no further authorization —
+        a self-chosen PAT label is identity metadata, not a resource
+        with an ACL of its own.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: One entry per distinct PAT subject.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PatIdentityResponse"
+        "401":
+          description: Missing or invalid credentials.
   /me:
     get:
       operationId: getMe
@@ -7529,6 +7559,16 @@ components:
         has_more:
           type: boolean
           description: True when a further page exists past this one (offset + limit).
+    PatIdentityResponse:
+      type: object
+      required: [subject, name]
+      properties:
+        subject:
+          type: string
+          description: A subject that has minted at least one personal access token.
+        name:
+          type: string
+          description: That subject's newest PAT's own self-chosen name (a real Keycloak display name from GET /users should always be preferred when one exists).
     MeResponse:
       type: object
       required: [subject, display_name, realm_roles]
