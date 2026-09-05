@@ -1555,6 +1555,32 @@ export async function submitReview(repoId: string, mrId: string, mrState: "appro
   return (await res.json()) as MrReviewInfo;
 }
 
+/// Backlog item 4 (tasks/impove_05_09.md): who is *expected* to review
+/// this merge request -- distinct from `MrReviewInfo` above (who
+/// *has*). Seeded from the target repo's own default-reviewer list
+/// (backlog item 3) when the MR is opened, and separately addable.
+
+/// `GET /repos/{id}/merge-requests/{mrId}/requested-reviewers`.
+export async function listRequestedReviewers(repoId: string, mrId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`), "GET requested reviewers");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/requested-reviewers` --
+/// idempotent, returns the full updated list.
+export async function addRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<string[]> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`, "POST", { subject });
+  await expectOk(res, "POST requested reviewer");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `DELETE /repos/{id}/merge-requests/{mrId}/requested-reviewers/{subject}`
+/// -- idempotent.
+export async function removeRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers/${encodeURIComponent(subject)}`, "DELETE");
+  await expectOk(res, "DELETE requested reviewer");
+}
+
 /// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
 /// content between this MR's target and source tips.
 export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {

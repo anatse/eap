@@ -670,6 +670,20 @@
     "role_maintainer": "maintainer",
     "add": "Add"
   },
+  "mr_reviewers_panel": {
+    "title": "Reviewers",
+    "no_reviewers": "No reviewers requested yet.",
+    "approved": "approved",
+    "changes_requested": "changes requested",
+    "pending": "pending",
+    "remove": "Remove",
+    "request_review": "Request review",
+    "search_users_placeholder": "Search users by name or email…",
+    "loading": "Loading…",
+    "no_matching_users": "No matching users.",
+    "use_as_raw_subject_prefix": "Use",
+    "use_as_raw_subject_suffix": "as a raw subject"
+  },
   "default_reviewers_panel": {
     "description": "Automatically suggested as reviewers on every new merge request against this repository.",
     "no_reviewers": "No default reviewers set.",

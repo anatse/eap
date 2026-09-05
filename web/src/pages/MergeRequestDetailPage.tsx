@@ -52,6 +52,7 @@ import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
+import { MrReviewersPanel } from "@/components/MrReviewersPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -481,6 +482,7 @@ export function MergeRequestDetailPage() {
             <TabsContent value="overview">
               <OverviewTab
                 repoId={repoId}
+                mrId={mrId}
                 mr={mr}
                 reviews={reviews}
                 commits={commits}
@@ -569,6 +571,7 @@ function buildActivity(
 
 function OverviewTab({
   repoId,
+  mrId,
   mr,
   reviews,
   commits,
@@ -579,6 +582,7 @@ function OverviewTab({
   onConvertToTask,
 }: {
   repoId: string;
+  mrId: string;
   mr: MergeRequestDetail;
   reviews: MrReviewInfo[] | null;
   commits: CommitInfo[] | null;
@@ -597,6 +601,8 @@ function OverviewTab({
         <h2 className="mb-2 text-sm font-medium">{t("mr_detail_page.description")}</h2>
         {mr.description ? <p className="whitespace-pre-wrap text-sm">{mr.description}</p> : <p className="text-sm text-muted-foreground">{t("mr_detail_page.no_description")}</p>}
       </Card>
+
+      <MrReviewersPanel repoId={repoId} mrId={mrId} reviews={reviews ?? []} />
 
       <Card className="p-4">
         <div className="mb-3 flex items-center justify-between">

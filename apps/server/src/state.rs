@@ -14,7 +14,7 @@ use metadata::{
     AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckRunRepository,
     CommitCommentRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
     MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository,
-    RepoDefaultReviewerRepository, RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
+    MrRequestedReviewerRepository, RepoDefaultReviewerRepository, RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
     TaskTrackerConnector, ContextPackRepository,
 };
 use secrets::SecretStore;
@@ -88,6 +88,12 @@ pub struct AppState {
     /// `branch_protection` is one rather than living on `metadata`
     /// directly.
     pub repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository>,
+    /// `mr_requested_reviewer` rows (backlog item 4) — per-MR requested
+    /// reviewers, seeded from `repo_default_reviewers` on open and
+    /// separately addable; a separate trait for the same reason
+    /// `branch_protection` is one rather than living on `metadata`
+    /// directly.
+    pub mr_requested_reviewers: Arc<dyn MrRequestedReviewerRepository>,
     /// `mirror_config` rows (P3-7) — pull-mirror settings, read by
     /// `mirror_scheduler`'s periodic sweep and written through
     /// `mirrors.rs`'s REST handler; a separate trait for the same reason
