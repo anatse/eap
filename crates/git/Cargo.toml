@@ -25,5 +25,10 @@ tokio = { version = "1", features = ["process", "fs", "io-util"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# Test-only: builds a gzip-compressed request body fixture for
+# `smart_http`'s own `content_encoding` test -- production code never
+# decompresses (`git http-backend` does that itself, given the header),
+# so this never becomes a real dependency.
+flate2 = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "process"] }

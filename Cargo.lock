@@ -2585,6 +2585,7 @@ dependencies = [
  "bstr",
  "chrono",
  "common",
+ "flate2",
  "gix",
  "similar",
  "storage",
