@@ -34,7 +34,7 @@ use auth::authz::{Action, Resource};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    http::{header::{CONTENT_ENCODING, CONTENT_TYPE}, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Json, Response},
 };
 use crate::lease;
@@ -216,6 +216,7 @@ pub async fn handler(
     let fence_url = format!("{}/internal/hooks/fence-check", state.callback_base_url);
     let branch_protection_url = format!("{}/internal/hooks/branch-protection-check", state.callback_base_url);
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let content_encoding = headers.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok());
     let response = serve_smart_http(
         &repo_dir,
         &HookCallbacks {
@@ -243,6 +244,7 @@ pub async fn handler(
             remainder,
             query: uri.query(),
             content_type,
+            content_encoding,
             body: &body,
         },
     )

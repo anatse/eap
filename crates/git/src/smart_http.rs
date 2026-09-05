@@ -43,6 +43,22 @@ pub struct CgiRequest<'a> {
     pub remainder: &'a str,
     pub query: Option<&'a str>,
     pub content_type: Option<&'a str>,
+    /// The request's own `Content-Encoding` header, verbatim (e.g.
+    /// `"gzip"`) — forwarded to `git http-backend` as `HTTP_CONTENT_ENCODING`
+    /// below, the standard CGI env var name for it, so *git's own* CGI
+    /// implementation gunzips the body itself. Found live: a real git
+    /// client (2.55) gzips large `git-upload-pack`/`git-receive-pack`
+    /// request bodies unprompted (this repo's own ~200+ refs push every
+    /// fetch negotiation past that size) -- with this field previously
+    /// missing, that raw compressed body reached `http-backend` un-
+    /// decompressed and un-announced, which read it as malformed pkt-line
+    /// framing ("bad line length character") and aborted every such
+    /// request. `body` itself is never decompressed here -- git's own
+    /// http-backend already does this correctly and safely (it is the
+    /// real reason git clients feel free to send gzip bodies at all), so
+    /// there is no separate decompression/bomb-limit logic to get right
+    /// on this side of the pipe.
+    pub content_encoding: Option<&'a str>,
     pub body: &'a [u8],
 }
 
@@ -150,6 +166,9 @@ pub async fn serve_smart_http(
     cmd.env("CONTENT_LENGTH", req.body.len().to_string());
     if let Some(ct) = req.content_type {
         cmd.env("CONTENT_TYPE", ct);
+    }
+    if let Some(ce) = req.content_encoding {
+        cmd.env("HTTP_CONTENT_ENCODING", ce);
     }
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -306,6 +325,7 @@ mod tests {
                 remainder: "info/refs",
                 query: Some("service=git-upload-pack"),
                 content_type: None,
+                content_encoding: None,
                 body: &[],
             },
         )
@@ -319,6 +339,101 @@ mod tests {
         );
     }
 
+    /// User-reported live bug: a real git client (2.55) gzip-compresses
+    /// large `git-upload-pack`/`git-receive-pack` request bodies on its
+    /// own, unprompted (this repo's own real ~200+ refs makes every
+    /// fetch negotiation body large enough to cross that threshold) --
+    /// found live as `git fetch` failing with "the remote end hung up
+    /// unexpectedly" against the real dogfood deployment. Root cause,
+    /// reproduced exactly here: `git http-backend` supports gzip request
+    /// bodies natively (that's the only reason a git client feels free to
+    /// send one), gated on the standard CGI env var `HTTP_CONTENT_ENCODING`
+    /// -- which `CgiRequest` never carried before `content_encoding`
+    /// existed, so a gzip body reached `http-backend` un-decompressed and
+    /// un-announced. `http-backend` still exits 0 and writes real CGI
+    /// headers with an *empty* body in that case (this module's own
+    /// `output.status.success()` check only logs, `parse_cgi_response`
+    /// still runs) -- a silent, misleadingly-200 failure, exactly
+    /// matching the real client's own confused "hung up unexpectedly"
+    /// rather than a clean, loud error.
+    #[tokio::test]
+    async fn a_gzip_compressed_request_body_is_forwarded_correctly_when_content_encoding_is_set() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("gziptest.git");
+        let status = tokio::process::Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main", "gziptest.git"])
+            .current_dir(root.path())
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        // A real commit to `want` -- `git commit-tree` against the bare
+        // repo's own empty tree needs no working checkout at all.
+        let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let commit_output = tokio::process::Command::new("git")
+            .args(["-c", "user.email=t@t.com", "-c", "user.name=t", "commit-tree", empty_tree, "-m", "c1"])
+            .current_dir(&repo_dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(commit_output.status.success(), "{}", String::from_utf8_lossy(&commit_output.stderr));
+        let sha = String::from_utf8(commit_output.stdout).unwrap().trim().to_string();
+        tokio::process::Command::new("git")
+            .args(["update-ref", "refs/heads/main", &sha])
+            .current_dir(&repo_dir)
+            .status()
+            .await
+            .unwrap();
+
+        // A real, minimal git-upload-pack negotiation: `want <sha>`, a
+        // flush, then `done` -- each wrapped in real pkt-line framing
+        // (a 4-hex-digit length prefix, itself included in the count).
+        fn pkt_line(content: &str) -> String {
+            format!("{:04x}{content}", content.len() + 4)
+        }
+        let negotiation = format!("{}0000{}", pkt_line(&format!("want {sha} side-band-64k ofs-delta\n")), pkt_line("done\n"));
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, negotiation.as_bytes()).unwrap();
+        let gzip_body = encoder.finish().unwrap();
+
+        let request = |content_encoding: Option<&'static str>| CgiRequest {
+            method: "POST",
+            remainder: "git-upload-pack",
+            query: None,
+            content_type: Some("application/x-git-upload-pack-request"),
+            content_encoding,
+            body: &gzip_body,
+        };
+
+        // Without the header: the real bug, reproduced exactly --
+        // `http-backend` reads the raw gzip bytes as garbage pkt-line
+        // framing, fails internally (real stderr: "protocol error: bad
+        // line length character"), yet still exits through the normal
+        // CGI path with a 200-shaped response and an *empty* body --
+        // never a loud, visible error at this layer, matching the real
+        // client's own confused "hung up unexpectedly" rather than a
+        // clean one.
+        let without_header = serve_smart_http(&repo_dir, &unused_callbacks(), request(None)).await;
+        assert_eq!(without_header.status, 200, "body: {}", String::from_utf8_lossy(&without_header.body));
+        assert!(
+            without_header.body.is_empty(),
+            "the real bug: raw, undeclared gzip bytes read as garbage pkt-line framing produce a real (if empty) response, not a loud error -- got {} bytes",
+            without_header.body.len()
+        );
+
+        // With it: `http-backend` decompresses the real negotiation
+        // itself and actually answers it -- a real packfile, "PACK"
+        // magic and all.
+        let with_header = serve_smart_http(&repo_dir, &unused_callbacks(), request(Some("gzip"))).await;
+        assert_eq!(with_header.status, 200, "body: {}", String::from_utf8_lossy(&with_header.body));
+        assert!(
+            with_header.body.windows(4).any(|w| w == b"PACK"),
+            "content_encoding: Some(\"gzip\") should have let http-backend decompress and actually answer the real `want` negotiation with a real packfile -- got {} bytes: {:?}",
+            with_header.body.len(),
+            String::from_utf8_lossy(&with_header.body.iter().take(200).copied().collect::<Vec<_>>())
+        );
+    }
+
     #[tokio::test]
     async fn path_traversal_is_rejected_before_spawning_git() {
         let response = serve_smart_http(
@@ -329,6 +444,7 @@ mod tests {
                 remainder: "../../../../etc/passwd",
                 query: None,
                 content_type: None,
+                content_encoding: None,
                 body: &[],
             },
         )
