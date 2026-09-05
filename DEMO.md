@@ -71,9 +71,11 @@ your SSH key first, under the "SSH keys" page in the top nav).
 ## What's included
 
 The core git-hosting platform: organizations, repositories, branch
-protection, merge requests + reviews + inline comments, commit
-history/blame/diff, code search, webhooks, SSH + HTTPS git access,
-personal access tokens, forking, and the full audit log.
+protection (including named Merge Gate rules — required checks, required
+human approvals), default/requested reviewers, merge requests + reviews +
+inline comments, commit history/blame/diff, a branch/commit network
+graph, code search, webhooks, SSH + HTTPS git access, personal access
+tokens, forking, and the full audit log.
 
 ## What's *not* included in this quick demo
 
