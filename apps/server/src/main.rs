@@ -856,6 +856,7 @@ async fn async_main(cfg: AppConfig) {
             db_pool: state.db_pool.clone(),
             git_backend: state.git_backend.clone(),
             check_runs: state.check_runs.clone(),
+            branch_protection: state.branch_protection.clone(),
         },
         state.merge_requests.clone(),
     );
@@ -12044,6 +12045,121 @@ mod tests {
             let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(after["mergeability"]["status"], "MERGEABLE", "opening the MR should have been enough to get architecture/conformance to actually report, with no second push: {after}");
+        }
+
+        /// Real bug found live (2026-09-06): `spec_traceability::run_and_publish`
+        /// published a real `Failure` conclusion for incomplete scenario
+        /// evidence *unconditionally* -- so on a repo with no branch-protection
+        /// rule at all, `merge_gate::aggregate_required_check_state`'s own
+        /// documented "empty required list -> consider every reported check"
+        /// fallback meant this advisory-by-design check blocked every merge on
+        /// the platform the moment any OpenSpec scenario had unreported
+        /// evidence, with no operator ever opting in. Proves the fix: the same
+        /// incomplete evidence is advisory (Success) with no rule requiring
+        /// `spec/traceability`, and becomes a real gate block only once a rule
+        /// actually names it -- mirroring `architecture_conformance.rs`'s own
+        /// `is_blocking` gate.
+        #[tokio::test]
+        async fn spec_traceability_only_blocks_the_gate_when_branch_protection_requires_it() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("traceability-gate-repo")).await;
+            let sha = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let oid = common::Oid::new(sha).unwrap();
+
+            let org_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(org_id, None, "Traceability Gate Org", common::OrgSlug::new(format!("traceability_gate_{}", Uuid::new_v4().simple())).unwrap())
+                .await
+                .unwrap();
+
+            // Direct-seed idiom this file already uses elsewhere (e.g.
+            // `state.architecture.replace_model(...)`) -- real rows in the
+            // real spec-projection tables, not a re-implementation of what
+            // `spec_import` would otherwise populate from a real push.
+            let requirement_key = "REQ-TRACEABILITY-GATE-001";
+            sqlx::query("INSERT INTO spec_source (repo_id, scope, source_sha) VALUES ($1, 'REPOSITORY', 'deadbeef')")
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let capability_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, position) VALUES ($1, $2, 'demo', 0)")
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let requirement_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_requirement (id, capability_id, repo_id, requirement_key, is_stable, name, text, position) VALUES ($1, $2, $3, $4, true, 'Demo requirement', 'demo', 0)")
+                .bind(requirement_id)
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(requirement_key)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO spec_scenario (id, requirement_id, name, text, position) VALUES ($1, $2, 'Demo scenario', $3, 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(requirement_id)
+            .bind("- **WHEN** the demo scenario runs\n<!-- verify: context=ci/traceability-gate-test; command=echo ok -->")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'demo-change', 'deadbeef')")
+                .bind(spec_change_id)
+                .bind(org_id.as_uuid())
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'demo', $3, 'ADDED', 'Demo requirement', 'demo', 0)")
+                .bind(Uuid::new_v4())
+                .bind(spec_change_id)
+                .bind(requirement_key)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id) VALUES ($1, $2, $3)")
+                .bind(Uuid::new_v4())
+                .bind(spec_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let deps = spec_traceability::TraceabilityDeps {
+                db_pool: state.db_pool.clone(),
+                git_backend: state.git_backend.clone(),
+                check_runs: state.check_runs.clone(),
+                branch_protection: state.branch_protection.clone(),
+            };
+
+            let unscoped = spec_traceability::run_and_publish(&deps, repo_id, &oid, "main").await.unwrap();
+            assert_eq!(
+                unscoped.conclusion,
+                Some(metadata::CheckConclusion::Success),
+                "with no branch-protection rule requiring spec/traceability, incomplete scenario evidence must stay advisory: {unscoped:?}"
+            );
+            assert_eq!(unscoped.details["scenario_evidence_incomplete"], true, "the underlying facts must still show the real gap: {unscoped:?}");
+
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["spec/traceability".to_string()], &[])
+                .await
+                .unwrap();
+
+            let scoped = spec_traceability::run_and_publish(&deps, repo_id, &oid, "main").await.unwrap();
+            assert_eq!(
+                scoped.conclusion,
+                Some(metadata::CheckConclusion::Failure),
+                "once a rule actually requires spec/traceability, the same incomplete evidence must really block: {scoped:?}"
+            );
         }
 
         // ------------------------------------------------------------------

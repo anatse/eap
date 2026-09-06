@@ -14,10 +14,23 @@
 //! with a successful conclusion, matching the architecture conformance
 //! check's safe default. A future policy slice can opt this context into
 //! blocking without changing the facts or the check-run contract.
+//!
+//! **The "advisory unless required" gate is a real branch-protection lookup,
+//! not just a doc comment.** Found live (2026-09-06): `run_and_publish`
+//! computed `scenario_evidence_blocks_merge_gate` and published it as the
+//! check's own `conclusion` unconditionally -- so on a repo with *no*
+//! branch-protection rule at all, `merge_gate::aggregate_required_check_state`
+//! falls back to its own "empty required list -> consider every reported
+//! check" historical behavior (`crates/metadata/src/merge_gate.rs`'s own doc),
+//! and a real `Failure` conclusion here blocked merges platform-wide with no
+//! operator ever having opted in. Mirrors `architecture_conformance.rs`'s own
+//! `is_blocking` gate, except sourced from branch protection's own
+//! `required_check_contexts` (this module's own doc already promised that,
+//! not a separate per-repo toggle) rather than a dedicated column.
 
 use common::{Oid, RepoId, Result};
 use git::GitBackend;
-use metadata::{CheckConclusion, CheckRun, CheckRunRepository, CheckStatus};
+use metadata::{BranchProtectionRepository, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus};
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -31,6 +44,7 @@ pub struct TraceabilityDeps {
     pub db_pool: PgPool,
     pub git_backend: Arc<dyn GitBackend>,
     pub check_runs: Arc<dyn CheckRunRepository>,
+    pub branch_protection: Arc<dyn BranchProtectionRepository>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -163,6 +177,7 @@ pub async fn run_and_publish(
     deps: &TraceabilityDeps,
     repo_id: RepoId,
     sha: &Oid,
+    branch: &str,
 ) -> Result<CheckRun> {
     type ChangeRow = (Uuid, Uuid, String, String);
     let rows: Vec<ChangeRow> = sqlx::query_as(
@@ -351,11 +366,21 @@ pub async fn run_and_publish(
         }
     }
 
-    let scenario_evidence_blocks_merge_gate =
-        scenario_evidence_blocks_merge_gate(&scenario_evidence);
+    let scenario_evidence_incomplete = scenario_evidence_blocks_merge_gate(&scenario_evidence);
+    // The real branch-protection lookup this module's own doc comment
+    // already promised (see the module doc header for why this is now a
+    // real check, not an unconditional publish) -- same pattern
+    // `merge_requests::evaluate_merge_gate_for` uses to decide which
+    // context names are "required" for a given target branch.
+    let rules = deps.branch_protection.list_effective_rules(repo_id).await?;
+    let ref_name = format!("refs/heads/{branch}");
+    let context_is_required = metadata::matching_rule(&rules, &ref_name)
+        .is_some_and(|rule| rule.required_check_contexts.iter().any(|context| context == TRACEABILITY_CHECK_CONTEXT));
+    let scenario_evidence_blocks_merge_gate = scenario_evidence_incomplete && context_is_required;
     let details = serde_json::json!({
         "check": "spec-traceability",
         "version": 1,
+        "scenario_evidence_incomplete": scenario_evidence_incomplete,
         "blocking": scenario_evidence_blocks_merge_gate,
         "scope": {
             "repository_changes": changes.len(),

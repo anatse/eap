@@ -130,7 +130,7 @@ async fn handle(
             ));
         }
     };
-    match run_and_publish(deps, repo_id, &sha).await {
+    match run_and_publish(deps, repo_id, &sha, branch).await {
         Ok(_) => HandlerOutcome::Handled,
         Err(error) => HandlerOutcome::Retry(format!(
             "spec traceability check failed for {repo_id}@{sha}: {error}"
