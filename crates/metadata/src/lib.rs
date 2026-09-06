@@ -22,6 +22,7 @@
 
 pub mod agent_task;
 pub mod agent_run;
+pub mod architecture_conformance;
 pub mod agent_run_feedback;
 pub mod branch_protection;
 pub mod check_run;

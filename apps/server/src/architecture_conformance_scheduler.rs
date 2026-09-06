@@ -40,27 +40,19 @@ use common::{Oid, RepoId};
 use sqlx::PgPool;
 use std::time::Duration;
 
+/// Real home is `metadata::architecture_conformance::mark_dirty` — a
+/// dependency both `apps/server` and `crates/agentgw` share, unlike this
+/// module, so the MCP-opened-MR path (`crates/agentgw::open_one_merge_request`)
+/// can call the exact same upsert this scheduler's own REST call site does.
+/// Re-exported here so this module's own callers and doc comments below
+/// don't need to change.
+pub use metadata::architecture_conformance::mark_dirty;
+
 /// How long a `(repo_id, branch)` must have sat dirty, untouched by a
 /// newer push, before [`flush_dirty`] will claim and run it — the actual
 /// coalescing window: every push inside it collapses into the one run
 /// that happens once it elapses.
 const COALESCE_WINDOW: Duration = Duration::from_secs(2);
-
-/// Upserts `(repo_id, branch)` as dirty with `sha`, replacing whatever
-/// was there — never accumulating a row per push, since only the
-/// *latest* sha is ever worth checking once things settle.
-pub async fn mark_dirty(pool: &PgPool, repo_id: RepoId, branch: &str, sha: &str) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO architecture_conformance_dirty (repo_id, branch, sha, marked_at) VALUES ($1, $2, $3, now()) \
-         ON CONFLICT (repo_id, branch) DO UPDATE SET sha = EXCLUDED.sha, marked_at = EXCLUDED.marked_at",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(branch)
-    .bind(sha)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
 
 pub fn spawn_scheduler(pool: PgPool, deps: ConformanceDeps, node_id: String, interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
