@@ -1532,6 +1532,20 @@ mod tests {
         /// depend on: a fixed 384-dim output, and semantically different
         /// input actually produces different vectors (not, say, a
         /// constant placeholder).
+        ///
+        /// `openspec/changes/offline-embedding-model-bundle` task 1.5
+        /// (isolated-environment verification, recorded 2026-09-06): run
+        /// with `--ignored` against a real, complete `multilingual-e5-small`
+        /// bundle (`onnx/model.onnx` + the four tokenizer files) with
+        /// `HTTP_PROXY`/`HTTPS_PROXY` pointed at an address nothing listens
+        /// on, so any accidental network attempt fails fast instead of
+        /// silently succeeding against a real host. Passed in 1.36s --
+        /// consistent with `load_local_embedding_model`'s own code path
+        /// (`std::fs::read` for every bundle file, `fastembed::
+        /// UserDefinedEmbeddingModel`/`try_new_from_user_defined`), which
+        /// has no reachable network call at all, unlike fastembed's own
+        /// Hugging-Face-backed constructor this bundle deliberately never
+        /// calls.
         #[tokio::test]
         #[ignore = "requires an explicitly provisioned offline model bundle"]
         async fn fast_embed_embedder_produces_real_384_dim_vectors_that_distinguish_different_sentences() {
