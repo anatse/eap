@@ -1,0 +1,68 @@
+{
+  "workspace_id": "d0de5bab-625d-47b0-bbc0-d7fc8973ab9a",
+  "repository": {
+    "baseline_sha": "f16ce18d746ddc247b199f506084f07b95564992",
+    "branch_name": "agent/phase9/coordinate-three-services/phase9-workspace-17886803423506735",
+    "current_sha": "68d8bfd5ee2d23a13796b4c92121b69f4ec59ad2",
+    "files": [
+      {
+        "hunks": [
+          {
+            "lines": [
+              {
+                "content": "workspace implementation change",
+                "kind": "added"
+              }
+            ],
+            "new_lines": 1,
+            "new_start": 1,
+            "old_lines": 0,
+            "old_start": 1
+          }
+        ],
+        "is_binary": false,
+        "kind": "added",
+        "new_oid": "af2fd4f6fc26c1cf59fba85a0199ff8385096265",
+        "old_oid": null,
+        "path": "workspace-change.txt"
+      }
+    ],
+    "repo_id": "5f771d6d-82f1-44a9-9c61-178eb55d1f9f",
+    "repository_change_id": "f9740207-b281-4da6-a1e5-ad4591b6d974",
+    "status": "CREATED",
+    "tasks": [
+      {
+        "author_subject": "2811bc9a-04d7-4d1e-917f-9a4e8db9383a",
+        "claimed_at": null,
+        "claimed_by": null,
+        "completed_at": null,
+        "created_at": "2026-09-06T07:39:05.024958Z",
+        "description": "Adopted from OpenSpec change coordinate-three-services: Update the contract in all three repositories",
+        "id": "15d34629-bc41-4446-bbfa-f961cf8ac52d",
+        "merge_request_id": null,
+        "priority": "normal",
+        "repo_id": "5f771d6d-82f1-44a9-9c61-178eb55d1f9f",
+        "repository_change_id": "f9740207-b281-4da6-a1e5-ad4591b6d974",
+        "spec_change_task_id": "3b3e25cb-8fc9-4af3-98d6-211f2d158738",
+        "status": "open",
+        "title": "Implement OpenSpec task 1.1: Update the contract in all three repositories"
+      },
+      {
+        "author_subject": "2811bc9a-04d7-4d1e-917f-9a4e8db9383a",
+        "claimed_at": null,
+        "claimed_by": null,
+        "completed_at": null,
+        "created_at": "2026-09-06T07:39:05.024958Z",
+        "description": "Adopted from OpenSpec change coordinate-three-services: Verify each pull mirror baseline",
+        "id": "56274cc7-8d72-4413-996d-205371219e8b",
+        "merge_request_id": null,
+        "priority": "normal",
+        "repo_id": "5f771d6d-82f1-44a9-9c61-178eb55d1f9f",
+        "repository_change_id": "f9740207-b281-4da6-a1e5-ad4591b6d974",
+        "spec_change_task_id": "669a7e94-ad6b-4cbd-a5a4-9f473b78bc7e",
+        "status": "open",
+        "title": "Implement OpenSpec task 1.2: Verify each pull mirror baseline"
+      }
+    ]
+  }
+}

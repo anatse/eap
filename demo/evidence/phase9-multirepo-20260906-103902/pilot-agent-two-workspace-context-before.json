@@ -1,0 +1,13 @@
+{
+  "workspace_id": "d0de5bab-625d-47b0-bbc0-d7fc8973ab9a",
+  "repository": {
+    "baseline_sha": "f2ef12515d58414bf426c7fe64ebd8fc0a565b91",
+    "branch_name": "agent/phase9/coordinate-three-services/phase9-workspace-17886803423506735",
+    "current_sha": "f2ef12515d58414bf426c7fe64ebd8fc0a565b91",
+    "files": [],
+    "repo_id": "e549b03f-5f8c-48e9-8daa-b1f5684cf2ba",
+    "repository_change_id": "346a58ac-5349-45c0-98c8-caf3e9133f0a",
+    "status": "CREATED",
+    "tasks": []
+  }
+}
