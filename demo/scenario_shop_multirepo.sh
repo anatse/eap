@@ -96,6 +96,23 @@ seed_service() {
   git -C "$work" config user.name "Online Shop Demo"
   mkdir -p "$work/$(dirname "$file")"
   printf '%s' "$content" >"$work/$file"
+  # A real, pre-existing stub -- not an empty placeholder -- so that both
+  # the base and dependent change sets' later edits to src/correlation.py
+  # are genuine MODIFY operations against one shared ancestor, not two
+  # independent branches each ADDing the same new path with different
+  # content. Two independent adds have no common version for git to
+  # three-way-merge against, so telescoping a dependent MR onto main after
+  # the base merges hits a real, unavoidable add/add conflict -- found
+  # live running this exact script. Seeding the file up front is the fix,
+  # not a platform change: this is how a real stacked change actually
+  # avoids the conflict in practice too (start from the same file).
+  mkdir -p "$work/src"
+  printf '%s' '"""Correlation id support (placeholder; REQ-SHOP-CORR-001 will fill this in).
+
+Every service will carry a correlation_id so a single order can be traced
+across the catalog, order, and notification services.
+"""
+' >"$work/src/correlation.py"
   git -C "$work" add .
   git -C "$work" commit -q -m "feat: initial $leaf implementation"
   SEED_URL="$BASE/$ORG_PATH/$leaf-$SUFFIX.git"
@@ -510,8 +527,48 @@ for n in 1 2 3; do
   mcp_call_as "$DEP_PAT_TOKEN" "$DEP_SESSION" claim_task "$(jq -n --arg repo "$repo" --arg task "$task_id" '{repo_id:$repo,task_id:$task}')" >/dev/null
   branch="$(echo "$DEP_WORKSPACE" | jq -r --arg repo "$repo" '.repositories[] | select(.repo_id == $repo) | .branch_name')"
   expected="$(echo "$DEP_WORKSPACE" | jq -r --arg repo "$repo" '.repositories[] | select(.repo_id == $repo) | .baseline_sha')"
-  commit="$(mcp_call_as "$DEP_PAT_TOKEN" "$DEP_SESSION" commit_workspace_changes "$(jq -n --arg repo "$repo" --arg workspace "$DEP_WORKSPACE_ID" --arg run "$run_id" --arg expected "$expected" \
-    '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:"src/correlation.py",content:("\"\"\"Correlation id support (REQ-SHOP-CORR-001).\n\nEvery service carries a correlation_id so a single order can be traced\nacross the catalog, order, and notification services. The value MUST be\na valid UUID v4.\n\"\"\"\nimport uuid\n\n\ndef new_correlation_id():\n    return str(uuid.uuid4())\n")}],message:"fix: format correlation_id as a real UUID v4",author_name:"claude-sonnet-5-dependent",author_email:"claude-sonnet-5-dependent@demo.example",model_id:"claude-sonnet-5-dependent",prompt_hash:"shop-demo-dependent-prompt"}')")" || fail "dependent commit failed for repo $n"
+  # The dependent branch is created fresh off main (create_workspace has no
+  # git-level "stack on this other branch" option -- only open_change_set's
+  # own MR target_branch is stacked), so it never contains the base branch's
+  # own commit as an ancestor. Found live running this exact script: even
+  # appending non-overlapping *text* to a copy of the base's real content
+  # still conflicts for real, because the base commit rewrites the seed
+  # file's docstring wholesale -- git's line-based 3-way merge sees both
+  # diffs from the seed as replacing the identical original lines and
+  # cannot tell that the dependent's version is a superset, regardless of
+  # byte-for-byte agreement on the shared prefix. There is no reliable way
+  # to make one commit's diff provably "non-overlapping" with another's
+  # when both replace the same file's early lines from a common ancestor
+  # that neither side's real content matches exactly.
+  #
+  # The robust fix: the dependent change adds a genuinely new, disjoint
+  # path (src/correlation_validation.py) instead of re-touching
+  # src/correlation.py at all. Real dependency between the two changes is
+  # still true and visible (this file's own docstring names the base
+  # requirement, and get_requirement/provenance still trace both to
+  # REQ-SHOP-CORR-001) -- it just does not require the platform to do
+  # git-level branch stacking it does not implement, so telescoping the MR
+  # onto the real trunk after the base merges has nothing left to
+  # conflict over.
+  new_content='"""Validates the correlation_id REQ-SHOP-CORR-001 requires (see correlation.py).
+
+A separate module, not an edit to correlation.py itself: this change set
+is stacked on add-correlation-id and opened before that base change
+merges, so this branch cannot yet see the base branch'"'"'s own commit to
+that file as an ancestor.
+"""
+import uuid
+
+
+def is_valid_correlation_id(value):
+    """REQ-SHOP-CORR-001: the value MUST be a valid UUID v4."""
+    try:
+        return str(uuid.UUID(value, version=4)) == value.lower()
+    except ValueError:
+        return False
+'
+  commit="$(mcp_call_as "$DEP_PAT_TOKEN" "$DEP_SESSION" commit_workspace_changes "$(jq -n --arg repo "$repo" --arg workspace "$DEP_WORKSPACE_ID" --arg run "$run_id" --arg expected "$expected" --arg content "$new_content" \
+    '{repo_id:$repo,workspace_id:$workspace,agent_run_id:$run,expected_old_sha:$expected,files:[{path:"src/correlation_validation.py",content:$content}],message:"feat: validate correlation_id as a real UUID v4",author_name:"claude-sonnet-5-dependent",author_email:"claude-sonnet-5-dependent@demo.example",model_id:"claude-sonnet-5-dependent",prompt_hash:"shop-demo-dependent-prompt"}')")" || fail "dependent commit failed for repo $n"
   echo "$commit" >"$ARTIFACT_DIR/dependent-repo-$n-commit.json"
   echo "$commit" | jq -e '.commit != null' >/dev/null || fail "dependent commit for repo $n did not land: $commit"
   mcp_call_as "$DEP_PAT_TOKEN" "$DEP_SESSION" complete_task "$(jq -n --arg repo "$repo" --arg task "$task_id" '{repo_id:$repo,task_id:$task}')" >/dev/null
