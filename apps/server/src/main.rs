@@ -13610,6 +13610,101 @@ mod tests {
         }
     }
 
+    /// `openspec/changes/monorepo-agent-path-policy` task 1.3: the run risk
+    /// policy's own path-glob check (`AgentGateway::enforce_run_policy`,
+    /// `crates/agentgw/src/lib.rs`) applies `APP_AGENT_RUN_ALLOWED_PATH_GLOBS`
+    /// (dev-default `"**/src/**,**/tests/**"`) to LOW/MEDIUM-risk actions —
+    /// this was never exercised by an automated test before, only by the
+    /// platform's own real dogfood traffic. Task 1.4 (HIGH-risk still
+    /// requires human approval) already has full coverage elsewhere:
+    /// `mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward`
+    /// proves the escalate/waiting_human/self-approval-rejected/approved-retry
+    /// cycle end to end, so it is not repeated here.
+    mod agent_run_monorepo_path_policy_tests {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        /// Initializes a *new* bare-repo-backed branch with one commit and
+        /// pushes it — for the very first branch a fixture repo needs. Same
+        /// shape as `merge_request_lifecycle`'s own copy; each test module
+        /// keeps a private one rather than sharing (this file's own
+        /// established convention).
+        async fn init_branch_with_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", &format!("--initial-branch={branch}")], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", "init"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        async fn rev_parse_local(dir: &str, rev: &str) -> String {
+            let output = tokio::process::Command::new("git").args(["rev-parse", rev]).current_dir(dir).output().await.unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// A path nested under a monorepo crate's own `src/` (the exact
+        /// shape the proposal names: `apps/server/src/**`) is allowed, and a
+        /// path outside every configured glob is denied with the run risk
+        /// policy's own reason — both under the same run, same dev-default
+        /// configuration a fresh `test_state_real_db` boots with. The denied
+        /// path is deliberately *not* one of `observe_changed_paths`'s own
+        /// sensitive-path markers (no "secret"/"credential"/etc.) so this
+        /// proves the path-glob check specifically, not the separate
+        /// sensitive-path-escalates-to-HIGH rule `agent_run_monorepo_path_policy_tests`'s
+        /// sibling module above already covers.
+        #[tokio::test]
+        async fn a_monorepo_src_path_is_allowed_and_a_path_outside_every_glob_is_denied() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("monorepo-path-policy-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let allowed = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "monorepo-src-change", "files": [{ "path": "apps/server/src/example_events.rs", "content": "pub fn noop() {}\n" }], "message": "add a monorepo-nested src file", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(allowed["result"]["structuredContent"]["branch"], "monorepo-src-change", "a path under apps/server/src/** must pass the configured allowlist: {allowed}");
+
+            let denied = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "outside-allowlist-change", "files": [{ "path": "docs/architecture-notes.md", "content": "notes\n" }], "message": "add a docs file", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert!(denied["error"].is_object(), "a path outside every configured glob must be denied, not silently allowed: {denied}");
+            assert_eq!(denied["error"]["data"]["verdict"], "deny", "{denied}");
+            assert!(
+                denied["error"]["message"].as_str().unwrap_or_default().contains("outside the run risk policy"),
+                "the denial reason should name the path-glob check specifically: {denied}"
+            );
+        }
+    }
+
     /// PFIX-6 (P0-T8): OpenAPI contract test. `openapi.yaml` is the one
     // ------------------------------------------------------------------
     // P2-8 — Check Run API, real HTTP, a real PAT-authenticated caller
