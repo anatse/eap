@@ -6562,10 +6562,14 @@ impl AgentGateway {
         // -- an MR referencing a branch that doesn't actually exist is a
         // caller mistake worth rejecting now, not a broken MR discovered later.
         let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        let mut source_branch_sha: Option<String> = None;
         for (label, branch) in [("source_branch", spec.source_branch), ("target_branch", target_branch.as_str())] {
             let ref_name = format!("refs/heads/{branch}");
-            if !refs.iter().any(|r| r.name == ref_name) {
+            let Some(found) = refs.iter().find(|r| r.name == ref_name) else {
                 return Err(McpError::invalid_request(format!("{label} {branch:?} does not exist in this repository"), None));
+            };
+            if label == "source_branch" {
+                source_branch_sha = Some(found.target.to_string());
             }
         }
 
@@ -6609,6 +6613,28 @@ impl AgentGateway {
             .await
         {
             tracing::error!(error = %e, mr_id = %mr.id, "agent opened merge request but failed to record its outbox event");
+        }
+
+        // Same fix as the REST route's own `mark_source_branch_dirty_for_conformance`
+        // (`apps/server/src/merge_requests.rs`) -- opening an MR is a real
+        // "audience" moment for `architecture/conformance` worth checking
+        // even though it emits no new `RepositoryUpdated` push event of its
+        // own. Found live: this MCP path (the platform's actual primary
+        // one) never called this at all, so an agent-opened MR sat with no
+        // check-run and stayed gate-blocked forever, indistinguishable from
+        // a real failure. Best-effort, same reasoning as the REST route: the
+        // MR is already committed, and a failure here must not fail this
+        // call -- a future push or retry still has a path to resolve it.
+        if let Some(source_sha) = source_branch_sha {
+            match self.impact_analysis.architecture.get_model(repo_id).await {
+                Ok(None) => {} // not a bound repo -- nothing to check
+                Ok(Some(_)) => {
+                    if let Err(e) = metadata::architecture_conformance::mark_dirty(&self.db_pool, repo_id, spec.source_branch, &source_sha).await {
+                        tracing::error!(error = %e, repo_id = %repo_id, branch = %spec.source_branch, "failed to mark newly-opened MR's source branch dirty for architecture conformance");
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, repo_id = %repo_id, "failed to check whether repo is bound to an architecture model while opening a merge request over MCP"),
+            }
         }
 
         meta.merge_request_id = Some(mr.id);

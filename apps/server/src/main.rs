@@ -11567,7 +11567,19 @@ mod tests {
             .await;
             let (status, body) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "an unrelated successful check must not satisfy ci/build: {body}");
-            assert!(body.as_str().unwrap_or_default().contains("has not reported"), "the missing required context should be named: {body}");
+            // Named-context wording (`merge_gate.rs`'s own "required
+            // check(s) have not reported a result: {names}" branch, added
+            // for backlog item 7) -- this test's own scoped, single-context
+            // scenario always takes that branch, never the unscoped "a
+            // required check has not reported a result" one. Real,
+            // pre-existing mismatch found live: this assertion checked for
+            // the unscoped wording's "has" instead of the scoped wording's
+            // "have", so it never actually verified the context name was
+            // present -- silently vacuous since item 7 shipped.
+            assert!(
+                body.as_str().unwrap_or_default().contains("required check(s) have not reported a result: ci/build"),
+                "the missing required context should be named: {body}"
+            );
 
             post_json_as(
                 &app,
@@ -12044,6 +12056,69 @@ mod tests {
             let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(after["mergeability"]["status"], "MERGEABLE", "opening the MR should have been enough to get architecture/conformance to actually report, with no second push: {after}");
+        }
+
+        /// Real bug found live (2026-09-06): the fix above only ever
+        /// covered the REST `POST /repos/{id}/merge-requests` route --
+        /// `crates/agentgw::AgentGateway::open_one_merge_request`, the one
+        /// real choke-point both the `open_merge_request` and
+        /// `open_change_set` MCP tools funnel through, is a *different*
+        /// code path that never called `mark_dirty` at all, since
+        /// `architecture_conformance_scheduler` lives in `apps/server` and
+        /// `crates/agentgw` cannot depend on it. An MR an agent opened over
+        /// MCP -- the platform's actual primary path -- sat with no
+        /// check-run and stayed `GATE_BLOCKED` forever, indistinguishable
+        /// from a real failure. Fixed by moving `mark_dirty` to
+        /// `crates/metadata::architecture_conformance`, a dependency both
+        /// sides already share, and calling it from `open_one_merge_request`
+        /// too. Same proof shape as the REST test above, MCP this time.
+        #[tokio::test]
+        async fn opening_a_merge_request_over_mcp_also_marks_its_source_branch_dirty() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mcp-conformance-audience-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            state.architecture.replace_model(repo_id, None, "deadbeef", &architecture::Model::default()).await.unwrap();
+            state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["architecture/conformance".to_string()], &[]).await.unwrap();
+            let app = build_app(state.clone());
+
+            let deps = conformance_deps(&state).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            let feature_sha = common::Oid::new(rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/feature").await).unwrap();
+            let checks_before = state.check_runs.list_check_runs(repo_id, &feature_sha).await.unwrap();
+            assert!(checks_before.is_empty(), "sanity: nothing should have reported before the MR (and thus the audience) existed");
+
+            // No `agent_run_id` -- the same shape a coordinator's own
+            // `open_change_set`/`open_merge_request` call uses in practice
+            // (`demo/scenario_cross_repo_change_set.sh` and this session's
+            // own real OpenSpec work never pass one either): `enforce_run_policy`
+            // only ever runs when an `agent_run_id` is actually given, so this
+            // is the real path that hit the bug, not an artificially gated one.
+            let opened = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&alice_bearer),
+                "open_merge_request",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "MCP-opened", "is_draft": false }),
+            )
+            .await;
+            let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("open_merge_request should return an id, got {opened}")).to_string();
+
+            let (status, before) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["mergeability"]["status"], "GATE_BLOCKED", "no check has reported yet: {before}");
+
+            // The one real fix under test: open_one_merge_request must
+            // itself have marked the source branch dirty, exactly like the
+            // REST route already does, so this flush finds real work.
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+
+            let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(after["mergeability"]["status"], "MERGEABLE", "opening the MR over MCP should have been enough to get architecture/conformance to actually report, with no second push: {after}");
         }
 
         // ------------------------------------------------------------------
