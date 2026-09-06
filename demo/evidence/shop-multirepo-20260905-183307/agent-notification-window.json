@@ -1,0 +1,12 @@
+{
+  "agent": "3",
+  "service": "notification",
+  "repo_id": "7d864c37-bcf2-44d0-acea-7d96e1b50500",
+  "repository_change_id": "5afe33f8-2488-44a5-ab9f-a4020b6b2a87",
+  "agent_task_id": "a8293647-9143-4403-b035-fa8f4c0126ac",
+  "agent_run_id": "b35098f9-808c-4f81-a9d7-3c968cadaf94",
+  "branch": "agent/shop/add-correlation-id/shop-base-17886223872851353",
+  "commit": "c22f2fd872fedece665d5aada2f24ea6140a660d",
+  "start_ms": 1788622389242,
+  "end_ms": 1788622389757
+}

@@ -1,0 +1,41 @@
+[
+  {
+    "requirement": "REQ-SHOP-CORR-BASE-001",
+    "spec_change": "add-correlation-id",
+    "service": "catalog",
+    "repo_id": "4b18d3d1-0944-4b58-b331-660fe82c7897",
+    "repository_change_id": "723a20ba-db8d-40d6-be4e-7310a09728ee",
+    "agent_task_id": "a7b24d04-a8ed-4a02-b874-e0737a1f4ae6",
+    "agent_run_id": "d517225b-1f2a-4960-8068-872743f52059",
+    "model_id": "claude-sonnet-5-catalog",
+    "harness": "claude-code",
+    "commit": "efa437336e218a3ff36619ec6562efbd642293c4",
+    "merge_request_id": "f3fbbf71-e658-4128-9880-cf785c189305"
+  },
+  {
+    "requirement": "REQ-SHOP-CORR-BASE-001",
+    "spec_change": "add-correlation-id",
+    "service": "order",
+    "repo_id": "705d0e12-6873-4c05-842e-0563f3f7aef4",
+    "repository_change_id": "a9682d06-61ce-4ab1-8288-4941da005af3",
+    "agent_task_id": "d6e8de5d-7b7f-4c68-837a-1c0d865863a5",
+    "agent_run_id": "4a1b505c-9bac-4ce3-a1c7-f60b846cf95e",
+    "model_id": "claude-sonnet-5-order",
+    "harness": "claude-code",
+    "commit": "16d448749cfe42c028216ed1c34711d75dc56837",
+    "merge_request_id": "f04fd50c-02ba-41ad-ba23-4415c2db96ca"
+  },
+  {
+    "requirement": "REQ-SHOP-CORR-BASE-001",
+    "spec_change": "add-correlation-id",
+    "service": "notification",
+    "repo_id": "7d864c37-bcf2-44d0-acea-7d96e1b50500",
+    "repository_change_id": "5afe33f8-2488-44a5-ab9f-a4020b6b2a87",
+    "agent_task_id": "a8293647-9143-4403-b035-fa8f4c0126ac",
+    "agent_run_id": "b35098f9-808c-4f81-a9d7-3c968cadaf94",
+    "model_id": "claude-sonnet-5-notification",
+    "harness": "claude-code",
+    "commit": "c22f2fd872fedece665d5aada2f24ea6140a660d",
+    "merge_request_id": "5f50cbab-b94c-4986-8283-97c42fcd4d45"
+  }
+]
