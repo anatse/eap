@@ -134,7 +134,7 @@ or scorecard acceptance phases.
 
 Context Pack v1 currently materializes one repository. In particular, Context
 Pack `aae6a3fc-3703-4cc1-8f57-659a0ba825ea` is pinned to main repository
-`8099b55b-9f5d-4c55-ae57-0f109ca80a3c` at
+`b55623ed-10b1-414b-8985-3f8da06df039` at
 `b9836c9f7aa6867cbe9e9c313c8daeaf89fece7d`; it does not aggregate the three
 fixture repositories.
 

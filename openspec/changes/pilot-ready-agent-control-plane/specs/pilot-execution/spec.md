@@ -91,7 +91,7 @@ Context Pack, with stable repository identity and source SHA for every entry.
 - **WHEN** task 1.1 records Context Pack
   `aae6a3fc-3703-4cc1-8f57-659a0ba825ea`
 - **THEN** it is described as materializing only main repository
-  `8099b55b-9f5d-4c55-ae57-0f109ca80a3c` at
+  `b55623ed-10b1-414b-8985-3f8da06df039` at
   `b9836c9f7aa6867cbe9e9c313c8daeaf89fece7d`
 - **AND** it is not claimed to contain any of the three fixture repositories
 <!-- verify: context=pilot/context-pack-v1-boundary -->
