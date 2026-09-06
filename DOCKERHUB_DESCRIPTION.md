@@ -1,8 +1,10 @@
 # Enterprise Git Platform
 
 A Rust-native, self-hosted git platform — Gitea/Bitbucket-class functionality:
-organizations, repositories, branch protection, merge requests with
-diff/review/inline comments, commit history/blame, code search, webhooks,
+organizations, repositories, branch protection (including named Merge
+Gate rules — required checks, required human approvals), default/requested
+reviewers, merge requests with diff/review/inline comments, commit
+history/blame, a branch/commit network graph, code search, webhooks,
 SSH + HTTPS git access, personal access tokens, forking, and a full audit
 log — plus a real web UI.
 
@@ -148,9 +150,70 @@ docker compose down -v    # stop, wipe all data
 ## File 1 of 3: `docker-compose.yml`
 
 ```yaml
+# Self-contained public demo bundle for the Enterprise Git Platform —
+# see DEMO.md for the full walkthrough. Unlike the contributor-facing
+# ./docker-compose.yml (infra only; the app itself runs via `cargo run`)
+# and demo/docker-compose.yml (infra + Jenkins, same "app runs from
+# source" model), this file packages the *application itself* as two
+# real container images, published under one Docker Hub repository as
+# two tags (`anatolse/entegit:server`, `anatolse/entegit:web`), and
+# brings up a complete, working instance with one command:
+#
+#   docker compose -f docker-compose.demo.yml up -d
+#
+# Requires Docker Compose v2 (the `docker compose` plugin, not the
+# legacy `docker-compose` v1 binary or podman-compose) — this file uses
+# `depends_on: condition: service_completed_successfully`, which those
+# don't support.
+#
+# **Host networking on `keycloak`/`server`/`web` only — not everything,
+# not any more (real Docker Hub feedback: this used to put Postgres/
+# Vault/Kafka's dev credentials on every interface of the host, reachable
+# by anything on the same LAN).** Those three services still need it for
+# a genuine correctness reason: `web`'s Keycloak issuer and `server`'s
+# JWKS-fetch URL must be the *exact same literal string* (apps/server
+# checks a JWT's `iss` claim for an exact match — see
+# crates/auth/src/lib.rs's own doc), and that string is whichever
+# host:port the *browser* used to reach Keycloak. With a bridge network,
+# the server container would reach Keycloak via a different address (a
+# service DNS name) than the browser does (a published host port), and
+# every login would fail on its very first authenticated API call. Host
+# networking makes "127.0.0.1:8081" mean the same thing everywhere —
+# container, browser, and host alike — sidestepping the mismatch
+# entirely. `postgres`/`redpanda`/`vault` have no such constraint (only
+# `server` itself, also on host networking, ever needs to reach them) —
+# each publishes its port bound to `127.0.0.1` explicitly instead, real
+# loopback-only exposure rather than every interface, with `server`'s own
+# `127.0.0.1:<port>` addressing completely unchanged either way. The
+# trade-off on the three still using it: host networking is a
+# Linux-native Docker feature; on Docker Desktop (Mac/Windows) run this
+# inside a Linux VM (WSL2 on Windows works well) rather than directly.
+#
+# Ports used (all bound to 127.0.0.1 only, never every interface):
+#   5173  web UI                     8080  server HTTP (git + REST API)
+#   2233  server SSH (git clone)     8081  Keycloak
+#   5432  Postgres                   8200  Vault (dev mode)
+#   9092  Kafka (Redpanda)
+#
+# Login: demo / Demo-Password-1! (seeded by ./seed-demo-data.sh,
+# which the `seed` service below runs automatically on first start).
+
 services:
+  # pgvector/pgvector, not plain postgres -- db/changelogs/0028-commit-
+  # embedding.sql runs `CREATE EXTENSION IF NOT EXISTS vector`, which
+  # plain postgres:17 doesn't ship (found by hand: this exact gap slipped
+  # through earlier testing on this project's own dev machine only
+  # because its native Postgres install happens to have pgvector as a
+  # separate OS package, unrelated to any container image). Same
+  # postgres:17-compatible base, just with the extension pre-built in.
   postgres:
     image: docker.io/pgvector/pgvector:pg17
+    # Real Docker Hub feedback: `network_mode: host` put the dev creds
+    # (`platform`/`platform`, right below) on every interface of the
+    # host, not just loopback. Bound to loopback only via an explicit
+    # published port instead -- `server` (still on host networking, see
+    # that service's own note) reaches this exactly the same way it
+    # always did: `127.0.0.1:5432`.
     ports:
       - "127.0.0.1:5432:5432"
     environment:
@@ -165,10 +228,24 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    # Real Docker Hub feedback: `server`/`web` already restart on their
+    # own after a host reboot, but the backing services they depend on
+    # didn't -- leaving a "the app is up but everything in it 500s"
+    # state indistinguishable from broken. Every long-lived service in
+    # this bundle now shares the same restart policy.
     restart: unless-stopped
 
   redpanda:
     image: docker.io/redpandadata/redpanda:v26.1.2
+    # Real Docker Hub feedback: `network_mode: host` put this on every
+    # interface of the host, not just loopback -- on a home/office LAN
+    # that's a real, unauthenticated Kafka broker reachable by anyone on
+    # the same network. Bound to loopback only via an explicit published
+    # port instead (`--advertise-kafka-addr` already says `127.0.0.1`,
+    # so clients that connect via the published port get redirected right
+    # back to it, not to an unreachable in-container address). `server`
+    # (still on host networking, see that service's own note) reaches
+    # this exactly the same way it always did: `127.0.0.1:9092`.
     ports:
       - "127.0.0.1:9092:9092"
     command:
@@ -192,12 +269,21 @@ services:
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
+    # Deliberately still `network_mode: host`, unlike postgres/redpanda/
+    # vault below -- see this file's own top-of-file doc: the browser and
+    # `server` must reach Keycloak via the *exact same* literal
+    # `127.0.0.1:8081` address for JWT `iss` verification to work at all,
+    # and only host networking guarantees that without a second, riskier
+    # change to how the JWT issuer is checked.
     network_mode: host
     command: start-dev --import-realm --http-port=8081
     environment:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
       KC_HEALTH_ENABLED: "true"
+      # health/management interface -- separate from --http-port above,
+      # left at its own default (9000) since nothing else in this bundle
+      # uses that port.
     volumes:
       - ./keycloak-realm-export.json:/opt/keycloak/data/import/realm-export.json:Z
     healthcheck:
@@ -214,6 +300,10 @@ services:
 
   vault:
     image: docker.io/hashicorp/vault:1.18
+    # Real Docker Hub feedback: a dev-mode Vault with a well-known fixed
+    # root token (`platform-dev-root-token`, right below) must never be
+    # reachable from outside this host -- loopback-only published port,
+    # same reasoning as `redpanda` above.
     ports:
       - "127.0.0.1:8200:8200"
     environment:
@@ -244,10 +334,17 @@ services:
       - egp_liquibase_lib:/liquibase-lib-out
     restart: "no"
 
+  # One-shot: applies db/changelogs/ via Liquibase's official image, the
+  # same real migration mechanism scripts/migrate.sh uses for local dev
+  # (see that script's own doc for why Liquibase, not sqlx migrate).
+  # Idempotent -- safe if this container is ever re-run.
   migrate:
-    # Pinned, not `:latest` -- see this project's own note on the
-    # `:latest` tag risk. 5.0.3 is the exact version this project's own
-    # local dev migrations already run against.
+    # Pinned, not `:latest` -- a floating tag here means migrations could
+    # start failing months from now against an incompatible Liquibase
+    # version with zero warning (real Docker Hub feedback). 5.0.3 is the
+    # exact version this project's own local dev migrations already run
+    # against and are verified to work with (`scripts/migrate.sh`'s own
+    # download), so this isn't a new, untested version.
     image: docker.io/liquibase/liquibase:5.0.3
     network_mode: host
     depends_on:
@@ -266,6 +363,11 @@ services:
       - update
     restart: "no"
 
+  # One-shot: enables Vault's transit engine and creates the KEK
+  # SecretStore's KMS-envelope implementation wraps every secret under
+  # (see scripts/init-vault-transit.sh, which this mirrors -- run
+  # directly here instead of via `docker exec` since a one-shot service
+  # can reach vault's own HTTP API over the host network directly).
   vault-init:
     image: docker.io/hashicorp/vault:1.18
     network_mode: host
@@ -309,9 +411,35 @@ services:
       APP_VAULT_TOKEN: platform-dev-root-token
       APP_VAULT_TRANSIT_KEY_NAME: platform-secrets-kek
       APP_GIT_CLONE_BASE_URL: http://127.0.0.1:8080
+      # Empty on purpose (AppConfig's own fail-closed default): the
+      # agent-gateway sandbox-validation feature needs a real Kubernetes
+      # cluster to run its isolated Job in, which this bundle doesn't
+      # provide -- see DEMO.md's "What's not included" section. Every
+      # other feature works normally.
       APP_VALIDATION_IMAGE_ALLOWLIST: ""
+      # Semantic indexing is opt-in in the packaged demo until the local
+      # model bundle is provisioned. Set APP_INTELLIGENCE_ENABLED=true
+      # after placing the files described in DEMO.md.
+      APP_INTELLIGENCE_ENABLED: "${APP_INTELLIGENCE_ENABLED:-false}"
+      APP_INTELLIGENCE_BACKFILL_MODE: "${APP_INTELLIGENCE_BACKFILL_MODE:-off}"
+      APP_EMBEDDING_MODEL_DIR: /opt/platform/models/multilingual-e5-small
     volumes:
       - egp_repo_data:/data
+      # The model is never downloaded by the server. Mount a complete
+      # multilingual-e5-small bundle read-only; an empty default directory
+      # keeps the demo usable with intelligence disabled.
+      - ${APP_EMBEDDING_MODEL_HOST_DIR:-./data/embedding-model}:/opt/platform/models/multilingual-e5-small:ro
+    # No container-level healthcheck: the runtime image is `FROM scratch`
+    # -- it does have a minimal BusyBox `sh` and a real `curl` (the git
+    # hooks need them, see Dockerfile's own doc), but no `HEALTHCHECK`
+    # mechanism reaches for either automatically, and hand-rolling one
+    # here would just be one more thing to keep in sync with the
+    # Dockerfile. `web`/`seed` below depend on `service_started` instead of
+    # `service_healthy`; `seed`'s own script polls `/healthz` itself
+    # before doing anything (see seed-demo-data.sh), which is the
+    # real substitute for a `web` (a static SPA that only calls the API
+    # once the browser loads it, so it doesn't need the API to already be
+    # ready at the container's own boot time).
     restart: unless-stopped
 
   web:
@@ -320,8 +448,15 @@ services:
     depends_on:
       server:
         condition: service_started
-    # Real runtime config -- change these to reconfigure the *published*
-    # image without rebuilding it. See "Configuring" below.
+    # Real Docker Hub feedback: these used to only be settable by
+    # rebuilding the image with different `--build-arg` values -- a
+    # self-hoster with only the published image had no source to rebuild
+    # from. `web/docker-entrypoint.sh` now generates a real
+    # `/config.json` from exactly these env vars at container start; the
+    # values below match this bundle's own real addresses (redundant
+    # with the entrypoint script's own defaults here, but explicit so
+    # this is the one place to change if you run the bundle behind a
+    # different address).
     environment:
       API_BASE_URL: http://127.0.0.1:8080
       KEYCLOAK_ISSUER: http://127.0.0.1:8081/realms/platform
@@ -329,6 +464,17 @@ services:
       SSH_CLONE_HOST: 127.0.0.1:2233
     restart: unless-stopped
 
+  # One-shot: creates a real "demo" org, two real repositories (real
+  # commits, a feature branch, and an open merge request), and grants the
+  # Keycloak "demo" user Owner on all of it -- see seed-demo-data.sh's
+  # own doc. Idempotent: does nothing if the "demo" org already exists
+  # (e.g. this container re-runs against an already-seeded volume).
+  #
+  # Plain Alpine, not the `server` image -- that one does carry `sh`,
+  # `curl`, and `git` (the git hooks need them), but not `jq`, and adding
+  # a JSON parser to the application's own runtime image just for this
+  # one-shot job isn't worth it when a normal Alpine + `apk add` does the
+  # job in a few seconds.
   seed:
     image: docker.io/library/alpine:3.20
     network_mode: host
@@ -358,6 +504,7 @@ volumes:
   "clientScopes": [
     {
       "name": "basic",
+      "description": "UI-1a: Keycloak's own built-in scope -- its oidc-sub-mapper is what puts `sub` in the access token. Missing here (a hand-authored realm, not a real export) broke real user login until added -- see tasks/ui-workstream-context.md.",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "false",
@@ -378,6 +525,7 @@ volumes:
     },
     {
       "name": "platform-api-audience",
+      "description": "P1-2: mints a real aud (\"platform-api\") instead of Keycloak's default \"account\" — see tasks/phase-1-context.md",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "true",
@@ -431,6 +579,14 @@ volumes:
   ],
   "users": [
     {
+      "username": "service-account-platform-server",
+      "enabled": true,
+      "serviceAccountClientId": "platform-server",
+      "clientRoles": {
+        "realm-management": ["view-users", "query-users", "query-groups"]
+      }
+    },
+    {
       "id": "11111111-1111-1111-1111-111111111111",
       "username": "demo",
       "email": "demo@platform.dev",
@@ -455,22 +611,40 @@ volumes:
 
 ```sh
 #!/bin/sh
-# Seeds a real "demo" org, two real repositories (real commits, a
-# feature branch, and an open merge request with a review comment), and
-# grants the Keycloak "demo" user Owner on all of it. Idempotent: does
-# nothing if the "demo" org already exists.
+# Seeds the public demo bundle (docker-compose.demo.yml) with a real org,
+# two real repositories (real commits, a feature branch, and an open
+# merge request with a review comment), and grants the Keycloak "demo"
+# user (demo / Demo-Password-1!) real Owner standing on all of it — so
+# logging in as "demo" through the real browser UI immediately shows
+# real content, not an empty "no repositories yet" screen.
+#
+# Same idioms demo/scenario.sh already established (curl + jq against the
+# real REST API, real `git` pushes over HTTPS using a Bearer token) —
+# this is that pattern applied to seed a first-look demo rather than
+# assert a test scenario. Idempotent: if the "demo" org already exists,
+# this exits 0 immediately rather than erroring on the second run
+# (`docker compose up` after the volumes already have a seeded database).
+#
+# Needs: curl, jq, git. Run after the `server` container is accepting
+# connections (docker-compose.demo.yml's `seed` service depends on
+# `server`'s healthcheck).
+
 set -eu
 
 BASE="${APP_BASE_URL:-http://127.0.0.1:8080}"
 KEYCLOAK_TOKEN_URL="${KEYCLOAK_TOKEN_URL:-http://127.0.0.1:8081/realms/platform/protocol/openid-connect/token}"
-DEMO_USER_ID="11111111-1111-1111-1111-111111111111"
+# Optional flags for the local HTTPS stand, e.g. `CURL_EXTRA_ARGS=-k`.
+# Plain HTTP remains the default for existing demo invocations.
+CURL_EXTRA_ARGS="${CURL_EXTRA_ARGS:-}"
+GIT_EXTRA_ARGS="${GIT_EXTRA_ARGS:-}"
+DEMO_USER_ID="11111111-1111-1111-1111-111111111111" # keycloak/realm-export.json's fixed "demo" user id
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "== waiting for the server to accept connections =="
 deadline=$(($(date +%s) + 60))
-while ! curl -sf -o /dev/null "$BASE/healthz"; do
+while ! curl $CURL_EXTRA_ARGS -sf -o /dev/null "$BASE/healthz"; do
   if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "server never came up at $BASE" >&2
     exit 1
@@ -479,7 +653,14 @@ while ! curl -sf -o /dev/null "$BASE/healthz"; do
 done
 
 echo "== fetching a real Keycloak-signed JWT (client_credentials, platform-server) =="
-if ! TOKEN_RESPONSE="$(curl -sf -X POST "$KEYCLOAK_TOKEN_URL" \
+# Real Docker Hub feedback: `curl -sf ... | jq ...` as one pipeline meant
+# a real connection failure (Keycloak container down/crashed) hit `set
+# -e` on `curl`'s own non-zero exit *before* the explicit, helpful check
+# below ever ran -- the script just died with a bare, unexplained numeric
+# exit code. Splitting the fetch out lets both real failure modes ("could
+# not reach Keycloak at all" vs. "reached it, but the response wasn't a
+# token") get their own clear, actionable message.
+if ! TOKEN_RESPONSE="$(curl $CURL_EXTRA_ARGS -sf -X POST "$KEYCLOAK_TOKEN_URL" \
   -d grant_type=client_credentials -d client_id=platform-server -d client_secret=platform-server-secret)"; then
   echo "failed to reach Keycloak at $KEYCLOAK_TOKEN_URL -- is the keycloak container up and healthy?" >&2
   exit 1
@@ -492,13 +673,13 @@ fi
 AUTH="Authorization: Bearer $OWNER_TOKEN"
 
 echo "== checking whether the demo org already exists =="
-if curl -sf "$BASE/orgs?flat=true" -H "$AUTH" | jq -e '.[] | select(.slug == "demo")' >/dev/null 2>&1; then
+if curl $CURL_EXTRA_ARGS -sf "$BASE/orgs?flat=true" -H "$AUTH" | jq -e '.[] | select(.slug == "demo")' >/dev/null 2>&1; then
   echo "demo org already exists -- already seeded, nothing to do."
   exit 0
 fi
 
 echo "== 1. creating the 'demo' org =="
-ORG_RESP="$(curl -s -o "$WORKDIR/org.json" -w '%{http_code}' -X POST "$BASE/orgs" \
+ORG_RESP="$(curl $CURL_EXTRA_ARGS -s -o "$WORKDIR/org.json" -w '%{http_code}' -X POST "$BASE/orgs" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"name":"Demo Platform","slug":"demo"}')"
 [ "$ORG_RESP" = "201" ] || { echo "POST /orgs -> $ORG_RESP (expected 201): $(cat "$WORKDIR/org.json")" >&2; exit 1; }
@@ -506,7 +687,7 @@ ORG_ID="$(jq -r '.id' "$WORKDIR/org.json")"
 ORG_PATH="$(jq -r '.path' "$WORKDIR/org.json")"
 
 echo "== 2. granting the real 'demo' Keycloak user Owner on it =="
-curl -sf -o /dev/null -X POST "$BASE/orgs/$ORG_ID/role-bindings" \
+curl $CURL_EXTRA_ARGS -sf -o /dev/null -X POST "$BASE/orgs/$ORG_ID/role-bindings" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d "{\"subject\":\"$DEMO_USER_ID\",\"role\":\"owner\"}"
 
@@ -516,7 +697,7 @@ seed_repo() {
 
   echo "== creating repository '$repo_leaf' =="
   repo_resp_file="$WORKDIR/$repo_leaf.json"
-  status="$(curl -s -o "$repo_resp_file" -w '%{http_code}' -X POST "$BASE/repos" \
+  status="$(curl $CURL_EXTRA_ARGS -s -o "$repo_resp_file" -w '%{http_code}' -X POST "$BASE/repos" \
     -H "$AUTH" -H 'Content-Type: application/json' \
     -d "{\"path\":\"$repo_leaf\",\"org_id\":\"$ORG_ID\"}")"
   [ "$status" = "201" ] || { echo "POST /repos ($repo_leaf) -> $status: $(cat "$repo_resp_file")" >&2; exit 1; }
@@ -533,7 +714,7 @@ seed_repo() {
   git -C "$work" commit -q -m "Initial commit"
 
   git -C "$work" remote add origin "$clone_url"
-  git -C "$work" -c "http.extraHeader=$AUTH" push -q origin main
+  git -C "$work" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
   printf '%s\n' "$repo_id"
 }
@@ -556,7 +737,7 @@ EOF
 chmod +x "$WORK/greet.sh"
 git -C "$WORK" add greet.sh
 git -C "$WORK" commit -q -m "Add greet.sh"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin main
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
 echo "=== repo 2: sample-service (with an open merge request) ==="
 SAMPLE_ID="$(seed_repo "sample-service" "# sample-service
@@ -573,7 +754,7 @@ def handle(request):
 EOF
 git -C "$WORK" add src/main.py
 git -C "$WORK" commit -q -m "Add a minimal request handler"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin main
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin main
 
 git -C "$WORK" checkout -q -b feature/add-health-check
 cat >"$WORK/src/main.py" <<'EOF'
@@ -586,15 +767,15 @@ def health_check(request):
 EOF
 git -C "$WORK" add src/main.py
 git -C "$WORK" commit -q -m "Add a health_check endpoint"
-git -C "$WORK" -c "http.extraHeader=$AUTH" push -q origin feature/add-health-check
+git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin feature/add-health-check
 
 MR_RESP_FILE="$WORKDIR/mr.json"
-status="$(curl -s -o "$MR_RESP_FILE" -w '%{http_code}' -X POST "$BASE/repos/$SAMPLE_ID/merge-requests" \
+status="$(curl $CURL_EXTRA_ARGS -s -o "$MR_RESP_FILE" -w '%{http_code}' -X POST "$BASE/repos/$SAMPLE_ID/merge-requests" \
   -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"source_branch":"feature/add-health-check","target_branch":"main","title":"Add a health_check endpoint","description":"Adds a simple health_check function alongside the existing handler."}')"
 if [ "$status" = "201" ]; then
   MR_ID="$(jq -r '.id' "$MR_RESP_FILE")"
-  curl -sf -o /dev/null -X POST "$BASE/repos/$SAMPLE_ID/merge-requests/$MR_ID/reviews" \
+  curl $CURL_EXTRA_ARGS -sf -o /dev/null -X POST "$BASE/repos/$SAMPLE_ID/merge-requests/$MR_ID/reviews" \
     -H "$AUTH" -H 'Content-Type: application/json' \
     -d '{"state":"commented","body":"Looks good -- might be worth adding a status code too, but fine as a first pass."}'
 else

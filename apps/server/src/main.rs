@@ -856,6 +856,7 @@ async fn async_main(cfg: AppConfig) {
             db_pool: state.db_pool.clone(),
             git_backend: state.git_backend.clone(),
             check_runs: state.check_runs.clone(),
+            branch_protection: state.branch_protection.clone(),
         },
         state.merge_requests.clone(),
     );
@@ -12121,6 +12122,121 @@ mod tests {
             assert_eq!(after["mergeability"]["status"], "MERGEABLE", "opening the MR over MCP should have been enough to get architecture/conformance to actually report, with no second push: {after}");
         }
 
+        /// Real bug found live (2026-09-06): `spec_traceability::run_and_publish`
+        /// published a real `Failure` conclusion for incomplete scenario
+        /// evidence *unconditionally* -- so on a repo with no branch-protection
+        /// rule at all, `merge_gate::aggregate_required_check_state`'s own
+        /// documented "empty required list -> consider every reported check"
+        /// fallback meant this advisory-by-design check blocked every merge on
+        /// the platform the moment any OpenSpec scenario had unreported
+        /// evidence, with no operator ever opting in. Proves the fix: the same
+        /// incomplete evidence is advisory (Success) with no rule requiring
+        /// `spec/traceability`, and becomes a real gate block only once a rule
+        /// actually names it -- mirroring `architecture_conformance.rs`'s own
+        /// `is_blocking` gate.
+        #[tokio::test]
+        async fn spec_traceability_only_blocks_the_gate_when_branch_protection_requires_it() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("traceability-gate-repo")).await;
+            let sha = init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let oid = common::Oid::new(sha).unwrap();
+
+            let org_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(org_id, None, "Traceability Gate Org", common::OrgSlug::new(format!("traceability_gate_{}", Uuid::new_v4().simple())).unwrap())
+                .await
+                .unwrap();
+
+            // Direct-seed idiom this file already uses elsewhere (e.g.
+            // `state.architecture.replace_model(...)`) -- real rows in the
+            // real spec-projection tables, not a re-implementation of what
+            // `spec_import` would otherwise populate from a real push.
+            let requirement_key = "REQ-TRACEABILITY-GATE-001";
+            sqlx::query("INSERT INTO spec_source (repo_id, scope, source_sha) VALUES ($1, 'REPOSITORY', 'deadbeef')")
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let capability_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, position) VALUES ($1, $2, 'demo', 0)")
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let requirement_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_requirement (id, capability_id, repo_id, requirement_key, is_stable, name, text, position) VALUES ($1, $2, $3, $4, true, 'Demo requirement', 'demo', 0)")
+                .bind(requirement_id)
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(requirement_key)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO spec_scenario (id, requirement_id, name, text, position) VALUES ($1, $2, 'Demo scenario', $3, 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(requirement_id)
+            .bind("- **WHEN** the demo scenario runs\n<!-- verify: context=ci/traceability-gate-test; command=echo ok -->")
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'demo-change', 'deadbeef')")
+                .bind(spec_change_id)
+                .bind(org_id.as_uuid())
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'demo', $3, 'ADDED', 'Demo requirement', 'demo', 0)")
+                .bind(Uuid::new_v4())
+                .bind(spec_change_id)
+                .bind(requirement_key)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id) VALUES ($1, $2, $3)")
+                .bind(Uuid::new_v4())
+                .bind(spec_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+
+            let deps = spec_traceability::TraceabilityDeps {
+                db_pool: state.db_pool.clone(),
+                git_backend: state.git_backend.clone(),
+                check_runs: state.check_runs.clone(),
+                branch_protection: state.branch_protection.clone(),
+            };
+
+            let unscoped = spec_traceability::run_and_publish(&deps, repo_id, &oid, "main").await.unwrap();
+            assert_eq!(
+                unscoped.conclusion,
+                Some(metadata::CheckConclusion::Success),
+                "with no branch-protection rule requiring spec/traceability, incomplete scenario evidence must stay advisory: {unscoped:?}"
+            );
+            assert_eq!(unscoped.details["scenario_evidence_incomplete"], true, "the underlying facts must still show the real gap: {unscoped:?}");
+
+            state
+                .branch_protection
+                .create_rule(Uuid::new_v4(), repo_id, "main", false, true, 0, 0, &["spec/traceability".to_string()], &[])
+                .await
+                .unwrap();
+
+            let scoped = spec_traceability::run_and_publish(&deps, repo_id, &oid, "main").await.unwrap();
+            assert_eq!(
+                scoped.conclusion,
+                Some(metadata::CheckConclusion::Failure),
+                "once a rule actually requires spec/traceability, the same incomplete evidence must really block: {scoped:?}"
+            );
+        }
+
         // ------------------------------------------------------------------
         // Phase 8, 8b -- the web editor's own write route, end to end over
         // real HTTP. `1b-W1`..`1b-W6`, `S-22`, `S-23`.
@@ -13566,6 +13682,101 @@ mod tests {
             let (status, fetched_after_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(fetched_after_b["status"], "completed", "both of this run's merge requests are now terminal (merged, closed) -- it must complete: {fetched_after_b}");
+        }
+    }
+
+    /// `openspec/changes/monorepo-agent-path-policy` task 1.3: the run risk
+    /// policy's own path-glob check (`AgentGateway::enforce_run_policy`,
+    /// `crates/agentgw/src/lib.rs`) applies `APP_AGENT_RUN_ALLOWED_PATH_GLOBS`
+    /// (dev-default `"**/src/**,**/tests/**"`) to LOW/MEDIUM-risk actions —
+    /// this was never exercised by an automated test before, only by the
+    /// platform's own real dogfood traffic. Task 1.4 (HIGH-risk still
+    /// requires human approval) already has full coverage elsewhere:
+    /// `mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward`
+    /// proves the escalate/waiting_human/self-approval-rejected/approved-retry
+    /// cycle end to end, so it is not repeated here.
+    mod agent_run_monorepo_path_policy_tests {
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        /// Initializes a *new* bare-repo-backed branch with one commit and
+        /// pushes it — for the very first branch a fixture repo needs. Same
+        /// shape as `merge_request_lifecycle`'s own copy; each test module
+        /// keeps a private one rather than sharing (this file's own
+        /// established convention).
+        async fn init_branch_with_commit(disk_path: &std::path::Path, branch: &str, file_name: &str, content: &[u8]) -> String {
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", &format!("--initial-branch={branch}")], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join(file_name), content).unwrap();
+            run_git(&["add", file_name], dir).await;
+            run_git(&["commit", "-m", "init"], dir).await;
+            run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
+            rev_parse_local(dir, branch).await
+        }
+
+        async fn rev_parse_local(dir: &str, rev: &str) -> String {
+            let output = tokio::process::Command::new("git").args(["rev-parse", rev]).current_dir(dir).output().await.unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// A path nested under a monorepo crate's own `src/` (the exact
+        /// shape the proposal names: `apps/server/src/**`) is allowed, and a
+        /// path outside every configured glob is denied with the run risk
+        /// policy's own reason — both under the same run, same dev-default
+        /// configuration a fresh `test_state_real_db` boots with. The denied
+        /// path is deliberately *not* one of `observe_changed_paths`'s own
+        /// sensitive-path markers (no "secret"/"credential"/etc.) so this
+        /// proves the path-glob check specifically, not the separate
+        /// sensitive-path-escalates-to-HIGH rule `agent_run_monorepo_path_policy_tests`'s
+        /// sibling module above already covers.
+        #[tokio::test]
+        async fn a_monorepo_src_path_is_allowed_and_a_path_outside_every_glob_is_denied() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("monorepo-path-policy-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            let app = build_app(state);
+
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let allowed = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "monorepo-src-change", "files": [{ "path": "apps/server/src/example_events.rs", "content": "pub fn noop() {}\n" }], "message": "add a monorepo-nested src file", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(allowed["result"]["structuredContent"]["branch"], "monorepo-src-change", "a path under apps/server/src/** must pass the configured allowlist: {allowed}");
+
+            let denied = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "outside-allowlist-change", "files": [{ "path": "docs/architecture-notes.md", "content": "notes\n" }], "message": "add a docs file", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert!(denied["error"].is_object(), "a path outside every configured glob must be denied, not silently allowed: {denied}");
+            assert_eq!(denied["error"]["data"]["verdict"], "deny", "{denied}");
+            assert!(
+                denied["error"]["message"].as_str().unwrap_or_default().contains("outside the run risk policy"),
+                "the denial reason should name the path-glob check specifically: {denied}"
+            );
         }
     }
 

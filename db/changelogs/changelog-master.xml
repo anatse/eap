@@ -108,4 +108,5 @@
     <include file="0094-agent-task-merge-request-link.sql" relativeToChangelogFile="true"/>
     <include file="0095-repo-default-reviewer.sql" relativeToChangelogFile="true"/>
     <include file="0096-mr-requested-reviewer.sql" relativeToChangelogFile="true"/>
+    <include file="0097-semantic-projection-coverage.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
