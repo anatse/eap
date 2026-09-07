@@ -495,6 +495,7 @@ async fn build_state(
         git_clone_base_url: "http://127.0.0.1:8080".to_string(),
         kata_runtime_class: None,
         validation_image_allowlist: Vec::new(),
+        mcp_allowed_hosts: vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()],
         region_role: state::RegionRole::Primary,
         primary_base_url: None,
         blob_store,
@@ -703,6 +704,12 @@ async fn async_main(cfg: AppConfig) {
     // become a real (and confusing) empty-string "allowed image".
     state.validation_image_allowlist =
         cfg.validation_image_allowlist.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    // Same parsed-once-comma-separated shape as validation_image_allowlist
+    // above -- see config::AppConfig::mcp_allowed_hosts's own doc for why
+    // this exists. An explicitly empty setting parses to an empty Vec,
+    // which rmcp's own host_is_allowed treats as "allow any host" (its
+    // documented, deliberate escape hatch), not as "keep the default".
+    state.mcp_allowed_hosts = cfg.mcp_allowed_hosts.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     state.mcp_rate_limit_config = agentgw::RateLimitConfig::new(cfg.mcp_rate_limit_burst, cfg.mcp_rate_limit_refill_per_sec)
         .unwrap_or_else(|error| panic!("invalid MCP rate-limit configuration: {error}"));
     state.agent_run_budget_config = agentgw::AgentRunBudgetConfig::new(
@@ -1455,7 +1462,9 @@ fn build_app(state: AppState) -> Router {
             )
             .with_rate_limit_config(state.mcp_rate_limit_config)
             .with_agent_run_budget_config(state.agent_run_budget_config)
-            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())),
+            .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone()),
+                state.mcp_allowed_hosts.clone(),
+            ),
         )
         .route(
             "/{*path}",
@@ -16775,6 +16784,54 @@ mod tests {
             .rfind(|data| !data.is_empty())
             .expect("SSE response should carry at least one non-empty data: line");
         serde_json::from_str(json_line).expect("the data: line should be valid JSON-RPC")
+    }
+
+    /// Real gap found live (2026-09-07): rmcp's `StreamableHttpServerConfig`
+    /// defaults `allowed_hosts` to `localhost`/`127.0.0.1`/`::1` as a
+    /// DNS-rebinding guard, and until tonight nothing in this codebase gave
+    /// an operator a way to widen it -- deploying the server under any other
+    /// reachable name made every single `/mcp` call fail with "rejected
+    /// request with disallowed Host header", indistinguishable from a real
+    /// misconfiguration. Proves `config::AppConfig::mcp_allowed_hosts`
+    /// actually reaches `StreamableHttpServerConfig`: a Host this state's
+    /// list doesn't cover is rejected, and adding it to the list is what
+    /// makes the exact same request succeed.
+    #[tokio::test]
+    async fn mcp_route_honors_the_configured_host_allowlist() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let mut state = test_state_real_db(repo_root.path()).await;
+        state.mcp_allowed_hosts = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+        let app = build_app(state.clone());
+
+        let initialize_body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+        });
+        let request_with_disallowed_host = || {
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "mcp.example.com")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(initialize_body.to_string()))
+                .unwrap()
+        };
+        let rejected = app.clone().oneshot(request_with_disallowed_host()).await.unwrap();
+        assert_eq!(
+            rejected.status(),
+            StatusCode::FORBIDDEN,
+            "a Host outside the configured allowlist must be rejected before it ever reaches MCP dispatch"
+        );
+
+        state.mcp_allowed_hosts.push("mcp.example.com".to_string());
+        let app_with_host_allowed = build_app(state);
+        let accepted = app_with_host_allowed.oneshot(request_with_disallowed_host()).await.unwrap();
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "the exact same Host must succeed once config::AppConfig::mcp_allowed_hosts names it"
+        );
     }
 
     /// PT-6.2/PT-6.3: a real high-risk action pauses its Agent Run, rejects

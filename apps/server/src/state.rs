@@ -310,6 +310,14 @@ pub struct AppState {
     /// "sensible default, only `main()`'s real boot path overrides it"
     /// shape as `git_clone_base_url`/`kata_runtime_class`.
     pub validation_image_allowlist: Vec<String>,
+    /// Parsed once from `config::AppConfig::mcp_allowed_hosts` at startup,
+    /// threaded into `agentgw::service`'s `StreamableHttpServerConfig` --
+    /// see that config field's own doc for why this exists (rmcp's
+    /// DNS-rebinding `Host` allowlist has no config knob of its own).
+    /// `build_state` defaults this to rmcp's own built-in default so a
+    /// helper that never touches this field still behaves like an
+    /// un-configured server, not a wide-open one.
+    pub mcp_allowed_hosts: Vec<String>,
     /// Phase 5, P5-4: parsed once from `config::AppConfig::region_role`
     /// at startup (see that field's own doc) — a real, loud panic on an
     /// unrecognized value rather than a silent fallback to `Primary`.
