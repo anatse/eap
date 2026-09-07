@@ -7879,6 +7879,19 @@ mod context_manifest_tests {
 /// management (`LocalSessionManager`, in-memory, per-process) is suitable for
 /// the current single-node demo; it must be revisited when a real multi-node
 /// deployment needs session affinity or a shared session store.
-pub fn service(gateway: AgentGateway) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
-    StreamableHttpService::new(move || Ok(gateway.clone()), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default())
+///
+/// `allowed_hosts` feeds `StreamableHttpServerConfig`'s own DNS-rebinding
+/// `Host`-header guard directly -- rmcp defaults it to
+/// `localhost`/`127.0.0.1`/`::1` with no way to widen it short of
+/// constructing this config by hand, so a server reachable under any other
+/// name rejects every MCP call with "disallowed Host header" until the
+/// caller (here, `main()`, from `config::AppConfig::mcp_allowed_hosts`)
+/// passes the real one. An empty slice is rmcp's own "allow any host"
+/// escape hatch, not "keep rmcp's default".
+pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(gateway.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
+    )
 }

@@ -225,6 +225,19 @@ pub struct AppConfig {
     /// into a real `Vec<String>` at startup (`main()`), same shape as
     /// `region_role` being parsed once into `state::RegionRole`.
     pub validation_image_allowlist: String,
+    /// Hostnames or `host:port` authorities the MCP `/mcp` endpoint
+    /// (`rmcp::transport::streamable_http_server`) accepts in an inbound
+    /// `Host` header, comma-separated (same list-shaped-field convention
+    /// as `validation_image_allowlist` above). rmcp's own default
+    /// (`localhost,127.0.0.1,::1`) is a DNS-rebinding guard, not a
+    /// business rule -- it silently rejects every MCP call once the
+    /// server is reachable under any other name (a real IP, a domain, a
+    /// port-forward), which reads as "the MCP endpoint is broken" with no
+    /// hint that the fix is this setting. An operator deploying under a
+    /// different host MUST add it here; setting this to an empty string
+    /// disables the check entirely (rmcp's own "not recommended" escape
+    /// hatch, kept available but never the default).
+    pub mcp_allowed_hosts: String,
     /// NF-21: maximum MCP calls a subject may make before the sustained
     /// refill rate applies. Production keeps a conservative default; demo
     /// stands may raise it explicitly with `APP_MCP_RATE_LIMIT_BURST`.
@@ -430,6 +443,7 @@ impl Default for AppConfig {
             tls_enabled: false,
             tls_cert_path: "./data/server_tls_cert.pem".to_string(),
             tls_key_path: "./data/server_tls_key.pem".to_string(),
+            mcp_allowed_hosts: "localhost,127.0.0.1,::1".to_string(),
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
             validation_image_allowlist: String::new(),
@@ -529,6 +543,7 @@ mod tests {
         assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.kata_runtime_class, None);
         assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
+        assert_eq!(cfg.mcp_allowed_hosts, "localhost,127.0.0.1,::1", "matches rmcp's own StreamableHttpServerConfig default");
         assert_eq!(cfg.mcp_rate_limit_burst, 30.0);
         assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 0.02);
         assert_eq!(cfg.agent_run_budget_low_actions, 100);
@@ -582,6 +597,7 @@ mod tests {
             jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
             jail.set_env("APP_EMBEDDING_MODEL_DIR", "/opt/platform/models/multilingual-e5-small");
             jail.set_env("APP_EMBEDDING_BATCH_SIZE", "7");
+            jail.set_env("APP_MCP_ALLOWED_HOSTS", "mcp.example.com,192.168.1.89:8080");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
             assert_eq!(cfg.mcp_rate_limit_burst, 100.0);
@@ -602,6 +618,7 @@ mod tests {
             assert_eq!(cfg.embedding_intra_threads, 2);
             assert_eq!(cfg.embedding_model_dir, "/opt/platform/models/multilingual-e5-small");
             assert_eq!(cfg.embedding_batch_size, 7);
+            assert_eq!(cfg.mcp_allowed_hosts, "mcp.example.com,192.168.1.89:8080");
             Ok(())
         });
     }
