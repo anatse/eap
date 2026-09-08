@@ -44,6 +44,7 @@
 //! self-healing "not yet backfilled" state, not an error) until the
 //! background task catches up.
 
+use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
@@ -293,21 +294,29 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
 /// real, if rare, race against a concurrent branch delete) is skipped,
 /// not treated as an error — the same "ordinary, not exceptional" stance
 /// `browse::resolve_ref` already takes for an unborn HEAD.
-pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>, batch_bytes: usize) -> usize {
+pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>, batch_bytes: usize, progress: Arc<SweepProgress>) -> usize {
     if !file_content_index.is_empty() {
+        // Task 2.2: an explicit zero, not an unreported total. "Warm index,
+        // nothing to do" and "has not listed its repositories yet" are
+        // different states, and `GET /cluster/backfills` must not have to
+        // guess which one this is.
+        progress.set_repositories_total(0);
         tracing::info!("code-search backfill skipped: persistent file-content index already contains documents");
         return 0;
     }
     let repo_ids = match metadata.list_all_repository_ids().await {
         Ok(ids) => ids,
         Err(e) => {
+            progress.set_repositories_total(0);
             tracing::error!(error = %e, "code-search backfill: failed to list repositories, skipping backfill entirely");
             return 0;
         }
     };
+    progress.set_repositories_total(repo_ids.len());
 
     let mut total = 0usize;
     for repo_id in repo_ids {
+        let _step = progress.repository_step();
         let branch = match git_backend.resolve_head(repo_id).await {
             Ok(Some(branch)) => branch,
             Ok(None) => continue, // no commits yet -- nothing to index

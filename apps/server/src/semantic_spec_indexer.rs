@@ -4,6 +4,7 @@
 //! to reach the pushed SHA before embedding it, so it never indexes a stale
 //! requirement set under a new commit identity.
 
+use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
@@ -149,10 +150,15 @@ pub(crate) async fn index(pool: &PgPool, git_backend: &dyn GitBackend, embedder:
 
 /// Backfills already-projected requirements after a restart without delaying
 /// health or HTTP startup.
-pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, pool: PgPool, embedder: Arc<dyn Embedder>, vector_index: Arc<PgVectorIndex>) -> usize {
-    let Ok(repo_ids) = metadata.list_all_repository_ids().await else { return 0 };
+pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, pool: PgPool, embedder: Arc<dyn Embedder>, vector_index: Arc<PgVectorIndex>, progress: Arc<SweepProgress>) -> usize {
+    let Ok(repo_ids) = metadata.list_all_repository_ids().await else {
+        progress.set_repositories_total(0);
+        return 0;
+    };
+    progress.set_repositories_total(repo_ids.len());
     let mut total = 0;
     for repo_id in repo_ids {
+        let _step = progress.repository_step();
         let source_sha: Option<String> = sqlx::query_scalar("SELECT source_sha FROM spec_source WHERE repo_id = $1")
             .bind(repo_id.as_uuid())
             .fetch_optional(&pool)

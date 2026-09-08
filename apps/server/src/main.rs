@@ -24,6 +24,7 @@ mod architecture_import;
 mod impact_analysis;
 mod audit;
 mod authn;
+mod backfill_status;
 mod backup;
 mod branch_protection;
 mod default_reviewers;
@@ -106,7 +107,6 @@ use metadata::{
     PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoDefaultReviewerRepository, RepoStarRepository,
     RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
 };
-use std::future::Future;
 use state::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -189,30 +189,6 @@ impl intelligence::Embedder for LazyEmbedder {
     fn model_id(&self) -> &str {
         intelligence::EMBEDDING_MODEL_ID
     }
-}
-
-/// Run one cold-start index replay at a time by default. The source walks and
-/// embedding calls are individually bounded, but launching all replay types
-/// together multiplies their temporary Git/Tantivy/ONNX allocations. The
-/// semaphore keeps that bound meaningful while retaining an explicit operator
-/// escape hatch for larger nodes.
-fn spawn_index_backfill<F>(gate: Arc<tokio::sync::Semaphore>, name: &'static str, backfill: F)
-where
-    F: Future<Output = usize> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let permit = match gate.acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                tracing::warn!(backfill = name, "index backfill gate was closed before the replay started");
-                return;
-            }
-        };
-        tracing::info!(backfill = name, "index backfill started");
-        let indexed = backfill.await;
-        tracing::info!(backfill = name, indexed, "index backfill finished");
-        drop(permit);
-    });
 }
 
 /// Wires the five target trait crates' concrete implementations into an
@@ -470,6 +446,7 @@ async fn build_state(
         event_producer,
         db_pool,
         node_id: uuid::Uuid::new_v4().to_string(),
+        backfills: Arc::new(backfill_status::BackfillRegistry::new()),
         callback_base_url,
         hook_client_paths,
         repo_address_cache: Arc::new(common::StaleWhileErrorCache::new(REPO_ADDRESS_CACHE_TTL)),
@@ -948,13 +925,32 @@ async fn async_main(cfg: AppConfig) {
     // deliberately not awaited -- it must not delay the server from
     // serving `/healthz`/every other route.
     code_search_indexer::spawn_consumer(&cfg.kafka_brokers, &state.node_id, state.git_backend.clone(), state.file_content_index.clone(), state.code_search_batch_bytes);
-    let backfill_gate = Arc::new(tokio::sync::Semaphore::new(cfg.index_backfill_concurrency.max(1)));
-    spawn_index_backfill(backfill_gate.clone(), "code-search", code_search_indexer::backfill_all_repositories(
-        state.metadata.clone(),
-        state.git_backend.clone(),
-        state.file_content_index.clone(),
-        state.code_search_batch_bytes,
-    ));
+    let backfill_concurrency = cfg.index_backfill_concurrency.max(1);
+    let backfill_gate = Arc::new(tokio::sync::Semaphore::new(backfill_concurrency));
+    // Task 2.2 / `REQ-OPS-007`: the gate's real permit count, mirrored into
+    // the registry that `GET /cluster/backfills` reads, so the endpoint can
+    // report observed concurrency against the configured limit rather than
+    // leaving an operator to look it up in the deployment's env.
+    state.backfills.set_concurrency_limit(backfill_concurrency);
+    backfill_status::spawn_index_backfill(
+        backfill_gate.clone(),
+        state.backfills.clone(),
+        "code-search",
+        // Per-file on a cold index; the `is_empty()` bail-out that makes it
+        // O(1) on a warm one shows up at runtime as a total of zero
+        // repositories, not as a different cost class -- see
+        // `backfill_status`'s own module doc.
+        backfill_status::CostClass::PerFile,
+        |progress| {
+            code_search_indexer::backfill_all_repositories(
+                state.metadata.clone(),
+                state.git_backend.clone(),
+                state.file_content_index.clone(),
+                state.code_search_batch_bytes,
+                progress,
+            )
+        },
+    );
     // Phase 7, 7C: shared group.id (not per-node) -- see this module's
     // own doc for why, unlike `search_indexer`'s in-memory index,
     // `commit_embedding` is real, shared Postgres.
@@ -971,12 +967,22 @@ async fn async_main(cfg: AppConfig) {
         semantic_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         semantic_file_indexer::spawn_consumer(&cfg.kafka_brokers, state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-file", semantic_file_indexer::backfill_all_repositories(
-                state.metadata.clone(),
-                state.git_backend.clone(),
-                state.embedder.clone(),
-                state.vector_index.clone(),
-            ));
+            backfill_status::spawn_index_backfill(
+                backfill_gate.clone(),
+                state.backfills.clone(),
+                "semantic-file",
+                // The one sweep `design.md` §6.1 found dominates a restart.
+                backfill_status::CostClass::PerFile,
+                |progress| {
+                    semantic_file_indexer::backfill_all_repositories(
+                        state.metadata.clone(),
+                        state.git_backend.clone(),
+                        state.embedder.clone(),
+                        state.vector_index.clone(),
+                        progress,
+                    )
+                },
+            );
         }
         semantic_mr_indexer::spawn_consumer(
             &cfg.kafka_brokers,
@@ -986,22 +992,40 @@ async fn async_main(cfg: AppConfig) {
             state.vector_index.clone(),
         );
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-merge-request", semantic_mr_indexer::backfill_all_merge_requests(
-                state.metadata.clone(),
-                state.merge_requests.clone(),
-                state.git_backend.clone(),
-                state.embedder.clone(),
-                state.vector_index.clone(),
-            ));
+            backfill_status::spawn_index_backfill(
+                backfill_gate.clone(),
+                state.backfills.clone(),
+                "semantic-merge-request",
+                backfill_status::CostClass::PerRepositoryQuery,
+                |progress| {
+                    semantic_mr_indexer::backfill_all_merge_requests(
+                        state.metadata.clone(),
+                        state.merge_requests.clone(),
+                        state.git_backend.clone(),
+                        state.embedder.clone(),
+                        state.vector_index.clone(),
+                        progress,
+                    )
+                },
+            );
         }
         semantic_spec_indexer::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.embedder.clone(), state.vector_index.clone());
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-specification", semantic_spec_indexer::backfill_all_repositories(
-                state.metadata.clone(),
-                state.db_pool.clone(),
-                state.embedder.clone(),
-                state.vector_index.clone(),
-            ));
+            backfill_status::spawn_index_backfill(
+                backfill_gate.clone(),
+                state.backfills.clone(),
+                "semantic-specification",
+                backfill_status::CostClass::PerRepositoryQuery,
+                |progress| {
+                    semantic_spec_indexer::backfill_all_repositories(
+                        state.metadata.clone(),
+                        state.db_pool.clone(),
+                        state.embedder.clone(),
+                        state.vector_index.clone(),
+                        progress,
+                    )
+                },
+            );
         }
         semantic_architecture_indexer::spawn_consumer(
             &cfg.kafka_brokers,
@@ -1011,17 +1035,37 @@ async fn async_main(cfg: AppConfig) {
             state.vector_index.clone(),
         );
         if !matches!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off) {
-            spawn_index_backfill(backfill_gate.clone(), "semantic-architecture", semantic_architecture_indexer::backfill_all_repositories(
-                state.metadata.clone(),
-                state.db_pool.clone(),
-                state.embedder.clone(),
-                state.vector_index.clone(),
-            ));
-            spawn_index_backfill(backfill_gate, "semantic-decision", semantic_decision_indexer::backfill_all(
-                state.db_pool.clone(),
-                state.embedder.clone(),
-                state.vector_index.clone(),
-            ));
+            backfill_status::spawn_index_backfill(
+                backfill_gate.clone(),
+                state.backfills.clone(),
+                "semantic-architecture",
+                backfill_status::CostClass::PerRepositoryQuery,
+                |progress| {
+                    semantic_architecture_indexer::backfill_all_repositories(
+                        state.metadata.clone(),
+                        state.db_pool.clone(),
+                        state.embedder.clone(),
+                        state.vector_index.clone(),
+                        progress,
+                    )
+                },
+            );
+            backfill_status::spawn_index_backfill(
+                backfill_gate,
+                state.backfills.clone(),
+                "semantic-decision",
+                // `backfill_all` reads `decision_record` whole and never
+                // iterates repositories (`design.md` §6.1), so it has no
+                // repository total to report in any phase.
+                backfill_status::CostClass::Constant,
+                |_progress| {
+                    semantic_decision_indexer::backfill_all(
+                        state.db_pool.clone(),
+                        state.embedder.clone(),
+                        state.vector_index.clone(),
+                    )
+                },
+            );
         } else {
             tracing::info!(mode = "off", "semantic index backfills disabled (APP_INTELLIGENCE_BACKFILL_MODE=off)");
         }
@@ -1419,6 +1463,12 @@ fn build_app(state: AppState) -> Router {
         .route("/orgs/{id}/task-reference-patterns/{pattern_id}", axum::routing::delete(task_references::delete_pattern))
         // P3-4: real cluster membership, on demand (`cluster_membership.rs`).
         .route("/cluster/nodes", get(cluster_membership::list_nodes))
+        // Task 2.2 / `REQ-OPS-007`: this node's aggregate startup-backfill
+        // state. Registered next to `/cluster/nodes` because that is this
+        // codebase's one existing operator-facing diagnostic namespace --
+        // but unlike its neighbour it answers for the process that served
+        // the request, not the cluster; see `backfill_status`'s module doc.
+        .route("/cluster/backfills", get(backfill_status::get_backfill_status))
         // P3-5: commit search (`search_api.rs`).
         .route("/search/commits", get(search_api::search_commits))
         // NF-35: file-content search, `search_commits`'s sibling (`search_api.rs`).
@@ -1966,6 +2016,10 @@ mod tests {
         // but were never added to this shared sweep/completeness list,
         // a real gap this task found and closed rather than repeating.
         RouteSpec { method: "GET", path: "/cluster/nodes", body: None },
+        // Task 2.2: added to this sweep (and to openapi.yaml) with the
+        // route itself, rather than leaving the gap `/cluster/nodes` above
+        // had to be retrofitted for.
+        RouteSpec { method: "GET", path: "/cluster/backfills", body: None },
         RouteSpec { method: "GET", path: "/search/commits", body: None },
         RouteSpec { method: "GET", path: "/search/code", body: None },
     ];
@@ -15837,6 +15891,134 @@ mod tests {
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     }
 
+    /// Task 2.2 / `REQ-OPS-007` — the route half: `GET /cluster/backfills`
+    /// answers "is this node still doing startup work, and what is it
+    /// waiting on?" through the real router, the real auth gate and a real
+    /// database, with sweeps registered on the same `AppState` registry
+    /// `main` uses.
+    ///
+    /// The scenario `REQ-OPS-007` actually specifies is the point here: one
+    /// sweep in flight, others behind it, and every one of those facts read
+    /// off a single response body rather than out of
+    /// `semantic_projection_coverage`.
+    #[tokio::test]
+    async fn cluster_backfills_route_reports_the_running_sweep_and_what_is_queued_behind_it() {
+        use backfill_status::{CostClass, Phase};
+
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let node_id = state.node_id.clone();
+
+        // A real gate with a single permit, exactly as `main` builds it.
+        state.backfills.set_concurrency_limit(1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        backfill_status::spawn_index_backfill(
+            gate.clone(),
+            state.backfills.clone(),
+            "semantic-file",
+            CostClass::PerFile,
+            |progress| async move {
+                progress.set_repositories_total(4);
+                // One repository genuinely completed, then parked mid-sweep
+                // — the state an operator polls during a restart. `drop`
+                // rather than a held guard on purpose: a repository still
+                // being worked on is not a processed one, and this test
+                // would otherwise assert the opposite.
+                drop(progress.repository_step());
+                let _ = release_rx.await;
+                3
+            },
+        );
+
+        // Wait for `semantic-file` to actually hold the permit *before*
+        // spawning the sweeps that queue behind it. Spawning all three at
+        // once and expecting `semantic-file` to win would assume admission
+        // order follows registration order, which `backfill_status`'s own
+        // doc explicitly does not promise -- and which a loaded test run
+        // does in fact violate.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if state.backfills.status(&node_id, Some(0)).running == vec!["semantic-file"] {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the gate never admitted semantic-file");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        for (name, cost) in
+            [("semantic-specification", CostClass::PerRepositoryQuery), ("semantic-decision", CostClass::Constant)]
+        {
+            backfill_status::spawn_index_backfill(gate.clone(), state.backfills.clone(), name, cost, |_| async { 0 });
+        }
+
+        let alice = authenticated_as(&pool, "alice").await;
+        let app = build_app(state.clone());
+
+        let (status, body) = get_json_as(&app, Some(&alice), "/cluster/backfills").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["node_id"], serde_json::json!(node_id), "the payload must say which node answered, got {body}");
+        assert_eq!(body["startup_work_in_progress"], serde_json::json!(true));
+        assert_eq!(body["concurrency_limit"], serde_json::json!(1));
+        assert_eq!(
+            body["running"],
+            serde_json::json!(["semantic-file"]),
+            "exactly the sweep holding the single permit, got {body}"
+        );
+        assert_eq!(
+            body["queued"],
+            serde_json::json!(["semantic-specification", "semantic-decision"]),
+            "the sweeps waiting behind it, in registration order, got {body}"
+        );
+        // The whole point of the cost classes: an operator reading these
+        // two numbers can tell real per-file work from lookups that clear
+        // in milliseconds. This test's database is empty, so the queued
+        // per-repository-query sweep contributes 0 and the running per-file
+        // sweep contributes its own real 3 remaining.
+        assert_eq!(body["repositories_in_database"], serde_json::json!(0));
+        assert_eq!(body["repositories_remaining"], serde_json::json!(3));
+        assert_eq!(body["repositories_remaining_dominant"], serde_json::json!(3));
+        let sweeps = body["sweeps"].as_array().expect("sweeps should be an array");
+        assert_eq!(sweeps.len(), 3, "every registered sweep must be reported, got {body}");
+        assert_eq!(sweeps[0]["cost_class"], serde_json::json!("per_file"));
+        assert_eq!(sweeps[0]["repositories_total"], serde_json::json!(4));
+        assert_eq!(sweeps[0]["repositories_processed"], serde_json::json!(1));
+        assert_eq!(
+            sweeps[2]["repositories_total"],
+            serde_json::Value::Null,
+            "a sweep that never iterates repositories reports no total, got {body}"
+        );
+
+        // Let everything finish: the same endpoint must then say, in one
+        // field, that startup work is over.
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if !state.backfills.status(&node_id, Some(0)).startup_work_in_progress {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the sweeps never finished");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (status, body) = get_json_as(&app, Some(&alice), "/cluster/backfills").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["startup_work_in_progress"], serde_json::json!(false), "got {body}");
+        assert_eq!(body["running"], serde_json::json!([]));
+        assert_eq!(body["queued"], serde_json::json!([]));
+        assert_eq!(body["repositories_remaining"], serde_json::json!(0));
+        assert!(
+            state.backfills.status(&node_id, Some(0)).sweeps.iter().all(|s| s.phase == Phase::Finished),
+            "every sweep must end up finished"
+        );
+
+        // Same gate as every other platform-wide operational read.
+        let (unauth_status, _) = get_json_as(&app, None, "/cluster/backfills").await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+    }
+
     /// **The headline P3-4 test**: "a killed node's in-flight requests fail
     /// over with zero manual intervention" (this file's own task-table
     /// wording), proven for real rather than just asserted.
@@ -16522,7 +16704,7 @@ mod tests {
         // Nothing indexed yet -- this repo's content predates the backfill.
         assert!(state.file_content_index.search(&term, Some(repo_id), 10).unwrap().is_empty());
 
-        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), 8 * 1024 * 1024).await;
+        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), 8 * 1024 * 1024, backfill_status::SweepProgress::detached("code-search", backfill_status::CostClass::PerFile)).await;
         assert!(indexed >= 1, "expected the backfill to index at least the one real file just pushed, got {indexed}");
 
         let hits = state.file_content_index.search(&term, Some(repo_id), 10).unwrap();
@@ -16566,7 +16748,7 @@ mod tests {
         // it -- a real multi-flush backfill, not a single-batch one in
         // disguise.
         const TINY_BATCH_BYTES: usize = 40;
-        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), TINY_BATCH_BYTES).await;
+        let indexed = code_search_indexer::backfill_all_repositories(state.metadata.clone(), state.git_backend.clone(), state.file_content_index.clone(), TINY_BATCH_BYTES, backfill_status::SweepProgress::detached("code-search", backfill_status::CostClass::PerFile)).await;
         assert_eq!(indexed, NUM_FILES, "expected every one of the {NUM_FILES} files to be indexed across several flushes, got {indexed}");
 
         let hits = state.file_content_index.search(&marker, Some(repo_id), NUM_FILES + 5).unwrap();

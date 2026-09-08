@@ -7,6 +7,7 @@
 //! an older embedding. Binary, generated, vendored and oversized files are
 //! excluded with the same safety boundary as full-text code search.
 
+use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
@@ -215,10 +216,19 @@ pub async fn backfill_all_repositories(
     git_backend: Arc<dyn GitBackend>,
     embedder: Arc<dyn Embedder>,
     vector_index: Arc<PgVectorIndex>,
+    progress: Arc<SweepProgress>,
 ) -> usize {
-    let Ok(repo_ids) = metadata.list_all_repository_ids().await else { return 0 };
+    let Ok(repo_ids) = metadata.list_all_repository_ids().await else {
+        progress.set_repositories_total(0);
+        return 0;
+    };
+    progress.set_repositories_total(repo_ids.len());
     let mut total = 0;
     for repo_id in repo_ids {
+        // Task 2.2: counts this repository as visited on every exit from
+        // the loop body, including the `continue`s below -- see
+        // `SweepProgress::repository_step`.
+        let _step = progress.repository_step();
         let Ok(Some(branch)) = git_backend.resolve_head(repo_id).await else { continue };
         let Ok(refs) = git_backend.list_refs(repo_id).await else { continue };
         let Some(tip) = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.to_string()) else { continue };
