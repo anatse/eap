@@ -221,6 +221,103 @@ pub struct MergeRequestDetailResponse {
     /// `children` above, plus a real three-way merge per row would make
     /// the list route pay Р1's git cost on every row instead of one.
     pub mergeability: MergeabilityDecision,
+    /// User-reported (2026-09-08): three real, independent repositories
+    /// can each carry an MR for the *same* coordinated OpenSpec change
+    /// (`open_change_set`'s own real feature), with nothing on the MR
+    /// page itself showing that relationship -- a viewer had no way to
+    /// tell these MRs were linked at all short of already knowing the
+    /// System/change slug and querying `GET
+    /// /systems/{id}/spec/changes/{slug}` by hand. `None` for the
+    /// overwhelming majority of MRs, which aren't part of any spec
+    /// change. Sibling repositories the caller cannot read are silently
+    /// omitted, the same per-repo ACL filter `list_repositories` already
+    /// applies -- this is a convenience view, not a new disclosure path.
+    pub coordinated_change: Option<CoordinatedChangeResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CoordinatedChangeResponse {
+    pub spec_change_id: Uuid,
+    pub system_id: Uuid,
+    pub slug: String,
+    pub title: Option<String>,
+    pub repositories: Vec<CoordinatedRepositoryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CoordinatedRepositoryResponse {
+    pub repo_id: Uuid,
+    pub repo_path: String,
+    pub merge_request_id: Option<Uuid>,
+    pub merge_request_title: Option<String>,
+    pub merge_request_status: Option<&'static str>,
+}
+
+/// Resolves the coordinated OpenSpec change this merge request's own repo
+/// change is part of, if any, and the sibling repository/MR pairs sharing
+/// that same change -- see `CoordinatedChangeResponse`'s own doc for why
+/// this exists. Two hops through `agent_provenance` (the same table
+/// `GET .../provenance` already reads): this MR's own row names its
+/// `repository_change_id`, which names the `spec_change_id`; every other
+/// `repository_change` under that same `spec_change_id` is a sibling, and
+/// its own most recent `agent_provenance` row (if any) names its MR.
+/// Defensive throughout: any query failure here degrades to `None` rather
+/// than failing the whole MR detail read, matching `stacked_on`'s own
+/// "nested-summary convenience, never worth a 500" posture on this route.
+async fn coordinated_change_for(state: &AppState, claims: &auth::Claims, mr_id: Uuid, current_repo_id: RepoId) -> Option<CoordinatedChangeResponse> {
+    type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
+    let (spec_change_id, system_id, _current_repository_change_id, slug, title): ChangeRow = sqlx::query_as(
+        "SELECT sc.id, sc.system_id, rc.id, sc.slug, sc.title \
+         FROM agent_provenance ap \
+         JOIN repository_change rc ON rc.id = ap.repository_change_id \
+         JOIN spec_change sc ON sc.id = rc.spec_change_id \
+         WHERE ap.merge_request_id = $1 \
+         ORDER BY ap.created_at DESC LIMIT 1",
+    )
+    .bind(mr_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    type SiblingRow = (Uuid, String, Option<Uuid>, Option<String>, Option<String>);
+    let siblings: Vec<SiblingRow> = sqlx::query_as(
+        "SELECT r.id, r.path, sibling_mr.id, sibling_mr.title, sibling_mr.status \
+         FROM repository_change rc \
+         JOIN repository r ON r.id = rc.repo_id \
+         LEFT JOIN LATERAL ( \
+             SELECT ap.merge_request_id AS id \
+             FROM agent_provenance ap \
+             WHERE ap.repository_change_id = rc.id AND ap.merge_request_id IS NOT NULL \
+             ORDER BY ap.created_at DESC LIMIT 1 \
+         ) latest_provenance ON true \
+         LEFT JOIN merge_request sibling_mr ON sibling_mr.id = latest_provenance.id \
+         WHERE rc.spec_change_id = $1 AND r.id != $2 \
+         ORDER BY r.path",
+    )
+    .bind(spec_change_id)
+    .bind(current_repo_id.as_uuid())
+    .fetch_all(&state.db_pool)
+    .await
+    .ok()?;
+
+    let mut repositories = Vec::with_capacity(siblings.len());
+    for (repo_id, repo_path, merge_request_id, merge_request_title, merge_request_status) in siblings {
+        if state.authorizer.enforce(claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await.is_err() {
+            continue;
+        }
+        repositories.push(CoordinatedRepositoryResponse {
+            repo_id,
+            repo_path,
+            merge_request_id,
+            merge_request_title,
+            merge_request_status: merge_request_status.and_then(|s| MergeRequestStatus::parse(&s).ok()).map(|s| s.as_str()),
+        });
+    }
+    if repositories.is_empty() {
+        return None;
+    }
+    Some(CoordinatedChangeResponse { spec_change_id, system_id, slug, title, repositories })
 }
 
 fn stacked_summary(mr: &MergeRequest) -> StackedMrSummaryResponse {
@@ -504,9 +601,10 @@ async fn get_owned(state: &AppState, repo_id: RepoId, mr_id: Uuid) -> Result<Mer
 
 pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
-    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
-        return response;
-    }
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
     let mr = match get_owned(&state, repo_id, mr_id).await {
         Ok(mr) => mr,
         Err(e) => return error_response(e),
@@ -528,7 +626,8 @@ pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap
         Ok(decision) => decision,
         Err(e) => return error_response(e),
     };
-    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children, mergeability }).into_response()
+    let coordinated_change = coordinated_change_for(&state, &claims, mr.id, repo_id).await;
+    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children, mergeability, coordinated_change }).into_response()
 }
 
 #[derive(Debug, Deserialize)]

@@ -168,7 +168,7 @@
 
 use auth::authz::{Action, Authorizer, Resource};
 use auth::Claims;
-use common::{OrgId, RepoId, RepoPath};
+use common::{OrgId, OrgSlug, RepoId, RepoPath};
 use git::GitBackend;
 use intelligence::VectorIndex as _;
 use k8s_openapi::api::batch::v1::Job;
@@ -180,7 +180,8 @@ use metadata::{
     CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
     ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
     MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
-    OrganizationRepository, RiskDecision, RiskFacts, ReviewState, TaskReferenceRepository,
+    Effect, OrgKind, OrganizationRepository, Role, RoleBindingRepository, RiskDecision, RiskFacts,
+    ReviewState, SystemRepositoryRepository, SystemRepositoryRole, TaskReferenceRepository,
     TaskTrackerConnector,
 };
 use rmcp::handler::server::tool::Extension;
@@ -671,6 +672,13 @@ pub struct AgentGateway {
     embedder: Arc<dyn intelligence::Embedder>,
     vector_index: Arc<intelligence::PgVectorIndex>,
     organizations: Arc<dyn OrganizationRepository>,
+    /// `ensure_system_for_repository`'s own backing store for the
+    /// bootstrap grant a freshly created System needs -- see that tool's
+    /// own doc for why it exists at all.
+    role_bindings: Arc<dyn RoleBindingRepository>,
+    /// `ensure_system_for_repository`'s own backing store for registering
+    /// a repository into a System's composition.
+    system_repositories: Arc<dyn SystemRepositoryRepository>,
     git_clone_base_url: String,
     kata_runtime_class: Option<String>,
     /// UI-8d: `resolve_task_references`'s own two new dependencies --
@@ -681,11 +689,10 @@ pub struct AgentGateway {
     task_tracker: Arc<dyn TaskTrackerConnector>,
     /// NF-1 (`tasks/new_features_plan.md`): the only images
     /// `validate_proposed_change` will run. Config-driven, never
-    /// caller-supplied — an empty list is a deliberate fail-closed
-    /// default (refuse every call), not "allow anything," so an operator
-    /// who hasn't configured this yet gets a validation tool that
-    /// visibly does nothing rather than one that silently runs an
-    /// arbitrary image.
+    /// caller-supplied. Changed by operator request (2026-09-07) from
+    /// NF-1's original fail-closed default: an empty list now means no
+    /// restriction; a non-empty list is exclusive. See
+    /// `image_is_allowed`'s own doc.
     image_allowlist: Vec<String>,
     /// NF-1: one running validation Job per principal at a time — real,
     /// process-wide shared state (this whole struct is cheap-cloned once
@@ -755,6 +762,8 @@ impl AgentGateway {
         embedder: Arc<dyn intelligence::Embedder>,
         vector_index: Arc<intelligence::PgVectorIndex>,
         organizations: Arc<dyn OrganizationRepository>,
+        role_bindings: Arc<dyn RoleBindingRepository>,
+        system_repositories: Arc<dyn SystemRepositoryRepository>,
         git_clone_base_url: String,
         kata_runtime_class: Option<String>,
         task_references: Arc<dyn TaskReferenceRepository>,
@@ -784,6 +793,8 @@ impl AgentGateway {
             embedder,
             vector_index,
             organizations,
+            role_bindings,
+            system_repositories,
             git_clone_base_url,
             kata_runtime_class,
             task_references,
@@ -3577,6 +3588,31 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnsureSystemForRepositoryParams {
+    pub repo_id: Uuid,
+    /// `[A-Za-z0-9_]` only (ltree label charset, no `-`). Defaults to the
+    /// repository's own path with every other character replaced by `_`,
+    /// suffixed `_spec` -- override this if that default collides with an
+    /// existing org slug (the tool surfaces that as a normal error, it
+    /// does not silently pick a different one).
+    #[serde(default)]
+    pub system_slug: Option<String>,
+    #[serde(default)]
+    pub system_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct EnsureSystemForRepositoryOutput {
+    pub system_id: Uuid,
+    pub system_slug: String,
+    /// `false` when `repo_id` already belonged to a System -- that
+    /// System's id is returned instead of creating a second one, the same
+    /// "idempotent by the row that already exists" contract
+    /// `open_change_set` documents for itself.
+    pub created: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OpenChangeSetParams {
     pub workspace_id: Uuid,
     /// Stack this whole set on top of another coordinated workspace's own
@@ -5377,6 +5413,119 @@ impl AgentGateway {
             repositories.push(WorkspaceRepositoryContextOutput { repo_id: branch.repo_id, repository_change_id: branch.repository_change_id, branch_name: branch.branch_name, baseline_sha: branch.baseline_sha, current_sha: current_oid.map(|oid| oid.to_string()), status: branch.status, files, tasks });
         }
         Ok(Json(GetWorkspaceContextOutput { workspace_id: workspace.workspace_id, system_id: workspace.system_id, slug: workspace.slug, status: workspace.status, repositories }))
+    }
+
+    /// User-reported (2026-09-08): an external agent connected only over
+    /// MCP had no way to discover what a "System" is or how to create one
+    /// -- every OpenSpec-managed-change tool (`open_change_set`,
+    /// `create_task`'s `spec_change_task_id` links, the whole `spec_*`
+    /// read tools) requires a repository to already belong to one, and
+    /// nothing in the MCP surface could get it there; a human had to do
+    /// it through REST (`POST /orgs`, `PATCH /orgs/{id}` with
+    /// `kind: "SYSTEM"`, `POST /orgs/{id}/system-repositories`) first.
+    ///
+    /// **What a System is**: an organization (`kind: SYSTEM`) that owns
+    /// specs, with one or more repositories registered into its
+    /// composition by role (`SPEC`, `IMPLEMENTATION`, ...) -- see
+    /// `metadata::OrgKind`'s own doc. A single existing repository can be
+    /// its own entire System: register it with role `SPEC` and its own
+    /// `openspec/changes/...` pushes become that System's real spec
+    /// source, the same shape this platform's own repository uses for
+    /// itself. This tool exists specifically for that common case.
+    ///
+    /// **What this does, in order**: (1) if `repo_id` already belongs to
+    /// a System, returns that System's id unchanged -- no second System is
+    /// ever created for the same repository by this tool; (2) otherwise
+    /// creates a new root organization, grants the calling identity
+    /// `Owner` on it (the same bootstrap grant `POST /orgs` gives a fresh
+    /// root org's creator -- without it, a freshly created System would be
+    /// one no one, including its creator, could do anything in), flips its
+    /// `kind` to `SYSTEM`, and registers `repo_id` into it with role
+    /// `SPEC`.
+    ///
+    /// **After this returns**: push a real OpenSpec change to `repo_id`
+    /// under `openspec/changes/<slug>/` (`proposal.md` at minimum) on the
+    /// branch this call's own `Action::Admin` check already proved the
+    /// caller may write to -- the platform's own indexer projects it from
+    /// there automatically, the same way it projects this repository's
+    /// own specs. No separate "create spec" tool call is needed or exists.
+    ///
+    /// Requires `Action::Admin` on `repo_id` -- the same standing
+    /// `POST /orgs/{id}/system-repositories` itself requires (D18: System
+    /// membership must not be mintable by someone with no standing on the
+    /// repository), checked here directly rather than delegated to a REST
+    /// call this tool makes internally.
+    #[tool(
+        name = "ensure_system_for_repository",
+        description = "Make an existing repository able to own OpenSpec changes: creates (or reuses) the System it belongs to, registering it with role SPEC. Call this once before pushing openspec/changes/... to a repository that isn't part of a System yet."
+    )]
+    async fn ensure_system_for_repository(
+        &self,
+        Parameters(params): Parameters<EnsureSystemForRepositoryParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<EnsureSystemForRepositoryOutput>, McpError> {
+        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Admin, "ensure_system_for_repository", None).await?;
+
+        let existing = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to check existing System membership: {e}"), None))?;
+        if let Some(membership) = existing.iter().find(|m| m.role == SystemRepositoryRole::Spec).or_else(|| existing.first()) {
+            let org = self
+                .organizations
+                .get_organization(membership.system_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve existing System: {e}"), None))?;
+            return Ok(Json(EnsureSystemForRepositoryOutput {
+                system_id: membership.system_id.as_uuid(),
+                system_slug: org.slug.as_str().to_string(),
+                created: false,
+            }));
+        }
+
+        let repo = self
+            .metadata
+            .get_repository(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve repository: {e}"), None))?;
+        let default_slug: String = repo.path.as_str().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let slug = OrgSlug::new(params.system_slug.unwrap_or_else(|| format!("{default_slug}_spec")))
+            .map_err(|e| McpError::invalid_request(format!("invalid system_slug: {e}"), None))?;
+        let name = params.system_name.unwrap_or_else(|| format!("{} System", repo.path));
+
+        let system_id = OrgId::generate();
+        let org = self
+            .organizations
+            .create_organization(system_id, None, &name, slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create System: {e}"), None))?;
+
+        // The bootstrap grant -- mirrors `POST /orgs`'s own root-org
+        // creation exactly (`orgs::create_org`), including invalidating
+        // this node's own authorization cache synchronously so the very
+        // next call in the same session (e.g. pushing the spec change)
+        // never races its own write.
+        if let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await {
+            tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
+            return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
+        }
+        if let Err(e) = self.authorizer.invalidate(&org.path).await {
+            tracing::error!(error = %e, org_path = %org.path, "failed to invalidate this node's authorization cache after creating a System");
+        }
+
+        self.organizations
+            .update_project_fields(system_id, OrgKind::System, None)
+            .await
+            .map_err(|e| McpError::internal_error(format!("created the System but failed to mark it as kind SYSTEM: {e}"), None))?;
+        self.system_repositories
+            .add(system_id, repo_id, SystemRepositoryRole::Spec)
+            .await
+            .map_err(|e| McpError::internal_error(format!("created the System but failed to register the repository into it: {e}"), None))?;
+
+        Ok(Json(EnsureSystemForRepositoryOutput { system_id: system_id.as_uuid(), system_slug: org.slug.as_str().to_string(), created: true }))
     }
 
     /// Task 1.2 of `openspec/changes/cross-repo-change-set`

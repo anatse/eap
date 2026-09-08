@@ -75,14 +75,34 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   useEffect(() => {
     if (locationState?.repoPath) return;
     let cancelled = false;
-    getRepo(repoId)
-      .then((repo) => {
-        if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id });
-      })
-      .catch(() => {
-        // Best-effort: the breadcrumb/clone dialog fall back to the
-        // truncated placeholder below, same as before this fetch existed.
-      });
+    // User-reported: landing here without `location.state.repoPath` (a
+    // direct link, a refresh, browser back/forward) sometimes left the
+    // breadcrumb stuck on the truncated id placeholder forever. The
+    // original fetch had no retry and swallowed its error completely, so
+    // a single transient failure (the auth token not refreshed yet, a
+    // dropped request) was indistinguishable from "this repo genuinely
+    // has no name" and never recovered. One retry after a short delay,
+    // and the error is now at least visible in the console instead of
+    // vanishing -- still best-effort (the placeholder below is the
+    // deliberate fallback for a real, persistent failure), just no
+    // longer silent or permanent after a one-off blip.
+    const load = (isRetry: boolean) => {
+      getRepo(repoId)
+        .then((repo) => {
+          if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id });
+        })
+        .catch((error: unknown) => {
+          if (cancelled) return;
+          if (!isRetry) {
+            setTimeout(() => {
+              if (!cancelled) load(true);
+            }, 1500);
+            return;
+          }
+          console.error(`failed to load repository ${repoId} for the breadcrumb/clone dialog`, error);
+        });
+    };
+    load(false);
     return () => {
       cancelled = true;
     };

@@ -1059,6 +1059,8 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
             state.organizations.clone(),
+            state.role_bindings.clone(),
+            state.system_repositories.clone(),
             state.git_clone_base_url.clone(),
             state.kata_runtime_class.clone(),
             state.task_references.clone(),
@@ -1448,6 +1450,8 @@ fn build_app(state: AppState) -> Router {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
@@ -13364,6 +13368,147 @@ mod tests {
             assert_eq!(children[0]["title"], "C");
         }
 
+        /// User-reported (2026-09-08): three real, independent repos can
+        /// each carry an MR for the same coordinated OpenSpec change, with
+        /// nothing on the MR detail page showing that relationship. Proves
+        /// `coordinated_change`: two real repos, a real spec change spanning
+        /// both via `repository_change`, a real MR in each, and the
+        /// `agent_provenance` rows that link an MR to its own repository
+        /// change (the same table `GET .../provenance` already reads) --
+        /// reading either MR's detail must name the other repo and its MR.
+        #[tokio::test]
+        async fn a_merge_requests_detail_names_the_sibling_repository_and_mr_of_its_coordinated_change() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, disk_a) = create_test_repo(&state, &unique("coord-repo-a")).await;
+            let (repo_b, disk_b) = create_test_repo(&state, &unique("coord-repo-b")).await;
+            init_branch_with_commit(&disk_a, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_a, "main", "feature-a", "a.txt", b"a\n").await;
+            init_branch_with_commit(&disk_b, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_b, "main", "feature-b", "b.txt", b"b\n").await;
+            let app = build_app(state.clone());
+
+            let (_, mr_a) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_a.as_uuid(), "source_branch": "feature-a", "target_branch": "main", "title": "A" }),
+            )
+            .await;
+            let mr_a_id = Uuid::parse_str(mr_a["id"].as_str().unwrap()).unwrap();
+            let (_, mr_b) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_b}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_b.as_uuid(), "source_branch": "feature-b", "target_branch": "main", "title": "B" }),
+            )
+            .await;
+            let mr_b_id = Uuid::parse_str(mr_b["id"].as_str().unwrap()).unwrap();
+
+            // Direct-seed idiom this file already uses elsewhere (e.g.
+            // `spec_traceability_only_blocks_the_gate_when_branch_protection_requires_it`)
+            // -- a real coordinated change spanning both repos, and the two
+            // real agent_provenance rows that link each MR to its own
+            // repository_change.
+            let system_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(system_id, None, "Coordinated Change System", common::OrgSlug::new(format!("coord_system_{}", Uuid::new_v4().simple())).unwrap())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_source (repo_id, scope, source_sha) VALUES ($1, 'REPOSITORY', 'deadbeef')")
+                .bind(repo_a.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let spec_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, title, created_from_sha) VALUES ($1, $2, $3, 'add-widget', 'Add a widget', 'deadbeef')")
+                .bind(spec_change_id)
+                .bind(system_id.as_uuid())
+                .bind(repo_a.as_uuid())
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            let rc_a = Uuid::new_v4();
+            let rc_b = Uuid::new_v4();
+            for (rc_id, repo) in [(rc_a, repo_a), (rc_b, repo_b)] {
+                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id) VALUES ($1, $2, $3)")
+                    .bind(rc_id)
+                    .bind(spec_change_id)
+                    .bind(repo.as_uuid())
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+            }
+            for (rc_id, repo, mr_id) in [(rc_a, repo_a, mr_a_id), (rc_b, repo_b, mr_b_id)] {
+                let task_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'implement the widget', 'alice')")
+                    .bind(task_id)
+                    .bind(repo.as_uuid())
+                    .execute(&state.db_pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) \
+                     VALUES ($1, 'alice', 'human', 'open_merge_request', $2, $3, $4, $5)",
+                )
+                .bind(repo.as_uuid())
+                .bind(mr_id.to_string())
+                .bind(rc_id)
+                .bind(task_id)
+                .bind(mr_id)
+                .execute(&state.db_pool)
+                .await
+                .unwrap();
+            }
+
+            let (status, fetched_a) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/merge-requests/{mr_a_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched_a["coordinated_change"]["slug"], "add-widget");
+            assert_eq!(fetched_a["coordinated_change"]["title"], "Add a widget");
+            let repos_seen_from_a = fetched_a["coordinated_change"]["repositories"].as_array().unwrap();
+            assert_eq!(repos_seen_from_a.len(), 1, "must name the sibling, not itself: {fetched_a}");
+            assert_eq!(repos_seen_from_a[0]["repo_id"], serde_json::json!(repo_b.as_uuid()));
+            assert_eq!(repos_seen_from_a[0]["merge_request_id"], serde_json::json!(mr_b_id));
+            assert_eq!(repos_seen_from_a[0]["merge_request_title"], "B");
+            assert_eq!(repos_seen_from_a[0]["merge_request_status"], "open");
+
+            let (status, fetched_b) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/merge-requests/{mr_b_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let repos_seen_from_b = fetched_b["coordinated_change"]["repositories"].as_array().unwrap();
+            assert_eq!(repos_seen_from_b.len(), 1);
+            assert_eq!(repos_seen_from_b[0]["repo_id"], serde_json::json!(repo_a.as_uuid()));
+            assert_eq!(repos_seen_from_b[0]["merge_request_id"], serde_json::json!(mr_a_id));
+        }
+
+        /// An MR that isn't part of any coordinated OpenSpec change (the
+        /// overwhelming majority of MRs) must not fail or fabricate a
+        /// `coordinated_change` -- it's simply absent.
+        #[tokio::test]
+        async fn a_merge_requests_detail_has_no_coordinated_change_when_it_is_not_part_of_one() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("no-coord-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"g\n").await;
+            let app = build_app(state);
+
+            let (_, mr) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "Plain MR" }),
+            )
+            .await;
+            let mr_id = mr["id"].as_str().unwrap();
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched["coordinated_change"], serde_json::Value::Null);
+        }
+
         /// The passive-surfacing behavior for an abandoned stack (point 4
         /// of the plan): a parent closed without merging leaves its child's
         /// own target untouched, but the child's detail view shows the
@@ -18719,6 +18864,71 @@ mod tests {
         assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
     }
 
+    /// User-reported (2026-09-08): an external agent connected only over
+    /// MCP had no way to discover or create the System a repository needs
+    /// to own OpenSpec changes -- `ensure_system_for_repository` closes
+    /// that gap. Proves the whole contract: a repo with no System yet
+    /// gets a real one (kind SYSTEM, role SPEC, caller granted Owner
+    /// live, no restart needed to see it -- REQ from the same live
+    /// investigation that found `POST /orgs/{id}/role-bindings` calls
+    /// `Authorizer::invalidate`), and a repeat call is a true no-op that
+    /// returns the same System rather than minting a second one.
+    #[tokio::test]
+    async fn mcp_ensure_system_for_repository_tool_creates_once_and_is_idempotent() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Ensure System Org", common::OrgSlug::new(format!("mcp_ensure_system_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Maintainer, not Developer: `ensure_system_for_repository` requires
+        // Action::Admin on the repository (D18: System membership must not
+        // be mintable by someone with no standing on it), the same bar
+        // `POST /orgs/{id}/system-repositories` itself sets.
+        bind_and_invalidate(&state, org_id, "mcp-ensure-system-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-ensure-system-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-ensure-system-agent", "ensure-system agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let organizations = state.organizations.clone();
+        let system_repositories = state.system_repositories.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let first = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let first_structured = &first["result"]["structuredContent"];
+        assert_eq!(first_structured["created"], serde_json::json!(true), "got {first}");
+        let system_id = Uuid::parse_str(first_structured["system_id"].as_str().unwrap_or_else(|| panic!("expected a system_id, got {first}"))).unwrap();
+
+        let org = organizations.get_organization(common::OrgId::new(system_id)).await.unwrap();
+        assert_eq!(org.kind, metadata::OrgKind::System, "must actually be flipped to kind SYSTEM, not left as a plain org");
+        let membership = system_repositories.list_for_repo(repo_id).await.unwrap();
+        assert_eq!(membership.len(), 1);
+        assert_eq!(membership[0].system_id, common::OrgId::new(system_id));
+        assert_eq!(membership[0].role, metadata::SystemRepositoryRole::Spec);
+
+        // The live-cache proof: the *same session's* very next call must
+        // already see the fresh Owner grant with no restart -- if
+        // `Authorizer::invalidate` weren't wired up, this would 403.
+        let second = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let second_structured = &second["result"]["structuredContent"];
+        assert_eq!(second_structured["created"], serde_json::json!(false), "a second call for the same repo must not mint a second System, got {second}");
+        assert_eq!(second_structured["system_id"], serde_json::json!(system_id.to_string()), "must return the same System, got {second}");
+    }
+
     /// Backlog item 9: the full agent-facing loop over real MCP --
     /// create_task, list_open_tasks, claim_task, complete_task -- proving
     /// the queue is genuinely usable from the MCP surface the user
@@ -19612,6 +19822,8 @@ mod tests {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
@@ -19739,6 +19951,8 @@ mod tests {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
