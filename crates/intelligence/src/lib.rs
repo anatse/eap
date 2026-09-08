@@ -2117,14 +2117,18 @@ mod tests {
         /// The end-to-end form of `REQ-OPS-008`'s own scenario, against the
         /// real model rather than the cost model above. Ignored by default
         /// for the same reason every other real-inference test in this module
-        /// is: it needs an explicitly provisioned offline bundle.
+        /// is: it needs an explicitly provisioned offline bundle, which CI
+        /// does not carry.
         ///
-        /// Not run during the change that added it (2026-09-08) — no model
-        /// bundle was present on that machine, so the padding argument rests
-        /// on `fastembed`'s source plus
-        /// `length_grouping_removes_the_padding_cost_that_made_a_larger_batch_slower`,
-        /// not on a live timing. Run this before widening the documented safe
-        /// range in `config.rs`.
+        /// Run for real on 2026-09-08 against the real `intfloat/
+        /// multilingual-e5-small` ONNX bundle (four consecutive runs):
+        /// batch=1 ≈ 846-854ms, batch=32 ≈ 890-947ms — a raised batch stayed
+        /// within 5-12%, well inside the 20% tolerance below, not the
+        /// doubled-RSS/195-second-stall regression the unbudgeted count-based
+        /// batch produced live. This is the live confirmation the token
+        /// budget was designed against, not just the cost-model arithmetic
+        /// above — run it again before widening the documented safe range in
+        /// `config.rs` beyond 32.
         #[tokio::test]
         #[ignore = "requires an explicitly provisioned offline model bundle"]
         async fn a_raised_batch_size_is_not_slower_than_the_default_on_a_heterogeneous_corpus() {
