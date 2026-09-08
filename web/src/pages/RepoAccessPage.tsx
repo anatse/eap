@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { listRepoPermissions, type RepoPermissionInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 function scopeBadge(t: (key: string, opts?: Record<string, unknown>) => string, perm: RepoPermissionInfo) {
@@ -64,8 +65,7 @@ function effectLabel(t: (key: string) => string, effect: string): string {
 export function RepoAccessPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   // Backlog item 1 (tasks/impove_05_09.md): the shared, app-root directory
   // (`App.tsx`'s own `UserDirectoryProvider`) replaces this page's former
   // separate `listUsers` fetch -- one fetch for the whole app instead of

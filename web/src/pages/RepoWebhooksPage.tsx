@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, KeyRound, Pencil, Plus, Trash2, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, rotateWebhookSecret, type WebhookConfigInfo } from "@/api";
 import { WebhookDeliveriesPanel } from "@/components/WebhookDeliveriesPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -12,6 +12,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// UI-12: admin (per-repo) view over `GET/POST/DELETE
 /// /repos/{id}/webhooks` -- `webhooks.rs`'s own doc: registering or
@@ -36,8 +37,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 export function RepoWebhooksPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   const [webhooks, setWebhooks] = useState<WebhookConfigInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);

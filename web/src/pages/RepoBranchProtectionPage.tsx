@@ -1,9 +1,10 @@
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { BranchProtectionPanel } from "@/components/BranchProtectionPanel";
 import { DefaultReviewersPanel } from "@/components/DefaultReviewersPanel";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// Backlog item 2 (tasks/impove_05_09.md): "в настройках MR для
 /// репозитория добавить возможность настройки merge gate, сейчас нет
@@ -20,8 +21,7 @@ import { Card } from "@/components/ui/card";
 export function RepoBranchProtectionPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">

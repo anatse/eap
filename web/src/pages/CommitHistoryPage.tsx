@@ -6,6 +6,7 @@ import { getCommits, isNotFound, type CommitInfo } from "@/api";
 import { CommitGraphView } from "@/components/CommitGraphView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { RefSwitcher } from "@/components/RefSwitcher";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   Breadcrumb,
@@ -38,7 +39,7 @@ export function CommitHistoryPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const currentRef = searchParams.get("ref") ?? "";
   const refQuery = currentRef ? `?ref=${encodeURIComponent(currentRef)}` : "";
   const viewMode = searchParams.get("view") === "graph" ? "graph" : "list";

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import {
   type SpecCapabilityInfo,
   type SpecCapabilitySummaryInfo,
@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// Task 9a-8: the first (and, for a repo carrying no specs, only) view of
 /// the OpenSpec projection built by 9a's own import/store slices --
@@ -38,8 +39,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 export function RepoSpecPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   const [spec, setSpec] = useState<SpecInfo | null | "not-found" | "pending">(null);
   const [error, setError] = useState<string | null>(null);

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { getCommitDiff, listCheckRuns, type CheckRunInfo, type CommitDiff } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -11,6 +11,7 @@ import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { RationalePanel } from "@/components/RationalePanel";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// UI-2d: a real, standalone view of one commit's own diff -- commit
 /// rows (`CommitHistoryPage`, the MR Commits tab, the MR Activity feed)
@@ -23,8 +24,7 @@ import { RationalePanel } from "@/components/RationalePanel";
 export function CommitDiffPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "", sha = "" } = useParams<{ repoId: string; sha: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   const [diff, setDiff] = useState<CommitDiff | null>(null);
   const [checkRuns, setCheckRuns] = useState<CheckRunInfo[] | null>(null);

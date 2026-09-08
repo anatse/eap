@@ -10,6 +10,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const RUN_STATUSES = ["created", "running", "waiting_feedback", "waiting_human", "completed", "failed", "cancelled", "timed_out"] as const;
@@ -37,7 +38,7 @@ export function AgentActivityPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const usersBySub = useUserDirectory();
 
   const [entries, setEntries] = useState<AgentActivityEntry[] | null>(null);

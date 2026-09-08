@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import {
   type ArchitectureElementInfo,
   type ArchitectureEnvironmentInfo,
@@ -24,6 +24,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// Task 8a-8/8b: reads the architecture model (plan §2.2, tiers 1/2
 /// already enforced server-side by `GET /repos/{id}/architecture` — this
@@ -34,8 +35,7 @@ import { Textarea } from "@/components/ui/textarea";
 export function RepoArchitecturePage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   const [arch, setArch] = useState<ArchitectureInfo | null | "not-found">(null);
   const [error, setError] = useState<string | null>(null);

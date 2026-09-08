@@ -66,6 +66,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 /// User-requested: "delete branch on merge" must remember its own value
@@ -124,7 +125,7 @@ export function MergeRequestDetailPage() {
   const { repoId = "", mrId = "" } = useParams<{ repoId: string; mrId: string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const activeTab: Tab = (TABS as readonly string[]).includes(searchParams.get("tab") ?? "") ? (searchParams.get("tab") as Tab) : "overview";
   // Called unconditionally here, not as `useDisplayName(mr.author_subject)`
   // down in the `{mr && (...)}` render below -- `mr` starts `null` while
@@ -391,7 +392,11 @@ export function MergeRequestDetailPage() {
                     <span className="font-mono text-xs text-muted-foreground">{sibling.repo_path}</span>
                     {sibling.merge_request_id ? (
                       <>
-                        <Link to={`/repos/${sibling.repo_id}/merge-requests/${sibling.merge_request_id}`} className="font-medium underline underline-offset-2">
+                        <Link
+                          to={`/repos/${sibling.repo_id}/merge-requests/${sibling.merge_request_id}`}
+                          state={{ repoPath: sibling.repo_path }}
+                          className="font-medium underline underline-offset-2"
+                        >
                           {sibling.merge_request_title}
                         </Link>
                         {sibling.merge_request_status && (

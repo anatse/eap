@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, Download, Package, Pencil, Plus, Tag, Trash2, Upload } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import {
   createRelease,
   createReleaseAsset,
@@ -18,6 +18,7 @@ import {
   verifyReleaseAsset,
 } from "@/api";
 import { formatSize } from "@/lib/format";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -46,8 +47,7 @@ import { Textarea } from "@/components/ui/textarea";
 export function RepoReleasesPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const usersBySub = useUserDirectory();
 
   const [releases, setReleases] = useState<ReleaseInfo[] | null>(null);
