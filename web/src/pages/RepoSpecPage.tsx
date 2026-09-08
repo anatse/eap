@@ -129,15 +129,7 @@ export function RepoSpecPage() {
         </div>
       )}
 
-      {spec === "not-found" && (
-        <Card className="flex flex-col items-center gap-2 px-4 py-12 text-center">
-          <ScrollText className="size-8 text-muted-foreground" />
-          <p className="text-sm font-medium">{t("repo_spec_page.no_specs_title")}</p>
-          <p className="max-w-sm text-sm text-muted-foreground">
-            {t("repo_spec_page.no_specs_desc_prefix")} <code className="font-mono">openspec/specs/</code> {t("repo_spec_page.no_specs_desc_suffix")}
-          </p>
-        </Card>
-      )}
+      {spec === "not-found" && <NoSpecsGuide />}
 
       {spec === "pending" && (
         <Card className="flex flex-col items-center gap-2 px-4 py-12 text-center">
@@ -154,6 +146,76 @@ export function RepoSpecPage() {
 
 function shortSha(sha: string): string {
   return sha.slice(0, 10);
+}
+
+/// Task 9a-8 follow-up (user-reported, 2026-09-08): an external agent hit
+/// this exact empty state via MCP and had no way to tell what a spec even
+/// is, let alone how to add one -- the "not-found" state used to be a bare
+/// two-line message. These two layouts mirror `apps/server/src/spec_import.rs`'s
+/// own `SPECS_DIR_PATH`/`CHANGES_DIR_PATH` conventions and its "## ADDED
+/// Requirements" delta format exactly, not an invented simplification.
+const SPEC_LAYOUT_EXAMPLE = `openspec/specs/<capability>/spec.md
+
+## Purpose
+<why this capability exists>
+
+## Requirements
+
+### Requirement: <name>
+<!-- id: REQ-<CAP>-001 -->
+The system MUST ...
+
+#### Scenario: <name>
+- **WHEN** ...
+- **THEN** ...`;
+
+const SPEC_CHANGE_LAYOUT_EXAMPLE = `openspec/changes/<slug>/
+  proposal.md                        # why this change
+  tasks.md                           # implementation checklist
+  specs/<capability>/spec.md         # delta only:
+
+## ADDED Requirements
+
+### Requirement: <name>
+<!-- id: REQ-<CAP>-002 -->
+...`;
+
+function NoSpecsGuide() {
+  const { t } = useTranslation();
+  return (
+    <Card className="flex flex-col gap-5 px-4 py-8 sm:px-8">
+      <div className="flex flex-col items-center gap-2 text-center">
+        <ScrollText className="size-8 text-muted-foreground" />
+        <p className="text-sm font-medium">{t("repo_spec_page.no_specs_title")}</p>
+        <p className="max-w-sm text-sm text-muted-foreground">
+          {t("repo_spec_page.no_specs_desc_prefix")} <code className="font-mono">openspec/specs/</code> {t("repo_spec_page.no_specs_desc_suffix")}
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-4 border-t pt-4 text-left text-sm">
+        <div>
+          <p className="font-medium">{t("repo_spec_page.no_specs_howto_title")}</p>
+          <p className="mt-1 text-muted-foreground">{t("repo_spec_page.no_specs_howto_desc")}</p>
+          <pre className="mt-2 overflow-x-auto rounded bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">{SPEC_LAYOUT_EXAMPLE}</pre>
+        </div>
+
+        <div>
+          <p className="font-medium">{t("repo_spec_page.no_specs_change_title")}</p>
+          <p className="mt-1 text-muted-foreground">{t("repo_spec_page.no_specs_change_desc")}</p>
+          <pre className="mt-2 overflow-x-auto rounded bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">{SPEC_CHANGE_LAYOUT_EXAMPLE}</pre>
+        </div>
+
+        <div>
+          <p className="font-medium">{t("repo_spec_page.no_specs_mcp_title")}</p>
+          <p className="mt-1 text-muted-foreground">
+            {t("repo_spec_page.no_specs_mcp_desc_prefix")} <code className="font-mono">ensure_system_for_repository</code>{" "}
+            {t("repo_spec_page.no_specs_mcp_desc_mid")} <code className="font-mono">propose_file_change</code>{" "}
+            {t("repo_spec_page.no_specs_mcp_desc_suffix")}
+          </p>
+        </div>
+      </div>
+    </Card>
+  );
 }
 
 /// The health banner is the whole point of showing `parse_error` at all
