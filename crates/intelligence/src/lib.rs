@@ -642,7 +642,7 @@ fn plan_inference_batches(texts: &[String], batch_size: usize) -> Vec<Vec<usize>
     batches
 }
 
-/// Undoes [`length_grouped_order`]: `embedded[k]` is the vector for
+/// Undoes [`plan_inference_batches`]'s reordering: `embedded[k]` is the vector for
 /// `texts[order[k]]`, and every caller here zips the result straight back
 /// onto its own input slice, so the caller's order must be restored before
 /// returning.

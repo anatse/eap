@@ -366,8 +366,9 @@ pub struct AppConfig {
     /// order passages reached the model in — `fastembed` pads every passage
     /// in a chunk up to the longest one beside it, so a batch of 32 that
     /// mixed one long source file with 31 short ones paid for 32 long
-    /// sequences. `intelligence::length_grouped_order` now groups passages by
-    /// length before the model sees them, which is what makes a larger batch
+    /// sequences. `intelligence`'s `plan_inference_batches` now groups
+    /// passages by length and budgets each chunk by token positions before
+    /// the model sees them, which is what makes a larger batch
     /// trade memory for throughput rather than losing on both.
     ///
     /// The default stays at 1 because the win is a throughput/memory trade
