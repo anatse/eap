@@ -12,6 +12,7 @@ import {
   ListTodo,
   Loader2,
   MessageSquare,
+  Network,
   Play,
   Plus,
   Undo2,
@@ -378,6 +379,36 @@ export function MergeRequestDetailPage() {
             </Card>
           )}
 
+          {mr.coordinated_change && mr.coordinated_change.repositories.length > 0 && (
+            <Card className="mb-4 p-3">
+              <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <Network className="size-3" />
+                {t("mr_detail_page.coordinated_change", { slug: mr.coordinated_change.title ?? mr.coordinated_change.slug })}
+              </p>
+              <ul className="flex flex-col gap-1.5">
+                {mr.coordinated_change.repositories.map((sibling) => (
+                  <li key={sibling.repo_id} className="flex items-center gap-2 text-sm">
+                    <span className="font-mono text-xs text-muted-foreground">{sibling.repo_path}</span>
+                    {sibling.merge_request_id ? (
+                      <>
+                        <Link to={`/repos/${sibling.repo_id}/merge-requests/${sibling.merge_request_id}`} className="font-medium underline underline-offset-2">
+                          {sibling.merge_request_title}
+                        </Link>
+                        {sibling.merge_request_status && (
+                          <Badge variant={STATUS_VARIANT[sibling.merge_request_status] ?? "outline"} className="text-[10px]">
+                            {statusLabel(t, sibling.merge_request_status)}
+                          </Badge>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">{t("mr_detail_page.coordinated_change_no_mr_yet")}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+
           {actionError && (
             <Alert variant="destructive" className="mb-4">
               <AlertDescription>{actionError}</AlertDescription>
@@ -418,6 +449,19 @@ export function MergeRequestDetailPage() {
                   status: mr.mergeability.blocked_by_base.status,
                 })}
               </AlertTitle>
+              <AlertDescription>
+                {mr.stacked_on ? (
+                  <>
+                    {t("mr_detail_page.mergeability_blocked_description")}{" "}
+                    <Link to={`/repos/${repoId}/merge-requests/${mr.stacked_on.id}`} className="font-medium underline underline-offset-2">
+                      {mr.stacked_on.title}
+                    </Link>{" "}
+                    <span className="font-mono text-xs">({mr.stacked_on.source_branch})</span>
+                  </>
+                ) : (
+                  <span className="font-mono text-xs">{mr.mergeability.blocked_by_base.merge_request_id}</span>
+                )}
+              </AlertDescription>
             </Alert>
           )}
 
