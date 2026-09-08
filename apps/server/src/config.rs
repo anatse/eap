@@ -356,9 +356,26 @@ pub struct AppConfig {
     /// bundle. The server never downloads model files; provision this path
     /// in the image or mount it as a volume before enabling intelligence.
     pub embedding_model_dir: String,
-    /// Maximum number of texts passed to one ONNX inference batch. Small
-    /// batches avoid retaining large memory patterns when source-file
-    /// lengths vary; operators can raise this when throughput is preferred.
+    /// Maximum number of texts passed to one ONNX inference batch.
+    ///
+    /// **Safe range: 1..=32; 1 is the default and is always safe.** Raising
+    /// this used to be unconditionally bad advice, and was measured to be so
+    /// on 2026-09-06: at 32 the dogfood instance doubled its RSS (1.5 →
+    /// 3.0 GB) and made no visible backfill progress for 195 seconds, where
+    /// 1 kept progressing. The cause was not the batch size itself but the
+    /// order passages reached the model in — `fastembed` pads every passage
+    /// in a chunk up to the longest one beside it, so a batch of 32 that
+    /// mixed one long source file with 31 short ones paid for 32 long
+    /// sequences. `intelligence::length_grouped_order` now groups passages by
+    /// length before the model sees them, which is what makes a larger batch
+    /// trade memory for throughput rather than losing on both.
+    ///
+    /// The default stays at 1 because the win is a throughput/memory trade
+    /// an operator should opt into per node size, not a free one: peak ONNX
+    /// activation memory still scales with this value (`fastembed`
+    /// preallocates `longest_in_chunk * batch_size` positions per chunk).
+    /// Moving this default, or widening the documented range, means
+    /// re-measuring on a real corpus first — see `REQ-OPS-008`.
     pub embedding_batch_size: usize,
     /// NF-29 (`tasks/new_features_plan.md`): where the real, node-local,
     /// on-disk tantivy commit-search index lives — **deliberately not
