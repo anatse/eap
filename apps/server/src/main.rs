@@ -1059,6 +1059,8 @@ async fn async_main(cfg: AppConfig) {
             state.embedder.clone(),
             state.vector_index.clone(),
             state.organizations.clone(),
+            state.role_bindings.clone(),
+            state.system_repositories.clone(),
             state.git_clone_base_url.clone(),
             state.kata_runtime_class.clone(),
             state.task_references.clone(),
@@ -1448,6 +1450,8 @@ fn build_app(state: AppState) -> Router {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
@@ -18719,6 +18723,71 @@ mod tests {
         assert!(!after_ready.is_draft, "mark_ready should have cleared is_draft");
     }
 
+    /// User-reported (2026-09-08): an external agent connected only over
+    /// MCP had no way to discover or create the System a repository needs
+    /// to own OpenSpec changes -- `ensure_system_for_repository` closes
+    /// that gap. Proves the whole contract: a repo with no System yet
+    /// gets a real one (kind SYSTEM, role SPEC, caller granted Owner
+    /// live, no restart needed to see it -- REQ from the same live
+    /// investigation that found `POST /orgs/{id}/role-bindings` calls
+    /// `Authorizer::invalidate`), and a repeat call is a true no-op that
+    /// returns the same System rather than minting a second one.
+    #[tokio::test]
+    async fn mcp_ensure_system_for_repository_tool_creates_once_and_is_idempotent() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Ensure System Org", common::OrgSlug::new(format!("mcp_ensure_system_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Maintainer, not Developer: `ensure_system_for_repository` requires
+        // Action::Admin on the repository (D18: System membership must not
+        // be mintable by someone with no standing on it), the same bar
+        // `POST /orgs/{id}/system-repositories` itself sets.
+        bind_and_invalidate(&state, org_id, "mcp-ensure-system-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-ensure-system-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-ensure-system-agent", "ensure-system agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let organizations = state.organizations.clone();
+        let system_repositories = state.system_repositories.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let first = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let first_structured = &first["result"]["structuredContent"];
+        assert_eq!(first_structured["created"], serde_json::json!(true), "got {first}");
+        let system_id = Uuid::parse_str(first_structured["system_id"].as_str().unwrap_or_else(|| panic!("expected a system_id, got {first}"))).unwrap();
+
+        let org = organizations.get_organization(common::OrgId::new(system_id)).await.unwrap();
+        assert_eq!(org.kind, metadata::OrgKind::System, "must actually be flipped to kind SYSTEM, not left as a plain org");
+        let membership = system_repositories.list_for_repo(repo_id).await.unwrap();
+        assert_eq!(membership.len(), 1);
+        assert_eq!(membership[0].system_id, common::OrgId::new(system_id));
+        assert_eq!(membership[0].role, metadata::SystemRepositoryRole::Spec);
+
+        // The live-cache proof: the *same session's* very next call must
+        // already see the fresh Owner grant with no restart -- if
+        // `Authorizer::invalidate` weren't wired up, this would 403.
+        let second = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let second_structured = &second["result"]["structuredContent"];
+        assert_eq!(second_structured["created"], serde_json::json!(false), "a second call for the same repo must not mint a second System, got {second}");
+        assert_eq!(second_structured["system_id"], serde_json::json!(system_id.to_string()), "must return the same System, got {second}");
+    }
+
     /// Backlog item 9: the full agent-facing loop over real MCP --
     /// create_task, list_open_tasks, claim_task, complete_task -- proving
     /// the queue is genuinely usable from the MCP surface the user
@@ -19612,6 +19681,8 @@ mod tests {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
@@ -19739,6 +19810,8 @@ mod tests {
                 state.embedder.clone(),
                 state.vector_index.clone(),
                 state.organizations.clone(),
+                state.role_bindings.clone(),
+                state.system_repositories.clone(),
                 state.git_clone_base_url.clone(),
                 state.kata_runtime_class.clone(),
                 state.task_references.clone(),
