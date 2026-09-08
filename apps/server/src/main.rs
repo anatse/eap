@@ -15975,12 +15975,27 @@ mod tests {
         );
         // The whole point of the cost classes: an operator reading these
         // two numbers can tell real per-file work from lookups that clear
-        // in milliseconds. This test's database is empty, so the queued
-        // per-repository-query sweep contributes 0 and the running per-file
-        // sweep contributes its own real 3 remaining.
-        assert_eq!(body["repositories_in_database"], serde_json::json!(0));
-        assert_eq!(body["repositories_remaining"], serde_json::json!(3));
-        assert_eq!(body["repositories_remaining_dominant"], serde_json::json!(3));
+        // in milliseconds.
+        //
+        // The repository count is read out of this same response rather
+        // than assumed: the suite shares one Postgres, so other tests'
+        // repositories are visible here and the number is neither zero nor
+        // stable. Deriving the expectations from it is also the stronger
+        // test -- a non-empty database is what actually exercises the
+        // estimate path for the queued sweep.
+        let repositories_in_database =
+            body["repositories_in_database"].as_u64().expect("the repository count should be a number");
+        assert_eq!(
+            body["repositories_remaining"],
+            serde_json::json!(3 + repositories_in_database),
+            "the plain sum is the running sweep's real 3 plus the queued per-repository-query sweep's \
+             estimate of the whole database; the constant-cost sweep adds nothing, got {body}"
+        );
+        assert_eq!(
+            body["repositories_remaining_dominant"],
+            serde_json::json!(3),
+            "only the per-file sweep counts toward the number that predicts time to idle, got {body}"
+        );
         let sweeps = body["sweeps"].as_array().expect("sweeps should be an array");
         assert_eq!(sweeps.len(), 3, "every registered sweep must be reported, got {body}");
         assert_eq!(sweeps[0]["cost_class"], serde_json::json!("per_file"));
