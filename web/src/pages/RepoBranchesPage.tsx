@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// UI-15: branch management (`GET/POST/DELETE /repos/{id}/branches`,
 /// `PATCH /repos/{id}` for `default_branch`), all over `NF-16`'s new
@@ -40,7 +41,7 @@ export function RepoBranchesPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const viewMode = searchParams.get("view") === "graph" ? "graph" : "list";
 
   const [branches, setBranches] = useState<BranchInfo[] | null>(null);

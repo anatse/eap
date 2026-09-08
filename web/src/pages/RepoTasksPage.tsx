@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import {
   type AgentTaskInfo,
   cancelTask,
@@ -23,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const STATUS_FILTERS = ["all", "open", "in_progress", "done", "cancelled"] as const;
@@ -46,8 +47,7 @@ const PRIORITY_VARIANT: Record<AgentTaskInfo["priority"], "outline" | "secondary
 export function RepoTasksPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const usersBySub = useUserDirectory();
 
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);

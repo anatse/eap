@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 const STATUS_VARIANT: Record<string, "default" | "outline" | "secondary" | "destructive"> = {
   open: "default",
@@ -33,7 +34,7 @@ export function MergeRequestListPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
   const statusParam = searchParams.get("status");
   // Defaults to "open" (GitHub's own convention, and simply the most
   // useful default -- most MRs a viewer cares about are still open) --

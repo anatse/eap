@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, GitFork, Plus, Unlink, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { createMirror, deleteMirror, listMirrors, type MirrorInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// UI-6: admin (per-repo) view over `GET/POST /repos/{id}/mirrors` --
 /// `mirrors.rs`'s own doc: configuring/viewing a pull-mirror both
@@ -20,8 +21,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 export function RepoMirrorsPage() {
   const { t, i18n } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
-  const location = useLocation();
-  const repoName = (location.state as { repoPath?: string } | null)?.repoPath ?? `${repoId.slice(0, 8)}…`;
+  const repoName = useRepoDisplayName(repoId);
 
   const [mirrors, setMirrors] = useState<MirrorInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
