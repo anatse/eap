@@ -11,7 +11,7 @@ use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryDeleted, RepositoryUpdated};
 use common::{Oid, RepoId};
 use git::{ChangeKind, GitBackend};
-use intelligence::{Embedder, PgVectorIndex, PROJECTION_FILES};
+use intelligence::{Embedder, PgVectorIndex};
 use metadata::MetadataRepository;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use std::sync::Arc;
@@ -24,8 +24,16 @@ const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 const VENDORED_SEGMENTS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", ".git"];
 
+/// The half of [`excluded`] that needs only the path. Split out so the
+/// cold-start backfill can rule a path out, and consult its coverage, before
+/// paying to read the blob — the size half is the only part that needs the
+/// content in hand.
+fn excluded_by_path(path: &str) -> bool {
+    git::has_binary_extension(path) || path.split('/').any(|part| VENDORED_SEGMENTS.contains(&part))
+}
+
 fn excluded(path: &str, size: usize) -> bool {
-    size > MAX_FILE_BYTES || git::has_binary_extension(path) || path.split('/').any(|part| VENDORED_SEGMENTS.contains(&part))
+    size > MAX_FILE_BYTES || excluded_by_path(path)
 }
 
 fn embedding_text(path: &str, content: &str) -> String {
@@ -234,6 +242,16 @@ pub async fn backfill_all_repositories(
 /// where its hunks are useful, but a cold-start scan only needs paths, blob
 /// ids and content.  Keeping the traversal iterative also avoids building a
 /// recursive future for deeply nested repositories.
+///
+/// The per-entry order below is deliberate and is what makes a restart over
+/// an already-indexed instance cheap: rule the path out, then check coverage,
+/// and only then read the blob. Reading first (as this loop originally did)
+/// means a fully-covered repository still pays a Git object read for every
+/// file in its tree on every restart, purely to hand the bytes to a coverage
+/// check that was going to skip them. The whole tree's coverage is fetched in
+/// one query up front for the same reason — see
+/// `PgVectorIndex::file_coverage_snapshot`, which also documents why the
+/// blob oid rather than the branch tip is the freshness key here.
 async fn backfill_repository(
     git_backend: &dyn GitBackend,
     embedder: &dyn Embedder,
@@ -241,6 +259,7 @@ async fn backfill_repository(
     repo_id: RepoId,
     tip: Oid,
 ) -> common::Result<usize> {
+    let covered = vector_index.file_coverage_snapshot(repo_id, embedder.model_id()).await?;
     let mut directories = vec![String::new()];
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
@@ -257,16 +276,15 @@ async fn backfill_repository(
             if entry.is_submodule {
                 continue;
             }
-
-            let Some(bytes) = git_backend.read_blob_at_path(repo_id, tip.clone(), &path).await? else { continue };
-            if excluded(&path, bytes.len()) {
+            if excluded_by_path(&path) {
                 continue;
             }
             let blob_oid = entry.oid.to_string();
-            if vector_index
-                .projection_is_current(PROJECTION_FILES, repo_id, &path, Some(tip.as_str()), Some(&blob_oid), embedder.model_id())
-                .await?
-            {
+            if covered.get(&path).is_some_and(|indexed| *indexed == blob_oid) {
+                continue;
+            }
+            let Some(bytes) = git_backend.read_blob_at_path(repo_id, tip.clone(), &path).await? else { continue };
+            if bytes.len() > MAX_FILE_BYTES {
                 continue;
             }
             let Ok(content) = String::from_utf8(bytes) else { continue };
@@ -295,6 +313,22 @@ mod tests {
         assert!(excluded("vendor/lib.rs", 1));
         assert!(excluded("src/lib.rs", MAX_FILE_BYTES + 1));
         assert!(!excluded("src/lib.rs", 100));
+    }
+
+    /// The backfill loop rules a path out before it has the blob in hand, so
+    /// the path-only half must decide exactly the same paths the combined
+    /// check does — anything it misses would be read from Git on every
+    /// restart of an already-indexed instance, which is the cost this split
+    /// exists to remove.
+    #[test]
+    fn path_only_exclusion_agrees_with_the_full_check_on_everything_but_size() {
+        for path in ["target/debug/app", "src/logo.png", "vendor/lib.rs", "node_modules/x.js", "src/lib.rs", "README.md"] {
+            assert_eq!(excluded_by_path(path), excluded(path, 1), "path-only and full exclusion disagree on {path}");
+        }
+        // Size is the one thing the path-only half cannot know, and the
+        // backfill loop re-checks it after reading the blob.
+        assert!(!excluded_by_path("src/lib.rs"));
+        assert!(excluded("src/lib.rs", MAX_FILE_BYTES + 1));
     }
 
     #[test]

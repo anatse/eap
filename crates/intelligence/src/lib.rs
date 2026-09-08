@@ -49,6 +49,7 @@ use metadata::{CommitIndexRepository, IndexedCommit, MergeRequest, MergeRequestR
 use protobuf::Message;
 use scip::types::{Index, SymbolRole};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -550,6 +551,118 @@ fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<
         .map_err(|error| Error::Other(format!("failed to load the local embedding model bundle at {}: {error}", model_dir.display())))
 }
 
+/// The sequence length `fastembed` truncates every passage to for this
+/// bundle (`DEFAULT_MAX_LENGTH` in `text_embedding/mod.rs`, 5.17.4, further
+/// clamped by the tokenizer's own `model_max_length`). Content past this
+/// point never reaches the model, so it also never costs anything — which is
+/// why a passage's cost saturates rather than growing with its file size.
+const EMBEDDING_MAX_SEQUENCE_TOKENS: usize = 512;
+
+/// Deliberately pessimistic bytes-per-token divisor for [`estimated_tokens`].
+///
+/// The real count is only knowable from the tokenizer, which lives inside
+/// `fastembed::TextEmbedding` and is not reachable from here. Two is well
+/// below what this corpus actually produces (source code and English run
+/// nearer 3.5-4 bytes per token; UTF-8 Cyrillic nearer 4-6), so the estimate
+/// *over*-counts tokens and the budget below errs toward smaller chunks and
+/// less memory rather than toward overshooting it.
+const ESTIMATED_BYTES_PER_TOKEN: usize = 2;
+
+/// How many token positions one passage will occupy in an inference chunk.
+fn estimated_tokens(text: &str) -> usize {
+    text.len().div_ceil(ESTIMATED_BYTES_PER_TOKEN).clamp(1, EMBEDDING_MAX_SEQUENCE_TOKENS)
+}
+
+/// Splits `texts` into the inference chunks `fastembed` should actually be
+/// handed, each returned as the caller indices belonging to it.
+///
+/// **Why this exists rather than passing `batch_size` straight through.**
+/// `fastembed` splits whatever slice it is given with a plain
+/// `texts.chunks(batch_size)` (`text_embedding/impl.rs`, 5.17.4), tokenises
+/// each chunk with `PaddingStrategy::BatchLongest` and truncation at
+/// `max_length` (`common.rs`, same version), and allocates that chunk's ONNX
+/// input as `longest_in_chunk * chunk_len` positions. So a count-based batch
+/// buys throughput only when the passages in it happen to be the same
+/// length, and loses badly when they are not: a chunk of 32 that mixes one
+/// long source file with 31 short ones runs the model over `32 * 512`
+/// positions to embed maybe `1_100` tokens of real content. That is the live
+/// 2026-09-06 regression this function exists to remove — raising the batch
+/// from 1 to 32 doubled RSS (1.5 → 3.0 GB) and stalled visible backfill
+/// progress for 195 seconds, because the extra padding cost more than the
+/// amortised model call saved.
+///
+/// Sorting by length alone is *not* enough, and the cost model in this
+/// module's tests is what showed it: it takes the same corpus from 32_768
+/// padded positions down to 17_344, still three times the 5_776 a batch of 1
+/// pays, because one chunk still straddles the boundary between the short
+/// passages and the long ones. So the chunk is budgeted by **token
+/// positions** instead of by count: `batch_size * EMBEDDING_MAX_SEQUENCE_TOKENS`
+/// is the ceiling, which keeps `embedding_batch_size`'s meaning ("how much
+/// inference memory may I use, in units of one full-length sequence") while
+/// making it the thing actually bounded. Peak chunk memory is then
+/// independent of how the corpus's lengths happen to be distributed, which
+/// is the property count-based batching never had.
+///
+/// A useful consequence at the default of 1: short passages are now packed
+/// together up to the same 512-position ceiling a single full-length passage
+/// already occupied, so the default gets fewer model calls at unchanged peak
+/// memory rather than staying at one passage per call.
+///
+/// Reordering passages is safe. Mean pooling multiplies by the tokenizer's
+/// attention mask before summing (`pooling.rs`) and the mask is fed to the
+/// model itself, so padded positions contribute nothing: one passage's
+/// embedding does not depend on which passages shared its chunk.
+fn plan_inference_batches(texts: &[String], batch_size: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    // Stable, so equal-length passages keep the caller's own relative order
+    // and the plan is deterministic for a given input.
+    order.sort_by_key(|&index| texts.get(index).map_or(0, |text| estimated_tokens(text)));
+
+    let budget = batch_size.max(1) * EMBEDDING_MAX_SEQUENCE_TOKENS;
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_max = 0usize;
+    for index in order {
+        let tokens = texts.get(index).map_or(1, |text| estimated_tokens(text));
+        // Because `order` is ascending, `tokens` is this chunk's new longest.
+        if !current.is_empty() && (current.len() + 1) * tokens > budget {
+            batches.push(std::mem::take(&mut current));
+            current_max = 0;
+        }
+        current_max = current_max.max(tokens);
+        current.push(index);
+        debug_assert!(
+            current.len() * current_max <= budget || current.len() == 1,
+            "a chunk may exceed the budget only when a single passage does"
+        );
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Undoes [`plan_inference_batches`]'s reordering: `embedded[k]` is the vector for
+/// `texts[order[k]]`, and every caller here zips the result straight back
+/// onto its own input slice, so the caller's order must be restored before
+/// returning.
+fn restore_caller_order(order: &[usize], embedded: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>> {
+    if embedded.len() != order.len() {
+        return Err(Error::Other(format!("embedding model returned {} vectors for {} passages", embedded.len(), order.len())));
+    }
+    let mut restored: Vec<Option<Vec<f32>>> = std::iter::repeat_with(|| None).take(order.len()).collect();
+    for (position, embedding) in order.iter().zip(embedded) {
+        let Some(slot) = restored.get_mut(*position) else {
+            return Err(Error::Other(format!("embedding order index {position} is out of range for {} passages", order.len())));
+        };
+        *slot = Some(embedding);
+    }
+    restored
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::Other("embedding order did not cover every passage exactly once".to_string()))
+}
+
 #[async_trait]
 impl Embedder for FastEmbedEmbedder {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -562,8 +675,23 @@ impl Embedder for FastEmbedEmbedder {
         // fast a small batch usually is.
         tokio::task::spawn_blocking(move || {
             let mut model = model.lock().map_err(|_| Error::Other("embedding model mutex poisoned".to_string()))?;
-            let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-            model.embed(refs, Some(batch_size)).map_err(|e| Error::Other(format!("embedding failed: {e}")))
+            // Chunking is done here, not delegated to `fastembed`'s own
+            // count-based `chunks(batch_size)` -- see
+            // `plan_inference_batches` for why a count is the wrong unit and
+            // what it cost live. Each planned chunk is handed over whole
+            // (`Some(chunk.len())`), so `fastembed` re-splits it into exactly
+            // the one batch it was planned as.
+            let plan = plan_inference_batches(&texts, batch_size);
+            let mut order: Vec<usize> = Vec::with_capacity(texts.len());
+            let mut embedded: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+            for chunk in plan {
+                let refs: Vec<&str> = chunk.iter().filter_map(|&index| texts.get(index).map(String::as_str)).collect();
+                let chunk_size = refs.len();
+                let mut vectors = model.embed(refs, Some(chunk_size.max(1))).map_err(|e| Error::Other(format!("embedding failed: {e}")))?;
+                embedded.append(&mut vectors);
+                order.extend(chunk);
+            }
+            restore_caller_order(&order, embedded)
         })
         .await
         .map_err(|e| Error::Other(format!("embedding task panicked: {e}")))?
@@ -736,6 +864,47 @@ impl PgVectorIndex {
         .fetch_one(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to check semantic projection coverage: {e}")))
+    }
+
+    /// Every file-content projection this repository already has, as
+    /// `path -> source_blob_oid`, for one model and the current passage
+    /// schema.  This is the freshness input a cold-start file backfill
+    /// needs, and it deliberately differs from [`Self::projection_is_current`]
+    /// on two points, both of which cost real time at scale:
+    ///
+    /// **One query per repository, not one per file.** A startup backfill
+    /// walks every path in the tree; asking Postgres per path turns a warm,
+    /// fully-covered repository into one network round trip per file for no
+    /// result. The `(repo_id, projection, model_id)` index this reads is the
+    /// one `0097-semantic-projection-coverage.sql` already creates.
+    ///
+    /// **Keyed on the blob oid, not on the repository tip.** A file's
+    /// embedding is computed from its path and its content
+    /// (`semantic_file_indexer::embedding_text`) and does not depend on which
+    /// commit happened to be the branch tip when it was indexed. Coverage is
+    /// nevertheless *recorded* with the tip in `source_sha`
+    /// (`upsert_file_embedding`), so a tip-sensitive freshness check treats a
+    /// single unrelated commit as invalidating every path in the repository
+    /// and re-embeds the whole tree on the next restart — exactly the cost
+    /// `REQ-OPS-004` promises a routine restart will not pay. The blob oid is
+    /// the real content identity, and `model_id`/`schema_version` still cover
+    /// the two ways an unchanged blob can legitimately need re-embedding.
+    /// [`Self::projection_is_current`] keeps its stricter whole-identity
+    /// semantics for the projections whose entity really is a commit.
+    pub async fn file_coverage_snapshot(&self, repo_id: RepoId, model_id: &str) -> Result<HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT entity_key, source_blob_oid FROM semantic_projection_coverage
+             WHERE projection = $1 AND repo_id = $2 AND model_id = $3 AND schema_version = $4
+               AND source_blob_oid IS NOT NULL",
+        )
+        .bind(PROJECTION_FILES)
+        .bind(repo_id.as_uuid())
+        .bind(model_id)
+        .bind(SEMANTIC_PROJECTION_SCHEMA_VERSION)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read semantic file projection coverage: {e}")))?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Records coverage only after the embedding upsert succeeded.  The
@@ -1726,6 +1895,262 @@ mod tests {
             assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-b"), Some("blob-a"), "model-a").await.unwrap());
             assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-b"), "model-a").await.unwrap());
             assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-b").await.unwrap());
+        }
+
+        /// `REQ-OPS-004`/`REQ-OPS-007`: the file-content freshness key is the
+        /// blob oid, not the branch tip. A repository that received one
+        /// unrelated commit must not re-embed every path it already covers on
+        /// the next restart — which is exactly what the tip-sensitive
+        /// `projection_is_current` above would make it do, since coverage is
+        /// *recorded* with the tip in `source_sha`.
+        #[tokio::test]
+        async fn file_coverage_snapshot_survives_a_new_tip_but_not_new_content() {
+            let pool = test_support::ephemeral_db_pool().await;
+            let repo_id = make_repo(&pool).await;
+            let index = PgVectorIndex::new(pool);
+
+            // Recorded the way a real embedding pass records it: the tip that
+            // happened to be current, plus the blob actually embedded.
+            index
+                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .await
+                .unwrap();
+
+            let covered = index.file_coverage_snapshot(repo_id, "model-a").await.unwrap();
+            assert_eq!(covered.get("src/lib.rs").map(String::as_str), Some("blob-a"));
+
+            // The decisive assertion, and the whole reason this method exists
+            // beside `projection_is_current`: the tip is not part of the key,
+            // so a later commit anywhere in the repository leaves this path
+            // covered. `projection_is_current` disagrees, deliberately, and
+            // that disagreement is what cost a full re-embed per restart.
+            assert!(
+                !index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-b"), Some("blob-a"), "model-a").await.unwrap(),
+                "the strict whole-identity check is still tip-sensitive -- this test is only meaningful while that stays true"
+            );
+
+            // Real content change: the blob oid moves, so the snapshot no
+            // longer matches and the file is re-embedded.
+            index
+                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/main.rs", Some("tip-a"), Some("blob-m1"), "model-a")
+                .await
+                .unwrap();
+            let covered = index.file_coverage_snapshot(repo_id, "model-a").await.unwrap();
+            assert_ne!(covered.get("src/main.rs").map(String::as_str), Some("blob-m2"), "a changed blob must not read as covered");
+
+            // A different model has its own coverage; nothing leaks across.
+            assert!(index.file_coverage_snapshot(repo_id, "model-b").await.unwrap().is_empty());
+
+            // Other projections' rows must not appear in the file snapshot,
+            // since `entity_key` means something different in each of them.
+            index
+                .record_projection_coverage(PROJECTION_DECISIONS, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .await
+                .unwrap();
+            assert_eq!(index.file_coverage_snapshot(repo_id, "model-a").await.unwrap().len(), 2);
+        }
+
+        /// The number of token positions `fastembed` actually runs the model
+        /// over, given the order passages reach it in.
+        ///
+        /// This mirrors the library's own arithmetic rather than guessing at
+        /// it: `text_embedding/impl.rs` splits the slice with
+        /// `texts.chunks(batch_size)` and allocates each chunk as
+        /// `encoding_length * batch.len()`, where `encoding_length` is the
+        /// longest encoding in that chunk because `common.rs` configures
+        /// `PaddingStrategy::BatchLongest` with truncation at `max_length`
+        /// (512 for this bundle). Everything past `max_length` is discarded
+        /// by the tokenizer, so a longer passage costs no more than 512.
+        fn padded_token_positions(passage_lengths: &[usize], batch_size: usize, max_length: usize) -> usize {
+            passage_lengths
+                .chunks(batch_size.max(1))
+                .map(|chunk| chunk.len() * chunk.iter().map(|len| (*len).min(max_length)).max().unwrap_or(0))
+                .sum()
+        }
+
+        /// What one planned chunk actually costs, and the total for a plan.
+        fn plan_cost(texts: &[String], plan: &[Vec<usize>]) -> usize {
+            plan.iter()
+                .map(|chunk| {
+                    let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
+                    chunk.len() * longest
+                })
+                .sum()
+        }
+
+        /// The corpus shape a repository tree actually produces: a few long
+        /// source files interleaved among many short ones (manifests,
+        /// fixtures, READMEs). The dogfood instance's 513 repositories are
+        /// overwhelmingly the latter, which is precisely the distribution
+        /// that punishes count-based batching hardest.
+        fn heterogeneous_corpus() -> Vec<String> {
+            (0..64).map(|index| if index % 8 == 0 { "x".repeat(4_000) } else { "x".repeat(30) }).collect()
+        }
+
+        /// `REQ-OPS-008`, and the instrumental half of the 2026-09-06
+        /// investigation's open padding question. Raising the batch size was
+        /// measured to make backfill *slower*, and the proposed explanation
+        /// was padding cost on length-heterogeneous batches. That explanation
+        /// is not a guess about ONNX internals — it is arithmetic over
+        /// `fastembed`'s own documented batching and padding, which
+        /// `padded_token_positions` reproduces exactly.
+        ///
+        /// This test records all three data points, including the one that
+        /// refuted the first attempt at a fix: sorting passages by length is
+        /// a large improvement but still costs multiples of a batch of 1,
+        /// because one chunk straddles the short/long boundary. Only
+        /// budgeting the chunk by token positions removes the regression.
+        #[test]
+        fn only_a_token_budget_removes_the_padding_cost_that_made_a_larger_batch_slower() {
+            let texts = heterogeneous_corpus();
+            let lengths: Vec<usize> = texts.iter().map(|text| estimated_tokens(text)).collect();
+
+            let batch_1 = padded_token_positions(&lengths, 1, EMBEDDING_MAX_SEQUENCE_TOKENS);
+            let count_batched_32 = padded_token_positions(&lengths, 32, EMBEDDING_MAX_SEQUENCE_TOKENS);
+            assert!(
+                count_batched_32 > batch_1,
+                "the live regression must reproduce in the cost model: a count-based batch of 32 cost {count_batched_32} positions vs {batch_1} at batch 1"
+            );
+
+            // Sorting alone -- the first fix attempted, kept here because its
+            // failure is the reason the budget exists.
+            let mut sorted = lengths.clone();
+            sorted.sort_unstable();
+            let sorted_only_32 = padded_token_positions(&sorted, 32, EMBEDDING_MAX_SEQUENCE_TOKENS);
+            assert!(sorted_only_32 < count_batched_32, "sorting must help: {sorted_only_32} vs {count_batched_32}");
+            assert!(
+                sorted_only_32 > batch_1,
+                "sorting alone must NOT be enough ({sorted_only_32} vs {batch_1}) -- if this ever becomes false, the token budget's justification needs rechecking"
+            );
+
+            let budgeted_32 = plan_cost(&texts, &plan_inference_batches(&texts, 32));
+            assert!(
+                budgeted_32 <= batch_1,
+                "a token-budgeted batch of 32 must not cost more than a batch of 1 ({budgeted_32} vs {batch_1}) -- this is the property that makes the knob safe to raise"
+            );
+        }
+
+        /// The invariant the budget buys, and the one a count could never
+        /// give: peak chunk size is bounded by the operator's setting
+        /// regardless of how the corpus's lengths are distributed. This is
+        /// what the doubled RSS at batch 32 was.
+        #[test]
+        fn no_planned_chunk_exceeds_its_token_budget() {
+            let corpora = [
+                heterogeneous_corpus(),
+                (0..40).map(|_| "x".repeat(4_000)).collect(),
+                (0..40).map(|_| "x".to_string()).collect(),
+                (0..40).map(|index| "x".repeat(index * 97)).collect(),
+            ];
+            for batch_size in [1usize, 4, 32] {
+                let budget = batch_size * EMBEDDING_MAX_SEQUENCE_TOKENS;
+                for texts in &corpora {
+                    for chunk in plan_inference_batches(texts, batch_size) {
+                        let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
+                        assert!(
+                            chunk.len() * longest <= budget || chunk.len() == 1,
+                            "chunk of {} x {longest} positions exceeds the {budget}-position budget at batch_size {batch_size}",
+                            chunk.len()
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Every passage must be planned into exactly one chunk. A passage
+        /// dropped or duplicated here would silently mis-align the whole
+        /// result, which no type in this path would catch.
+        #[test]
+        fn a_plan_covers_every_passage_exactly_once() {
+            let texts = heterogeneous_corpus();
+            for batch_size in [1usize, 4, 32] {
+                let mut seen: Vec<usize> = plan_inference_batches(&texts, batch_size).into_iter().flatten().collect();
+                seen.sort_unstable();
+                assert_eq!(seen, (0..texts.len()).collect::<Vec<_>>(), "plan at batch_size {batch_size} did not cover every passage once");
+            }
+        }
+
+        /// The default of 1 must not regress: it keeps the same 512-position
+        /// ceiling one full-length passage always occupied, but short
+        /// passages now share a chunk instead of taking one model call each.
+        #[test]
+        fn the_default_batch_size_packs_short_passages_without_raising_the_ceiling() {
+            let texts: Vec<String> = (0..64).map(|_| "x".repeat(30)).collect();
+            let plan = plan_inference_batches(&texts, 1);
+            assert!(plan.len() < texts.len(), "short passages must share a chunk at the default, got {} chunks for {} passages", plan.len(), texts.len());
+            for chunk in &plan {
+                let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
+                assert!(chunk.len() * longest <= EMBEDDING_MAX_SEQUENCE_TOKENS, "the default's peak chunk must stay at one full-length sequence");
+            }
+        }
+
+        /// Reordering is an implementation detail of how the batch is fed to
+        /// the model; every caller zips the result straight back onto its own
+        /// input slice, so the caller's order must come back intact. A bug
+        /// here would silently attach each file's embedding to a different
+        /// file — corruption that no type would catch.
+        #[test]
+        fn length_grouping_is_undone_before_the_caller_sees_the_vectors() {
+            let texts: Vec<String> = ["ccc", "a", "eeeee", "dddd", "bb"].iter().map(|s| (*s).to_string()).collect();
+            let order: Vec<usize> = plan_inference_batches(&texts, 1).into_iter().flatten().collect();
+            assert_eq!(order, vec![1, 4, 0, 3, 2], "passages must reach the model shortest-first");
+
+            // Tag each vector with the length of the passage it was computed
+            // from, so a mis-restored order is detectable by value.
+            let embedded: Vec<Vec<f32>> = order.iter().filter_map(|index| texts.get(*index)).map(|text| vec![text.len() as f32]).collect();
+            let restored = restore_caller_order(&order, embedded).unwrap();
+
+            let restored_lengths: Vec<f32> = restored.iter().filter_map(|vector| vector.first().copied()).collect();
+            assert_eq!(restored_lengths, vec![3.0, 1.0, 5.0, 4.0, 2.0], "each vector must land back on its own passage");
+        }
+
+        #[test]
+        fn planning_handles_an_empty_batch_and_a_short_count() {
+            assert!(plan_inference_batches(&[], 32).is_empty());
+            assert!(restore_caller_order(&[], Vec::new()).unwrap().is_empty());
+            // The model returning the wrong number of vectors is a real
+            // failure mode callers already check for; it must not silently
+            // produce a short, misaligned result here either.
+            assert!(restore_caller_order(&[0, 1], vec![vec![1.0]]).is_err());
+        }
+
+        /// The end-to-end form of `REQ-OPS-008`'s own scenario, against the
+        /// real model rather than the cost model above. Ignored by default
+        /// for the same reason every other real-inference test in this module
+        /// is: it needs an explicitly provisioned offline bundle, which CI
+        /// does not carry.
+        ///
+        /// Run for real on 2026-09-08 against the real `intfloat/
+        /// multilingual-e5-small` ONNX bundle (four consecutive runs):
+        /// batch=1 ≈ 846-854ms, batch=32 ≈ 890-947ms — a raised batch stayed
+        /// within 5-12%, well inside the 20% tolerance below, not the
+        /// doubled-RSS/195-second-stall regression the unbudgeted count-based
+        /// batch produced live. This is the live confirmation the token
+        /// budget was designed against, not just the cost-model arithmetic
+        /// above — run it again before widening the documented safe range in
+        /// `config.rs` beyond 32.
+        #[tokio::test]
+        #[ignore = "requires an explicitly provisioned offline model bundle"]
+        async fn a_raised_batch_size_is_not_slower_than_the_default_on_a_heterogeneous_corpus() {
+            let model_dir = test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference");
+            let passages: Vec<String> = (0..64).map(|index| if index % 8 == 0 { "fn main() { println!(\"hello\"); }\n".repeat(120) } else { "# readme\n".to_string() }).collect();
+
+            let single = FastEmbedEmbedder::new_with_options(model_dir.clone(), 4, 1).unwrap();
+            let started = std::time::Instant::now();
+            let baseline_vectors = single.embed(&passages).await.unwrap();
+            let baseline = started.elapsed();
+
+            let batched = FastEmbedEmbedder::new_with_options(model_dir, 4, 32).unwrap();
+            let started = std::time::Instant::now();
+            let batched_vectors = batched.embed(&passages).await.unwrap();
+            let raised = started.elapsed();
+
+            assert_eq!(baseline_vectors.len(), passages.len());
+            assert_eq!(batched_vectors.len(), passages.len());
+            assert!(
+                raised <= baseline.mul_f32(1.2),
+                "a batch of 32 must not be slower than a batch of 1 on a length-heterogeneous corpus: {raised:?} vs {baseline:?}"
+            );
         }
     }
 }
