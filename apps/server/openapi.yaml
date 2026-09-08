@@ -7380,6 +7380,49 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/StackedMrSummaryResponse"
+            coordinated_change:
+              allOf:
+                - $ref: "#/components/schemas/CoordinatedChangeResponse"
+              nullable: true
+    CoordinatedRepositoryResponse:
+      type: object
+      required: [repo_id, repo_path]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        repo_path:
+          type: string
+        merge_request_id:
+          type: string
+          format: uuid
+          nullable: true
+        merge_request_title:
+          type: string
+          nullable: true
+        merge_request_status:
+          type: string
+          enum: [open, merged, closed]
+          nullable: true
+    CoordinatedChangeResponse:
+      type: object
+      required: [spec_change_id, system_id, slug, repositories]
+      properties:
+        spec_change_id:
+          type: string
+          format: uuid
+        system_id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        title:
+          type: string
+          nullable: true
+        repositories:
+          type: array
+          items:
+            $ref: "#/components/schemas/CoordinatedRepositoryResponse"
     SubmitReviewRequest:
       type: object
       required: [state]

@@ -228,6 +228,29 @@ export interface Mergeability {
   blocked_by_base: { merge_request_id: string; status: string } | null;
 }
 
+/// One sibling repository/MR pair in a `CoordinatedChange` -- see that
+/// interface's own doc.
+export interface CoordinatedRepository {
+  repo_id: string;
+  repo_path: string;
+  merge_request_id: string | null;
+  merge_request_title: string | null;
+  merge_request_status: string | null;
+}
+
+/// User-reported (2026-09-08): `open_change_set` can open a real MR in
+/// several independent repositories for the same coordinated OpenSpec
+/// change, with nothing on the MR page itself showing that relationship.
+/// `repositories` never includes the MR's own repo -- only the siblings,
+/// and only the ones the caller can read.
+export interface CoordinatedChange {
+  spec_change_id: string;
+  system_id: string;
+  slug: string;
+  title: string | null;
+  repositories: CoordinatedRepository[];
+}
+
 /// `GET /repos/{id}/merge-requests/{mrId}`'s own real response shape --
 /// the flat `MergeRequestInfo` plus, when relevant, the parent this MR is
 /// stacked on and the MRs stacked on top of it.
@@ -240,6 +263,7 @@ export interface MergeRequestDetail extends MergeRequestInfo {
   /// and `mergeability` is one of the fields that arrived after `stacked_on`/
   /// `children` did.
   mergeability?: Mergeability;
+  coordinated_change?: CoordinatedChange | null;
 }
 
 /// `POST .../merge`'s 409 body when the refusal is structured
