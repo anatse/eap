@@ -218,11 +218,14 @@ pub struct AppConfig {
     /// NF-1 (`tasks/new_features_plan.md`): the only container images
     /// `validate_proposed_change` will run, comma-separated (this
     /// struct's own existing convention for a list-shaped field — see
-    /// `region_role`'s doc for why free text over a `Vec` here). The
-    /// empty default is deliberately fail-closed: an operator who hasn't
-    /// set this yet gets a validation tool that refuses every call, not
-    /// one that silently runs whatever image a caller names. Parsed once
-    /// into a real `Vec<String>` at startup (`main()`), same shape as
+    /// `region_role`'s doc for why free text over a `Vec` here). Changed
+    /// by operator request (2026-09-07) from NF-1's original fail-closed
+    /// posture: the empty default now means **no restriction** — an
+    /// operator who hasn't set this gets a validation tool that runs
+    /// whatever image a caller names, not one that silently refuses
+    /// every call. Set this to opt into an actual allowlist; once set,
+    /// it is exclusive (only the named images run). Parsed once into a
+    /// real `Vec<String>` at startup (`main()`), same shape as
     /// `region_role` being parsed once into `state::RegionRole`.
     pub validation_image_allowlist: String,
     /// Hostnames or `host:port` authorities the MCP `/mcp` endpoint
@@ -542,7 +545,7 @@ mod tests {
         assert_eq!(cfg.tls_key_path, "./data/server_tls_key.pem");
         assert_eq!(cfg.git_clone_base_url, "http://127.0.0.1:8080");
         assert_eq!(cfg.kata_runtime_class, None);
-        assert_eq!(cfg.validation_image_allowlist, "", "fail-closed default -- empty means refuse every validation call");
+        assert_eq!(cfg.validation_image_allowlist, "", "fail-open default -- empty means no restriction on validation image");
         assert_eq!(cfg.mcp_allowed_hosts, "localhost,127.0.0.1,::1", "matches rmcp's own StreamableHttpServerConfig default");
         assert_eq!(cfg.mcp_rate_limit_burst, 30.0);
         assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 0.02);

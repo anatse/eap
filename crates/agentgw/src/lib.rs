@@ -4759,6 +4759,36 @@ pub struct TaskIdParams {
     pub task_id: Uuid,
 }
 
+/// Whether `validate_proposed_change` may run `image`. Changed by operator
+/// request (2026-09-07) from NF-1's original fail-closed default: an empty
+/// `allowlist` means "no restriction" rather than "refuse every call until
+/// an operator opts in" -- an unconfigured allowlist no longer silently
+/// makes the tool a no-op. A *non-empty* allowlist still enforces exactly
+/// what it names, exclusively. A free function, not a method: the decision
+/// depends only on its two inputs, so it's tested directly with no server,
+/// database or Kubernetes needed.
+fn image_is_allowed(image: &str, allowlist: &[String]) -> bool {
+    allowlist.is_empty() || allowlist.iter().any(|allowed| allowed == image)
+}
+
+#[cfg(test)]
+mod image_allowlist_tests {
+    use super::image_is_allowed;
+
+    #[test]
+    fn an_empty_allowlist_permits_any_image() {
+        assert!(image_is_allowed("docker.io/some/arbitrary-image:latest", &[]));
+        assert!(image_is_allowed("docker.io/attacker/whatever:latest", &[]));
+    }
+
+    #[test]
+    fn a_non_empty_allowlist_is_exclusive() {
+        let allowlist = vec!["docker.io/alpine/git:latest".to_string()];
+        assert!(image_is_allowed("docker.io/alpine/git:latest", &allowlist));
+        assert!(!image_is_allowed("docker.io/attacker/whatever:latest", &allowlist));
+    }
+}
+
 // `#[tool_router(server_handler)]` only accepts one annotated `impl`
 // block per type (it generates the merged `ServerHandler` impl from it),
 // so every tool method lives in this one block, not one per tool.
@@ -6069,12 +6099,7 @@ impl AgentGateway {
         if command.is_empty() {
             return Err(McpError::invalid_request("command must not be empty", None));
         }
-        // NF-1: fail closed. An empty allowlist refuses every call
-        // rather than allowing every image, so an operator who hasn't
-        // configured `image_allowlist` yet gets a validation tool that
-        // visibly does nothing, never one that silently runs anything a
-        // caller names.
-        if !self.image_allowlist.iter().any(|allowed| allowed == image) {
+        if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
         let sandbox_profile = if let Some(agent_run_id) = meta.agent_run_id {

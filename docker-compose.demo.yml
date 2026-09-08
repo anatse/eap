@@ -260,12 +260,23 @@ services:
       APP_VAULT_TOKEN: platform-dev-root-token
       APP_VAULT_TRANSIT_KEY_NAME: platform-secrets-kek
       APP_GIT_CLONE_BASE_URL: http://127.0.0.1:8080
-      # Empty on purpose (AppConfig's own fail-closed default): the
-      # agent-gateway sandbox-validation feature needs a real Kubernetes
-      # cluster to run its isolated Job in, which this bundle doesn't
-      # provide -- see DEMO.md's "What's not included" section. Every
-      # other feature works normally.
+      # Empty on purpose (AppConfig's own default: no restriction). This
+      # bundle has no reachable Kubernetes cluster for the agent-gateway
+      # sandbox-validation feature's isolated Job regardless -- see
+      # DEMO.md's "What's not included" section. Every other feature
+      # works normally. Set this (comma-separated) to restrict which
+      # images that feature may run, once a real cluster is wired in.
       APP_VALIDATION_IMAGE_ALLOWLIST: ""
+      # rmcp's own DNS-rebinding guard on POST /mcp: only these Host
+      # header values are accepted. Defaults to loopback-only, matching
+      # this bundle's own network_mode: host design (see this file's own
+      # top-of-file doc on why loopback addressing is used throughout).
+      # Reachable under any other name -- a real domain, a LAN IP, a
+      # port-forward -- add it here or every /mcp call fails with
+      # "rejected request with disallowed Host header", e.g.:
+      #   APP_MCP_ALLOWED_HOSTS="localhost,127.0.0.1,::1,my-server.example.com:8080" \
+      #     docker compose -f docker-compose.demo.yml up -d
+      APP_MCP_ALLOWED_HOSTS: "${APP_MCP_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}"
       # Semantic indexing is opt-in in the packaged demo until the local
       # model bundle is provisioned. Set APP_INTELLIGENCE_ENABLED=true
       # after placing the files described in DEMO.md.

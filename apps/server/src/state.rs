@@ -305,7 +305,7 @@ pub struct AppState {
     /// See `config::AppConfig::kata_runtime_class`'s own doc.
     pub kata_runtime_class: Option<String>,
     /// Parsed once from `config::AppConfig::validation_image_allowlist`
-    /// at startup (see that field's own doc for the fail-closed-empty
+    /// at startup (see that field's own doc for the fail-open-empty
     /// reasoning). `build_state` defaults this to empty, the same
     /// "sensible default, only `main()`'s real boot path overrides it"
     /// shape as `git_clone_base_url`/`kata_runtime_class`.
