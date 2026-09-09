@@ -468,6 +468,35 @@ impl OrganizationRepository for PostgresOrganizationRepository {
             return Err(Error::Conflict(format!("organization {id} still has at least one repository directly under it -- move or delete them first")));
         }
 
+        // User-reported (2026-09-10), real data loss confirmed on a live
+        // deployment: a `system_repository` membership (Phase 9) lives on
+        // a completely different repository than this one -- deliberately
+        // *not* derived from the org tree (`ARCHITECTURE.md` §4.4a), so a
+        // repository registered as this System's `SPEC` member can sit in
+        // an entirely unrelated org and never trip the `has_repo` check
+        // above. Without this check, deleting a `kind = SYSTEM` org that
+        // still has members silently cascade-deletes (`0067`'s own
+        // `spec_change.system_id ... ON DELETE CASCADE`, and everything
+        // chained off it: deltas, tasks, `repository_change` execution
+        // state, snapshots) the *entire* change/task history for every
+        // change ever opened against it -- unrecoverable from git alone,
+        // since adoption/claim/in-progress state has no git representation
+        // to replay from. `spec_source.system_id` alone survives (`0065`'s
+        // own `ON DELETE SET NULL`), leaving exactly the inconsistent
+        // "scope=SYSTEM, system_id=null" state `spec_api.rs`'s own read
+        // path already has to guard against reading — this check exists so
+        // that state is never reached via deletion in the first place.
+        let (has_system_repo,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM system_repository WHERE system_id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        if has_system_repo {
+            return Err(Error::Conflict(format!(
+                "organization {id} is still registered as a System for at least one repository (system_repository) -- unregister them first (DELETE /orgs/{{id}}/system-repositories/{{repo_id}}), or their entire spec-change history (proposals, tasks, execution state) would be silently and unrecoverably deleted"
+            )));
+        }
+
         // Everything else references `organization` via `ON DELETE
         // CASCADE` (role bindings, branch protection defaults, task
         // reference patterns, ...) -- this is the one statement that
@@ -1070,6 +1099,48 @@ mod tests {
             assert!(msg.contains("repository"), "message should say why: {msg:?}");
         }
         orgs.get_organization(id).await.unwrap();
+    }
+
+    /// User-reported (2026-09-10), real data loss confirmed on a live
+    /// deployment: `system_repository` (Phase 9) is deliberately *not*
+    /// derived from the org tree (`ARCHITECTURE.md` §4.4a), so a
+    /// repository registered as a System's `SPEC` member can live in a
+    /// completely different org and never trip the "still holds a
+    /// repository" check above. Without this guard, deleting that System
+    /// org silently cascade-deletes (`spec_change.system_id ... ON DELETE
+    /// CASCADE`, Phase 9's own `0067`) the entire change/task history for
+    /// every change ever opened against it -- unrecoverable from git
+    /// alone, since adoption/claim/execution state has no git
+    /// representation to replay from.
+    #[tokio::test]
+    async fn delete_organization_refuses_a_system_still_registered_to_a_repository_elsewhere() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let orgs = PostgresOrganizationRepository::new(pool.clone());
+        let system_repos = crate::PostgresSystemRepositoryRepository::new(pool.clone());
+
+        // The repository lives under a *different* org entirely -- the
+        // exact shape that let this slip past the existing `has_repo`
+        // check, which only ever looks at `repository.org_id`.
+        let unrelated_org = OrgId::generate();
+        orgs.create_organization(unrelated_org, None, "Unrelated Org", unique_slug("unrelated")).await.unwrap();
+        let repo_id = create_test_repository(pool.clone(), unrelated_org.as_uuid()).await;
+
+        let system_id = OrgId::generate();
+        orgs.create_organization(system_id, None, "A Real System", unique_slug("realsystem")).await.unwrap();
+        orgs.update_project_fields(system_id, OrgKind::System, None).await.unwrap();
+        crate::SystemRepositoryRepository::add(&system_repos, system_id, repo_id, crate::SystemRepositoryRole::Spec).await.unwrap();
+
+        let err = orgs.delete_organization(system_id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "expected a Conflict naming the System membership, got {err:?}");
+        if let Error::Conflict(msg) = &err {
+            assert!(msg.contains("system_repository") || msg.contains("System"), "message should say why: {msg:?}");
+        }
+        orgs.get_organization(system_id).await.unwrap();
+
+        // Unregistering first must make the delete succeed -- the guard
+        // must not over-block a genuinely empty System.
+        crate::SystemRepositoryRepository::remove(&system_repos, system_id, repo_id).await.unwrap();
+        orgs.delete_organization(system_id).await.unwrap();
     }
 
     /// Backlog item 3: a synthetic per-repo node is not deletable through

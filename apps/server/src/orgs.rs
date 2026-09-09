@@ -12,7 +12,7 @@
 //! | `POST /orgs` with no `parent_id` (a **root** org) | authentication only |
 //! | `POST /orgs/{id}/move` | `admin` on the org **and** on the new parent; `parent_id` must not be null (see Finding 8 below) |
 //! | `PATCH /orgs/{id}` (name, and/or rename via `slug`, and/or the "Project" fields `kind`/`architecture_doc` — `PatchOrgRequest`'s own doc) | `admin` on the org |
-//! | `DELETE /orgs/{id}` | `admin` on the org; refused (`409`) with children, repositories, or if the node is itself synthetic — see [`OrganizationRepository::delete_organization`](metadata::OrganizationRepository::delete_organization)'s own doc |
+//! | `DELETE /orgs/{id}` | `admin` on the org; refused (`409`) with children, repositories (directly under it, or — since 2026-09-10 — registered to it as a System via `system_repository`, which lives on a repository under a completely different org), or if the node is itself synthetic — see [`OrganizationRepository::delete_organization`](metadata::OrganizationRepository::delete_organization)'s own doc |
 //!
 //! **Cross-architecture review Finding 8 (2026-07-28), resolved 2026-07-29
 //! — moving a node to the root is forbidden outright.** The original
