@@ -573,7 +573,7 @@ export function MergeRequestDetailPage() {
                   ))}
                 </div>
               )}
-              {diff && <DiffView diff={diff} repoId={repoId} mrId={mrId} sha={diff.source_oid} checkRuns={checkRuns} />}
+              {diff && <DiffView diff={diff} repoId={repoId} mrId={mrId} mrOpen={mr.status === "open"} sha={diff.source_oid} checkRuns={checkRuns} />}
             </TabsContent>
 
             <TabsContent value="commits">
@@ -673,16 +673,18 @@ function OverviewTab({
       <Card className="p-4">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-medium">{t("mr_detail_page.activity")}</h2>
-          <div className="flex gap-2">
-            <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("approved")}>
-              <CheckCircle2 className="size-3.5 text-green-600" />
-              {t("mr_detail_page.approve")}
-            </Button>
-            <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("changes_requested")}>
-              <XCircle className="size-3.5 text-amber-600" />
-              {t("mr_detail_page.request_changes")}
-            </Button>
-          </div>
+          {mr.status === "open" && (
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("approved")}>
+                <CheckCircle2 className="size-3.5 text-green-600" />
+                {t("mr_detail_page.approve")}
+              </Button>
+              <Button size="sm" variant="outline" disabled={reviewPending} onClick={() => onReview("changes_requested")}>
+                <XCircle className="size-3.5 text-amber-600" />
+                {t("mr_detail_page.request_changes")}
+              </Button>
+            </div>
+          )}
         </div>
         {activity === null && <Skeleton className="h-6 w-full" />}
         {activity && activity.length === 0 && <p className="text-sm text-muted-foreground">{t("mr_detail_page.no_activity_yet")}</p>}

@@ -4500,6 +4500,8 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+        "409":
+          description: The merge request is not open (already merged or closed) — there's nothing left for a review to gate.
   /repos/{id}/merge-requests/{mr_id}/codeowners:
     get:
       operationId: getCodeownersForMergeRequest

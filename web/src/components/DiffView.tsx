@@ -46,24 +46,32 @@ interface DiffAnnotation {
 /// and nowhere else. New comments are enabled only when an `mrId` is
 /// present: review discussion belongs to a Merge Request, while a
 /// standalone commit page remains a read-only historical view. Existing
-/// comments are still rendered in either view.
+/// comments are still rendered in either view. User-reported: an MR
+/// that's already closed or merged had this same composer still live --
+/// nothing gated it on the MR's own status, so review discussion could
+/// keep growing on a request that's already resolved one way or the
+/// other. `mrOpen` (default `true`, so `CommitDiffPage`'s own call site,
+/// which never passes `mrId` in the first place, is unaffected either
+/// way) closes that off without touching the read side.
 export function DiffView({
   diff,
   repoId,
   mrId,
+  mrOpen = true,
   sha,
   checkRuns,
 }: {
   diff: { files: FileChange[] };
   repoId: string;
   mrId?: string;
+  mrOpen?: boolean;
   sha: string;
   checkRuns?: CheckRunInfo[] | null;
 }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
-  const allowComments = Boolean(mrId);
+  const allowComments = Boolean(mrId) && mrOpen;
 
   useEffect(() => {
     let cancelled = false;

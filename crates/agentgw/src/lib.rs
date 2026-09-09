@@ -7300,7 +7300,12 @@ impl AgentGateway {
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "submit_review", &[], false, false, false).await?;
         }
-        self.owned_mr(repo_id, params.mr_id).await?;
+        let mr = self.owned_mr(repo_id, params.mr_id).await?;
+        // Same reasoning as REST's own `submit_review` guard: a review
+        // only means something while the MR is still open for it.
+        if mr.status != MergeRequestStatus::Open {
+            return Err(McpError::invalid_request(format!("merge request {} is not open", params.mr_id), None));
+        }
         let review_state = ReviewState::parse(&params.state)
             .map_err(|_| McpError::invalid_request(format!("unknown review state {:?} (expected approved or changes_requested)", params.state), None))?;
         let author_kind = match kind {
