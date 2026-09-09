@@ -4262,7 +4262,11 @@ paths:
     post:
       operationId: closeMergeRequest
       summary: Close a merge request without merging it.
-      description: Requires `write` on the target repository, and `status = open`. Terminal — no reopen.
+      description: >
+        Requires `write` on the target repository, and `status = open`.
+        Not terminal — `POST .../reopen` moves it back to `open`. A
+        `merged` merge request is the one genuinely terminal state (a
+        real merge commit already exists in git by then).
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -4294,6 +4298,48 @@ paths:
           description: No such merge request on this repository.
         "409":
           description: Not open (already merged or closed).
+  /repos/{id}/merge-requests/{mr_id}/reopen:
+    post:
+      operationId: reopenMergeRequest
+      summary: Move a closed merge request back to open.
+      description: >
+        Requires `write` on the target repository, and `status = closed`.
+        `is_draft` is left exactly as it was when the merge request was
+        closed (a draft can be closed too, so reopening does not silently
+        promote it to ready). Refused for a `merged` merge request — that
+        state has a real merge commit behind it, so undoing it is a
+        revert, not a status flip.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Reopened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeRequestResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: Not closed (already open or merged).
   /repos/{id}/merge-requests/{mr_id}/mark-ready:
     post:
       operationId: markMergeRequestReady

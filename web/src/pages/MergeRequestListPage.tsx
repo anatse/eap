@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, GitPullRequest, Plus } from "lucide-react";
+import { AlertCircle, ChevronsUpDown, GitPullRequest, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { createMergeRequest, getRefs, listMergeRequests, type MergeRequestInfo, type RefInfo } from "@/api";
@@ -8,8 +8,10 @@ import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -45,6 +47,28 @@ export function MergeRequestListPage() {
   const [mrs, setMrs] = useState<MergeRequestInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  // User-reported: the branch picker inside the create dialog is
+  // unusable once a repo has many branches (no filter, truncated
+  // names) -- `RepoBranchesPage` now offers a "create merge request
+  // from this branch" action per row instead of making the user find
+  // the same branch a second time in this dialog's own picker.
+  // `?new_from=<branch>` carries the chosen source branch here; consumed
+  // once (stripped from the URL) so a refresh/back-navigation doesn't
+  // keep reopening the dialog.
+  const newFromBranch = searchParams.get("new_from");
+  useEffect(() => {
+    if (!newFromBranch) return;
+    setCreateOpen(true);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete("new_from");
+        return params;
+      },
+      { replace: true, state: location.state }
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newFromBranch]);
 
   async function load(status: StatusFilter) {
     try {
@@ -164,6 +188,7 @@ export function MergeRequestListPage() {
       <CreateMergeRequestDialog
         repoId={repoId}
         open={createOpen}
+        initialSourceBranch={newFromBranch}
         onOpenChange={setCreateOpen}
         onCreated={async (mr) => {
           await load(statusFilter);
@@ -174,14 +199,78 @@ export function MergeRequestListPage() {
   );
 }
 
+/// User-reported: a plain `<Select>` full of branch names is unusable
+/// once a repo has more than a handful (this dogfood repo's own history
+/// is a real example) -- no filter, and long/similar names truncate
+/// inside the trigger with no way to tell them apart. `branches` is
+/// already the complete, already-fetched list (`getRefs`), so cmdk's own
+/// client-side fuzzy filtering (`Command`'s default `shouldFilter`) is
+/// enough -- no debounced server round-trip needed, unlike
+/// `RoleBindingsPanel`'s identically-shaped but server-searched user
+/// picker.
+function BranchCombobox({
+  branches,
+  value,
+  onChange,
+  placeholder,
+  disabled,
+}: {
+  branches: string[];
+  value: string;
+  onChange: (branch: string) => void;
+  placeholder: string;
+  disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="outline" size="sm" className="flex-1 justify-between font-mono font-normal" disabled={disabled}>
+          <span className="truncate">{value || placeholder}</span>
+          <ChevronsUpDown className="size-3.5 shrink-0 opacity-50" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-72 p-0">
+        <Command>
+          <CommandInput placeholder={t("mr_list_page.create_dialog.search_branch_placeholder")} />
+          <CommandList>
+            <CommandEmpty>{t("mr_list_page.create_dialog.no_matching_branches")}</CommandEmpty>
+            <CommandGroup>
+              {branches.map((b) => (
+                <CommandItem
+                  key={b}
+                  value={b}
+                  onSelect={() => {
+                    onChange(b);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="truncate font-mono">{b}</span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function CreateMergeRequestDialog({
   repoId,
   open,
+  initialSourceBranch,
   onOpenChange,
   onCreated,
 }: {
   repoId: string;
   open: boolean;
+  /// Pre-fills the source branch when the dialog opens -- set by
+  /// `RepoBranchesPage`'s own "create merge request from this branch"
+  /// action (`?new_from=`), so a branch already found there never has
+  /// to be found a second time in this dialog's own picker.
+  initialSourceBranch?: string | null;
   onOpenChange: (open: boolean) => void;
   onCreated: (mr: MergeRequestInfo) => Promise<void>;
 }) {
@@ -199,6 +288,7 @@ function CreateMergeRequestDialog({
   useEffect(() => {
     if (!open) return;
     setStackedOnMrId(NO_STACK);
+    if (initialSourceBranch) setSourceBranch(initialSourceBranch);
     getRefs(repoId)
       .then(setRefs)
       .catch((e: unknown) => setError(String(e)));
@@ -207,6 +297,7 @@ function CreateMergeRequestDialog({
     listMergeRequests(repoId, "open")
       .then((mrs) => setStackOptions(mrs.filter((mr) => mr.source_repo_id === repoId)))
       .catch((e: unknown) => setError(String(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, repoId]);
 
   const branches = (refs ?? []).filter((r) => r.name.startsWith("refs/heads/")).map((r) => r.name.replace("refs/heads/", ""));
@@ -237,31 +328,15 @@ function CreateMergeRequestDialog({
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <div className="flex items-center gap-2">
-            <Select value={sourceBranch} onValueChange={setSourceBranch}>
-              <SelectTrigger size="sm" className="flex-1">
-                <SelectValue placeholder={t("mr_list_page.create_dialog.source_branch_placeholder")} />
-              </SelectTrigger>
-              <SelectContent>
-                {branches.map((b) => (
-                  <SelectItem key={b} value={b}>
-                    {b}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <BranchCombobox branches={branches} value={sourceBranch} onChange={setSourceBranch} placeholder={t("mr_list_page.create_dialog.source_branch_placeholder")} />
             <span className="text-sm text-muted-foreground">→</span>
-            <Select value={stackParent ? stackParent.source_branch : targetBranch} onValueChange={setTargetBranch} disabled={stackParent != null}>
-              <SelectTrigger size="sm" className="flex-1">
-                <SelectValue placeholder={t("mr_list_page.create_dialog.target_branch_placeholder")} />
-              </SelectTrigger>
-              <SelectContent>
-                {branches.map((b) => (
-                  <SelectItem key={b} value={b}>
-                    {b}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <BranchCombobox
+              branches={branches}
+              value={stackParent ? stackParent.source_branch : targetBranch}
+              onChange={setTargetBranch}
+              placeholder={t("mr_list_page.create_dialog.target_branch_placeholder")}
+              disabled={stackParent != null}
+            />
           </div>
           {stackOptions !== null && stackOptions.length > 0 && (
             <div className="flex flex-col gap-1">

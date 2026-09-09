@@ -9,9 +9,15 @@
 //! uses for policy rows versus enforcement.
 //!
 //! **The state machine, precisely.** `status` starts `open` and moves to
-//! exactly one of `{merged, closed}` — both terminal, no reopen (not this
-//! task's DoD; GitHub/GitLab-style "reopen" is a real, separate feature).
-//! `is_draft` is an independent flag, meaningful only while `open`:
+//! `merged` or `closed`. `merged` is genuinely terminal — a real merge
+//! commit already exists in git by the time that transition lands, and
+//! nothing about it is undoable. `closed` is **not** terminal:
+//! [`MergeRequestRepository::reopen`] moves it back to `open` — a real,
+//! user-reported gap (a merge request closed by mistake had no way back
+//! anywhere in the platform, not REST, not MCP, not the UI) closed once
+//! this module's own state machine grew the missing edge, rather than
+//! papering over it with a one-off manual database fix. `is_draft` is an
+//! independent flag, meaningful only while `open`:
 //! [`MergeRequestRepository::mark_ready`] flips it `false` (errors if
 //! already `false`, or if not `open`); [`MergeRequestRepository::merge_into`]
 //! refuses while it's `true`. [`MergeRequestRepository::update_fields`]
@@ -123,6 +129,15 @@ pub trait MergeRequestRepository: Send + Sync {
 
     /// `open` -> `closed`. `Conflict` if not `open`.
     async fn close(&self, id: Uuid) -> Result<MergeRequest>;
+
+    /// `closed` -> `open`. `Conflict` if not `closed` — in particular, a
+    /// `merged` MR cannot be reopened this way (that state has a real
+    /// merge commit behind it; undoing it is a revert, not a status
+    /// flip). `is_draft` is left exactly as it was: `close` never
+    /// required `is_draft = false` (a draft can be closed too), so
+    /// reopening restores whichever of the two states the MR was
+    /// actually in, not a guessed default.
+    async fn reopen(&self, id: Uuid) -> Result<MergeRequest>;
 
     /// `open(is_draft=false)` -> `merged`. `Conflict` if not `open`, or
     /// still a draft. Named `merge_into` (not `merge`) — this only records
@@ -359,6 +374,21 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
         }
     }
 
+    async fn reopen(&self, id: Uuid) -> Result<MergeRequest> {
+        // `is_draft` deliberately not touched -- see this method's own
+        // trait-level doc for why forcing it either way would be wrong.
+        let query = "UPDATE merge_request SET status = 'open', closed_at = NULL, updated_at = now() \
+             WHERE id = $1 AND status = 'closed' \
+             RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id";
+        let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        match row {
+            Some(row) => row_to_mr(row),
+            None => Err(not_found_or_conflict(&self.pool, id, "be reopened (must be closed)").await),
+        }
+    }
+
     async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest> {
         let query = "UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND is_draft = false \
@@ -532,6 +562,60 @@ mod tests {
 
         let err = repo.close(mr.id).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn reopen_moves_a_closed_mr_back_to_open_and_clears_closed_at() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+        let mr = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+        repo.close(mr.id).await.unwrap();
+
+        let reopened = repo.reopen(mr.id).await.unwrap();
+        assert_eq!(reopened.status, MergeRequestStatus::Open);
+        assert!(reopened.closed_at.is_none(), "closed_at must be cleared on reopen, not left stale");
+
+        // Reopened, it must accept the exact same actions a never-closed
+        // open MR would -- proving `open` really means `open`, not a
+        // half-reopened state some other check still treats specially.
+        let updated = repo.update_fields(reopened.id, Some("New Title"), None).await.unwrap();
+        assert_eq!(updated.title, "New Title");
+    }
+
+    #[tokio::test]
+    async fn reopen_preserves_whichever_draft_state_the_mr_had_when_closed() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        // A draft can be closed too (`close` never required `is_draft =
+        // false`) -- reopening it must not silently promote it to ready.
+        let draft = repo.create(Uuid::new_v4(), target, "main", source, "feature-draft", "Title", "Desc", "alice", true, None).await.unwrap();
+        repo.close(draft.id).await.unwrap();
+        let reopened_draft = repo.reopen(draft.id).await.unwrap();
+        assert!(reopened_draft.is_draft, "a closed draft must reopen as a draft, not silently ready");
+
+        let ready = repo.create(Uuid::new_v4(), target, "main", source, "feature-ready", "Title", "Desc", "alice", false, None).await.unwrap();
+        repo.close(ready.id).await.unwrap();
+        let reopened_ready = repo.reopen(ready.id).await.unwrap();
+        assert!(!reopened_ready.is_draft);
+    }
+
+    #[tokio::test]
+    async fn reopen_rejects_an_already_open_mr_and_a_merged_one() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let open_mr = repo.create(Uuid::new_v4(), target, "main", source, "feature-open", "Title", "Desc", "alice", false, None).await.unwrap();
+        let err = repo.reopen(open_mr.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "reopening an already-open MR must be rejected, not a silent no-op, got {err:?}");
+
+        let merged_mr = repo.create(Uuid::new_v4(), target, "main", source, "feature-merged", "Title", "Desc", "alice", false, None).await.unwrap();
+        repo.merge_into(merged_mr.id, Oid::new("a".repeat(40)).unwrap()).await.unwrap();
+        let err = repo.reopen(merged_mr.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "a merged MR must never be reopened this way -- undoing a real merge commit is a revert, not a status flip, got {err:?}");
     }
 
     #[tokio::test]
