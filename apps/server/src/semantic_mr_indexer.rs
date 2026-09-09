@@ -3,6 +3,7 @@
 //! Git files and commits: it is mutable metadata and its source revision is
 //! the source branch tip captured at indexing time.
 
+use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, MergeRequestOpened, MergeRequestUpdated};
 use git::GitBackend;
@@ -124,10 +125,16 @@ pub async fn backfill_all_merge_requests(
     git_backend: Arc<dyn GitBackend>,
     embedder: Arc<dyn Embedder>,
     vector_index: Arc<PgVectorIndex>,
+    progress: Arc<SweepProgress>,
 ) -> usize {
-    let Ok(repo_ids) = metadata.list_all_repository_ids().await else { return 0 };
+    let Ok(repo_ids) = metadata.list_all_repository_ids().await else {
+        progress.set_repositories_total(0);
+        return 0;
+    };
+    progress.set_repositories_total(repo_ids.len());
     let mut total = 0;
     for repo_id in repo_ids {
+        let _step = progress.repository_step();
         let Ok(mrs) = merge_requests.list_for_target_repo(repo_id, None).await else { continue };
         for mr in mrs {
             if index_one(git_backend.as_ref(), merge_requests.as_ref(), embedder.as_ref(), vector_index.as_ref(), mr.id).await.is_ok() {

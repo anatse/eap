@@ -2,6 +2,7 @@
 //! `semantic-architecture-search`). Architecture elements are projected from
 //! `architecture.yaml` and have their own stable IDs and source revision.
 
+use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use crate::indexer::is_default_branch;
@@ -227,12 +228,16 @@ pub async fn backfill_all_repositories(
     pool: PgPool,
     embedder: Arc<dyn Embedder>,
     vector_index: Arc<PgVectorIndex>,
+    progress: Arc<SweepProgress>,
 ) -> usize {
     let Ok(repo_ids) = metadata.list_all_repository_ids().await else {
+        progress.set_repositories_total(0);
         return 0;
     };
+    progress.set_repositories_total(repo_ids.len());
     let mut total = 0;
     for repo_id in repo_ids {
+        let _step = progress.repository_step();
         let source_sha: Option<String> =
             sqlx::query_scalar("SELECT source_sha FROM arch_source WHERE repo_id = $1")
                 .bind(repo_id.as_uuid())

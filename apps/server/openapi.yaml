@@ -5217,6 +5217,43 @@ paths:
                   $ref: "#/components/schemas/ClusterNodeResponse"
         "401":
           description: Missing or invalid credentials.
+  /cluster/backfills:
+    get:
+      operationId: getBackfillStatus
+      summary: Aggregate startup index-backfill state for the answering node (REQ-OPS-007).
+      description: >
+        The six startup index backfills (code-search, semantic-file,
+        semantic-merge-request, semantic-specification,
+        semantic-architecture, semantic-decision) share one semaphore, so
+        one runs while the rest queue. This reports which holds a permit,
+        which are still waiting, and how many repositories each has left —
+        so "is this node still doing startup work?" is answerable without
+        SQL against semantic_projection_coverage or any other
+        indexer-private table.
+
+
+        Unlike GET /cluster/nodes this is per-process, in-memory state: it
+        describes the node that served the request (see node_id), not the
+        cluster. With no sticky routing (ARCHITECTURE.md §4.3), a caller
+        behind a load balancer must assume an arbitrary node answered.
+
+
+        Read repositories_remaining only alongside
+        repositories_remaining_dominant: the sweeps differ by orders of
+        magnitude in cost, so the plain sum mixes real per-file embedding
+        work with index lookups that clear in milliseconds.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      responses:
+        "200":
+          description: This node's backfill state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackfillStatusResponse"
+        "401":
+          description: Missing or invalid credentials.
   /search/commits:
     get:
       operationId: searchCommits
@@ -8062,6 +8099,103 @@ components:
         last_heartbeat_at:
           type: string
           format: date-time
+    BackfillSweepResponse:
+      type: object
+      required: [name, cost_class, phase, repositories_processed, waited_for_ms]
+      properties:
+        name:
+          type: string
+          description: One of the six sweep names, as they appear in the log lines.
+        cost_class:
+          type: string
+          enum: [per_file, per_repository_query, constant]
+          description: >
+            The shape of this sweep's work if there is any, not how much there is
+            on this restart. per_file walks trees and embeds; per_repository_query
+            is one index lookup per repository; constant does not iterate
+            repositories at all.
+        phase:
+          type: string
+          enum: [queued, running, finished, abandoned]
+          description: >
+            running means this sweep holds a permit on the shared gate; queued
+            means spawned but not yet admitted; abandoned means the gate closed
+            before it ever ran.
+        repositories_total:
+          type: integer
+          nullable: true
+          description: Null until the sweep has listed its repositories, and always null for cost_class=constant.
+        repositories_processed:
+          type: integer
+        repositories_remaining:
+          type: integer
+          nullable: true
+          description: Null exactly when repositories_total is.
+        indexed:
+          type: integer
+          nullable: true
+          description: The sweep's own indexed-entity count, once it has finished.
+        waited_for_ms:
+          type: integer
+          description: >
+            Time spent waiting for a permit. Still climbing while queued. A large
+            value here is normal at index_backfill_concurrency=1, not a fault.
+        running_for_ms:
+          type: integer
+          nullable: true
+          description: >
+            Time holding the permit; null while queued. Watch this against
+            repositories_processed across two polls to tell slow from hung.
+    BackfillStatusResponse:
+      type: object
+      required: [node_id, concurrency_limit, startup_work_in_progress, running, queued, sweeps]
+      properties:
+        node_id:
+          type: string
+          description: The process that answered. This state is per-process, not cluster-wide.
+        concurrency_limit:
+          type: integer
+          description: The shared gate's permit count (APP_INDEX_BACKFILL_CONCURRENCY).
+        startup_work_in_progress:
+          type: boolean
+          description: >
+            The direct answer to "is this node still doing startup work?" — true
+            while any sweep is queued or running. A boolean because it is the one
+            form of this answer that cannot be misread.
+        running:
+          type: array
+          items:
+            type: string
+          description: Sweeps currently holding a permit. Never longer than concurrency_limit.
+        queued:
+          type: array
+          items:
+            type: string
+          description: >
+            Sweeps still waiting, in registration order. NOT a prediction of the
+            order the semaphore will admit them in.
+        repositories_in_database:
+          type: integer
+          nullable: true
+          description: >
+            SELECT count(*) FROM repository at request time; null if that query
+            failed, which degrades the two sums below to null rather than the
+            whole response to a 500.
+        repositories_remaining:
+          type: integer
+          nullable: true
+          description: >
+            The plain sum across all sweeps. Read only together with
+            repositories_remaining_dominant — it mixes per-file work with index
+            lookups that clear in milliseconds.
+        repositories_remaining_dominant:
+          type: integer
+          nullable: true
+          description: The same sum restricted to per_file sweeps — the part that predicts time to idle.
+        sweeps:
+          type: array
+          items:
+            $ref: "#/components/schemas/BackfillSweepResponse"
     CommitHitResponse:
       type: object
       required: [repo_id, sha, message, author_name, author_email, author_time, score]

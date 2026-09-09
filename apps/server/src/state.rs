@@ -4,6 +4,7 @@
 //! `secrets`) actually get wired together into concrete implementations;
 //! every handler depends on the traits, never a concrete type directly.
 
+use crate::backfill_status::BackfillRegistry;
 use crate::events::EventProducer;
 use crate::internal_tls::HookClientPaths;
 use auth::authz::Authorizer;
@@ -168,6 +169,15 @@ pub struct AppState {
     /// per process start, since a restarted node is a different holder as
     /// far as any lease it left behind is concerned.
     pub node_id: String,
+    /// Task 2.2 / `REQ-OPS-007`: this node's live view of the six startup
+    /// index backfills, served by `GET /cluster/backfills`. In-memory and
+    /// per-process, unlike `cluster_node`'s shared Postgres rows — see
+    /// [`crate::backfill_status`]'s own module doc for why a per-node
+    /// answer is the only honest one here, and why the registry is built
+    /// with every `AppState` rather than only in `main` (a test state's
+    /// registry is simply empty, which is the truthful report for a process
+    /// that spawned no backfills).
+    pub backfills: Arc<BackfillRegistry>,
     /// Our own real bound loopback address, e.g. "https://127.0.0.1:54321"
     /// — used as the target for the `post-receive`/`reference-transaction`
     /// hook callbacks (P0-5). Deliberately *not* derived from the

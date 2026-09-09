@@ -262,13 +262,28 @@ pub fn extract_changeset(migration_sql: &str, changeset_id: &str) -> String {
         .join("\n")
 }
 
+fn changelog_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../db/changelogs")
+}
+
 /// Applies every `db/changelogs/*.sql` file, in filename order, to `pool`
 /// — see the module doc for why running the raw files directly (instead of
 /// invoking Liquibase) reproduces the same schema.
+///
+/// **Deliberately not registration-aware**: this glob-and-apply-everything
+/// path is what every ordinary test gets via [`ephemeral_db_pool`], and it
+/// is exactly the path that stayed blind to `0097-semantic-projection-coverage.sql`
+/// sitting unregistered in `changelog-master.xml` for as long as it did — a
+/// file this function *does* find and apply, in a directory a real
+/// `scripts/migrate.sh` run never would have touched. Left unchanged on
+/// purpose (switching every test's schema-bootstrap path is a much larger
+/// blast radius than this regression gate needs); see
+/// [`registered_changelog_filenames`] and [`apply_registered_changelogs`]
+/// for the registration-aware sibling that exists specifically to catch
+/// that gap.
 async fn apply_changelogs(pool: &PgPool) {
-    let changelog_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../db/changelogs");
-    let mut entries: Vec<_> = std::fs::read_dir(&changelog_dir)
-        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir.display()))
+    let mut entries: Vec<_> = std::fs::read_dir(changelog_dir())
+        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir().display()))
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sql"))
         .collect();
@@ -281,5 +296,175 @@ async fn apply_changelogs(pool: &PgPool) {
             .execute(pool)
             .await
             .unwrap_or_else(|e| panic!("test-support: failed to apply changelog {}: {e}", entry.path().display()));
+    }
+}
+
+/// Every `.sql` filename actually sitting in `db/changelogs/`, sorted.
+/// The raw directory listing — deliberately independent of
+/// `changelog-master.xml` — so a caller can compare "what's on disk" against
+/// "what's registered" without either side being derived from the other.
+pub fn on_disk_changelog_filenames() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(changelog_dir())
+        .unwrap_or_else(|e| panic!("test-support: failed to read changelog dir {}: {e}", changelog_dir().display()))
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sql"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every filename registered in `db/changelogs/changelog-master.xml`'s
+/// `<include file="..."/>` list, in the file's own order — the actual list
+/// Liquibase (and `scripts/migrate.sh`) reads to decide what applies to a
+/// real database. `0097-semantic-projection-coverage.sql`'s own incident
+/// (see its file header) was exactly this: a `.sql` file present in
+/// [`on_disk_changelog_filenames`] with no corresponding entry here.
+///
+/// Deliberately not a general XML parser: `changelog-master.xml`'s own
+/// header comment ("Add new changesets here, not by re-pointing
+/// scripts/migrate.sh at a different file") makes clear this file's shape
+/// is fixed and hand-maintained, one `<include file="...">` per line — a
+/// narrow, controlled scan for exactly that one attribute is enough, and
+/// doesn't add an XML-parsing dependency for one regression test.
+pub fn registered_changelog_filenames() -> Vec<String> {
+    let path = changelog_dir().join("changelog-master.xml");
+    let xml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("test-support: failed to read {}: {e}", path.display()));
+    xml.lines()
+        .filter_map(|line| {
+            let after_include = line.trim_start().strip_prefix("<include file=\"")?;
+            let (name, _) = after_include.split_once('"')?;
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+/// Applies only the files [`registered_changelog_filenames`] lists, in that
+/// exact order — the schema a real `scripts/migrate.sh` run would actually
+/// produce, as opposed to [`apply_changelogs`]'s "everything in the
+/// directory" shortcut every ordinary test relies on. Panics with the exact
+/// missing filename if `changelog-master.xml` registers a file that isn't on
+/// disk, the mirror-image gap from the one this whole function exists to
+/// catch.
+pub async fn apply_registered_changelogs(pool: &PgPool) {
+    for name in registered_changelog_filenames() {
+        let path = changelog_dir().join(&name);
+        let sql = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("test-support: changelog-master.xml registers {name}, but it could not be read: {e}"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("test-support: failed to apply registered changelog {name}: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod migration_registration_tests {
+    use super::*;
+
+    /// REQ-OPS-006, task 1.1. A `.sql` file can sit in `db/changelogs/`
+    /// without a matching `<include>` line in `changelog-master.xml` and
+    /// nothing here notices, unless something compares the two lists
+    /// directly — `0097-semantic-projection-coverage.sql` did exactly this
+    /// for however long it took someone to notice indexers dead-lettering
+    /// with "relation ... does not exist" (see that file's own header).
+    /// [`apply_changelogs`]/[`ephemeral_db_pool`] never would have caught
+    /// it: that path globs the directory itself, so an unregistered file
+    /// still gets applied there, which is precisely why it stayed invisible
+    /// to every ordinary DB-backed test the whole time.
+    #[test]
+    fn every_changelog_on_disk_is_registered_exactly_once_in_changelog_master_xml() {
+        let on_disk = on_disk_changelog_filenames();
+        let registered = registered_changelog_filenames();
+
+        let mut seen = std::collections::HashSet::new();
+        let duplicates: Vec<&String> = registered.iter().filter(|name| !seen.insert(name.as_str())).collect();
+        assert!(duplicates.is_empty(), "changelog-master.xml registers these files more than once: {duplicates:?}");
+
+        let registered_set: std::collections::HashSet<&str> = registered.iter().map(String::as_str).collect();
+        let on_disk_set: std::collections::HashSet<&str> = on_disk.iter().map(String::as_str).collect();
+
+        let unregistered: Vec<&&str> = on_disk_set.difference(&registered_set).collect();
+        assert!(
+            unregistered.is_empty(),
+            "these db/changelogs/*.sql files exist but have no <include> entry in changelog-master.xml, \
+             so a real `scripts/migrate.sh` run never applies them (this is exactly the class of bug \
+             0097-semantic-projection-coverage.sql was, silently, for as long as it went unnoticed): {unregistered:?}"
+        );
+
+        let dangling: Vec<&&str> = registered_set.difference(&on_disk_set).collect();
+        assert!(dangling.is_empty(), "changelog-master.xml registers these files, but they don't exist in db/changelogs/: {dangling:?}");
+    }
+
+    /// REQ-OPS-006, task 1.2. Booting a schema through the *registered*
+    /// path specifically — not [`ephemeral_db_pool`]'s directory-glob
+    /// shortcut — is the only way to prove `semantic_projection_coverage`
+    /// (the table `IntelligenceBackfillMode::Missing`'s freshness check
+    /// depends on, per `crates/intelligence/src/lib.rs`'s
+    /// `projection_is_current`) is real and writable when reached the way
+    /// production actually reaches it. A real insert-then-read round trip,
+    /// not just a `SELECT 1 FROM` existence probe, so a table that exists
+    /// but is missing a column `record_projection_coverage`'s own INSERT
+    /// needs would fail this too.
+    #[tokio::test]
+    async fn semantic_projection_coverage_is_real_and_writable_after_the_registered_migration_path() {
+        let pool = ephemeral_db_pool_with_no_migrations().await;
+        apply_registered_changelogs(&pool).await;
+
+        let repo_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id)
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/repo-{repo_id}"))
+            .execute(&pool)
+            .await
+            .expect("repository row (needed for semantic_projection_coverage's own FK) must insert on a schema built via the registered path");
+
+        sqlx::query(
+            "INSERT INTO semantic_projection_coverage (projection, repo_id, entity_key, source_sha, source_blob_oid, model_id, schema_version)
+             VALUES ('files', $1, 'src/lib.rs', 'tip-a', 'blob-a', 'model-a', 'v1')",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("semantic_projection_coverage must accept a real insert on a schema built via changelog-master.xml's own registered path");
+
+        let covered: (String,) = sqlx::query_as("SELECT source_blob_oid FROM semantic_projection_coverage WHERE repo_id = $1 AND entity_key = 'src/lib.rs'")
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("a row just inserted into semantic_projection_coverage must read back");
+        assert_eq!(covered.0, "blob-a");
+    }
+
+    /// A pool over a fresh, empty ephemeral database — same creation and
+    /// stale-database-sweeping machinery as [`ephemeral_db_pool`], just
+    /// without its `apply_changelogs` call, since this test applies the
+    /// registered subset itself instead.
+    async fn ephemeral_db_pool_with_no_migrations() -> PgPool {
+        let admin_url = maintenance_url();
+        let admin_pool = PgPoolOptions::new().max_connections(2).connect(&admin_url).await.unwrap_or_else(|e| {
+            panic!(
+                "test-support: failed to connect to maintenance Postgres at {admin_url}: {e}\n\
+                 This needs the real dev stack running (IMPLEMENTATION_PRINCIPLES.md §1).\n\
+                 Run: podman compose up -d   (or: docker compose up -d)"
+            )
+        });
+        sweep_stale(&admin_pool).await;
+
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock should be after the Unix epoch").as_secs();
+        let db_name = format!("{DB_PREFIX}{now_secs}_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#)))
+            .execute(&admin_pool)
+            .await
+            .unwrap_or_else(|e| panic!("test-support: failed to create ephemeral database {db_name}: {e}"));
+        drop(admin_pool);
+
+        let db_url = with_database(&admin_url, &db_name);
+        PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .unwrap_or_else(|e| panic!("test-support: failed to connect to freshly created {db_name}: {e}"))
     }
 }
