@@ -64,6 +64,51 @@ GET /cluster/nodes
 Postgres-лизинг, а не через принадлежность к конкретной ноде
 (`ARCHITECTURE.md` §4.3).
 
+### Стартовый backfill (`GET /cluster/backfills`)
+
+При старте каждая нода запускает шесть независимых обходов по всем
+репозиториям — code-search, semantic-file, semantic-mr, semantic-spec,
+semantic-architecture, semantic-decision — уже сегодня строго
+последовательно, через общий семафор `index_backfill_concurrency`
+(по умолчанию 1): в любой момент реально работает ровно один обход, а
+остальные ждут. `GET /cluster/backfills` (требует только аутентификации)
+отвечает на вопрос «эта нода ещё занята стартовой работой?» без прямых
+SQL-запросов к `semantic_projection_coverage` или другим внутренним
+таблицам конкретного индексатора:
+
+```json
+{
+  "node_id": "...",
+  "concurrency_limit": 1,
+  "startup_work_in_progress": true,
+  "running": ["semantic-file"],
+  "queued": ["semantic-mr", "semantic-spec", "semantic-architecture", "semantic-decision"],
+  "repositories_in_database": 513,
+  "repositories_remaining": 1500,
+  "repositories_remaining_dominant": 340,
+  "sweeps": [
+    {"name": "semantic-file", "cost_class": "per_file", "phase": "running", "repositories_total": 513, "repositories_processed": 173, "repositories_remaining": 340, "waited_for_ms": 12, "running_for_ms": 41302},
+    {"name": "code-search", "cost_class": "per_file", "phase": "finished", "repositories_total": 0, "repositories_processed": 0, "repositories_remaining": 0, "indexed": 0, "waited_for_ms": 0, "running_for_ms": 3},
+    {"name": "semantic-mr", "cost_class": "per_repository_query", "phase": "queued", "repositories_total": null, "repositories_processed": 0, "repositories_remaining": null, "waited_for_ms": 41305, "running_for_ms": null}
+  ]
+}
+```
+
+**`repositories_remaining` не читать в одиночку** — обходы различаются по
+стоимости на порядки (пофайловый `semantic-file` доминирует, три делают по
+одному дешёвому индексному запросу на репозиторий, `semantic-decision`
+вообще не итерирует репозитории). `repositories_remaining_dominant` — та
+же сумма, но только по пофайловым обходам, то есть тем, чей остаток
+реально предсказывает время до простоя; `startup_work_in_progress`
+(булево) — самый надёжный ответ на вопрос сценария, если нужно только
+«ещё занята или нет», без интерпретации чисел.
+
+В отличие от `GET /cluster/nodes`, это состояние процесса, в памяти — при
+rolling restart история предыдущей ноды уже недоступна через этот маршрут
+(только логом, см. `apps/server/src/backfill_status.rs`'s собственный
+модульный doc), а без sticky-роутинга (§4.3) вызывающий за балансировщиком
+не может выбрать конкретную ноду для опроса — только ту, которая ответила.
+
 ## 12.3. Журналы, специфичные для конкретной сущности
 
 Отдельного «единого дашборда активности» на всю платформу (в духе списка
