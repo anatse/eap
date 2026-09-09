@@ -31,10 +31,55 @@
 use crate::{Capability, ChangeDelta, ChangeOperation, ChangeTask, Finding, FindingKind, Requirement, RequirementId, Scenario};
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
+use regex::Regex;
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use uuid::Uuid;
+
+/// `^[A-Z][A-Z0-9]*$` — matches [`crate::parser`]'s own `STABLE_ID`
+/// segment shape. No hyphens: an allocation is always for one flat prefix
+/// segment (`REL`), never a pre-composed multi-segment id.
+static ALLOCATION_PREFIX_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9]*$").expect("static regex"));
+
+/// A sane tripwire, not a real ceiling any legitimate capability area name
+/// would approach.
+pub const MAX_ALLOCATION_PREFIX_LEN: usize = 32;
+
+pub const DEFAULT_ALLOCATION_COUNT: i64 = 1;
+
+/// An agent authoring a change usually needs several ids at once, but a
+/// single request handing out an unbounded batch is a real abuse/misuse
+/// vector against `spec_requirement_id_allocation.next_number` for no
+/// legitimate benefit — one atomic call already beats N round-trips.
+pub const MAX_ALLOCATION_COUNT: i64 = 50;
+
+/// Validates a requirement-id allocation `prefix` — shared by
+/// `apps/server`'s `POST /systems/{id}/spec/requirement-ids` and
+/// `crates/agentgw`'s `allocate_requirement_ids` MCP tool, kept in one
+/// place (rather than duplicated per surface, which was the original
+/// shape) so the two cannot silently drift apart on what counts as a
+/// legal prefix. Returns a ready-to-surface message, not a typed error:
+/// both call sites turn this straight into their own transport's
+/// "bad request" shape and neither needs to pattern-match on *why*.
+pub fn validate_allocation_prefix(prefix: &str) -> std::result::Result<(), String> {
+    if prefix.is_empty() || prefix.len() > MAX_ALLOCATION_PREFIX_LEN || !ALLOCATION_PREFIX_PATTERN.is_match(prefix) {
+        return Err(format!("prefix must match ^[A-Z][A-Z0-9]*$ and be at most {MAX_ALLOCATION_PREFIX_LEN} characters, got {prefix:?}"));
+    }
+    Ok(())
+}
+
+/// Validates (and defaults) a requirement-id allocation `count`. See
+/// [`validate_allocation_prefix`] for why this is shared rather than
+/// duplicated per surface.
+pub fn validate_allocation_count(count: Option<i64>) -> std::result::Result<i64, String> {
+    let count = count.unwrap_or(DEFAULT_ALLOCATION_COUNT);
+    if !(1..=MAX_ALLOCATION_COUNT).contains(&count) {
+        return Err(format!("count must be between 1 and {MAX_ALLOCATION_COUNT}, got {count}"));
+    }
+    Ok(count)
+}
 
 /// Distinguishes the two ways a repository ends up carrying a
 /// `spec_source` row (**D14**), matching `spec_source.scope`'s own `CHECK`
