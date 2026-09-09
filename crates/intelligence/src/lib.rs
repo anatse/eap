@@ -2114,6 +2114,26 @@ mod tests {
             assert!(restore_caller_order(&[0, 1], vec![vec![1.0]]).is_err());
         }
 
+        /// task 5.2 (`backfill-resource-budget-at-scale`, `design.md` §6.6):
+        /// the structural half of "is the byte-based estimate sufficient" --
+        /// no matter how wrong `ESTIMATED_BYTES_PER_TOKEN` is for a given
+        /// text (a real tokenizer is not reachable from here to check
+        /// against), a single passage's contribution to a chunk's budget can
+        /// never exceed `EMBEDDING_MAX_SEQUENCE_TOKENS`, because the real
+        /// tokenizer truncates there too (`common.rs`'s own
+        /// `TruncationParams { max_length: 512 }`, this module's own doc
+        /// above). The estimate can only make chunk *composition* wrong
+        /// (packing more or fewer passages than an exact count would); it
+        /// cannot make one passage's own worst-case cost exceed the ceiling
+        /// every other test in this module already budgets against.
+        #[test]
+        fn estimated_tokens_never_exceeds_the_truncation_ceiling_no_matter_how_long_the_text() {
+            assert_eq!(estimated_tokens(""), 1, "even empty text occupies at least one position");
+            assert_eq!(estimated_tokens("x"), 1);
+            assert_eq!(estimated_tokens(&"x".repeat(2_000)), EMBEDDING_MAX_SEQUENCE_TOKENS, "a text well past the ceiling must clamp to it, not just approach it");
+            assert_eq!(estimated_tokens(&"x".repeat(50_000_000)), EMBEDDING_MAX_SEQUENCE_TOKENS, "the clamp must hold regardless of how far past the ceiling the real text goes");
+        }
+
         /// The end-to-end form of `REQ-OPS-008`'s own scenario, against the
         /// real model rather than the cost model above. Ignored by default
         /// for the same reason every other real-inference test in this module

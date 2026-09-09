@@ -860,15 +860,27 @@ mod tests {
         );
     }
 
-    /// `code-search` declares `PerFile` but returns in O(1) on a warm index
-    /// (`design.md` §6.1). The static class must not make that look like
+    /// A `PerFile`-class sweep that genuinely has nothing to walk (an
+    /// empty database, or a `list_all_repository_ids` error the caller
+    /// already logs and gives up on) still reports `repositories_total(0)`
+    /// before finishing. The static class must not make that look like
     /// pending work.
+    ///
+    /// This used to document `code-search`'s own real O(1) bail-out on a
+    /// warm index specifically (`if !file_content_index.is_empty() {
+    /// return; }`) — task 5.3 (`backfill-resource-budget-at-scale`,
+    /// `design.md` §6.7) replaced that whole-index check with a
+    /// per-repository one, so `code-search` no longer takes this path on a
+    /// warm index; it now walks every repository's own coverage like every
+    /// other sweep. The zero-total case itself is still real and still
+    /// needs this exact test — just no longer coupled to that one sweep's
+    /// history.
     #[test]
-    fn a_warm_code_search_sweep_contributes_nothing_despite_its_per_file_class() {
+    fn a_sweep_that_finishes_with_zero_repositories_total_contributes_nothing_despite_its_per_file_class() {
         let registry = BackfillRegistry::new();
         let code_search = registry.register("code-search", CostClass::PerFile);
         code_search.started();
-        code_search.set_repositories_total(0); // the `is_empty()` bail-out
+        code_search.set_repositories_total(0); // e.g. an empty database, or a repository-listing error
         code_search.finished(0);
 
         let status = registry.status("node", Some(513));
