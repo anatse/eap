@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, Network, RefreshCw, ScrollText, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
+import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, Network, RefreshCw, ScrollText, Settings, ShieldCheck, Tag, UserRound, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
@@ -430,6 +430,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
           >
             <Lock className="size-3.5 text-muted-foreground" />
             {t("repo_nav.branch_protection")}
+          </Link>
+          <Link
+            to={`/repos/${repoId}/settings`}
+            state={{ repoPath: repoName }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
+          >
+            <Settings className="size-3.5 text-muted-foreground" />
+            {t("repo_nav.settings")}
           </Link>
           <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
             <GitFork className="size-3.5 text-muted-foreground" />

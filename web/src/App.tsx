@@ -23,6 +23,7 @@ import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
 import { RepoAccessPage } from "@/pages/RepoAccessPage";
 import { RepoBranchProtectionPage } from "@/pages/RepoBranchProtectionPage";
+import { RepoSettingsPage } from "@/pages/RepoSettingsPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
 import { AgentGrantsPage } from "@/pages/AgentGrantsPage";
 import { McpSetupPage } from "@/pages/McpSetupPage";
@@ -124,6 +125,7 @@ function App() {
           <Route path="/repos/:repoId/webhooks" element={<RepoWebhooksPage />} />
           <Route path="/repos/:repoId/access" element={<RepoAccessPage />} />
           <Route path="/repos/:repoId/branch-protection" element={<RepoBranchProtectionPage />} />
+          <Route path="/repos/:repoId/settings" element={<RepoSettingsPage />} />
           <Route path="/repos/:repoId/branches" element={<RepoBranchesPage />} />
           <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
           <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
