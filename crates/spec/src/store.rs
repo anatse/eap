@@ -737,15 +737,22 @@ impl SpecStore {
         .map(|(kind, requirement, detail)| Finding { kind: FindingKind::from_db_str(&kind), requirement, detail })
         .collect();
 
-        Ok(Some(StoredSpecs {
-            system_id,
-            scope: SpecScope::from_db_str(&scope),
-            source_sha,
-            last_good_sha,
-            parse_error,
-            capabilities,
-            findings,
-        }))
+        // User-reported (2026-09-10): a real deployment read back
+        // `scope: "SYSTEM"` alongside `system_id: null` -- an impossible
+        // combination this route's own callers already had to be warned
+        // about (`apps/server/src/spec_api.rs`'s own module doc calls it
+        // out) but that nothing here actually corrected. It is reachable
+        // whenever the org `system_id` once pointed at is deleted:
+        // `spec_source.system_id` is `ON DELETE SET NULL` (`0065`), but
+        // `scope` is a plain column with no trigger tying it back, so it
+        // is left stuck at the stale value until the next real push
+        // re-derives both together (`spec_import::import`'s own `spec_
+        // scope`). Normalized here, once, so every caller of `get_specs`/
+        // `resolve_specs_for` (REST and MCP alike) sees a self-consistent
+        // answer without each needing to know this edge case exists.
+        let scope = if system_id.is_none() { SpecScope::Repository } else { SpecScope::from_db_str(&scope) };
+
+        Ok(Some(StoredSpecs { system_id, scope, source_sha, last_good_sha, parse_error, capabilities, findings }))
     }
 
     // -------------------------------------------------------------------
@@ -1469,6 +1476,41 @@ mod tests {
             }],
             "findings are flattened onto the repo-level projection"
         );
+    }
+
+    /// User-reported (2026-09-10): a real deployment read back
+    /// `scope: "SYSTEM"` alongside `system_id: null` from `GET
+    /// /repos/{id}/spec` — an impossible combination this module's own
+    /// callers already had to be warned about but that nothing actually
+    /// corrected. Reachable whenever the organization `system_id` once
+    /// pointed at is deleted: `spec_source.system_id` is `ON DELETE SET
+    /// NULL`, but `scope` is a plain column with no trigger tying it back,
+    /// so it is left stuck at the stale value until the next real push
+    /// re-derives both together. `crates/metadata::organization`'s own
+    /// `delete_organization` now refuses to delete a System still
+    /// registered to a repository, so this state should no longer be
+    /// *newly* reachable — but a row already in it (from before that
+    /// fix, or from any other path that clears `system_id`) must still
+    /// read back consistently rather than lying to every caller.
+    #[tokio::test]
+    async fn get_specs_normalizes_scope_to_repository_when_system_id_is_null() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &sample_capabilities()).await.unwrap();
+
+        // The exact effect `ON DELETE SET NULL` has on `spec_source.system_id`
+        // when the referenced organization is deleted -- applied directly
+        // here (rather than via a real `delete_organization` call, which the
+        // sibling fix now refuses) to prove this store's own read path
+        // tolerates the row ending up this way regardless of how.
+        sqlx::query("UPDATE spec_source SET system_id = NULL WHERE repo_id = $1").bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
+
+        let stored = store.get_specs(repo_id).await.unwrap().expect("the row itself must survive -- only its system_id/scope are inconsistent");
+        assert_eq!(stored.system_id, None);
+        assert_eq!(stored.scope, SpecScope::Repository, "scope must be normalized to match the real system_id, not left at the stale SYSTEM value");
+        // Everything else -- the actual content -- must be completely
+        // unaffected by the normalization.
+        assert_eq!(stored.capabilities.len(), 2);
     }
 
     /// The DoD this task exists for, verified by breaking it rather than
