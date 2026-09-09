@@ -175,3 +175,365 @@ readable repository in a coordinated workspace.
   repository
 - **THEN** that repository is omitted from workspace context
 - **AND** no task or file from it is returned
+
+### Requirement: Agent work is represented by a first-class run
+<!-- id: REQ-AGENT-SDD-009 -->
+The platform MUST represent an external agent execution as a durable Agent Run
+linked to its System, OpenSpec change, task, actor, harness, model, Context
+Pack, grant, actions, Git artifacts, checks, human decisions, usage, and
+outcome.
+
+#### Scenario: One timeline explains an agent execution
+- **WHEN** an agent run has proposed changes, received feedback, and finished
+- **THEN** REST, MCP, and UI expose one ordered timeline of those facts
+- **AND** every server-observed artifact links back to the run
+- **AND** caller-reported model usage is marked as caller-reported
+
+#### Scenario: Lifecycle transitions are explicit
+- **WHEN** a run is created, started, waiting for feedback or a human, resumed,
+  completed, failed, cancelled, or timed out
+- **THEN** the platform records a valid state transition and its timestamp
+- **AND** terminal states cannot be silently reopened or rewritten
+
+### Requirement: An Agent Run has bounded and revocable authority
+<!-- id: REQ-AGENT-SDD-010 -->
+The platform MUST derive a short-lived run grant from the approved change and
+task scope, including allowed repositories, paths, MCP tools, and expiration.
+
+#### Scenario: A run receives only task-scoped authority
+- **WHEN** an authorized human starts a run for one repository task
+- **THEN** its grant contains no repository, path, or tool outside the task and
+  applicable risk policy
+- **AND** every use of that grant is attributed to the run
+
+#### Scenario: Out-of-scope access is denied without disclosure
+- **WHEN** the run attempts a forbidden repository, path, or MCP operation
+- **THEN** the operation is denied before protected content is returned
+- **AND** the denial and policy reason are attached to the run timeline
+
+#### Scenario: Terminal runs lose authority
+- **WHEN** a run completes, fails, is cancelled, times out, or is revoked
+- **THEN** its grant can no longer authenticate a new operation
+- **AND** grant revocation is recorded as a server-confirmed fact
+
+### Requirement: Agent context is reproducible and access-filtered
+<!-- id: REQ-AGENT-SDD-011 -->
+The platform MUST provide an immutable Context Pack manifest that identifies
+the context supplied to a run and pins each authoritative Git-backed entry to a
+repository identity and source SHA.
+
+#### Scenario: Context can be reproduced
+- **WHEN** an auditor opens a completed run
+- **THEN** the run exposes the Context Pack identity and manifest hash
+- **AND** every included requirement, snapshot, task, decision, policy, and Git
+  source has stable identity and provenance
+
+#### Scenario: Retrieval evidence is not presented as authority
+- **WHEN** semantic or code search contributes an item to the Context Pack
+- **THEN** the item is labelled as a retrieval result with query and source
+- **AND** it is distinguishable from an authoritative requirement or policy
+
+#### Scenario: Context respects repository authorization
+- **WHEN** the run cannot read a participating repository or path
+- **THEN** no content or metadata from that scope appears in the Context Pack
+- **AND** the manifest does not reveal hidden object names
+
+### Requirement: An agent can safely iterate on its workspace branch
+<!-- id: REQ-AGENT-SDD-012 -->
+The platform MUST provide an MCP operation for committing subsequent multi-file
+changes only to the calling run's registered workspace branch.
+
+#### Scenario: A correction advances an owned branch atomically
+- **WHEN** the run submits allowed file operations and the current
+  `expected_old_sha`
+- **THEN** the platform creates a commit and advances only the registered
+  workspace ref with compare-and-swap semantics
+- **AND** the commit links to the run, task, requirement, and repository change
+
+#### Scenario: A stale or foreign update cannot overwrite work
+- **WHEN** `expected_old_sha` is stale, the branch is not owned by the run, or
+  any changed path is outside the grant
+- **THEN** no commit or ref update is published
+- **AND** the conflict or denial is preserved in the run timeline
+
+#### Scenario: Protected branches remain unavailable
+- **WHEN** the operation targets a default or protected branch directly
+- **THEN** the platform denies the operation regardless of agent-provided input
+
+### Requirement: Review and verification feedback closes the agent loop
+<!-- id: REQ-AGENT-SDD-013 -->
+The platform MUST expose aggregated merge-request, review, comment, check, and
+Merge Gate feedback and route new feedback to the run that produced the
+affected artifact.
+
+#### Scenario: A failed check can be corrected by the same run
+- **WHEN** a required check fails for an agent commit
+- **THEN** the run can read the failing context, annotations, and current Merge
+  Gate blockers
+- **AND** a permitted correction creates a later commit in the same workspace
+- **AND** the recheck result remains linked to the original run
+
+#### Scenario: Feedback delivery is idempotent and policy-controlled
+- **WHEN** the same feedback event is delivered more than once
+- **THEN** it does not create duplicate run events or duplicate executions
+- **AND** automatic run resumption occurs only when policy permits it
+
+### Requirement: Risk decisions are deterministic and explainable
+<!-- id: REQ-AGENT-SDD-014 -->
+The platform MUST compute a minimum LOW, MEDIUM, or HIGH risk class from
+server-observed change facts and apply a versioned policy to authority,
+sandboxing, budgets, checks, and human gates.
+
+#### Scenario: Platform facts determine the minimum risk
+- **WHEN** a change touches sensitive paths, security or infrastructure,
+  public APIs, shared dependencies, deletions, binaries, or protected branches
+- **THEN** the policy evaluates those facts deterministically
+- **AND** an LLM recommendation cannot lower the computed risk class
+
+#### Scenario: A policy decision remains auditable
+- **WHEN** policy allows, denies, or requires a human decision
+- **THEN** the run records the policy version, evaluated facts, result, and
+  reason
+- **AND** policy loaded from an untrusted source branch cannot weaken the
+  target-branch policy
+
+#### Scenario: A high-risk action requires a human decision and can resume
+- **WHEN** an Agent Run attempts an action whose server-observed facts raise
+  the minimum risk to HIGH
+- **THEN** the platform persists an `escalate` or `human_gate` evaluation and
+  moves a running Agent Run to `waiting_human`
+- **AND** the scoped agent grant cannot approve its own evaluation
+- **WHEN** an authorized human approves that exact evaluation
+- **THEN** the approval records the approver, reason, policy action, and facts
+  hash
+- **AND** after the Agent Run resumes, only a retry with the same action and
+  facts hash is allowed to proceed
+
+### Requirement: Requirement scenarios have executable evidence
+<!-- id: REQ-AGENT-SDD-015 -->
+The platform MUST link every pilot-critical OpenSpec requirement scenario to a
+concrete check context or test command and expose its result to Merge Gate.
+
+#### Scenario: Passing evidence is pinned to the reviewed revision
+- **WHEN** a linked check passes for the merge-request head SHA
+- **THEN** the requirement scenario displays the check identity, SHA, result,
+  and evidence reference
+
+#### Scenario: Missing or stale evidence blocks acceptance
+- **WHEN** a required scenario has no result, a failed result, or a result for
+  an older revision
+- **THEN** Merge Gate reports the scenario as an explicit blocker
+- **AND** an agent review cannot satisfy a human-only acceptance gate
+
+### Requirement: A real external agent can execute the pilot contract
+<!-- id: REQ-AGENT-SDD-016 -->
+The platform MUST support at least one external agent harness that can create a
+run, consume its Context Pack and grant, work through MCP, receive feedback,
+and finish with an attributed outcome.
+
+#### Scenario: The solution is produced by an external agent
+- **WHEN** the pilot starts with an unfamiliar OpenSpec change
+- **THEN** two separately scoped external agent runs plan or implement work in
+  the three-repository fixture
+- **AND** the executable demo does not contain the final code solution as a
+  pre-authored payload
+
+#### Scenario: Parallel work remains independently reviewable
+- **WHEN** the two runs work on related tasks concurrently
+- **THEN** their workspace commits, grants, and merge requests remain distinct
+- **AND** stack dependencies and human decision points remain visible
+
+### Requirement: The pilot produces comparable decision evidence
+<!-- id: REQ-AGENT-SDD-017 -->
+The platform MUST generate a Pilot Scorecard and machine-readable export for
+the platform run and a control run of the same task on a standard Git service.
+
+#### Scenario: Security and traceability are measured without estimates
+- **WHEN** the pilot finishes
+- **THEN** the scorecard reports trace completeness, denied operations, grant
+  expiry, check enforcement, human gates, and final outcome from recorded facts
+
+#### Scenario: Efficiency is reported without unsupported uplift claims
+- **WHEN** platform and control evidence is available
+- **THEN** the scorecard compares elapsed time, active human effort,
+  clarifications, CI/review iterations, first-pass success, usage, and cost when
+  the runtime reports it
+- **AND** unavailable metrics are labelled unavailable rather than estimated
+
+### Requirement: Агент может открыть набор merge request'ов координированного рабочего пространства
+<!-- id: REQ-AGENT-SDD-018 -->
+Платформа MUST открывать по одному merge request на каждый
+репозиторий-реализацию координированного рабочего пространства, привязывать
+каждый merge request к собственной записи `repository_change` этого
+репозитория и сообщать итог по каждому репозиторию отдельно, а не одним
+общим успехом.
+
+#### Scenario: По одному запросу на репозиторий, каждый привязан к своему изменению
+- **WHEN** авторизованный агент открывает набор merge request'ов для рабочего
+  пространства, ветки которого созданы в трёх репозиториях-реализациях
+- **THEN** платформа открывает по одному merge request в каждом из трёх репозиториев
+- **AND** каждый merge request доступен из собственной записи `repository_change`
+
+#### Scenario: Повторный вызов идемпотентен
+- **WHEN** агент открывает набор merge request'ов для того же рабочего пространства повторно
+- **THEN** платформа возвращает уже существующие merge request'ы
+- **AND** не открывает второй merge request ни в одном репозитории
+
+#### Scenario: Частичное открытие остаётся видимым
+- **WHEN** открытие удалось в одном репозитории и не удалось в другом
+- **THEN** набор фиксирует каждый репозиторий отдельно с его собственной ошибкой
+- **AND** статус набора — `PARTIAL`, а не ложное сообщение об успехе
+
+### Requirement: Готовность набора вычисляется из реального состояния merge request'ов
+<!-- id: REQ-AGENT-SDD-019 -->
+Платформа MUST вычислять готовность набора изменений из текущего состояния
+его merge request'ов по репозиториям и MUST NOT сообщать набор готовым, пока
+хотя бы один входящий в него репозиторий не слит или заблокирован.
+
+#### Scenario: Один неслитый репозиторий блокирует набор
+- **WHEN** два репозитория из трёх слиты, а в третьем merge request ещё открыт
+- **THEN** набор сообщает, что он не готов
+- **AND** называет репозиторий, который остаётся незакрытым
+
+#### Scenario: Заблокированная проверка сообщается по своему репозиторию
+- **WHEN** обязательная проверка не прошла в одном репозитории набора
+- **THEN** набор сообщает этот репозиторий как заблокированный с контекстом упавшей проверки
+- **AND** состояния остальных репозиториев не меняются
+
+#### Scenario: Готовность — это факт, а не утверждение
+- **WHEN** merge request из набора слит в обход операции набора
+- **THEN** готовность набора отражает это слияние при следующем чтении
+- **AND** ни один сохранённый статус не имеет приоритета над самими merge request'ами
+
+### Requirement: Merge request может быть открыт поверх другого
+<!-- id: REQ-AGENT-SDD-023 -->
+Платформа MUST позволять открыть merge request поверх другого открытого merge
+request того же репозитория, выводя целевую ветку нового запроса из исходной
+ветки базового, и MUST игнорировать целевую ветку, присланную клиентом, чтобы
+сохранённая связь и фактическая база в Git не могли разойтись. При слиянии
+базового запроса платформа MUST перенацелить каждый открытый запрос, стоящий
+непосредственно поверх него, на собственную цель базового — один шаг на одно
+слияние.
+
+#### Scenario: Целевая ветка выводится из базового запроса
+- **WHEN** агент открывает merge request поверх открытого базового запроса
+- **THEN** целевой веткой нового запроса становится исходная ветка базового
+- **AND** целевая ветка, присланная клиентом, игнорируется
+
+#### Scenario: Поверх закрытого или слитого запроса встать нельзя
+- **WHEN** агент пытается открыть запрос поверх запроса, который не открыт
+- **THEN** платформа отклоняет создание
+- **AND** называет статус базового запроса
+
+#### Scenario: Стек телескопически сходится на ствол
+- **WHEN** базовый запрос слит
+- **THEN** каждый открытый запрос поверх него нацелен на собственную цель базового
+- **AND** перенацеливание выполняется на один шаг, без рекурсии по всему стеку
+
+#### Scenario: Брошенная база видна, а не исправлена молча
+- **WHEN** базовый запрос закрыт без слияния
+- **THEN** зависимый запрос не перенацеливается
+- **AND** у него виден реальный статус базового запроса
+
+#### Scenario: Уже закрытые зависимые запросы не трогаются
+- **WHEN** зависимый запрос был закрыт до слияния базы
+- **THEN** платформа оставляет его без изменений
+
+### Requirement: Зависимый набор перенацеливается при слиянии базового
+<!-- id: REQ-AGENT-SDD-020 -->
+Это правило распространяет REQ-AGENT-SDD-023 со стека внутри одного
+репозитория на набор, охватывающий несколько репозиториев. При слиянии
+базового набора изменений платформа MUST перенацелить каждый
+открытый зависимый merge request на ветку, в которую влилась его собственная
+база, по одному шагу в каждом репозитории, и MUST сообщить о репозитории,
+где база не влилась, вместо того чтобы перенацеливать его.
+
+#### Scenario: Оба зависимых репозитория телескопически переходят на ствол
+- **WHEN** базовый набор, охватывающий два репозитория, слит
+- **AND** у зависимого набора в каждом из них открыт merge request поверх базового
+- **THEN** каждый зависимый merge request нацелен на ветку, в которую влилась его база
+- **AND** ни один зависимый merge request не слит как побочный эффект
+
+#### Scenario: Репозиторий, где база не влилась, сообщается
+- **WHEN** база слита в одном репозитории и закрыта без слияния в другом
+- **THEN** зависимый merge request в слитом репозитории перенацелен
+- **AND** про другой репозиторий сообщается, что корректной новой цели нет
+
+#### Scenario: Затрагиваются только открытые зависимые запросы
+- **WHEN** зависимый merge request был закрыт до слияния его базы
+- **THEN** платформа оставляет этот merge request без изменений
+
+### Requirement: Репозиторий-реализация разрешает спецификацию своей системы
+<!-- id: REQ-AGENT-SDD-021 -->
+Агент, работающий в репозитории-реализации, MUST иметь возможность
+получить требования своей системы, не зная, в каком репозитории они хранятся,
+а контекст рабочего пространства MUST нести требования, к которым привязана
+работа.
+
+#### Scenario: Чтение capability из репозитория-реализации разрешается в SPEC-репозиторий системы
+- **WHEN** авторизованный агент запрашивает список capability для репозитория,
+  входящего в систему не в роли `SPEC`
+- **THEN** платформа отвечает из проекции SPEC-репозитория этой системы
+- **AND** агенту не требуется указывать идентификатор репозитория спецификации
+
+#### Scenario: Контекст рабочего пространства несёт реализуемые требования
+- **WHEN** агент читает контекст координированного рабочего пространства
+- **THEN** контекст набора содержит требования изменения по стабильному
+  идентификатору, один раз на весь набор, а не по одному разу на репозиторий
+- **AND** требование, имеющее только временный ключ, помечено как временное
+- **AND** по каждому репозиторию контекст содержит его собственные принятые задачи
+
+#### Scenario: Репозиторий вне какой-либо системы работает по-прежнему
+- **WHEN** агент запрашивает список capability для репозитория, не входящего ни в одну систему
+- **THEN** платформа отвечает только из проекции самого этого репозитория
+- **AND** не придумывает ответ системного уровня
+
+### Requirement: Набор изменений можно слить одной координированной операцией
+<!-- id: REQ-AGENT-SDD-022 -->
+Платформа MUST сливать merge request'ы набора одной операцией, которая идёт
+репозиторий за репозиторием и останавливается на первом репозитории, который
+слить не удалось, сообщая, что было слито, а что нет. Платформа MUST NOT
+утверждать, что набор сливается атомарно: каждый репозиторий — независимое
+слияние Git, и частично слитый набор MUST сообщаться как таковой и MUST
+допускать продолжение.
+
+#### Scenario: Неготовый набор отклоняется до любого слияния
+- **WHEN** авторизованный вызывающий сливает набор, в котором один репозиторий заблокирован
+- **THEN** платформа отклоняет операцию и называет блокирующий репозиторий
+- **AND** ни один репозиторий набора не слит
+
+#### Scenario: Операция останавливается на первом неудавшемся репозитории
+- **WHEN** слияние удалось в первом репозитории и не удалось во втором
+- **THEN** платформа останавливается и не пытается слить оставшиеся репозитории
+- **AND** сообщает первый репозиторий слитым, а второй — с его ошибкой
+
+#### Scenario: Частично слитый набор продолжается, а не начинается заново
+- **WHEN** тот же набор сливают повторно после частичного отказа
+- **THEN** платформа пропускает уже слитые репозитории
+- **AND** продолжает с того репозитория, который не удался
+
+#### Scenario: Частично слитый набор никогда не считается завершённым
+- **WHEN** набор слит в двух репозиториях из трёх
+- **THEN** набор сообщает себя частично слитым и называет незакрытый репозиторий
+- **AND** не сообщается как `MERGED`
+
+### Requirement: OpenSpec execution status reflects durable facts
+<!-- id: REQ-AGENT-SDD-027 -->
+The platform MUST preserve source checklist completion when it creates adopted
+agent tasks and MUST reconcile each scoped repository change from durable task,
+artifact, verification, and Merge Request facts.
+
+#### Scenario: Completed source tasks are not reopened
+- **WHEN** an OpenSpec change is adopted after one or more source tasks are already marked done
+- **THEN** the corresponding adopted tasks are terminal and do not return to the open queue
+- **AND** re-adoption does not reopen or duplicate them
+
+#### Scenario: A partial implementation remains visibly incomplete
+- **WHEN** some adopted tasks, artifacts, checks, or Merge Requests are still incomplete or failing
+- **THEN** the repository change is not reported as completed, verified, or merged
+- **AND** the response names the remaining blockers
+
+#### Scenario: A fully verified implementation reaches a terminal state
+- **WHEN** all adopted tasks are done, an implementation artifact exists, required verification succeeds, and every scoped Merge Request is merged
+- **THEN** the repository change advances through the valid lifecycle edges to `MERGED`
+- **AND** the transition and its evidence remain visible in REST, MCP, and the specification history

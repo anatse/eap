@@ -35,6 +35,7 @@
 | `openspec/specs/<capability>/spec.md` | **Принятая правда.** Требования capability, которые уже построены и приняты |
 | `openspec/changes/<change>/` | **Работа в процессе.** Предложение (`proposal.md`), решения (`design.md`), задачи (`tasks.md`), дельта требований (`specs/<capability>/spec.md`) |
 | `openspec/changes/archive/` | Завершённые change'ы; их дельта слита в `specs/` |
+| `openspec/config.yaml` | `context` — инжектируется во все артефакты; `rules` — ограничения по типам артефактов |
 
 **Правило архивации:** change архивируется, когда его `tasks.md` отмечен
 полностью — дельта сливается в `openspec/specs/<capability>/spec.md`, каталог
@@ -50,26 +51,30 @@ change самодостаточен. Порядок фиксируется в д
 
 ### Принятые capability
 
-| Capability | Откуда |
-|---|---|
-| `agent-native-sdd` | архив |
-| `operational-resource-efficiency` | архив |
-| `agent-working-agreement` | правила работы, перенесённые в нормативную форму |
+| Capability | Требований | Откуда |
+|---|---|---|
+| `agent-native-sdd` | 27 | архив (4 change'а) |
+| `operational-resource-efficiency` | 9 | архив (2 change'а) |
+| `agent-working-agreement` | 10 | правила работы в нормативной форме |
+| `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
+| `code-review` | 6 | архив `mr-mergeability-status` |
+| `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
+
+Всего 59 требований. Проверяется разбором собственным парсером платформы:
+стабильные идентификаторы, хотя бы один сценарий у каждого требования,
+непустой Purpose у каждой capability.
 
 ### Change'ы в работе
 
 | Change | Задач | Состояние | Порядок |
 |---|---|---|---|
-| `cross-repo-change-set` | 11/11 | готов к архивации | — |
-| `pilot-ready-agent-control-plane` | 36/36 | готов к архивации | — |
-| `mr-mergeability-status` | 9/9 | готов к архивации | — |
-| `semantic-file-search` | 7/7 | готов к архивации | — |
-| `monorepo-agent-path-policy` | 5/5 | готов к архивации | — |
-| `offline-embedding-model-bundle` | 5/5 | готов к архивации | — |
-| `spec-execution-lifecycle-reconciliation` | 5/5 | готов к архивации | — |
+| `align-openspec-with-upstream` | 6/9 | в работе | приведение в соответствие с upstream |
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
+
+Семь готовых change'ов заархивированы 2026-09-09: их дельты слиты в `specs/`,
+каталоги перенесены в `changes/archive/`.
 
 ### Порядок работ по трём незакрытым
 
