@@ -108,10 +108,14 @@ middleware, где `region_forwarding::is_a_write` считает записью
 ## Impact
 
 - Затронутые спецификации: geo-replication (новая capability)
-- Этот change — **этап 0**: он нужен любой целевой топологии одинаково.
-  Целевая модель (домашний регион на репозиторий, active-active на уровне
-  флота) вынесена в отдельный change `repository-home-region` и опирается на
-  этот; обоснование — `tasks/geo-distribution-target-architecture-2026-09-09.md`
+- Этот change — **этап 0**: он чинит то, что сломано сейчас, и нужен любой
+  целевой топологии одинаково. Идёт независимо от `intra-region-redundancy`,
+  но **наибольшая отдача по доступности — там**: пока отказ одного пода равен
+  отказу региона, исправность канала репликации девяток не добавляет
+  (`tasks/n-dc-architecture-review-2026-09-09.md`)
+- Целевая модель (домашний регион на репозиторий, active-active на уровне
+  флота) вынесена в `repository-home-region` и опирается на оба этих change;
+  обоснование — `tasks/geo-distribution-target-architecture-2026-09-09.md`
 - Затронутый код: `apps/server` (`ssh_server.rs`, `region_forwarding.rs`,
   `main.rs`, новый маршрут статуса региона), `crates/metadata`,
   `openapi.yaml`, `k8s/dev-stack/postgres.yaml`, `scripts/migrate.sh`
