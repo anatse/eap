@@ -294,16 +294,25 @@ pub(crate) async fn index(git_backend: &dyn GitBackend, file_content_index: &Fil
 /// real, if rare, race against a concurrent branch delete) is skipped,
 /// not treated as an error — the same "ordinary, not exceptional" stance
 /// `browse::resolve_ref` already takes for an unborn HEAD.
+///
+/// **Coverage is checked per repository, not once for the whole index**
+/// (`openspec/changes/backfill-resource-budget-at-scale` task 5.3, fixed
+/// 2026-09-09). A prior version of this function bailed out entirely —
+/// `if !file_content_index.is_empty() { return; }` — the moment *any*
+/// repository had ever been backfilled, on the reasoning that this index
+/// intentionally stores historical blob revisions and re-running the same
+/// tree through it would duplicate documents rather than upsert
+/// ([`FileContentIndex::is_empty`]'s own doc). That reasoning is correct
+/// for a repository already covered, but the whole-index check applied it
+/// to every repository at once: a repository created (or git-imported
+/// with pre-existing history) *after* the first backfill had already run
+/// would never be indexed by any later restart either — only by its own
+/// future live `RepositoryUpdated` pushes, which a repository imported
+/// with history and no further pushes may never produce. Checking
+/// [`FileContentIndex::has_repo`] per repository fixes exactly this case
+/// while keeping the original no-duplication guarantee for every
+/// repository that already has content.
 pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, git_backend: Arc<dyn GitBackend>, file_content_index: Arc<FileContentIndex>, batch_bytes: usize, progress: Arc<SweepProgress>) -> usize {
-    if !file_content_index.is_empty() {
-        // Task 2.2: an explicit zero, not an unreported total. "Warm index,
-        // nothing to do" and "has not listed its repositories yet" are
-        // different states, and `GET /cluster/backfills` must not have to
-        // guess which one this is.
-        progress.set_repositories_total(0);
-        tracing::info!("code-search backfill skipped: persistent file-content index already contains documents");
-        return 0;
-    }
     let repo_ids = match metadata.list_all_repository_ids().await {
         Ok(ids) => ids,
         Err(e) => {
@@ -317,6 +326,14 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, gi
     let mut total = 0usize;
     for repo_id in repo_ids {
         let _step = progress.repository_step();
+        match file_content_index.has_repo(repo_id) {
+            Ok(true) => continue, // already covered by an earlier backfill or live pushes -- do not re-append its content
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, repo_id = %repo_id, "code-search backfill: failed to check existing coverage, skipping this repository");
+                continue;
+            }
+        }
         let branch = match git_backend.resolve_head(repo_id).await {
             Ok(Some(branch)) => branch,
             Ok(None) => continue, // no commits yet -- nothing to index

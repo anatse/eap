@@ -16791,6 +16791,80 @@ mod tests {
         assert_eq!(hits[0].path, "pre_existing.rs");
     }
 
+    /// `openspec/changes/backfill-resource-budget-at-scale` task 5.3's own
+    /// regression test. Before the fix, `backfill_all_repositories` bailed
+    /// out for the *whole index* the moment any repository had ever been
+    /// backfilled -- so a repository created (or git-imported with
+    /// pre-existing history) after the first restart's backfill had
+    /// already run would never be indexed by any later restart, no matter
+    /// how many more times the server came back up. This proves the fix
+    /// per repository: a second repository, added and pushed to only
+    /// *after* the first backfill has already made the index non-empty,
+    /// must still get indexed by a second backfill call (simulating a
+    /// second restart) -- and the already-covered first repository must
+    /// not be silently re-processed a second time.
+    #[tokio::test]
+    async fn code_search_backfill_indexes_a_repository_added_after_the_index_is_already_non_empty() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+
+        async fn push_one_file(bare: &str, marker: &str) {
+            let work = tempfile::tempdir().unwrap();
+            let w = work.path().to_str().unwrap();
+            run_git(&["init", "--initial-branch=main"], w).await;
+            run_git(&["config", "user.email", "test@example.com"], w).await;
+            run_git(&["config", "user.name", "Test"], w).await;
+            std::fs::write(std::path::Path::new(w).join("marker.rs"), format!("// {marker}\n")).unwrap();
+            run_git(&["add", "-A"], w).await;
+            run_git(&["commit", "-m", "marker"], w).await;
+            run_git(&["push", bare, "main"], w).await;
+        }
+
+        let (repo_a, bare_a) = create_test_repo(&state, &format!("codesearch-late-a-{}", Uuid::new_v4().simple())).await;
+        let marker_a = format!("firstBackfillMarkerXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        push_one_file(bare_a.to_str().unwrap(), &marker_a).await;
+
+        // First "restart": only repo_a exists. This is the call that made
+        // `file_content_index.is_empty()` false under the old code.
+        let first = code_search_indexer::backfill_all_repositories(
+            state.metadata.clone(),
+            state.git_backend.clone(),
+            state.file_content_index.clone(),
+            8 * 1024 * 1024,
+            backfill_status::SweepProgress::detached("code-search", backfill_status::CostClass::PerFile),
+        )
+        .await;
+        assert_eq!(first, 1, "the first backfill must index repo_a's one real file");
+        assert_eq!(state.file_content_index.search(&marker_a, Some(repo_a), 10).unwrap().len(), 1);
+
+        // A second repository shows up only now -- created (or, as with a
+        // real git import, arriving with pre-existing history) after the
+        // index already has documents in it from repo_a.
+        let (repo_b, bare_b) = create_test_repo(&state, &format!("codesearch-late-b-{}", Uuid::new_v4().simple())).await;
+        let marker_b = format!("secondBackfillMarkerXXXX{}", &Uuid::new_v4().simple().to_string()[..8]);
+        push_one_file(bare_b.to_str().unwrap(), &marker_b).await;
+
+        // Second "restart": the index is already non-empty (repo_a's own
+        // documents). Under the old whole-index `is_empty()` check this
+        // call would skip everything, including repo_b, forever.
+        let second = code_search_indexer::backfill_all_repositories(
+            state.metadata.clone(),
+            state.git_backend.clone(),
+            state.file_content_index.clone(),
+            8 * 1024 * 1024,
+            backfill_status::SweepProgress::detached("code-search", backfill_status::CostClass::PerFile),
+        )
+        .await;
+        assert_eq!(second, 1, "the second backfill must index repo_b's one real file -- got {second}");
+        assert_eq!(state.file_content_index.search(&marker_b, Some(repo_b), 10).unwrap().len(), 1, "repo_b, added after the index was already non-empty, must be indexed by the next backfill");
+
+        // repo_a must not have been silently re-processed a second time --
+        // its own document count must stay exactly one, not two.
+        assert_eq!(state.file_content_index.search(&marker_a, Some(repo_a), 10).unwrap().len(), 1, "an already-covered repository must not be re-indexed (which would duplicate its documents)");
+    }
+
     /// The real regression risk of batching by accumulated byte size
     /// (the OOM-blocker fix, `tasks/impr_and_errors.md`): a file must
     /// never go missing at a batch boundary. A tiny `batch_bytes` forces

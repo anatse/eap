@@ -150,6 +150,36 @@ impl FileContentIndex {
         self.reader.searcher().num_docs() == 0
     }
 
+    /// Whether this index already has at least one document for `repo_id`
+    /// specifically — the per-repository counterpart to [`Self::is_empty`].
+    ///
+    /// `openspec/changes/backfill-resource-budget-at-scale` task 5.3: the
+    /// whole-index `is_empty` check above is coarser than the real
+    /// question `code_search_indexer::backfill_all_repositories` needs
+    /// answered. Once *any* repository has been backfilled, `is_empty()`
+    /// goes false forever, and the caller's own whole-sweep bail-out then
+    /// treats every repository as covered — including one created (or
+    /// git-imported with pre-existing history) afterward, whose own
+    /// `RepositoryUpdated` push was never delivered to this consumer
+    /// group. That repository's content then never gets indexed by any
+    /// future restart, only by its own future live pushes. This answers
+    /// the question per repository instead, so a cold-start sweep can
+    /// skip only the repositories it has actually already covered.
+    ///
+    /// Cheap by construction: [`tantivy::Searcher::doc_freq`] is a
+    /// term-dictionary lookup, not a query execution — it does not
+    /// materialize, score, or rank any document, so calling this once per
+    /// repository on every restart costs nothing close to a real search.
+    pub fn has_repo(&self, repo_id: RepoId) -> Result<bool> {
+        let term = Term::from_field_text(self.fields.repo_id, &repo_id.to_string());
+        let freq = self
+            .reader
+            .searcher()
+            .doc_freq(&term)
+            .map_err(|e| Error::Other(format!("failed to check repository coverage in the file-content search index: {e}")))?;
+        Ok(freq > 0)
+    }
+
     /// Indexes a batch of files and makes them visible to subsequent
     /// [`Self::search`] calls. Takes `files` by value, not `&[IndexedFile]`
     /// — `code_search_indexer`'s own real caller already builds each batch
@@ -316,6 +346,35 @@ mod tests {
             .index_files(vec![file(repo, "src/lib.rs", "blob-1", "fn authenticate() {}")])
             .unwrap();
         assert!(!index.is_empty());
+    }
+
+    /// Task 5.3's own fix: `has_repo` answers per repository, not for the
+    /// whole index -- a sibling repository's documents must not make an
+    /// untouched repository read as covered.
+    #[test]
+    fn has_repo_is_scoped_to_one_repository_not_the_whole_index() {
+        let repo_a = RepoId::generate();
+        let repo_b = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        assert!(!index.has_repo(repo_a).unwrap(), "an empty index must not report any repository as covered");
+        assert!(!index.has_repo(repo_b).unwrap());
+
+        index.index_files(vec![file(repo_a, "a.rs", "a1", "fn marker() {}")]).unwrap();
+        assert!(index.has_repo(repo_a).unwrap(), "repo_a now has a document indexed");
+        assert!(!index.has_repo(repo_b).unwrap(), "repo_b must still read as uncovered -- the whole index is non-empty, but repo_b has nothing in it");
+    }
+
+    /// Deleting a repository's documents must make it read as uncovered
+    /// again -- `has_repo` reflects live state, not a one-way latch.
+    #[test]
+    fn has_repo_goes_false_again_after_delete_repo() {
+        let repo = RepoId::generate();
+        let index = FileContentIndex::create_in_ram();
+        index.index_files(vec![file(repo, "a.rs", "a1", "fn marker() {}")]).unwrap();
+        assert!(index.has_repo(repo).unwrap());
+
+        index.delete_repo(repo).unwrap();
+        assert!(!index.has_repo(repo).unwrap(), "a repository with all its documents deleted must read as uncovered again");
     }
 
     #[test]
