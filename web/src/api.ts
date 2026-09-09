@@ -1548,6 +1548,15 @@ export async function closeMergeRequest(repoId: string, mrId: string): Promise<M
   return (await res.json()) as MergeRequestInfo;
 }
 
+/// `POST /repos/{id}/merge-requests/{mr_id}/reopen` -- `close`'s own
+/// inverse. Refused (409) for anything but a `closed` merge request; a
+/// `merged` one never goes back this way (see the route's own doc).
+export async function reopenMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/reopen`, "POST");
+  await expectOk(res, "POST reopen merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
 /// `POST /repos/{id}/merge-requests/{mrId}/mark-ready`.
 export async function markMergeRequestReady(repoId: string, mrId: string): Promise<MergeRequestInfo> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/mark-ready`, "POST");

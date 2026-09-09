@@ -1408,6 +1408,7 @@ fn build_app(state: AppState) -> Router {
             get(merge_requests::get_merge_request).patch(merge_requests::update_merge_request),
         )
         .route("/repos/{id}/merge-requests/{mr_id}/close", post(merge_requests::close_merge_request))
+        .route("/repos/{id}/merge-requests/{mr_id}/reopen", post(merge_requests::reopen_merge_request))
         .route("/repos/{id}/merge-requests/{mr_id}/mark-ready", post(merge_requests::mark_ready))
         .route("/repos/{id}/merge-requests/{mr_id}/merge", post(merge_requests::merge_merge_request))
         // P2-5: reviews + CODEOWNERS routing (`merge_requests.rs`).
@@ -1976,6 +1977,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}", body: None },
         RouteSpec { method: "PATCH", path: "/repos/{id}/merge-requests/{mr_id}", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/close", body: Some("{}") },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/reopen", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/mark-ready", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/merge", body: Some("{}") },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/reviews", body: None },
@@ -11039,6 +11041,13 @@ mod tests {
             // it is intentionally absent from the flat POST/list response.
             assert_eq!(fetched["mergeability"]["status"], "UNKNOWN");
             fetched.remove("mergeability");
+            // Same shape of gap as `mergeability` above: the detail route
+            // additionally carries `coordinated_change` (a change-set
+            // workspace this MR may belong to), absent from the flat
+            // POST/list response -- `null` here since this MR was opened
+            // standalone, not through a coordinated workspace.
+            assert_eq!(fetched["coordinated_change"], serde_json::Value::Null);
+            fetched.remove("coordinated_change");
             assert_eq!(serde_json::Value::Object(fetched.clone()), created);
 
             let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests")).await;
@@ -11390,6 +11399,77 @@ mod tests {
 
             let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "merging a closed MR must be rejected");
+        }
+
+        /// User-reported: a merge request closed by accident had no way
+        /// back anywhere in the platform. `POST .../reopen` real,
+        /// end-to-end over HTTP: a closed MR moves back to `open`,
+        /// becomes editable/closeable/mergeable again exactly like one
+        /// that was never closed, reopening it a second time is rejected
+        /// (not `open` -> `open` isn't a real transition), and a merged
+        /// MR refuses `reopen` outright -- that state has a real merge
+        /// commit behind it, undoing it is a revert, not a status flip.
+        #[tokio::test]
+        async fn reopening_a_closed_merge_request_restores_every_open_transition_but_never_a_merged_one() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-reopen-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+            branch_off_with_commit(&disk_path, "main", "feature", "g.txt", b"new\n").await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reopen")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "reopening an already-open MR must be rejected, not a silent no-op");
+
+            let (status, closed) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::OK, "{closed}");
+            assert_eq!(closed["status"], "closed");
+
+            let (status, reopened) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reopen")).await;
+            assert_eq!(status, StatusCode::OK, "{reopened}");
+            assert_eq!(reopened["status"], "open");
+            assert_eq!(reopened["closed_at"], serde_json::Value::Null, "closed_at must be cleared on reopen");
+
+            // Genuinely open again, not a half-reopened state some other
+            // check still treats specially.
+            let (status, edited) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}"), serde_json::json!({ "title": "edited after reopen" })).await;
+            assert_eq!(status, StatusCode::OK, "{edited}");
+            assert_eq!(edited["title"], "edited after reopen");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reopen")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "reopening an already-open MR (even one reopened moments ago) must be rejected");
+
+            let (status, reclosed) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+            assert_eq!(status, StatusCode::OK, "{reclosed}");
+
+            // A merged MR must never be reopened this way -- a second,
+            // real merge request in the same repo, actually merged over
+            // real HTTP (the same flow `merging_a_merge_request_makes_
+            // every_further_transition_a_rejection` uses).
+            branch_off_with_commit(&disk_path, "main", "feature-2", "h.txt", b"newer\n").await;
+            let (_, created2) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature-2", "target_branch": "main", "title": "y" }),
+            )
+            .await;
+            let mr_id2 = created2["id"].as_str().unwrap();
+            let (status, merged) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id2}/merge")).await;
+            assert_eq!(status, StatusCode::OK, "{merged}");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id2}/reopen")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a merged MR must never be reopened -- undoing a real merge commit is a revert, not a status flip");
         }
 
         #[tokio::test]

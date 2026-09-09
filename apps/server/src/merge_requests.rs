@@ -998,6 +998,43 @@ pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderM
     }
 }
 
+/// User-reported (a merge request closed by mistake had no way back):
+/// `closed` is the one non-terminal status this state machine has --
+/// `MergeRequestRepository::reopen`'s own doc has the full "why merged
+/// is different" reasoning. Same `write` standing as `close` itself
+/// (reopening is the same class of ordinary collaboration action, not a
+/// structural change), same `get_owned` scoping.
+pub async fn reopen_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
+        return error_response(e);
+    }
+    match state.merge_requests.reopen(mr_id).await {
+        Ok(mr) => {
+            tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request reopened");
+            // Undoes `record_provenance_outcome(..., "closed")` above --
+            // a reopened MR's fate is genuinely unknown again, the same
+            // "not yet decided" state a never-closed MR's own
+            // `open_merge_request` provenance row already carries
+            // (`outcome IS NULL`), not a fourth, invented outcome string.
+            if let Err(e) = sqlx::query("UPDATE agent_provenance SET outcome = NULL, outcome_at = NULL WHERE action = 'open_merge_request' AND resource_ref = $1")
+                .bind(mr_id.to_string())
+                .execute(&state.db_pool)
+                .await
+            {
+                tracing::error!(error = %e, mr_id = %mr_id, "failed to clear the agent_provenance outcome for this reopened merge request");
+            }
+            publish_mr_updated(&state, &mr).await;
+            Json(MergeRequestResponse::from(mr)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
 pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {

@@ -15,6 +15,7 @@ import {
   Network,
   Play,
   Plus,
+  RotateCcw,
   Undo2,
   XCircle,
 } from "lucide-react";
@@ -39,6 +40,7 @@ import {
   mergeMergeRequest,
   MergeFailureError,
   releaseTask,
+  reopenMergeRequest,
   submitReview,
   type AgentTaskInfo,
   type CheckRunInfo,
@@ -504,6 +506,21 @@ export function MergeRequestDetailPage() {
                 <Checkbox checked={deleteBranchOnMerge} onCheckedChange={(v) => setDeleteBranchPref(v === true)} />
                 {t("mr_detail_page.delete_branch_on_merge")}
               </label>
+            </div>
+          )}
+
+          {/* User-reported: a merge request closed by mistake had no way
+              back anywhere in the platform -- not REST, not MCP, not
+              here. `closed` is the one non-terminal status
+              (`MergeRequestRepository::reopen`'s own doc has the full
+              "why merged is different" reasoning); `merged` gets no such
+              button, on purpose. */}
+          {mr.status === "closed" && (
+            <div className="mb-4">
+              <Button size="sm" variant="outline" disabled={actionPending} onClick={() => void runAction(() => reopenMergeRequest(repoId, mrId))}>
+                <RotateCcw className="size-3.5" />
+                {t("mr_detail_page.reopen")}
+              </Button>
             </div>
           )}
 
