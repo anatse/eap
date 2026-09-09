@@ -698,6 +698,17 @@ export async function getRepo(repoId: string): Promise<RepoSummary> {
   return (await res.json()) as RepoSummary;
 }
 
+/// `DELETE /repos/{id}` (manual §4.8) -- requires `admin`, and the
+/// backend itself refuses (409) a fork-network root with live forks.
+/// Real, unrecoverable cascade on success: the Postgres row and every
+/// real foreign key hanging off it, the on-disk repo directory, and any
+/// LFS objects ever confirmed for it -- `expectOk` surfaces either
+/// refusal as a real thrown error the caller renders, never a silent
+/// no-op.
+export async function deleteRepo(repoId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}`, "DELETE"), "DELETE repo");
+}
+
 /// `POST /repos/{id}/fork` (P1-8, `ARCHITECTURE.md` §4.6). `orgId`
 /// omitted means "fork into the org-less, unscoped space" -- the backend
 /// itself rejects that (400) for an org-scoped source repo (forking it

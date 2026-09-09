@@ -78,6 +78,7 @@
     "access": "Доступ",
     "branch_protection": "Защита веток",
     "default_reviewers": "Дефолтные ревьюверы",
+    "settings": "Настройки",
     "fork": "Форкнуть"
   },
   "repo_branch_protection_page": {
@@ -691,6 +692,16 @@
     "merge_request": "Merge request",
     "no_merge_request_yet": "merge request ещё не открыт",
     "readiness": "Готовность"
+  },
+  "repo_settings_page": {
+    "title": "Настройки",
+    "danger_zone": "Опасная зона",
+    "delete_desc": "Удаление репозитория необратимо: строка в базе данных, каталог на диске и все LFS-объекты, когда-либо подтверждённые для этого репозитория, удаляются безвозвратно. Отклоняется, если это корень fork-сети с живыми форками.",
+    "delete_button": "Удалить репозиторий",
+    "deleting": "Удаление…",
+    "delete_dialog_title": "Удалить {{name}}?",
+    "delete_dialog_desc": "Это действие нельзя отменить. Восстановить репозиторий после удаления невозможно.",
+    "delete_dialog_type_prompt": "Чтобы подтвердить, введите название репозитория:"
   },
   "role_bindings_panel": {
     "title": "Права доступа",

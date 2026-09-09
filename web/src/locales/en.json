@@ -78,6 +78,7 @@
     "access": "Access",
     "branch_protection": "Branch protection",
     "default_reviewers": "Default reviewers",
+    "settings": "Settings",
     "fork": "Fork"
   },
   "repo_branch_protection_page": {
@@ -677,6 +678,16 @@
     "merge_request": "Merge request",
     "no_merge_request_yet": "no merge request opened yet",
     "readiness": "Readiness"
+  },
+  "repo_settings_page": {
+    "title": "Settings",
+    "danger_zone": "Danger zone",
+    "delete_desc": "Deleting a repository is irreversible: the database row, the on-disk directory, and every LFS object ever confirmed for it are permanently removed. Refused if this is a fork network's root with live forks.",
+    "delete_button": "Delete repository",
+    "deleting": "Deleting…",
+    "delete_dialog_title": "Delete {{name}}?",
+    "delete_dialog_desc": "This action cannot be undone. There is no way to recover a repository after deletion.",
+    "delete_dialog_type_prompt": "To confirm, type the repository's name:"
   },
   "role_bindings_panel": {
     "title": "Role bindings",
