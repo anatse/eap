@@ -13,8 +13,10 @@ make that work.
 
 | Doc | What it's for |
 |---|---|
-| [`self-ident.md`](self-ident.md) | **Read this first, every session.** Role, session bootstrap order, model-selection guide. |
-| [`IMPLEMENTATION_PRINCIPLES.md`](IMPLEMENTATION_PRINCIPLES.md) | The working rulebook: target stack from day 0, vertical slices, light DoD, how tasks/context are tracked. |
+| [`openspec/project.md`](openspec/project.md) | **Единый вход.** Карта: что принято, что в работе, в каком порядке, какие решения ждут человека. |
+| [`openspec/specs/agent-working-agreement/spec.md`](openspec/specs/agent-working-agreement/spec.md) | **Правила работы в нормативной форме** (REQ-AWA-001…010) — доступны агентам через MCP. |
+| [`openspec/self-ident.md`](openspec/self-ident.md) | **Read this first, every session.** Role, session bootstrap order, model-selection guide. |
+| [`openspec/IMPLEMENTATION_PRINCIPLES.md`](openspec/IMPLEMENTATION_PRINCIPLES.md) | The working rulebook: target stack from day 0, vertical slices, light DoD, how tasks/context are tracked. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | The target architecture — the compass. C4 levels, component design, technology choices, decision records (e.g. the git-engine two-layer split in §6). |
 | [`DELIVERY_PLAN.md`](DELIVERY_PLAN.md) | The phase map (0 through 7) at a high level. |
 | [`tasks/`](tasks/) | Where the real work is tracked: one `phase-<n>-<name>.md` (task table) + `phase-<n>-context.md` (append-only decisions/gotchas log) per phase, detailed just before that phase starts. |

@@ -1,5 +1,7 @@
 # Implementation Principles — How the Two of Us Actually Build This
 
+> **Нормативная форма — capability [`agent-working-agreement`](./specs/agent-working-agreement/spec.md)** (REQ-AWA-001…010). Здесь развёрнутые формулировки с нумерацией разделов, на которую ссылается код; при расхождении верна спека.
+
 **Companion to:** `ARCHITECTURE.md` (the target — the compass) and `DELIVERY_PLAN.md` (the phases).
 **Purpose:** the working agreement for *how* we implement, so that across many sessions — including ones where the AI author starts cold and has lost prior context — we keep moving in a straight line and don't make avoidable mistakes.
 
