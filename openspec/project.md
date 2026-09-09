@@ -68,7 +68,7 @@ change самодостаточен. Порядок фиксируется в д
 
 | Change | Задач | Состояние | Порядок |
 |---|---|---|---|
-| `align-openspec-with-upstream` | 6/9 | в работе | приведение в соответствие с upstream |
+| `align-openspec-with-upstream` | 9/9 | **готов к архивации** | приведение в соответствие с upstream |
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
