@@ -132,6 +132,13 @@ pub struct SpecResponse {
     pub parse_error: Option<String>,
     pub scope: &'static str,
     pub system_id: Option<Uuid>,
+    /// User-reported (2026-09-10): `system_id`/`scope` are a snapshot from
+    /// the last successful push, not a live join -- see
+    /// `spec::StoredSpecs::system_registration_out_of_date`'s own doc for
+    /// why. `true` means this repository's `system_repository` `SPEC`
+    /// registration has since changed and a fresh push would report a
+    /// different `system_id`/change history than what is shown here.
+    pub system_registration_out_of_date: bool,
     pub capabilities: Vec<SpecCapabilitySummaryResponse>,
     pub findings: Vec<SpecFindingResponse>,
 }
@@ -550,6 +557,7 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         parse_error: stored.parse_error,
         scope: scope_str(stored.scope),
         system_id: stored.system_id,
+        system_registration_out_of_date: stored.system_registration_out_of_date,
         capabilities,
         findings,
     })

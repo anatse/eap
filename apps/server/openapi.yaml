@@ -6652,7 +6652,7 @@ components:
           type: integer
     SpecResponse:
       type: object
-      required: [source_sha, scope, capabilities, findings]
+      required: [source_sha, scope, system_registration_out_of_date, capabilities, findings]
       properties:
         source_sha:
           type: string
@@ -6673,6 +6673,12 @@ components:
           type: string
           format: uuid
           nullable: true
+        system_registration_out_of_date:
+          type: boolean
+          description: >-
+            system_id/scope are a snapshot from the last successful push, not a live join — true means this
+            repository's system_repository SPEC registration has changed since then and a fresh push would
+            report a different system_id/change history than what is shown here (2026-09-10).
         capabilities:
           type: array
           items:

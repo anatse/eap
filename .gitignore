@@ -31,6 +31,7 @@ Cargo.lock.bak
 
 tasks/common
 tasks/pipeline_docs
+tasks/diagnostic
 data
 
 # xtask clippy-report/weblint-report/build-report (build.sh): generated

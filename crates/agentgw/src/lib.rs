@@ -2460,6 +2460,16 @@ pub struct ListCapabilitiesOutput {
     pub source_sha: String,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
+    /// User-reported (2026-09-10): a repository re-registered to a
+    /// different System since its last push keeps reading its *old*
+    /// System's capabilities/change history, with no error and no
+    /// indication anything is stale -- see
+    /// `spec::StoredSpecs::system_registration_out_of_date`'s own doc.
+    /// `true` means a fresh push would very likely change what this tool
+    /// reports (`get_spec_change`/`list_spec_changes` for the System this
+    /// repository actually belongs to now, not the one baked into this
+    /// response).
+    pub system_registration_out_of_date: bool,
     pub capabilities: Vec<CapabilitySummary>,
 }
 
@@ -4996,7 +5006,13 @@ impl AgentGateway {
                 requirement_count: capability.requirements.len(),
             })
             .collect();
-        Ok(Json(ListCapabilitiesOutput { source_sha: stored.source_sha, last_good_sha: stored.last_good_sha, parse_error: stored.parse_error, capabilities }))
+        Ok(Json(ListCapabilitiesOutput {
+            source_sha: stored.source_sha,
+            last_good_sha: stored.last_good_sha,
+            parse_error: stored.parse_error,
+            system_registration_out_of_date: stored.system_registration_out_of_date,
+            capabilities,
+        }))
     }
 
     /// Phase 9/9c-1: resolve one stable requirement id from the projected

@@ -333,6 +333,24 @@ pub struct StoredSpecs {
     pub parse_error: Option<String>,
     pub capabilities: Vec<Capability>,
     pub findings: Vec<Finding>,
+    /// User-reported (2026-09-10): `system_id`/`scope` above are a
+    /// **snapshot from the last successful import**, computed once by
+    /// `spec_import::spec_scope` at push time — nothing re-derives them
+    /// when `system_repository` changes on its own (unregistering,
+    /// re-registering under a different System), since only a real git
+    /// push triggers a reimport. A repository re-registered several times
+    /// while sorting out which System it should belong to (the user's own
+    /// words: "было много действий... в итоге произошла путаница") can
+    /// end up reading a spec that is silently associated with a System it
+    /// no longer belongs to (or vice versa) — no error, no "no spec"
+    /// state, just a stale answer. `true` when [`Self::system_id`]
+    /// disagrees with this repository's *current*, live `system_repository`
+    /// `SPEC` membership (computed in [`SpecStore::get_specs`] the same
+    /// way `spec_import::spec_scope` would on a fresh push) — a caller
+    /// should surface this rather than trust `system_id`/the change
+    /// history under it at face value, and a push (even a trivial one)
+    /// resolves it by re-deriving both together.
+    pub system_registration_out_of_date: bool,
 }
 
 // Row shapes for `get_specs`'s three `sqlx::query_as` reads — named
@@ -752,7 +770,24 @@ impl SpecStore {
         // answer without each needing to know this edge case exists.
         let scope = if system_id.is_none() { SpecScope::Repository } else { SpecScope::from_db_str(&scope) };
 
-        Ok(Some(StoredSpecs { system_id, scope, source_sha, last_good_sha, parse_error, capabilities, findings }))
+        // The live half of the same story: even when `system_id` is a real,
+        // non-null value, it can still be *wrong* -- stale from before a
+        // later re-registration that no push has re-derived it against yet.
+        // Mirrors `spec_import::spec_scope`'s own query exactly (`role =
+        // 'SPEC'`, oldest membership wins on a tie -- `system_repository`'s
+        // own `list_for_repo` orders by `created_at ASC`, and `spec_scope`
+        // takes the first match), so this reports "would a push right now
+        // change the answer," not a different notion of correctness.
+        let current_spec_system_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT system_id FROM system_repository WHERE repo_id = $1 AND role = 'SPEC' ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to check this repository's current System registration: {e}")))?;
+        let system_registration_out_of_date = system_id != current_spec_system_id;
+
+        Ok(Some(StoredSpecs { system_id, scope, source_sha, last_good_sha, parse_error, capabilities, findings, system_registration_out_of_date }))
     }
 
     // -------------------------------------------------------------------
@@ -1508,9 +1543,70 @@ mod tests {
         let stored = store.get_specs(repo_id).await.unwrap().expect("the row itself must survive -- only its system_id/scope are inconsistent");
         assert_eq!(stored.system_id, None);
         assert_eq!(stored.scope, SpecScope::Repository, "scope must be normalized to match the real system_id, not left at the stale SYSTEM value");
+        // No live `system_repository` row exists either (the same org
+        // deletion that cleared `system_id` also cascades that table) --
+        // both sides genuinely agree there is no System, so this is not
+        // "stale," it is consistently absent.
+        assert!(!stored.system_registration_out_of_date, "nothing to reconcile against once system_repository is gone too");
         // Everything else -- the actual content -- must be completely
         // unaffected by the normalization.
         assert_eq!(stored.capabilities.len(), 2);
+    }
+
+    /// User-reported (2026-09-10): "было много действий [re-registering
+    /// which System this repository belongs to] ... в итоге произошла
+    /// путаница" -- unlike the null-`system_id` case above, this is the
+    /// case where `system_id` is a real, valid, non-null value that is
+    /// simply *wrong*: the repository was re-registered to a different
+    /// System after the last successful push, and nothing re-derives the
+    /// stored projection without a fresh one. Reading the spec then shows
+    /// real content, no error, no "no System" state -- just a change
+    /// history silently associated with a System the repository no
+    /// longer belongs to.
+    #[tokio::test]
+    async fn get_specs_flags_a_system_id_that_no_longer_matches_the_live_registration() {
+        let (store, repo_id) = store_with_repo().await;
+        let original_system = make_system(&store.db_pool).await;
+        let new_system = make_system(&store.db_pool).await;
+
+        // The real registration a push would have seen at the time --
+        // without this row, `replace_specs` below and `system_repository`
+        // would already disagree before the test even gets to the part it
+        // means to exercise.
+        sqlx::query("INSERT INTO system_repository (system_id, repo_id, role, created_at) VALUES ($1, $2, 'SPEC', now())")
+            .bind(original_system)
+            .bind(repo_id.as_uuid())
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+
+        // The push that happened while this repo was registered to
+        // `original_system` -- `spec_source.system_id` reflects that
+        // snapshot forever, until another push happens.
+        store.replace_specs(repo_id, Some(original_system), SpecScope::System, "sha1", &sample_capabilities()).await.unwrap();
+        let stored = store.get_specs(repo_id).await.unwrap().unwrap();
+        assert!(!stored.system_registration_out_of_date, "must not be flagged stale before anything has changed");
+
+        // The re-registration: unregister from the original System,
+        // register to the new one -- no new push happens.
+        sqlx::query("DELETE FROM system_repository WHERE system_id = $1 AND repo_id = $2").bind(original_system).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO system_repository (system_id, repo_id, role, created_at) VALUES ($1, $2, 'SPEC', now())")
+            .bind(new_system)
+            .bind(repo_id.as_uuid())
+            .execute(&store.db_pool)
+            .await
+            .unwrap();
+
+        let stored = store.get_specs(repo_id).await.unwrap().unwrap();
+        assert_eq!(stored.system_id, Some(original_system), "the stored projection must not silently jump to the new System on its own -- only a real push may change it");
+        assert!(stored.system_registration_out_of_date, "the live registration has moved on; this must now read as stale");
+        assert_eq!(stored.capabilities.len(), 2, "the content itself is untouched -- only the staleness flag changes");
+
+        // A real push re-derives both together and clears the flag.
+        store.replace_specs(repo_id, Some(new_system), SpecScope::System, "sha2", &sample_capabilities()).await.unwrap();
+        let refreshed = store.get_specs(repo_id).await.unwrap().unwrap();
+        assert_eq!(refreshed.system_id, Some(new_system));
+        assert!(!refreshed.system_registration_out_of_date, "a fresh push must clear the staleness flag");
     }
 
     /// The DoD this task exists for, verified by breaking it rather than

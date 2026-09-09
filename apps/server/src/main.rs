@@ -10224,6 +10224,70 @@ mod tests {
             assert_eq!(body["capability_key"], "release");
         }
 
+        /// User-reported (2026-09-10): "было много действий [re-registering
+        /// which System a repository belongs to] ... в итоге произошла
+        /// путаница" -- `system_id`/`scope` in `GET /repos/{id}/spec` are a
+        /// snapshot from the last push, not a live join, so re-registering
+        /// a repository to a different System without a following push
+        /// leaves the response silently associated with the *old* System --
+        /// no error, no "no spec" state. Proves the fix end to end over
+        /// real HTTP: the flag is false right after a push, true once the
+        /// live registration moves on with no new push, and false again
+        /// after a real push re-derives it.
+        #[tokio::test]
+        async fn get_spec_flags_a_stale_system_registration_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let original_system = create_system_with_reader(&state, "alice").await;
+            let new_system = create_system_with_reader(&state, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("spec-repo-restale")).await;
+            state.system_repositories.add(original_system, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+            let sha = init_branch_with_commit(&disk_path, "main", "openspec/specs/release/spec.md", RELEASE_SPEC.as_bytes()).await;
+
+            let deps = spec_import_deps(&state);
+            assert!(matches!(
+                crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &sha).await).await,
+                crate::dlq::HandlerOutcome::Handled
+            ));
+
+            let system_repositories = state.system_repositories.clone();
+            let app = build_app(state);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["system_id"], original_system.as_uuid().to_string());
+            assert_eq!(body["system_registration_out_of_date"], false, "must not be flagged stale right after the push that set it, got {body}");
+
+            // The re-registration a real operator would do while sorting
+            // out which System this repository actually belongs to -- no
+            // new push follows it.
+            system_repositories.remove(original_system, repo_id).await.unwrap();
+            system_repositories.add(new_system, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["system_id"], original_system.as_uuid().to_string(), "the stored projection must not silently jump to the new System on its own");
+            assert_eq!(body["system_registration_out_of_date"], true, "the live registration has moved on; this must now read as stale, got {body}");
+            // The actual content is untouched -- only the staleness flag
+            // changes, exactly the "shows real content, no error" shape
+            // reported.
+            let capabilities = body["capabilities"].as_array().unwrap();
+            assert_eq!(capabilities.len(), 1, "{body}");
+
+            // A real push re-derives both together and clears the flag.
+            const BILLING_SPEC: &str = "# Billing\n\n## Requirements\n\n### Requirement: Charges are idempotent\n<!-- id: REQ-BIL-001 -->\nA retried charge MUST NOT double-bill.\n";
+            let second_sha = push_second_commit(&disk_path, "main", "openspec/specs/billing/spec.md", BILLING_SPEC.as_bytes()).await;
+            assert!(matches!(
+                crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &sha, &second_sha).await).await,
+                crate::dlq::HandlerOutcome::Handled
+            ));
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/spec")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["system_id"], new_system.as_uuid().to_string(), "a fresh push must adopt the current registration");
+            assert_eq!(body["system_registration_out_of_date"], false, "a fresh push must clear the staleness flag, got {body}");
+        }
+
         /// Task 9b-1b's missing vertical proof: one real push contains an
         /// active and an archived change in a System SPEC repository; the
         /// importer reads the real git tree and the REST routes read the
