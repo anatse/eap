@@ -3148,6 +3148,36 @@ pub struct GetFileContentOutput {
     pub content: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetBlameParams {
+    pub repo_id: Uuid,
+    pub path: String,
+    /// A branch/tag short name or a raw commit sha. Empty means this
+    /// repository's own default branch.
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+/// One attributed line — field-for-field `history::BlameLineResponse`'s
+/// own REST shape (`GET /repos/{id}/blame`), so a caller reading both
+/// surfaces never has to reconcile two different vocabularies for the
+/// same fact.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct BlameLineSummary {
+    pub oid: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub author_time: chrono::DateTime<chrono::Utc>,
+    pub summary: String,
+    pub line_number: usize,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetBlameOutput {
+    pub lines: Vec<BlameLineSummary>,
+}
+
 /// tantivy relevance-ranked search over commit messages/authors — the
 /// same overfetch constants `apps/server::search_api::search_commits`
 /// uses, kept identical so this tool's own "fill a full page even after
@@ -4103,6 +4133,26 @@ impl From<CommitComment> for CommitCommentSummary {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListCommentsOutput {
     pub comments: Vec<CommitCommentSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PostCommentParams {
+    pub repo_id: Uuid,
+    pub sha: String,
+    pub body: String,
+    /// `file_path` and `line` must both be set (an inline comment, the
+    /// same shape a Merge Request diff line comment uses) or both
+    /// omitted (a general comment on the commit) -- the identical rule
+    /// `apps/server::commit_comments::create_comment` enforces over
+    /// REST.
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i32>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -6114,6 +6164,33 @@ impl AgentGateway {
         }
     }
 
+    /// Full-file blame of `path` at a given ref — the same
+    /// `GitBackend::blame` call `apps/server::history::get_blame` makes
+    /// over REST, now over MCP (manual §11.7's own former "missing"
+    /// listing: no MCP wrapper existed for this, only the REST route).
+    #[tool(name = "get_blame", description = "Attribute every line of a file to the commit that introduced it, at a given ref (default branch if omitted)")]
+    async fn get_blame(
+        &self,
+        Parameters(params): Parameters<GetBlameParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetBlameOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_blame", Some(&params.path)).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        match self.git_backend.blame(repo_id, oid, &params.path).await {
+            Ok(Some(lines)) => Ok(Json(GetBlameOutput {
+                lines: lines
+                    .into_iter()
+                    .map(|l| BlameLineSummary { oid: l.oid.to_string(), author_name: l.author.name, author_email: l.author.email, author_time: l.author_time, summary: l.summary, line_number: l.line_number, content: l.content })
+                    .collect(),
+            })),
+            Ok(None) => Err(McpError::invalid_request("path not found", None)),
+            Err(e) => Err(McpError::internal_error(format!("failed to compute blame: {e}"), None)),
+        }
+    }
+
     /// Full-text commit search — the same `CommitSearchIndex::search` call
     /// `apps/server::search_api::search_commits` makes, with the identical
     /// per-hit ACL re-check (`ARCHITECTURE.md` §9's own warning about
@@ -7367,6 +7444,42 @@ impl AgentGateway {
         let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         let comments = self.commit_comments.list_comments(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to list comments: {e}"), None))?;
         Ok(Json(ListCommentsOutput { comments: comments.into_iter().map(CommitCommentSummary::from).collect() }))
+    }
+
+    /// The write half of `list_comments` (manual §11.7's own former
+    /// "missing" listing: `list_comments` only ever read; posting one
+    /// required REST). `Action::Write` — the same standing
+    /// `apps/server::commit_comments::create_comment` requires over REST
+    /// (commenting is an ordinary collaboration action, not a structural
+    /// change; not gated any stricter than a plain push). Pairs with
+    /// `submit_review`'s own overall verdict (approved/changes_requested)
+    /// to give an agent everything a real review needs: a verdict, plus
+    /// per-line and general feedback anchored to the exact commit a diff
+    /// shows.
+    #[tool(
+        name = "post_comment",
+        description = "Post a general or inline (file_path+line) comment on a commit -- the same comments a Merge Request diff shows. Pairs with submit_review's overall verdict to make a full review: post per-line feedback here, then call submit_review for the approved/changes_requested verdict."
+    )]
+    async fn post_comment(&self, Parameters(params): Parameters<PostCommentParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CommitCommentSummary>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "post_comment", params.file_path.as_deref()).await?;
+        if params.body.trim().is_empty() {
+            return Err(McpError::invalid_request("body must not be empty", None));
+        }
+        if params.file_path.is_some() != params.line.is_some() {
+            return Err(McpError::invalid_request("file_path and line must both be set (an inline comment) or both omitted (a general comment)", None));
+        }
+        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+        let comment = self
+            .commit_comments
+            .create_comment(Uuid::new_v4(), repo_id, &sha, &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?;
+
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
+        self.record_provenance(repo_id, &claims.subject, kind, "post_comment", &comment.id.to_string(), None, &meta).await;
+        Ok(Json(CommitCommentSummary::from(comment)))
     }
 
     /// NF-22. `Action::Write` — the same standing a real `git push`

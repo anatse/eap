@@ -704,6 +704,30 @@ async fn async_main(cfg: AppConfig) {
     // wrapper before any consumer can call `embed()`, applying the
     // operator-selected ONNX thread cap.
     state.embedder = Arc::new(LazyEmbedder { model_dir: PathBuf::from(&cfg.embedding_model_dir), intra_threads: cfg.embedding_intra_threads, batch_size: cfg.embedding_batch_size });
+    // User-reported: production nodes typically have no internet access,
+    // so the offline embedding model bundle's availability has to be
+    // verified -- and the model itself warmed -- at startup, not
+    // discovered lazily on whatever request happens to be first to call
+    // `embed()`. Left purely lazy, a missing/incomplete bundle
+    // (`APP_EMBEDDING_MODEL_DIR`) would boot successfully and only
+    // surface hours later as an unrelated-looking backfill/search
+    // failure, with no direct signal back to "the bundle was never
+    // mounted." This reuses the exact same process-singleton
+    // `shared_embedder_with_options` `LazyEmbedder` itself calls lazily
+    // (`OnceLock`, loaded at most once regardless) -- forcing that one
+    // load to happen now, before the server starts accepting traffic,
+    // rather than on the first real caller. The failure mode is
+    // unchanged: `shared_embedder_with_options`'s own
+    // `.expect("failed to load the offline embedding model bundle")` is
+    // already loud and process-fatal, matching this file's own
+    // established "fail closed on a genuinely misconfigured node"
+    // precedent (`region_role` above). Gated on `intelligence_enabled`
+    // so a deployment that has switched the intelligence layer off still
+    // never loads the ~200MB model at all, exactly as `LazyEmbedder`'s
+    // own doc already promises.
+    if cfg.intelligence_enabled {
+        shared_embedder_with_options(&PathBuf::from(&cfg.embedding_model_dir), cfg.embedding_intra_threads, cfg.embedding_batch_size);
+    }
     state.code_search_batch_bytes = cfg.code_search_batch_bytes;
     // Phase 5, P5-4: a real, loud startup failure for a genuinely
     // misconfigured node -- an unrecognized `region_role` string, or
@@ -21484,6 +21508,194 @@ mod tests {
         .await;
         let denied_record_is_error = denied_record["error"].is_object() || denied_record["result"]["isError"] == serde_json::json!(true);
         assert!(denied_record_is_error, "recording a decision in a repo the agent cannot read must be rejected, got {denied_record}");
+    }
+
+    /// User-reported (manual §11.7's former "missing" listing): `get_blame`
+    /// closed the gap between REST (`GET /repos/{id}/blame`) and MCP --
+    /// same real `GitBackend::blame` call, now reachable by an agent.
+    /// Attributes every line of a real file to the real commit that
+    /// introduced it, over a real repo/branch created through MCP itself
+    /// (`propose_file_change`), and separately proves the Read
+    /// authorization gate rejects a repo the caller cannot read.
+    #[tokio::test]
+    async fn mcp_get_blame_attributes_real_lines_to_the_real_commit_that_introduced_them() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Blame Org", common::OrgSlug::new(format!("mcp_blame_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-blame-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-blame-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "MCP Blame Other Org", common::OrgSlug::new(format!("mcp_blame_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("mcp-blame-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-blame-agent", "blame agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-blame-proposal",
+                "files": [{"path": "blamed.txt", "content": "line one\nline two\n"}], "message": "add blamed.txt",
+                "author_name": "Blame Agent", "author_email": "blame-agent@example.com",
+            }),
+        )
+        .await;
+        let commit_sha = proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {proposed}")).to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        let blamed = mcp_call_tool(&app, &session_id, Some(&bearer), "get_blame", serde_json::json!({ "repo_id": repo_id.as_uuid(), "path": "blamed.txt", "ref": "agent-blame-proposal" })).await;
+        let lines = blamed["result"]["structuredContent"]["lines"].as_array().unwrap_or_else(|| panic!("expected a lines array, got {blamed}"));
+        assert_eq!(lines.len(), 2, "both real lines of the file must be attributed, got {blamed}");
+        for line in lines {
+            assert_eq!(line["oid"], serde_json::json!(commit_sha), "every line must attribute to the one real commit that introduced them, got {blamed}");
+            assert_eq!(line["author_email"], serde_json::json!("blame-agent@example.com"));
+        }
+        assert_eq!(lines[0]["line_number"], serde_json::json!(1));
+        assert_eq!(lines[0]["content"], serde_json::json!("line one"));
+        assert_eq!(lines[1]["line_number"], serde_json::json!(2));
+        assert_eq!(lines[1]["content"], serde_json::json!("line two"));
+
+        let session_id = mcp_initialize(&app).await;
+        let missing = mcp_call_tool(&app, &session_id, Some(&bearer), "get_blame", serde_json::json!({ "repo_id": repo_id.as_uuid(), "path": "nope.txt", "ref": "agent-blame-proposal" })).await;
+        let missing_is_error = missing["error"].is_object() || missing["result"]["isError"] == serde_json::json!(true);
+        assert!(missing_is_error, "blaming a path that does not exist must be rejected, got {missing}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "get_blame", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "path": "blamed.txt" })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "blaming a file in a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// User-reported (manual §11.7's former "missing" listing): `list_comments`
+    /// existed as a read-only MCP tool with no way to actually post one --
+    /// an agent could see a review's comments but not leave feedback of
+    /// its own, so `submit_review`'s own overall verdict was the only
+    /// half of a real review reachable over MCP. `post_comment` closes
+    /// this: real general and inline (`file_path`+`line`) comments, both
+    /// immediately visible through `list_comments` (and the identical
+    /// `GET /repos/{id}/commits/{sha}/comments` REST route, since both
+    /// read the same `commit_comment` rows), plus the same
+    /// both-or-neither `file_path`/`line` validation
+    /// `apps/server::commit_comments::create_comment` enforces over REST.
+    #[tokio::test]
+    async fn mcp_post_comment_creates_real_general_and_inline_comments_visible_via_list_comments() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Comment Org", common::OrgSlug::new(format!("mcp_comment_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-comment-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-comment-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-comment-agent", "comment agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "agent-comment-proposal",
+                "files": [{"path": "reviewed.txt", "content": "hello\n"}], "message": "add reviewed.txt",
+                "author_name": "Comment Agent", "author_email": "comment-agent@example.com",
+            }),
+        )
+        .await;
+        let commit_sha = proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {proposed}")).to_string();
+
+        // A general comment (no file_path/line).
+        let session_id = mcp_initialize(&app).await;
+        let general = mcp_call_tool(&app, &session_id, Some(&bearer), "post_comment", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "looks good overall" })).await;
+        assert_eq!(general["result"]["structuredContent"]["body"], serde_json::json!("looks good overall"), "got {general}");
+        assert_eq!(general["result"]["structuredContent"]["file_path"], serde_json::Value::Null);
+
+        // An inline comment (file_path + line together).
+        let session_id = mcp_initialize(&app).await;
+        let inline = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_comment",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "consider a doc comment here", "file_path": "reviewed.txt", "line": 1 }),
+        )
+        .await;
+        assert_eq!(inline["result"]["structuredContent"]["file_path"], serde_json::json!("reviewed.txt"), "got {inline}");
+        assert_eq!(inline["result"]["structuredContent"]["line"], serde_json::json!(1));
+
+        // Both real rows are visible back through list_comments.
+        let session_id = mcp_initialize(&app).await;
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_comments", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha })).await;
+        let comments = listed["result"]["structuredContent"]["comments"].as_array().unwrap_or_else(|| panic!("expected a comments array, got {listed}"));
+        assert_eq!(comments.len(), 2, "both the general and inline comment just posted must be listed, got {listed}");
+
+        // file_path without line (and vice versa) must be rejected, the
+        // same rule REST enforces.
+        let session_id = mcp_initialize(&app).await;
+        let half_set = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_comment",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "x", "file_path": "reviewed.txt" }),
+        )
+        .await;
+        let half_set_is_error = half_set["error"].is_object() || half_set["result"]["isError"] == serde_json::json!(true);
+        assert!(half_set_is_error, "file_path without line must be rejected, got {half_set}");
+
+        // An empty body must be rejected.
+        let session_id = mcp_initialize(&app).await;
+        let empty_body = mcp_call_tool(&app, &session_id, Some(&bearer), "post_comment", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "   " })).await;
+        let empty_body_is_error = empty_body["error"].is_object() || empty_body["result"]["isError"] == serde_json::json!(true);
+        assert!(empty_body_is_error, "a blank body must be rejected, got {empty_body}");
     }
 
     /// NF-4 (`tasks/new_features_plan.md`): `agent_provenance` never
