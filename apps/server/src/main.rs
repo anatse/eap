@@ -18927,6 +18927,224 @@ mod tests {
         let second_structured = &second["result"]["structuredContent"];
         assert_eq!(second_structured["created"], serde_json::json!(false), "a second call for the same repo must not mint a second System, got {second}");
         assert_eq!(second_structured["system_id"], serde_json::json!(system_id.to_string()), "must return the same System, got {second}");
+        assert!(
+            second_structured["authoring_notes"].as_str().unwrap_or_default().contains("allocate_requirement_ids"),
+            "authoring_notes must reach an agent on the already-exists path too, not only on first creation, got {second}"
+        );
+    }
+
+    /// User-reported (2026-09-09): "why must the repository live in a
+    /// separate organization, when an organization is supposed to be the
+    /// logical *and* physical grouping of repositories?" It doesn't --
+    /// `ensure_system_for_repository` never moves `repo_id`, and this
+    /// proves the other half of that answer: the System's own org node can
+    /// be nested under an org the caller already admins (`parent_org_id`),
+    /// instead of always becoming a disconnected root. No fresh Owner
+    /// binding is minted directly on the new System org in that case --
+    /// the caller's standing on `parent_org_id` already covers it by
+    /// casbin's own most-specific-wins ancestry (`ARCHITECTURE.md` §4.4a),
+    /// mirroring `orgs::create_org`'s identical "only a *root* org needs
+    /// a bootstrap grant" rule.
+    #[tokio::test]
+    async fn mcp_ensure_system_for_repository_nests_under_parent_org_id_without_a_redundant_grant() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let parent_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(parent_org_id, None, "Team Backend", common::OrgSlug::new(format!("mcp_parent_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let repo_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(repo_org_id, None, "A Totally Different Org", common::OrgSlug::new(format!("mcp_repo_org_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Admin on the parent (required to nest a System under it) *and*
+        // Admin on the repository's own, unrelated org (required by
+        // `ensure_system_for_repository` itself) -- two independent grants,
+        // proving the repository's own org placement is untouched by
+        // (and irrelevant to) where the System ends up.
+        bind_and_invalidate(&state, parent_org_id, "mcp-nest-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, repo_org_id, "mcp-nest-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-nest-{}", Uuid::new_v4().simple())).unwrap(), Some(repo_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-nest-agent", "nest agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let organizations = state.organizations.clone();
+        let metadata = state.metadata.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let response = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "ensure_system_for_repository",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "parent_org_id": parent_org_id.as_uuid() }),
+        )
+        .await;
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["created"], serde_json::json!(true), "got {response}");
+        let system_id = Uuid::parse_str(structured["system_id"].as_str().unwrap_or_else(|| panic!("expected a system_id, got {response}"))).unwrap();
+
+        let org = organizations.get_organization(common::OrgId::new(system_id)).await.unwrap();
+        assert_eq!(org.parent_id, Some(parent_org_id), "the System must be nested under parent_org_id, not created as a disconnected root");
+
+        let direct_bindings: i64 = sqlx::query_scalar("SELECT count(*) FROM org_role_binding WHERE org_id = $1")
+            .bind(system_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(direct_bindings, 0, "a nested System must not get its own bootstrap binding -- the caller's standing on parent_org_id already covers it by ancestry");
+
+        // The repository's own org membership is untouched by any of this
+        // -- the concrete claim the user-reported confusion was about.
+        let repo = metadata.get_repository(repo_id).await.unwrap();
+        assert_eq!(repo.org_id, Some(repo_org_id.as_uuid()), "the repository must still belong to its own, unrelated org after gaining a System");
+    }
+
+    /// The mirror-image case: `parent_org_id` is a real, existing org, but
+    /// the caller has no standing on it -- must be refused before anything
+    /// is created, the same "a sub-org needs admin on its parent" rule
+    /// `orgs::create_org` enforces for `POST /orgs`.
+    #[tokio::test]
+    async fn mcp_ensure_system_for_repository_rejects_a_parent_org_id_the_caller_does_not_admin() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let repo_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(repo_org_id, None, "Repo Org", common::OrgSlug::new(format!("mcp_repo_org_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unowned_parent_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unowned_parent_id, None, "Someone Else's Org", common::OrgSlug::new(format!("mcp_unowned_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, repo_org_id, "mcp-noparent-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        // Deliberately no binding at all on `unowned_parent_id`.
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-noparent-{}", Uuid::new_v4().simple())).unwrap(), Some(repo_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-noparent-agent", "no-parent agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let system_repositories = state.system_repositories.clone();
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let response = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "ensure_system_for_repository",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "parent_org_id": unowned_parent_id.as_uuid() }),
+        )
+        .await;
+        let is_error = response["error"].is_object() || response["result"]["isError"] == serde_json::json!(true);
+        assert!(is_error, "no admin on parent_org_id must be refused, got {response}");
+        assert!(system_repositories.list_for_repo(repo_id).await.unwrap().is_empty(), "nothing must be created on the rejected path");
+    }
+
+    /// User-reported (2026-09-09): "missing id"/"malformed id" mistakes on
+    /// a first spec push cost real time and tokens -- `allocate_requirement_ids`
+    /// removes the guesswork by handing out real, valid ids up front.
+    /// Covers the happy path, the two validation rules (prefix shape,
+    /// count bounds) `spec::validate_allocation_prefix`/
+    /// `validate_allocation_count` enforce identically for the REST route,
+    /// and the "no SPEC repository yet" guidance.
+    #[tokio::test]
+    async fn mcp_allocate_requirement_ids_tool_returns_real_ids_and_validates_input() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "MCP Allocate Org", common::OrgSlug::new(format!("mcp_allocate_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-allocate-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-allocate-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-allocate-agent", "allocate agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // No System yet: a repository-shaped id is refused with guidance,
+        // not a bare "not found."
+        let no_system = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": repo_id.as_uuid(), "prefix": "REL" })).await;
+        let no_system_is_error = no_system["error"].is_object() || no_system["result"]["isError"] == serde_json::json!(true);
+        assert!(no_system_is_error, "a plain org (not kind SYSTEM) must be refused, got {no_system}");
+
+        let ensured =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_system_for_repository", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let system_id = ensured["result"]["structuredContent"]["system_id"].as_str().unwrap().to_string();
+
+        // Happy path: real, sequential, correctly formatted ids.
+        let allocated =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "REL", "count": 3 })).await;
+        let ids = allocated["result"]["structuredContent"]["ids"].as_array().unwrap_or_else(|| panic!("expected an ids array, got {allocated}"));
+        let ids: Vec<String> = ids.iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, vec!["REQ-REL-001".to_string(), "REQ-REL-002".to_string(), "REQ-REL-003".to_string()], "got {allocated}");
+
+        // A second allocation continues the same sequence rather than
+        // restarting it -- the reservation counter, not a MAX() re-scan.
+        let more = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "REL" })).await;
+        assert_eq!(more["result"]["structuredContent"]["ids"], serde_json::json!(["REQ-REL-004"]), "got {more}");
+
+        // Validation: a lower-case/hyphenated prefix is rejected before
+        // anything is allocated, with a message naming the actual rule.
+        let bad_prefix = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "not-valid" })).await;
+        let bad_prefix_is_error = bad_prefix["error"].is_object() || bad_prefix["result"]["isError"] == serde_json::json!(true);
+        assert!(bad_prefix_is_error, "a malformed prefix must be refused before allocating, got {bad_prefix}");
+
+        // Validation: count above the documented ceiling is refused, not
+        // silently clamped.
+        let too_many = mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "REL", "count": 51 })).await;
+        let too_many_is_error = too_many["error"].is_object() || too_many["result"]["isError"] == serde_json::json!(true);
+        assert!(too_many_is_error, "count above the documented ceiling must be refused, got {too_many}");
+
+        // The sequence must be exactly what the accepted calls above
+        // actually consumed -- neither rejected call advanced it.
+        let after_rejections =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "allocate_requirement_ids", serde_json::json!({ "system_id": system_id, "prefix": "REL" })).await;
+        assert_eq!(after_rejections["result"]["structuredContent"]["ids"], serde_json::json!(["REQ-REL-005"]), "got {after_rejections}");
     }
 
     /// Backlog item 9: the full agent-facing loop over real MCP --

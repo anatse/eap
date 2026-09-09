@@ -3587,6 +3587,18 @@ fn default_true() -> bool {
     true
 }
 
+/// The requirement-id rules a first-time spec push most often gets wrong,
+/// per the 2026-09-09 user report: a missing or malformed
+/// `<!-- id: REQ-... -->` still projects (the platform degrades, it never
+/// refuses a push over this -- `crates/spec::parser`'s own "degrade, don't
+/// refuse" doc), but costs a round trip an agent that calls
+/// `allocate_requirement_ids` first never pays. Shared between
+/// `EnsureSystemForRepositoryOutput::authoring_notes` (reaches an agent at
+/// the moment it becomes relevant, without it needing to already know a
+/// second tool exists) and `allocate_requirement_ids`'s own tool doc (for
+/// an agent that lands there directly, e.g. from a link in this text).
+const SPEC_AUTHORING_NOTES: &str = "Before writing a new '### Requirement:' heading in any openspec/specs/<capability>/spec.md or openspec/changes/<slug>/specs/<capability>/spec.md delta, call allocate_requirement_ids(system_id, prefix, count) and use the real ids it returns -- never hand-write one. Format: '<!-- id: REQ-<PREFIX>-<NNN> -->' (PREFIX is your capability's own short upper-case tag, e.g. REL for release-management; NNN is zero-padded to at least 3 digits and always supplied by allocate_requirement_ids, never chosen by hand). Placement matters as much as format: the id comment must be the first line of the requirement's own body, directly under its '### Requirement: <name>' heading and before that requirement's first '#### Scenario:' line -- a comment placed after a Scenario heading attaches to that scenario instead, silently, not to the requirement above it. A missing or malformed id does not fail the push (the platform still projects the requirement, under a temporary key, so you can fix it in a follow-up commit) but wastes a round trip an upfront allocate_requirement_ids call avoids entirely.";
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EnsureSystemForRepositoryParams {
     pub repo_id: Uuid,
@@ -3599,6 +3611,16 @@ pub struct EnsureSystemForRepositoryParams {
     pub system_slug: Option<String>,
     #[serde(default)]
     pub system_name: Option<String>,
+    /// Nest the new System's own org node under an existing organization
+    /// you already admin, instead of a disconnected root -- e.g. the same
+    /// org your team's other repositories already live under. Requires
+    /// `Admin` on this org (checked before anything is created). Omit for
+    /// the original behavior (a fresh root org). Has no bearing on where
+    /// `repo_id` itself lives -- see this tool's own doc for why a
+    /// repository's organization/ACL placement and its System membership
+    /// are deliberately independent.
+    #[serde(default)]
+    pub parent_org_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -3610,6 +3632,31 @@ pub struct EnsureSystemForRepositoryOutput {
     /// "idempotent by the row that already exists" contract
     /// `open_change_set` documents for itself.
     pub created: bool,
+    /// The requirement-id rules most likely to trip up the very next
+    /// call this response is setting an agent up to make (a real spec
+    /// push) -- see [`SPEC_AUTHORING_NOTES`]. Always populated, on both
+    /// the freshly-created and the already-existed path, since an agent
+    /// discovering an existing System needs this exactly as much as one
+    /// that just created it.
+    pub authoring_notes: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AllocateRequirementIdsParams {
+    pub system_id: Uuid,
+    /// Flat, upper-case, no hyphens (e.g. `REL`) -- see this tool's own
+    /// doc for why a multi-segment id's prefix isn't accepted here.
+    pub prefix: String,
+    /// Defaults to 1; at most 50 per call (`spec::MAX_ALLOCATION_COUNT`).
+    #[serde(default)]
+    pub count: Option<i64>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AllocateRequirementIdsOutput {
+    /// Ready to paste as `<!-- id: REQ-<prefix>-<NNN> -->`, in allocation
+    /// order.
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4219,6 +4266,20 @@ impl From<AgentRun> for AgentRunOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateAgentRunParams {
     pub repo_id: Uuid,
+    /// User-reported (2026-09-09): required with no stated convention,
+    /// so an agent calling this had to stop and ask what to put here.
+    /// It is free text, not a fixed enum -- the platform is deliberately
+    /// harness-agnostic (`agent_run.harness` carries no `CHECK` constraint,
+    /// unlike `token_kind` beside it) -- but a real convention already
+    /// exists in practice and this documents it rather than leaving it
+    /// implicit: a short, lowercase identifier for the actual coding
+    /// agent/tool driving this run, e.g. `codex`, `claude`, `opencode`,
+    /// `cursor` (the first two are what this platform's own
+    /// `demo/run-external-agent.sh` already uses). It is pure attribution
+    /// -- shown on the run's own record and folded into the derived grant
+    /// name `agent-run-<harness>` -- never branched on server-side, so an
+    /// unlisted tool's own name is exactly as valid as these examples, not
+    /// a fallback.
     pub harness: String,
     #[serde(default)] pub provider: Option<String>,
     #[serde(default)] pub model_id: Option<String>,
@@ -5433,15 +5494,36 @@ impl AgentGateway {
     /// source, the same shape this platform's own repository uses for
     /// itself. This tool exists specifically for that common case.
     ///
+    /// **Follow-up user-reported confusion (2026-09-09), addressed here
+    /// rather than left to be rediscovered by trial and error**: "why does
+    /// the repository have to live in a separate organization, when an
+    /// organization is supposed to be the logical *and* physical grouping
+    /// of repositories?" It doesn't, and this tool never moves it.
+    /// `ARCHITECTURE.md` §4.4a is explicit that a System's composition
+    /// (`system_repository (system_id, repo_id, role)`) is "deliberately
+    /// *not* derived from the org tree" -- precisely so a repository can
+    /// belong to several Systems while its own `organization_id`/ACL
+    /// placement (who may read/write *the repository itself*) stays
+    /// wherever the operator's real org chart already put it. Registering
+    /// `repo_id` into a System is a label, not a relocation. The System's
+    /// own org node, on the other hand, is a real ACL boundary (it governs
+    /// who may edit the shared spec) and by default this tool creates it
+    /// as a disconnected root, which is a real, known rough edge for a
+    /// repository that already lives deep in an existing org tree -- pass
+    /// `parent_org_id` to place it under that structure instead, the same
+    /// nesting `POST /orgs` itself supports.
+    ///
     /// **What this does, in order**: (1) if `repo_id` already belongs to
     /// a System, returns that System's id unchanged -- no second System is
     /// ever created for the same repository by this tool; (2) otherwise
-    /// creates a new root organization, grants the calling identity
-    /// `Owner` on it (the same bootstrap grant `POST /orgs` gives a fresh
-    /// root org's creator -- without it, a freshly created System would be
-    /// one no one, including its creator, could do anything in), flips its
-    /// `kind` to `SYSTEM`, and registers `repo_id` into it with role
-    /// `SPEC`.
+    /// creates a new organization (root, unless `parent_org_id` says
+    /// otherwise), grants the calling identity `Owner` on it *only when it
+    /// is a root* (the same bootstrap-grant rule `POST /orgs` itself uses
+    /// -- a sub-org under `parent_org_id` already inherits standing from
+    /// whatever ancestor binding let the caller pass the `Admin` check
+    /// below, casbin's own most-specific-wins ancestry, so a second grant
+    /// would be redundant, not incremental), flips its `kind` to `SYSTEM`,
+    /// and registers `repo_id` into it with role `SPEC`.
     ///
     /// **After this returns**: push a real OpenSpec change to `repo_id`
     /// under `openspec/changes/<slug>/` (`proposal.md` at minimum) on the
@@ -5449,15 +5531,22 @@ impl AgentGateway {
     /// caller may write to -- the platform's own indexer projects it from
     /// there automatically, the same way it projects this repository's
     /// own specs. No separate "create spec" tool call is needed or exists.
+    /// Before writing a new `### Requirement:` heading in any spec file,
+    /// call `allocate_requirement_ids` for a real id rather than
+    /// hand-writing one -- see that tool's own doc for the id-format
+    /// mistakes ("missing id", "malformed id") this exists to prevent,
+    /// which this response's own `authoring_notes` field repeats inline so
+    /// an agent that only ever calls this one tool still sees it.
     ///
-    /// Requires `Action::Admin` on `repo_id` -- the same standing
-    /// `POST /orgs/{id}/system-repositories` itself requires (D18: System
-    /// membership must not be mintable by someone with no standing on the
-    /// repository), checked here directly rather than delegated to a REST
-    /// call this tool makes internally.
+    /// Requires `Action::Admin` on `repo_id` always, and additionally
+    /// `Action::Admin` on `parent_org_id` when given (mirrors
+    /// `orgs::create_org`'s own "a sub-org needs admin on its parent"
+    /// rule) -- D18: System membership must not be mintable by someone
+    /// with no standing on the repository, checked here directly rather
+    /// than delegated to a REST call this tool makes internally.
     #[tool(
         name = "ensure_system_for_repository",
-        description = "Make an existing repository able to own OpenSpec changes: creates (or reuses) the System it belongs to, registering it with role SPEC. Call this once before pushing openspec/changes/... to a repository that isn't part of a System yet."
+        description = "Make an existing repository able to own OpenSpec changes: creates (or reuses) the System it belongs to, registering it with role SPEC. Call this once before pushing openspec/changes/... to a repository that isn't part of a System yet. The repository's own organization/ACL placement is never touched -- System membership is a separate label, not a relocation; pass parent_org_id to nest the new System's own org node under an existing one you admin, instead of getting a disconnected root org. The response's authoring_notes field explains the requirement-id rules that most often trip up a first spec push."
     )]
     async fn ensure_system_for_repository(
         &self,
@@ -5467,6 +5556,12 @@ impl AgentGateway {
         let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_tool(&claims, repo_id, Action::Admin, "ensure_system_for_repository", None).await?;
+        let parent_org_id = params.parent_org_id.map(OrgId::new);
+        if let Some(parent_org_id) = parent_org_id {
+            self.authorizer.enforce(&claims, Resource::Organization(parent_org_id), Action::Admin).await.map_err(|e| {
+                McpError::invalid_request(format!("parent_org_id {parent_org_id}: {e} -- creating a System under an existing org needs admin on that org, the same rule POST /orgs itself uses for a sub-org"), None)
+            })?;
+        }
 
         let existing = self
             .system_repositories
@@ -5483,6 +5578,7 @@ impl AgentGateway {
                 system_id: membership.system_id.as_uuid(),
                 system_slug: org.slug.as_str().to_string(),
                 created: false,
+                authoring_notes: SPEC_AUTHORING_NOTES.to_string(),
             }));
         }
 
@@ -5499,18 +5595,24 @@ impl AgentGateway {
         let system_id = OrgId::generate();
         let org = self
             .organizations
-            .create_organization(system_id, None, &name, slug)
+            .create_organization(system_id, parent_org_id, &name, slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to create System: {e}"), None))?;
 
-        // The bootstrap grant -- mirrors `POST /orgs`'s own root-org
-        // creation exactly (`orgs::create_org`), including invalidating
-        // this node's own authorization cache synchronously so the very
-        // next call in the same session (e.g. pushing the spec change)
-        // never races its own write.
-        if let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await {
-            tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
-            return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
+        // The bootstrap grant -- mirrors `orgs::create_org`'s own "only a
+        // *root* org needs one" rule exactly: a sub-org under
+        // `parent_org_id` already inherits the caller's standing from
+        // whatever ancestor binding satisfied the `Admin` check above
+        // (casbin's most-specific-wins ancestry, `ARCHITECTURE.md` §4.4a),
+        // so granting Owner again here would be redundant, and for a root
+        // org it is the only thing that keeps a freshly created System
+        // from being one no one -- including its creator -- can do
+        // anything in.
+        if parent_org_id.is_none() {
+            if let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await {
+                tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
+                return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
+            }
         }
         if let Err(e) = self.authorizer.invalidate(&org.path).await {
             tracing::error!(error = %e, org_path = %org.path, "failed to invalidate this node's authorization cache after creating a System");
@@ -5525,7 +5627,100 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("created the System but failed to register the repository into it: {e}"), None))?;
 
-        Ok(Json(EnsureSystemForRepositoryOutput { system_id: system_id.as_uuid(), system_slug: org.slug.as_str().to_string(), created: true }))
+        Ok(Json(EnsureSystemForRepositoryOutput {
+            system_id: system_id.as_uuid(),
+            system_slug: org.slug.as_str().to_string(),
+            created: true,
+            authoring_notes: SPEC_AUTHORING_NOTES.to_string(),
+        }))
+    }
+
+    /// User-reported (2026-09-09): agents authoring their first spec
+    /// change over MCP were hand-writing `<!-- id: REQ-... -->` comments,
+    /// getting the format or the placement wrong (see
+    /// [`SPEC_AUTHORING_NOTES`]), and only discovering it after a push --
+    /// a real cost in time and tokens for a mistake this tool removes
+    /// entirely by handing out ids that are correct by construction.
+    ///
+    /// Wraps `spec::SpecStore::allocate_requirement_ids` exactly the way
+    /// `POST /systems/{id}/spec/requirement-ids` does (`apps/server`'s
+    /// `spec_api` module -- see that route's own doc for the full
+    /// concurrency-safety argument, D5: a requirement id is claimed once
+    /// across a whole System, enforced by a dedicated reservation counter,
+    /// never by reading `MAX(...)` over the projection and racing another
+    /// caller doing the same). `spec::validate_allocation_prefix`/
+    /// `validate_allocation_count` back both surfaces, so the rules below
+    /// cannot silently drift between the REST route and this tool.
+    ///
+    /// `prefix` is one flat, upper-case capability tag -- no hyphens (`REL`,
+    /// not `AGENT-SDD`; a multi-segment id like `REQ-AGENT-SDD-021` is
+    /// `crates/spec::parser`'s own `STABLE_ID` shape for the *whole* id,
+    /// this only allocates the final numeric segment). Returned ids are
+    /// ready to paste verbatim as `<!-- id: REQ-<prefix>-<NNN> -->`,
+    /// placed as the first line of the requirement's own body, directly
+    /// under its `### Requirement: <name>` heading and before that
+    /// requirement's first `#### Scenario:` line.
+    ///
+    /// **A returned id is a reservation, not a fact.** Calling this and
+    /// then abandoning the draft leaves a permanent gap in the numbering
+    /// -- expected, not an error (ids are never reclaimed: D4 makes them
+    /// immutable once written, and reuse would silently re-point history
+    /// onto a different requirement).
+    ///
+    /// Requires `Write` on the System's own `SPEC`-role repository -- the
+    /// id lands there, not in the System org itself, so that repository is
+    /// the real authority boundary (mirrors the REST route's own check).
+    /// Fails with a clear, actionable message if the System has no `SPEC`
+    /// repository registered yet, pointing at `ensure_system_for_repository`
+    /// rather than leaving an agent to guess why an otherwise-valid System
+    /// id was rejected.
+    #[tool(
+        name = "allocate_requirement_ids",
+        description = "Reserve one or more real, collision-free OpenSpec requirement ids (REQ-<PREFIX>-<NNN>) for a System before writing a new '### Requirement:' heading in any spec.md or change delta -- never hand-write one. Call this first to skip the 'missing id'/'malformed id' round trip entirely. prefix is a flat upper-case tag (e.g. REL), no hyphens; count defaults to 1, max 50."
+    )]
+    async fn allocate_requirement_ids(
+        &self,
+        Parameters(params): Parameters<AllocateRequirementIdsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AllocateRequirementIdsOutput>, McpError> {
+        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let system_id = OrgId::new(params.system_id);
+
+        let org = self
+            .organizations
+            .get_organization(system_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve system_id {system_id}: {e}"), None))?;
+        if org.kind != OrgKind::System {
+            return Err(McpError::invalid_request(
+                format!("org {system_id} is not a System (kind = {}) -- requirement ids only allocate for a SYSTEM node", org.kind.as_str()),
+                None,
+            ));
+        }
+
+        spec::validate_allocation_prefix(&params.prefix).map_err(|message| McpError::invalid_request(message, None))?;
+        let count = spec::validate_allocation_count(params.count).map_err(|message| McpError::invalid_request(message, None))?;
+
+        let members = self
+            .system_repositories
+            .list_for_system(system_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list this System's repositories: {e}"), None))?;
+        let Some(spec_repo) = members.iter().find(|m| m.role == SystemRepositoryRole::Spec) else {
+            return Err(McpError::invalid_request(
+                format!("System {system_id} has no spec repository (system_repository role=SPEC) to allocate requirement ids into -- call ensure_system_for_repository first"),
+                None,
+            ));
+        };
+        self.authorize_tool(&claims, spec_repo.repo_id, Action::Write, "allocate_requirement_ids", None).await?;
+
+        let ids = self
+            .spec
+            .allocate_requirement_ids(system_id.as_uuid(), &params.prefix, count)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to allocate requirement ids: {e}"), None))?;
+
+        Ok(Json(AllocateRequirementIdsOutput { ids }))
     }
 
     /// Task 1.2 of `openspec/changes/cross-repo-change-set`
@@ -7210,7 +7405,14 @@ impl AgentGateway {
 
     /// Creates a durable execution and a one-hour, repository-scoped child
     /// grant. The secret is returned once so the worker can use MCP with it.
-    #[tool(name = "create_agent_run", description = "Create a durable agent execution and receive its short-lived repository-scoped MCP grant")]
+    ///
+    /// See [`CreateAgentRunParams::harness`]'s own doc for what to pass
+    /// there -- the field most likely to prompt a "what convention?"
+    /// question (user-reported, 2026-09-09) before this was written down.
+    #[tool(
+        name = "create_agent_run",
+        description = "Create a durable agent execution and receive its short-lived repository-scoped MCP grant. harness (required) is free-text attribution for which coding agent/tool is driving this run, e.g. 'codex', 'claude', 'opencode' -- not a fixed enum, any short lowercase identifier for your own tool is equally valid."
+    )]
     async fn create_agent_run(
         &self,
         Parameters(params): Parameters<CreateAgentRunParams>,

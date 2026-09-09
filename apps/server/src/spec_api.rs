@@ -57,9 +57,13 @@
 //! # `POST /systems/{id}/spec/requirement-ids` (task 9a-6)
 //!
 //! [`allocate_requirement_ids`] is the one *write* route in this module —
-//! everything else above is read-only. It hands out `count` (default 1,
-//! max [`MAX_ALLOCATION_COUNT`]) consecutive `REQ-<prefix>-NNN` ids for
-//! `{id}`'s System, via [`spec::SpecStore::allocate_requirement_ids`] —
+//! everything else above is read-only. It hands out `count` (default
+//! [`spec::DEFAULT_ALLOCATION_COUNT`], max [`spec::MAX_ALLOCATION_COUNT`])
+//! consecutive `REQ-<prefix>-NNN` ids for `{id}`'s System, via
+//! [`spec::SpecStore::allocate_requirement_ids`] — the same validation
+//! (`spec::validate_allocation_prefix`/`validate_allocation_count`) also
+//! backs `crates/agentgw`'s `allocate_requirement_ids` MCP tool, so a
+//! caller gets the identical rules through either surface —
 //! see that method's own doc for why a dedicated counter table, not
 //! `MAX(...)` over the projection, is the only sound design (**D5**).
 //!
@@ -98,10 +102,8 @@ use axum::{
 };
 use common::{Error, OrgId, RepoId};
 use metadata::SystemRepositoryRole;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use spec::{FindingKind, SpecScope, StoredSpecs};
-use std::sync::LazyLock;
+use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, SpecScope, StoredSpecs};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -1205,22 +1207,6 @@ pub async fn adopt_spec_change(
 // module's own doc for the authorization posture.
 // -----------------------------------------------------------------------
 
-/// `^[A-Z][A-Z0-9]*$` — matches `crates/spec::parser`'s own `STABLE_ID`
-/// segment shape. No hyphens: an allocation is always for one flat
-/// prefix segment (`REL`), never a pre-composed multi-segment id.
-static PREFIX_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9]*$").expect("static regex"));
-
-/// A sane tripwire, not a real ceiling any legitimate capability area
-/// name would approach.
-const MAX_PREFIX_LEN: usize = 32;
-
-const DEFAULT_ALLOCATION_COUNT: i64 = 1;
-/// An agent authoring a change usually needs several ids at once, but a
-/// single request handing out an unbounded batch is a real abuse/misuse
-/// vector against `spec_requirement_id_allocation.next_number` for no
-/// legitimate benefit — one atomic call already beats N round-trips.
-const MAX_ALLOCATION_COUNT: i64 = 50;
-
 #[derive(Debug, Deserialize)]
 pub struct AllocateRequirementIdsQuery {
     /// `#[serde(default)]`, not required: a required field would fail
@@ -1228,8 +1214,8 @@ pub struct AllocateRequirementIdsQuery {
     /// all, short-circuiting *before* this handler's own auth check ever
     /// runs — `search_api::SearchCommitsQuery`'s own doc has the fuller
     /// version of this reasoning. The empty-string case is rejected below,
-    /// after authentication, by the same `PREFIX_PATTERN` check a
-    /// nonsense prefix would hit anyway.
+    /// after authentication, by the same `spec::validate_allocation_prefix`
+    /// check a nonsense prefix would hit anyway.
     #[serde(default)]
     pub prefix: String,
     pub count: Option<i64>,
@@ -1269,15 +1255,13 @@ pub async fn allocate_requirement_ids(
             .into_response();
     }
 
-    if query.prefix.is_empty() || query.prefix.len() > MAX_PREFIX_LEN || !PREFIX_PATTERN.is_match(&query.prefix) {
-        return (StatusCode::BAD_REQUEST, format!("prefix must match ^[A-Z][A-Z0-9]*$ and be at most {MAX_PREFIX_LEN} characters, got {:?}", query.prefix))
-            .into_response();
+    if let Err(message) = validate_allocation_prefix(&query.prefix) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
-
-    let count = query.count.unwrap_or(DEFAULT_ALLOCATION_COUNT);
-    if !(1..=MAX_ALLOCATION_COUNT).contains(&count) {
-        return (StatusCode::BAD_REQUEST, format!("count must be between 1 and {MAX_ALLOCATION_COUNT}, got {count}")).into_response();
-    }
+    let count = match validate_allocation_count(query.count) {
+        Ok(count) => count,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
 
     // The id lands in the System's role=SPEC repository (task 9a-1), so
     // that repository -- not the System itself -- is the real authority
