@@ -608,6 +608,8 @@
     "parse_error_title": "The current spec failed to parse",
     "parse_error_desc_with_last_good": "Showing the last successfully parsed projection instead (source {{sha}}). The latest push's own error:",
     "parse_error_desc_never_parsed": "No projection has ever parsed successfully for this repository. The latest push's own error:",
+    "stale_system_title": "System registration may be out of date",
+    "stale_system_desc": "This repository has since been re-registered to a different System, but no push has happened since -- the changes and System id shown below reflect the last successful import, not the current registration. Push anything to the default branch to refresh the projection.",
     "source_sha": "Source",
     "last_good_sha": "Last good",
     "failed_to_parse": "failed to parse",

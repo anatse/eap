@@ -244,6 +244,20 @@ function HealthBanner({ spec }: { spec: SpecInfo }) {
         </Alert>
       )}
 
+      {/* User-reported (2026-09-10): system_id/scope are a snapshot from the
+          last push, not a live join -- a repository re-registered to a
+          different System with no push since reads real content here with
+          no error and no "no spec" state, silently associated with a
+          System it may no longer belong to. This is the visible warning
+          that state used to have none. */}
+      {spec.system_registration_out_of_date && (
+        <Alert className="border-amber-500/60 bg-amber-500/5">
+          <AlertTriangle className="text-amber-600" />
+          <AlertTitle>{t("repo_spec_page.stale_system_title")}</AlertTitle>
+          <AlertDescription>{t("repo_spec_page.stale_system_desc")}</AlertDescription>
+        </Alert>
+      )}
+
       <Card className="p-4">
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
           <div className="flex items-center gap-1.5">

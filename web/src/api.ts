@@ -2112,6 +2112,11 @@ export interface SpecInfo {
   parse_error: string | null;
   scope: "SYSTEM" | "REPOSITORY";
   system_id: string | null;
+  /// system_id/scope are a snapshot from the last successful push, not a
+  /// live join -- true means this repository's System registration has
+  /// changed since then and a fresh push would report a different
+  /// system_id/change history than what is shown here (2026-09-10).
+  system_registration_out_of_date: boolean;
   capabilities: SpecCapabilitySummaryInfo[];
   findings: SpecFindingInfo[];
 }
