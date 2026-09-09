@@ -50,6 +50,9 @@ API/MCP-слой.
     Презентация продукта: [Markdown-deck](../product-presentation.md).
 12. [Администрирование и наблюдаемость](12-admin-and-observability.md) —
     аудит-лог, кластер, распределённая трассировка, дашборды.
+13. [DevOps: конфигурация и развёртывание](13-devops-and-deployment.md) —
+    полный список переменных окружения, contributor-стенд, Docker demo-бандл,
+    публикация образов, Kubernetes и Kata Containers, sizing.
 
 ## Чего в системе нет (по состоянию на момент написания)
 
