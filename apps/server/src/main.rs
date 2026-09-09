@@ -19293,6 +19293,218 @@ mod tests {
         assert_eq!(repo_tasks.len(), 2, "list_change_tasks must show only the two adopted tasks, not the unlinked create_task one, got {listed}");
     }
 
+    /// User-reported (2026-09-10), the sharper version after a follow-up
+    /// correction: "the tasks.md checklist was visible in the spec, then
+    /// disappeared" after an agent called `create_task`, `create_agent_run`,
+    /// and pushed its own implementation work -- on the *same* repository
+    /// acting as both its own SPEC and IMPLEMENTATION repo (confirmed by
+    /// the user). The whole checklist section vanishing (not just the
+    /// per-task "adopted" sub-list) is a much narrower claim than the
+    /// first report suggested, and worth reproducing end to end over the
+    /// exact real surfaces (`create_task`, `create_agent_run`,
+    /// `adopt_spec_change`, then a real second git push through the real
+    /// `spec_import::import` path) rather than trusting the code-reading
+    /// analysis alone, since `replace_changes`'s own reconciliation logic
+    /// (matches existing tasks by `(section, number)`, explicitly protects
+    /// any row already referenced by `agent_task` from its own stale-row
+    /// delete) reads as correct and this test is what actually proves it.
+    #[tokio::test]
+    async fn mcp_task_activity_and_a_second_push_do_not_hide_an_already_visible_tasks_checklist() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        // Inlined rather than reusing `spec_lifecycle`'s own private
+        // `spec_import_deps`/`push_event` helpers -- this test lives in a
+        // sibling submodule that cannot see them, and they are each one
+        // line, not worth a cross-module visibility change for.
+        let deps = crate::spec_import::SpecImportDeps { git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), store: (*state.spec).clone() };
+        async fn push_event(repo_id: RepoId, r#ref: &str, old: &str, new: &str) -> Vec<u8> {
+            serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.as_uuid().to_string(), r#ref: r#ref.to_string(), old: old.to_string(), new: new.to_string() }).unwrap()
+        }
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Self-Spec Org", common::OrgSlug::new(format!("mcp_repro_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "mcp-repro-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-repro-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        let bare_path = state.storage.repo_dir(repo_id);
+
+        // The System this repository is its own whole SPEC for -- exactly
+        // the shape `ensure_system_for_repository`'s own doc describes,
+        // and what the user confirmed their own setup was.
+        let system_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(system_id, None, "Self-Spec System", common::OrgSlug::new(format!("mcp_repro_sys_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+        bind_and_invalidate(&state, system_id, "mcp-repro-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+
+        // A real working tree pushing straight to the bare repo on disk --
+        // the same "no HTTP auth needed for a filesystem push" shape
+        // `seed_bare_repo` uses, kept open across this whole test instead
+        // of a one-shot temp dir, since this test pushes twice.
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        let proposal_path = work.path().join("openspec/changes/repro-change/proposal.md");
+        std::fs::create_dir_all(proposal_path.parent().unwrap()).unwrap();
+        std::fs::write(&proposal_path, "# Reproduce the vanishing task\n\n## Why\nUser-reported repro.\n").unwrap();
+        let tasks_path = work.path().join("openspec/changes/repro-change/tasks.md");
+        std::fs::write(&tasks_path, "## 1. Implementation\n\n- [ ] 1.1 Do the thing\n- [ ] 1.2 Test the thing\n").unwrap();
+        // `adopt_spec_change` requires a real `repository_change` row for
+        // this repo, which only exists when `scope.yaml` declares it --
+        // this repo is its own whole System, so it declares itself.
+        let scope_path = work.path().join("openspec/changes/repro-change/scope.yaml");
+        std::fs::write(&scope_path, format!("repositories:\n  - repo_id: {repo_id}\n")).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "open the change with its tasks"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let first_sha = rev_parse(w, "HEAD").await;
+
+        assert!(matches!(
+            crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &"0".repeat(40), &first_sha).await).await,
+            crate::dlq::HandlerOutcome::Handled
+        ));
+        let before = deps.store.get_change(system_id.as_uuid(), "repro-change").await.unwrap().expect("the change must exist after its first push");
+        assert_eq!(before.tasks.len(), 2, "both tasks.md lines must be visible right after the push that added them, got {:?}", before.tasks);
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-repro-agent", "repro agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // The exact sequence reported: an ad-hoc create_task, then a
+        // create_agent_run.
+        let created = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "Ad-hoc queue task" })).await;
+        assert!(!(created["error"].is_object() || created["result"]["isError"] == serde_json::json!(true)), "create_task must succeed, got {created}");
+        let run = mcp_call_tool(&app, &session_id, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "test-harness" })).await;
+        assert!(!(run["error"].is_object() || run["result"]["isError"] == serde_json::json!(true)), "create_agent_run must succeed, got {run}");
+
+        // Also adopt the real tasks.md tasks, since a real agent working
+        // through them would -- proves the checklist survives with the
+        // adopted link in place too, not only in the unlinked case.
+        let adopted = mcp_call_tool(&app, &session_id, Some(&bearer), "adopt_spec_change", serde_json::json!({ "system_id": system_id.as_uuid(), "slug": "repro-change", "repo_id": repo_id.as_uuid() })).await;
+        assert!(!(adopted["error"].is_object() || adopted["result"]["isError"] == serde_json::json!(true)), "adopt_spec_change must succeed, got {adopted}");
+
+        // The agent's own "implementation" push -- an ordinary file
+        // change, nothing under openspec/changes/ in its own diff, landing
+        // directly on this repository's default branch (it is its own
+        // whole System, so there is no separate implementation repo to
+        // push to).
+        std::fs::write(work.path().join("src_placeholder.rs"), "// implementing task 1.1\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "implement task 1.1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let second_sha = rev_parse(w, "HEAD").await;
+        assert!(matches!(
+            crate::spec_import::import(&deps, &push_event(repo_id, "refs/heads/main", &first_sha, &second_sha).await).await,
+            crate::dlq::HandlerOutcome::Handled
+        ));
+
+        // The actual claim under test: the checklist must still be there,
+        // read exactly the way the spec page reads it -- both directly off
+        // the store and through the real MCP `get_spec_change` route.
+        let after = deps.store.get_change(system_id.as_uuid(), "repro-change").await.unwrap().expect("the change must still exist after the agent's own push");
+        assert_eq!(after.tasks.len(), 2, "the tasks.md checklist must not vanish after create_task/create_agent_run/adopt_spec_change plus an unrelated push, got {:?}", after.tasks);
+
+        let via_mcp = mcp_call_tool(&app, &session_id, Some(&bearer), "get_spec_change", serde_json::json!({ "system_id": system_id.as_uuid(), "slug": "repro-change" })).await;
+        let mcp_tasks = via_mcp["result"]["structuredContent"]["tasks"].as_array().unwrap_or_else(|| panic!("expected a tasks array, got {via_mcp}"));
+        assert_eq!(mcp_tasks.len(), 2, "get_spec_change (the same read the spec UI uses) must still show both tasks, got {via_mcp}");
+    }
+
+    /// User-reported (2026-09-10), the real root cause behind the "vanished
+    /// tasks" confusion once actual diagnostic data came back from a live
+    /// deployment: not data loss (the checklist test above already rules
+    /// that out) but authorization -- `list_spec_changes`/`get_spec_change`
+    /// returned "not authorized to read this System" for a caller who could
+    /// already read the exact same `openspec/changes/.../tasks.md` content
+    /// directly off the SPEC repository (`get_file_content` succeeded for
+    /// them), because System-org standing and SPEC-repository standing are
+    /// two independent grants and nothing carried one to the other. Proves
+    /// the fix: a caller with *only* repository-level Read (no binding on
+    /// the System org at all) can now read through the fallback, but a
+    /// Write action (`adopt_spec_change`) still refuses them -- repository
+    /// standing must never be enough to mint queue rows or start execution
+    /// against a System the caller has no direct grant on.
+    #[tokio::test]
+    async fn mcp_repo_read_falls_back_for_system_reads_but_never_for_system_writes() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        // The SPEC repository's own org -- the *only* grant this subject
+        // gets. Deliberately never bound on the System org below.
+        let repo_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(repo_org_id, None, "Repo-Only Org", common::OrgSlug::new(format!("mcp_fallback_repo_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, repo_org_id, "mcp-repo-only-agent", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("mcp-fallback-{}", Uuid::new_v4().simple())).unwrap(), Some(repo_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let system_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(system_id, None, "No Direct Grant System", common::OrgSlug::new(format!("mcp_fallback_sys_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+        state.system_repositories.add(system_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+        // No `bind_and_invalidate` on `system_id` at all -- the exact shape
+        // of the reported gap.
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-repo-only-agent", "repo-only agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // `list_spec_changes` needs no pre-existing change to prove the
+        // point: an empty-but-successful result already shows the
+        // authorization fallback let the call through at all.
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_spec_changes", serde_json::json!({ "system_id": system_id.as_uuid() })).await;
+        let listed_is_error = listed["error"].is_object() || listed["result"]["isError"] == serde_json::json!(true);
+        assert!(!listed_is_error, "list_spec_changes must succeed through the SPEC-repository read fallback with no System-org grant at all, got {listed}");
+
+        let adopt = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "adopt_spec_change",
+            serde_json::json!({ "system_id": system_id.as_uuid(), "slug": "no-such-change", "repo_id": repo_id.as_uuid() }),
+        )
+        .await;
+        let adopt_error = adopt["error"].is_object() || adopt["result"]["isError"] == serde_json::json!(true);
+        assert!(adopt_error, "adopt_spec_change (Write) must get no fallback from repository-only standing, got {adopt}");
+        let message = adopt["error"]["message"].as_str().or_else(|| adopt["result"]["content"][0]["text"].as_str()).unwrap_or_default();
+        assert!(message.contains("not authorized"), "the refusal must be the authorization message, not some other failure, got {adopt}");
+    }
+
     /// Backlog item 9: the full agent-facing loop over real MCP --
     /// create_task, list_open_tasks, claim_task, complete_task -- proving
     /// the queue is genuinely usable from the MCP surface the user

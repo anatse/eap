@@ -460,6 +460,16 @@ fn change_response(
 /// Authenticates and authorizes a System-scoped spec read. Unlike a
 /// repository-scoped spec read, there is no source repository in the URL:
 /// the System is the resource whose engineering model is being read.
+///
+/// **Falls back to `Read` on the System's own `SPEC` repository** when the
+/// direct System-org check fails -- the MCP-side twin,
+/// `crates/agentgw::AgentGateway::authorize_system_tool`, carries the full
+/// reasoning (a real deployment hit "not authorized to read this System"
+/// for a caller who could already `GET /repos/{spec_repo}/tree` the exact
+/// same `openspec/changes/...` content the read exposes, just parsed;
+/// System-org standing and SPEC-repository standing are independent grants
+/// with nothing carrying one to the other). Read only -- `authorize_system_
+/// write` below gets no such fallback.
 // Deliberate: same response shape as the sibling authorization helpers.
 #[allow(clippy::result_large_err)]
 async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id: OrgId) -> Result<Claims, Response> {
@@ -472,8 +482,25 @@ async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id:
         )
             .into_response());
     }
-    state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Read).await.map_err(authn::forbidden)?;
-    Ok(claims)
+    if state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Read).await.is_ok() {
+        return Ok(claims);
+    }
+    if let Ok(members) = state.system_repositories.list_for_system(system_id).await {
+        let spec_repo = members.iter().find(|m| m.role == SystemRepositoryRole::Spec);
+        if let Some(spec_repo) = spec_repo {
+            if state.authorizer.enforce(&claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok() {
+                return Ok(claims);
+            }
+        }
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        format!(
+            "not authorized to read System {:?} ({system_id}) -- grant read on this org via a role binding, or on its SPEC repository; POST /orgs's own bootstrap grant covers only whoever created the System",
+            org.slug.as_str()
+        ),
+    )
+        .into_response())
 }
 
 // Adoption creates queue rows and advances execution state, so it needs the

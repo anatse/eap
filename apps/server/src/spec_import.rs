@@ -775,6 +775,59 @@ mod tests {
         assert_eq!(stored.capabilities.len(), 1, "the default branch's own projection must be untouched by a non-default push");
     }
 
+    /// User-reported (2026-09-10): "tasks in the spec were visible, then
+    /// disappeared" after an agent adopted tasks and started implementing
+    /// them. Reproduces the exact shape: a change's `tasks.md` is pushed
+    /// and its tasks are visible, then a *second, unrelated* push lands on
+    /// the SPEC repository's own default branch (the shape a real agent's
+    /// implementation commit takes when this repository is its own whole
+    /// System, per this platform's own convention) -- proving whether the
+    /// wholesale `replace_changes` every push triggers (`import`'s own
+    /// doc: every default-branch push re-reads *all* of
+    /// `openspec/changes/` at the new tip, not just what the diff touched)
+    /// silently drops an untouched change's tasks, or correctly re-parses
+    /// and keeps them.
+    #[tokio::test]
+    async fn an_unrelated_push_to_the_spec_repos_default_branch_does_not_drop_an_untouched_changes_tasks() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (deps, repo_id, bare_path, work) = setup().await;
+        let system_id = OrgId::generate();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id.as_uuid())
+            .bind(format!("system-{system_id}"))
+            .bind(system_id.as_uuid().simple().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        deps.system_repositories.add(system_id, repo_id, SystemRepositoryRole::Spec).await.unwrap();
+
+        let proposal = "# Reproduce the vanishing task\n\n## Why\nUser-reported repro.\n";
+        let tasks = "## 1. Implementation\n\n- [ ] 1.1 Do the thing\n- [ ] 1.2 Test the thing\n";
+        let first_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/changes/repro-tasks-disappear/proposal.md", Some(proposal)), ("openspec/changes/repro-tasks-disappear/tasks.md", Some(tasks))],
+            "open the change with its tasks",
+        )
+        .await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &first_sha)).await, HandlerOutcome::Handled));
+
+        let before = deps.store.get_change(system_id.as_uuid(), "repro-tasks-disappear").await.unwrap().expect("the change must exist after its first push");
+        assert_eq!(before.tasks.len(), 2, "both tasks.md lines must be visible right after the push that added them, got {:?}", before.tasks);
+
+        // The unrelated second push -- nothing under openspec/changes/ in
+        // its own diff, the shape a real agent's own implementation commit
+        // takes when this repository is its own whole System (implementing
+        // task 1.1 touches application code, not the change's own tasks.md).
+        let second_sha = commit_and_push_files(&work, &bare_path, "main", &[("src/unrelated.rs", Some("// implementing task 1.1\n"))], "implement task 1.1").await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &first_sha, &second_sha)).await, HandlerOutcome::Handled));
+
+        let after = deps.store.get_change(system_id.as_uuid(), "repro-tasks-disappear").await.unwrap().expect("the change must still exist after an unrelated push");
+        assert_eq!(after.tasks.len(), 2, "an unrelated push must not drop an untouched change's own tasks -- got {:?}", after.tasks);
+        assert_eq!(after.tasks, before.tasks, "the tasks themselves must be unchanged by an unrelated push, not just non-empty");
+    }
+
     #[tokio::test]
     async fn deleting_a_branch_is_a_no_op() {
         let (deps, repo_id, bare_path, work) = setup().await;
