@@ -3597,7 +3597,7 @@ fn default_true() -> bool {
 /// the moment it becomes relevant, without it needing to already know a
 /// second tool exists) and `allocate_requirement_ids`'s own tool doc (for
 /// an agent that lands there directly, e.g. from a link in this text).
-const SPEC_AUTHORING_NOTES: &str = "Before writing a new '### Requirement:' heading in any openspec/specs/<capability>/spec.md or openspec/changes/<slug>/specs/<capability>/spec.md delta, call allocate_requirement_ids(system_id, prefix, count) and use the real ids it returns -- never hand-write one. Format: '<!-- id: REQ-<PREFIX>-<NNN> -->' (PREFIX is your capability's own short upper-case tag, e.g. REL for release-management; NNN is zero-padded to at least 3 digits and always supplied by allocate_requirement_ids, never chosen by hand). Placement matters as much as format: the id comment must be the first line of the requirement's own body, directly under its '### Requirement: <name>' heading and before that requirement's first '#### Scenario:' line -- a comment placed after a Scenario heading attaches to that scenario instead, silently, not to the requirement above it. A missing or malformed id does not fail the push (the platform still projects the requirement, under a temporary key, so you can fix it in a follow-up commit) but wastes a round trip an upfront allocate_requirement_ids call avoids entirely.";
+const SPEC_AUTHORING_NOTES: &str = "Before writing a new '### Requirement:' heading in any openspec/specs/<capability>/spec.md or openspec/changes/<slug>/specs/<capability>/spec.md delta, call allocate_requirement_ids(system_id, prefix, count) and use the real ids it returns -- never hand-write one. Format: '<!-- id: REQ-<PREFIX>-<NNN> -->' (PREFIX is your capability's own short upper-case tag, e.g. REL for release-management; NNN is zero-padded to at least 3 digits and always supplied by allocate_requirement_ids, never chosen by hand). Placement matters as much as format: the id comment must be the first line of the requirement's own body, directly under its '### Requirement: <name>' heading and before that requirement's first '#### Scenario:' line -- a comment placed after a Scenario heading attaches to that scenario instead, silently, not to the requirement above it. A missing or malformed id does not fail the push (the platform still projects the requirement, under a temporary key, so you can fix it in a follow-up commit) but wastes a round trip an upfront allocate_requirement_ids call avoids entirely. Separately, for tracking implementation work: push openspec/changes/<slug>/tasks.md as real git content ('- [ ] 1.1 some text', optionally grouped under '## <heading>' lines) via propose_file_change, then call adopt_spec_change for each implementation repository to turn those checklist lines into a claimable, linked agent_task queue -- create_task makes a plain, UNLINKED task that never appears under a tasks.md line in the spec view no matter what you name it; only adopt_spec_change creates the link.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EnsureSystemForRepositoryParams {
@@ -5231,7 +5231,30 @@ impl AgentGateway {
     /// that repository's lifecycle row into `IN_PROGRESS` in the same user
     /// action. Claiming and completing remain the queue's existing atomic
     /// operations.
-    #[tool(name = "adopt_spec_change", description = "Adopt a System change into one repository's agent task queue and start its execution")]
+    ///
+    /// User-reported (2026-09-10): an agent called `create_task` to add
+    /// tasks, then `create_agent_run` to start work, and the plain-queue
+    /// tasks it created never showed up under the change's own checklist in
+    /// the spec view -- because they never could. **This is the tool that
+    /// populates that checklist's own "adopted" queue; `create_task` is a
+    /// different, deliberately unlinked concept and cannot do it (see that
+    /// tool's own doc for the full contrast).** Reads its source tasks from
+    /// `openspec/changes/<slug>/tasks.md` **as already-pushed git content**
+    /// (`- [ ] 1.1 some text` / `- [x] done text`, optionally grouped under
+    /// `## <heading>` lines, `crates/spec::change::parse_tasks`'s own
+    /// format) -- it does not invent tasks, it turns real checklist lines
+    /// already in the repository into a claimable queue, one `agent_task`
+    /// row per line, each carrying `spec_change_task_id` (what makes it
+    /// show up nested under its own checklist line in the spec UI/
+    /// `get_spec_change`'s own `tasks[].id`). Fails with a clear message
+    /// ("the change has no tasks to adopt") if `tasks.md` has no checklist
+    /// lines yet -- push one via `propose_file_change` first, then call
+    /// this. Idempotent: adopting the same repository/change pair twice
+    /// does not duplicate rows.
+    #[tool(
+        name = "adopt_spec_change",
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work."
+    )]
     async fn adopt_spec_change(
         &self,
         Parameters(params): Parameters<AdoptSpecChangeParams>,
@@ -8057,7 +8080,23 @@ impl AgentGateway {
     /// the same standing `open_merge_request`/`record_decision` need to
     /// propose *their* own new rows: nothing about creating a queue
     /// entry touches git state.
-    #[tool(name = "create_task", description = "Add a task to a repository's agent task queue")]
+    ///
+    /// **Deliberately unlinked from any System change or `tasks.md`**
+    /// (user-reported confusion, 2026-09-10, this doc exists because of
+    /// it): a task created here has no `spec_change_task_id` and this
+    /// tool has no parameter that could set one, so it can never appear
+    /// nested under a checklist line in the spec view no matter what its
+    /// title says -- it is a plain, ad-hoc queue entry, the right tool
+    /// for work that isn't tracked in any change's own `tasks.md` at all.
+    /// If the goal is instead to work through a change's own
+    /// already-pushed `tasks.md` checklist as a claimable queue, call
+    /// `adopt_spec_change` for that repository/change once -- it bulk-
+    /// creates the linked tasks from the real file, this tool does not
+    /// and cannot retrofit that link onto a task it already created.
+    #[tool(
+        name = "create_task",
+        description = "Add a plain, ad-hoc task to a repository's agent task queue -- NOT linked to any System change or tasks.md checklist (no field here can set that link). To work through a change's own already-pushed tasks.md as a claimable queue instead, call adopt_spec_change, which creates the properly linked tasks in one call."
+    )]
     async fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);

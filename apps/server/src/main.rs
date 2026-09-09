@@ -19147,6 +19147,152 @@ mod tests {
         assert_eq!(after_rejections["result"]["structuredContent"]["ids"], serde_json::json!(["REQ-REL-005"]), "got {after_rejections}");
     }
 
+    /// User-reported (2026-09-10): an agent called `create_task` to add
+    /// tasks, then `create_agent_run`, and the tasks it created never
+    /// showed up under the change's own `tasks.md` checklist in the spec
+    /// view. Proves the actual mechanism, at the MCP transport an agent
+    /// really uses, not just at `crates/metadata::agent_task`'s own
+    /// already-thorough unit-test layer (`adopt_is_idempotent_and_keeps_
+    /// both_traceability_links`, which this test's seeding directly
+    /// mirrors -- same raw-SQL seed for `spec_change`/`spec_change_task`/
+    /// `repository_change`, since going through a real git push and
+    /// waiting for the async spec importer would only re-prove parsing
+    /// this codebase's own `spec_import.rs` tests already cover): a task
+    /// from `create_task` carries no `spec_change_task_id` no matter what
+    /// it's titled, and only `adopt_spec_change` produces the linked rows
+    /// `list_change_tasks`/`get_spec_change` (and the spec UI) key off.
+    #[tokio::test]
+    async fn mcp_create_task_is_never_linked_to_a_spec_change_but_adopt_spec_change_links_it() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let implementation_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(implementation_org_id, None, "Impl Org", common::OrgSlug::new(format!("mcp_adopt_impl_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, implementation_org_id, "mcp-adopt-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let implementation_repo = RepoId::generate();
+        state.git_backend.create_repo(implementation_repo).await.unwrap();
+        state
+            .metadata
+            .create_repository(
+                implementation_repo,
+                common::RepoPath::new(format!("mcp-adopt-impl-{}", Uuid::new_v4().simple())).unwrap(),
+                Some(implementation_org_id.as_uuid()),
+                "/tmp/unused",
+            )
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(implementation_repo)).await;
+
+        // The System org and its spec_change/spec_change_task/
+        // repository_change rows -- the same shape a real tasks.md push
+        // plus a real spec-importer pass would leave behind, seeded
+        // directly (see this test's own doc for why).
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("adoption-system-{system_id}"))
+            .bind(format!("mcp_adopt_sys_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, common::OrgId::new(system_id), "mcp-adopt-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        // `spec_change.repo_id` FKs into `spec_source` (the SPEC
+        // repository a change was authored in) -- the implementation
+        // repository doubles as its own SPEC repository here, the same
+        // "a repo can be its own whole System" shape this platform's own
+        // repo uses (no separate spec-only repo needed for this test).
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(implementation_repo.as_uuid())
+            .bind(system_id)
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(implementation_repo.as_uuid())
+            .bind("mcp-adopt-change")
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (number, text, position) in [("1.1", "Implement the API", 0), ("1.2", "Add the regression test", 1)] {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Implementation', $3, $4, false, $5)")
+                .bind(Uuid::new_v4())
+                .bind(spec_change_id)
+                .bind(number)
+                .bind(text)
+                .bind(position)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(implementation_repo.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mcp-adopt-agent", "adopt agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // `create_task`: a plain, ad-hoc task -- proves it never links to
+        // the spec change no matter what, the exact confusion reported.
+        let created = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": implementation_repo.as_uuid(), "title": "An unrelated ad-hoc task" }),
+        )
+        .await;
+        assert_eq!(
+            created["result"]["structuredContent"]["spec_change_task_id"],
+            serde_json::Value::Null,
+            "create_task must never produce a spec-linked task, got {created}"
+        );
+
+        // `adopt_spec_change`: the real fix -- bulk-creates the linked
+        // tasks from the (here, seeded-as-if-pushed) tasks.md content.
+        let adopted = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "adopt_spec_change",
+            serde_json::json!({ "system_id": system_id, "slug": "mcp-adopt-change", "repo_id": implementation_repo.as_uuid() }),
+        )
+        .await;
+        let adopted_tasks = adopted["result"]["structuredContent"]["tasks"].as_array().unwrap_or_else(|| panic!("expected a tasks array, got {adopted}"));
+        assert_eq!(adopted_tasks.len(), 2, "both tasks.md lines must be adopted, got {adopted}");
+        assert!(
+            adopted_tasks.iter().all(|task| !task["spec_change_task_id"].is_null()),
+            "every adopted task must carry its own spec_change_task_id, got {adopted}"
+        );
+
+        // `list_change_tasks`: the read path an agent/coordinator actually
+        // polls -- must show exactly the two adopted (linked) tasks for
+        // this repository, not the earlier unrelated one.
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_change_tasks", serde_json::json!({ "system_id": system_id, "slug": "mcp-adopt-change" })).await;
+        let repositories = listed["result"]["structuredContent"]["repositories"].as_array().unwrap_or_else(|| panic!("expected a repositories array, got {listed}"));
+        assert_eq!(repositories.len(), 1);
+        let repo_tasks = repositories[0]["tasks"].as_array().unwrap();
+        assert_eq!(repo_tasks.len(), 2, "list_change_tasks must show only the two adopted tasks, not the unlinked create_task one, got {listed}");
+    }
+
     /// Backlog item 9: the full agent-facing loop over real MCP --
     /// create_task, list_open_tasks, claim_task, complete_task -- proving
     /// the queue is genuinely usable from the MCP surface the user
