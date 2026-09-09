@@ -921,6 +921,26 @@ impl AgentGateway {
     /// just like the REST change routes. A change may name repositories the
     /// caller cannot independently write, so checking one implementation
     /// repository here would be both too broad and the wrong boundary.
+    ///
+    /// **User-reported (2026-09-10), diagnosed against a real deployment**:
+    /// a caller with real, working `Read` on a System's own `SPEC`-role
+    /// repository (`get_file_content` on `openspec/changes/<slug>/tasks.md`
+    /// already succeeds for them) still got "not authorized to read this
+    /// System" from every read-only spec tool -- System-org standing and
+    /// SPEC-repository standing are two genuinely independent grants
+    /// (`ensure_system_for_repository`'s own doc: a System's own org node
+    /// may be a disconnected root with only its creator on it), and nothing
+    /// carried one to the other. For a **read**, the repository grant is
+    /// not a weaker signal than a dedicated System-org one: everything a
+    /// read-only spec tool projects is already visible to that caller one
+    /// `get_file_content` call away, just unparsed -- so a caller who fails
+    /// the direct System-org check falls back to `Read` on the System's own
+    /// bound `SPEC` repository before being refused. **Read only.** A
+    /// `Write` action (`adopt_spec_change`, `create_workspace`,
+    /// `open_change_set`) durably changes System-level state and gets no
+    /// such fallback -- repository standing alone must never be enough to
+    /// mint queue rows or start execution against a System that caller has
+    /// no direct grant on.
     async fn authorize_system_tool(&self, claims: &Claims, system_id: Uuid, action: Action, tool: &str) -> Result<(), McpError> {
         let org = self
             .organizations
@@ -930,11 +950,27 @@ impl AgentGateway {
         if org.kind != metadata::OrgKind::System {
             return Err(McpError::invalid_request("system_id must identify an ORGANIZATION with kind SYSTEM", None));
         }
-        self.authorizer
-            .enforce(claims, Resource::Organization(OrgId::new(system_id)), action)
-            .await
-            .map_err(|_| McpError::invalid_request(format!("not authorized to {} this System", action.as_str()), None))?;
-        self.check_tool_allowed(claims, tool)
+        if self.authorizer.enforce(claims, Resource::Organization(OrgId::new(system_id)), action).await.is_ok() {
+            return self.check_tool_allowed(claims, tool);
+        }
+        if action == Action::Read {
+            if let Ok(members) = self.system_repositories.list_for_system(OrgId::new(system_id)).await {
+                let spec_repo = members.iter().find(|m| m.role == SystemRepositoryRole::Spec);
+                if let Some(spec_repo) = spec_repo {
+                    if self.authorizer.enforce(claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok() {
+                        return self.check_tool_allowed(claims, tool);
+                    }
+                }
+            }
+        }
+        Err(McpError::invalid_request(
+            format!(
+                "not authorized to {action} System {slug:?} ({system_id}) -- grant {action} on this org via a role binding, or (for a read) on its SPEC repository; ensure_system_for_repository's own bootstrap grant covers only whoever created the System",
+                action = action.as_str(),
+                slug = org.slug.as_str(),
+            ),
+            None,
+        ))
     }
 
     /// A branch/tag short name, a full `refs/heads/...` name, or a raw
