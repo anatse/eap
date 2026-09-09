@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { AlertCircle, AlertTriangle, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, FileWarning, GitCommit, History, Layers, ListChecks, LoaderCircle, ScrollText, Search as SearchIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import {
   type SpecCapabilityInfo,
   type SpecCapabilitySummaryInfo,
@@ -26,7 +26,10 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// Task 9a-8: the first (and, for a repo carrying no specs, only) view of
@@ -146,6 +149,34 @@ export function RepoSpecPage() {
 
 function shortSha(sha: string): string {
   return sha.slice(0, 10);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/// A plain client-side substring highlight for the search box below --
+/// unlike `SearchPage`'s `HighlightedSnippet`, there are no backend-supplied
+/// byte ranges here (this filters already-loaded projection data, not a
+/// ranked search-index hit), so this just wraps every case-insensitive
+/// occurrence of `query` in `<mark>`.
+function highlightMatches(text: string, query: string): ReactNode {
+  if (!query) return text;
+  const parts = text.split(new RegExp(`(${escapeRegExp(query)})`, "gi"));
+  if (parts.length === 1) return text;
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.toLowerCase() === query.toLowerCase() ? (
+          <mark key={i} className="rounded-sm bg-yellow-200 px-0.5 text-foreground dark:bg-yellow-500/40">
+            {part}
+          </mark>
+        ) : (
+          <span key={i}>{part}</span>
+        )
+      )}
+    </>
+  );
 }
 
 /// Task 9a-8 follow-up (user-reported, 2026-09-08): an external agent hit
@@ -331,8 +362,41 @@ function FindingsSection({ findings }: { findings: SpecFindingInfo[] }) {
   );
 }
 
+/// User-reported (2026-09-09): a repo with several capabilities and a long
+/// change history had no way to jump straight to what matters -- only
+/// scrolling. `q` searches both sections at once (capability/requirement/
+/// scenario text below, change slug/title in `SpecChangeHistory`); the
+/// status filters live inside `SpecChangeHistory` itself since neither axis
+/// (archived vs. active, task progress) applies to capabilities, which are
+/// always "current".
 function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
   const { t } = useTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const query = searchParams.get("q") ?? "";
+  const normalizedQuery = query.trim().toLowerCase();
+
+  function setQuery(next: string) {
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        if (next.trim()) params.set("q", next);
+        else params.delete("q");
+        return params;
+      },
+      { replace: true }
+    );
+  }
+
+  // Each `CapabilityCard` decides for itself whether it matches `query`
+  // (its own summary fields instantly, its lazily-fetched requirement/
+  // scenario bodies once loaded) and reports the verdict back here, since
+  // a real full-text match needs the requirement bodies this page
+  // otherwise only loads on manual expand. Reset on every new query so a
+  // stale "no match" from the previous search doesn't linger.
+  const [capabilityMatch, setCapabilityMatch] = useState<Record<string, boolean>>({});
+  useEffect(() => setCapabilityMatch({}), [normalizedQuery]);
+  const allCapabilitiesResolved = normalizedQuery.length === 0 || Object.keys(capabilityMatch).length === spec.capabilities.length;
+  const noCapabilityMatches = normalizedQuery.length > 0 && allCapabilitiesResolved && !Object.values(capabilityMatch).some(Boolean);
 
   return (
     <div className="flex flex-col gap-4">
@@ -340,7 +404,17 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
 
       <FindingsSection findings={spec.findings} />
 
-      <SpecChangeHistory systemId={spec.system_id} />
+      <div className="relative">
+        <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t("repo_spec_page.search_placeholder")}
+          className="pl-8"
+        />
+      </div>
+
+      <SpecChangeHistory systemId={spec.system_id} query={normalizedQuery} />
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center gap-1.5 text-sm font-medium">
@@ -354,8 +428,15 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
         ) : (
           <div className="flex flex-col gap-3">
             {spec.capabilities.map((capability) => (
-              <CapabilityCard key={capability.key} repoId={repoId} summary={capability} />
+              <CapabilityCard
+                key={capability.key}
+                repoId={repoId}
+                summary={capability}
+                query={normalizedQuery}
+                onMatchChange={(key, matches) => setCapabilityMatch((prev) => (prev[key] === matches ? prev : { ...prev, [key]: matches }))}
+              />
             ))}
+            {noCapabilityMatches && <NoSearchMatches query={query} />}
           </div>
         )}
       </div>
@@ -363,12 +444,68 @@ function SpecProjection({ repoId, spec }: { repoId: string; spec: SpecInfo }) {
   );
 }
 
+function NoSearchMatches({ query }: { query: string }) {
+  const { t } = useTranslation();
+  return (
+    <Card className="px-4 py-8 text-center text-sm text-muted-foreground">
+      {t("repo_spec_page.no_search_matches", { query })}
+    </Card>
+  );
+}
+
+const ARCHIVED_FILTERS = ["all", "active", "archived"] as const;
+type ArchivedFilter = (typeof ARCHIVED_FILTERS)[number];
+
+const TASK_STATUS_FILTERS = ["all", "not_started", "in_progress", "completed"] as const;
+type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
+
 /// The first UI surface for the System-level change projection. A repository
 /// may show the current requirements while the history belongs to its System,
 /// so absence of `system_id` is an explicit repository-scoped state rather
 /// than a failed request.
-function SpecChangeHistory({ systemId }: { systemId: string | null }) {
+///
+/// `query` comes from `SpecProjection`'s single search box (already
+/// lowercased) and matches against slug/title only -- the summary fields
+/// this list already has loaded, not a change's full proposal/tasks/deltas
+/// text (those load lazily per row on expand; deep-searching every change
+/// in a long, growing archive up front would be a much heavier fetch than
+/// the small, fairly static capability list `CapabilityCard` does this
+/// for). The two status filters (archived vs. active, task progress) are
+/// the ones this row already renders a badge for -- both are plain
+/// client-side filters since `getSpecChanges` already returns the whole
+/// history in one call.
+function SpecChangeHistory({ systemId, query }: { systemId: string | null; query: string }) {
   const { t } = useTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const archivedParam = searchParams.get("status");
+  const archivedFilter: ArchivedFilter = (ARCHIVED_FILTERS as readonly string[]).includes(archivedParam ?? "") ? (archivedParam as ArchivedFilter) : "all";
+  const taskStatusParam = searchParams.get("task_status");
+  const taskStatusFilter: TaskStatusFilter = (TASK_STATUS_FILTERS as readonly string[]).includes(taskStatusParam ?? "") ? (taskStatusParam as TaskStatusFilter) : "all";
+
+  function setArchivedFilter(next: ArchivedFilter) {
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        if (next === "all") params.delete("status");
+        else params.set("status", next);
+        return params;
+      },
+      { replace: true }
+    );
+  }
+
+  function setTaskStatusFilter(next: TaskStatusFilter) {
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        if (next === "all") params.delete("task_status");
+        else params.set("task_status", next);
+        return params;
+      },
+      { replace: true }
+    );
+  }
+
   const [changes, setChanges] = useState<SpecChangeSummaryInfo[] | null>(null);
   const [agentActivity, setAgentActivity] = useState<AgentActivityEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -410,11 +547,48 @@ function SpecChangeHistory({ systemId }: { systemId: string | null }) {
     };
   }, [systemId]);
 
+  const filteredChanges = useMemo(() => {
+    if (!changes) return null;
+    return changes.filter((change) => {
+      if (archivedFilter === "active" && change.archived_at) return false;
+      if (archivedFilter === "archived" && !change.archived_at) return false;
+      if (taskStatusFilter !== "all" && getChangeTaskProgress(change).kind !== taskStatusFilter) return false;
+      if (query && !change.slug.toLowerCase().includes(query) && !(change.title ?? "").toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [changes, archivedFilter, taskStatusFilter, query]);
+
+  const filtersActive = archivedFilter !== "all" || taskStatusFilter !== "all" || query.length > 0;
+
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-1.5 text-sm font-medium">
-        <History className="size-4 text-muted-foreground" />
-        {t("repo_spec_page.change_history")}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1.5 text-sm font-medium">
+          <History className="size-4 text-muted-foreground" />
+          {t("repo_spec_page.change_history")}
+        </div>
+        {changes !== null && changes.length > 0 && (
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Tabs value={archivedFilter} onValueChange={(v) => setArchivedFilter(v as ArchivedFilter)}>
+              <TabsList>
+                <TabsTrigger value="all">{t("repo_spec_page.filter_status_all")}</TabsTrigger>
+                <TabsTrigger value="active">{t("repo_spec_page.active")}</TabsTrigger>
+                <TabsTrigger value="archived">{t("repo_spec_page.archived")}</TabsTrigger>
+              </TabsList>
+            </Tabs>
+            <Select value={taskStatusFilter} onValueChange={(v) => setTaskStatusFilter(v as TaskStatusFilter)}>
+              <SelectTrigger size="sm" className="w-auto text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("repo_spec_page.filter_task_status_all")}</SelectItem>
+                <SelectItem value="not_started">{t("repo_spec_page.tasks_not_started")}</SelectItem>
+                <SelectItem value="in_progress">{t("repo_spec_page.tasks_in_progress")}</SelectItem>
+                <SelectItem value="completed">{t("repo_spec_page.tasks_completed")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
       </div>
       {!systemId ? (
         <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_system_history")}</Card>
@@ -429,16 +603,20 @@ function SpecChangeHistory({ systemId }: { systemId: string | null }) {
         </Card>
       ) : changes.length === 0 ? (
         <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_changes")}</Card>
+      ) : filteredChanges && filteredChanges.length === 0 && filtersActive ? (
+        query ? <NoSearchMatches query={query} /> : <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_filtered_changes")}</Card>
       ) : (
         <div className="flex flex-col gap-2">
-          {changes.map((change) => <SpecChangeRow key={change.slug} systemId={systemId} change={change} agentActivity={agentActivity} />)}
+          {(filteredChanges ?? changes).map((change) => (
+            <SpecChangeRow key={change.slug} systemId={systemId} change={change} agentActivity={agentActivity} query={query} />
+          ))}
         </div>
       )}
     </div>
   );
 }
 
-function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; change: SpecChangeSummaryInfo; agentActivity: AgentActivityEntry[] }) {
+function SpecChangeRow({ systemId, change, agentActivity, query = "" }: { systemId: string; change: SpecChangeSummaryInfo; agentActivity: AgentActivityEntry[]; query?: string }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<SpecChangeInfo | null>(null);
@@ -514,8 +692,8 @@ function SpecChangeRow({ systemId, change, agentActivity }: { systemId: string; 
       <button type="button" onClick={() => setExpanded((value) => !value)} className="flex w-full flex-wrap items-center gap-2 text-left">
         {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
         <ChangeTaskProgressIcon progress={taskProgress} />
-        <span className="font-mono text-xs text-muted-foreground">{change.slug}</span>
-        <span className="font-medium">{change.title ?? change.slug}</span>
+        <span className="font-mono text-xs text-muted-foreground">{highlightMatches(change.slug, query)}</span>
+        <span className="font-medium">{highlightMatches(change.title ?? change.slug, query)}</span>
         <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
         <ChangeTaskProgressBadge progress={taskProgress} />
         <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
@@ -820,14 +998,38 @@ function SpecChangeDetail({
   );
 }
 
-function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapabilitySummaryInfo }) {
+/// `query` is the parent's already-lowercased search string ("" when no
+/// search is active). A capability matches on its own summary fields
+/// instantly, or on any requirement/scenario body once fetched -- which
+/// this card fetches proactively while searching (not only on manual
+/// expand) so text search actually reaches requirement/scenario content,
+/// not just the capability's own title/purpose. `onMatchChange` reports
+/// the verdict up to `SpecProjection` once it's known, so the page can
+/// show a single "nothing matched" state once every capability has
+/// reported rather than per-card.
+function CapabilityCard({
+  repoId,
+  summary,
+  query,
+  onMatchChange,
+}: {
+  repoId: string;
+  summary: SpecCapabilitySummaryInfo;
+  query: string;
+  onMatchChange?: (key: string, matches: boolean) => void;
+}) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<SpecCapabilityInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const summaryMatches =
+    query.length > 0 &&
+    (summary.key.toLowerCase().includes(query) || (summary.title ?? "").toLowerCase().includes(query) || (summary.purpose ?? "").toLowerCase().includes(query));
+  const searching = query.length > 0 && !summaryMatches;
+
   useEffect(() => {
-    if (!expanded || detail !== null || error !== null) return;
+    if ((!expanded && !searching) || detail !== null || error !== null) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -845,12 +1047,35 @@ function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapa
     return () => {
       cancelled = true;
     };
-    // Deliberately keyed only by `expanded`/`repoId`/`summary.key`: `detail`
-    // and `error` are set *by* this effect, so including them would either
-    // do nothing (they're checked in the guard above) or, if the guard were
+    // Deliberately keyed only by `expanded`/`searching`/`repoId`/`summary.key`:
+    // `detail`/`error` are set *by* this effect, so including them would
+    // either do nothing (checked in the guard above) or, if the guard were
     // dropped, would refetch forever the moment either one is set.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expanded, repoId, summary.key]);
+  }, [expanded, searching, repoId, summary.key]);
+
+  const detailMatches =
+    query.length > 0 &&
+    (detail?.requirements.some(
+      (r) => r.id.toLowerCase().includes(query) || r.name.toLowerCase().includes(query) || r.text.toLowerCase().includes(query) || r.scenarios.some((s) => s.name.toLowerCase().includes(query) || s.text.toLowerCase().includes(query))
+    ) ??
+      false);
+  const matches = query.length === 0 || summaryMatches || detailMatches;
+  const pending = searching && detail === null && error === null;
+
+  useEffect(() => {
+    if (query.length === 0 || pending) return;
+    onMatchChange?.(summary.key, matches);
+    // `onMatchChange` is a fresh closure from the parent every render;
+    // including it would re-report (harmlessly, but pointlessly) on every
+    // unrelated parent re-render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, pending, matches, summary.key]);
+
+  if (query.length > 0 && pending) return <Skeleton className="h-16 w-full rounded-lg" />;
+  if (query.length > 0 && !matches) return null;
+
+  const effectiveExpanded = expanded || (query.length > 0 && matches);
 
   return (
     <Card className="p-4">
@@ -859,18 +1084,18 @@ function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapa
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full flex-wrap items-center gap-2 text-left"
       >
-        {expanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
+        {effectiveExpanded ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
         <span className="font-mono text-xs text-muted-foreground" title={t("repo_spec_page.code")}>
-          {summary.key}
+          {highlightMatches(summary.key, query)}
         </span>
-        <span className="font-medium">{summary.title ?? summary.key}</span>
+        <span className="font-medium">{highlightMatches(summary.title ?? summary.key, query)}</span>
         <Badge variant="outline" className="ml-auto text-[10px]">
           {t("repo_spec_page.requirement_count", { count: summary.requirement_count })}
         </Badge>
       </button>
-      {summary.purpose && <p className="mt-2 text-xs text-muted-foreground">{summary.purpose}</p>}
+      {summary.purpose && <p className="mt-2 text-xs text-muted-foreground">{highlightMatches(summary.purpose, query)}</p>}
 
-      {expanded && (
+      {effectiveExpanded && (
         <div className="mt-3 flex flex-col gap-2 border-t pt-3">
           {error && (
             <Alert variant="destructive">
@@ -887,7 +1112,7 @@ function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapa
             (detail.requirements.length === 0 ? (
               <p className="text-xs text-muted-foreground">{t("repo_spec_page.no_requirements_declared")}</p>
             ) : (
-              detail.requirements.map((requirement) => <RequirementRow key={requirement.id} requirement={requirement} />)
+              detail.requirements.map((requirement) => <RequirementRow key={requirement.id} requirement={requirement} query={query} />)
             ))}
         </div>
       )}
@@ -900,22 +1125,22 @@ function CapabilityCard({ repoId, summary }: { repoId: string; summary: SpecCapa
 /// brief §3) -- rendered with a visibly distinct badge/border rather than
 /// as though it were an ordinary `REQ-...` id, so nobody mistakes a
 /// provisional key for a stable one worth referencing elsewhere.
-function RequirementRow({ requirement }: { requirement: SpecRequirementInfo }) {
+function RequirementRow({ requirement, query = "" }: { requirement: SpecRequirementInfo; query?: string }) {
   const { t } = useTranslation();
   return (
     <div className={`rounded-lg border p-3 ${requirement.is_stable ? "" : "border-dashed border-amber-500/60 bg-amber-500/5"}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-xs" title={requirement.id}>
-          {requirement.id}
+          {highlightMatches(requirement.id, query)}
         </span>
         {!requirement.is_stable && (
           <Badge variant="secondary" className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-400">
             {t("repo_spec_page.provisional_id")}
           </Badge>
         )}
-        <span className="font-medium">{requirement.name}</span>
+        <span className="font-medium">{highlightMatches(requirement.name, query)}</span>
       </div>
-      <p className="mt-1 text-xs text-muted-foreground">{requirement.text}</p>
+      <p className="mt-1 text-xs text-muted-foreground">{highlightMatches(requirement.text, query)}</p>
 
       {requirement.scenarios.length > 0 && (
         <div className="mt-2 flex flex-col gap-1.5 border-t pt-2">
@@ -926,8 +1151,8 @@ function RequirementRow({ requirement }: { requirement: SpecRequirementInfo }) {
           <ul className="flex flex-col gap-1.5">
             {requirement.scenarios.map((scenario, i) => (
               <li key={i} className="text-xs">
-                <span className="font-medium">{scenario.name}</span>
-                <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap rounded bg-muted/50 p-1.5 font-mono text-[11px]">{scenario.text}</pre>
+                <span className="font-medium">{highlightMatches(scenario.name, query)}</span>
+                <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap rounded bg-muted/50 p-1.5 font-mono text-[11px]">{highlightMatches(scenario.text, query)}</pre>
               </li>
             ))}
           </ul>
