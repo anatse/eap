@@ -1297,8 +1297,16 @@ pub async fn submit_review(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, repo_id, mr_id).await {
-        return error_response(e);
+    let mr = match get_owned(&state, repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
+    // A review only means something while the MR is still open for it --
+    // once it's merged or closed the decision it would record no longer
+    // has anywhere to land, same reasoning `merge_into`/`close` already
+    // apply to every other post-terminal transition attempt.
+    if mr.status != MergeRequestStatus::Open {
+        return error_response(Error::Conflict(format!("merge request {mr_id} is not open")));
     }
     let review_state = match ReviewState::parse(&req.state) {
         Ok(s) => s,

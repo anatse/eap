@@ -11399,6 +11399,10 @@ mod tests {
 
             let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
             assert_eq!(status, StatusCode::CONFLICT, "merging a closed MR must be rejected");
+
+            let (status, _) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "reviewing a closed MR must be rejected -- there's nothing left for the decision to gate");
         }
 
         /// User-reported: a merge request closed by accident had no way
@@ -11502,6 +11506,10 @@ mod tests {
 
             let (status, _) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}"), serde_json::json!({ "title": "new" })).await;
             assert_eq!(status, StatusCode::CONFLICT, "editing a merged MR must be rejected");
+
+            let (status, _) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reviews"), serde_json::json!({ "state": "approved" })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "reviewing a merged MR must be rejected -- the decision it would record has already been made");
         }
 
         #[tokio::test]
@@ -20556,6 +20564,85 @@ mod tests {
         assert_eq!(posted_content["context"], "ci/nf22", "{posted}");
         assert_eq!(posted_content["status"], "completed", "{posted}");
         assert_eq!(posted_content["conclusion"], "success", "{posted}");
+    }
+
+    /// User-reported: approve/request-changes still worked on an MR that
+    /// was already closed or merged, both in the UI and here at the MCP
+    /// `submit_review` tool itself -- it only ever checked `owned_mr`'s
+    /// `Err` half, never looked at the `MergeRequest` it got back. Proven
+    /// over the real `/mcp` route, mirroring REST's own
+    /// `closing_a_merge_request_makes_every_further_transition_a_rejection`
+    /// / `merging_...` coverage for the same guard.
+    #[tokio::test]
+    async fn mcp_submit_review_rejects_a_closed_or_merged_merge_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Review Gate Org", common::OrgSlug::new(format!("review_gate_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "review-gate-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("review-gate-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "review-gate-agent", "review gate agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        // REST's own `authenticate` only ever treats `Bearer ...` as a real
+        // OIDC JWT (`authn.rs`'s own doc) -- a PAT authenticates over REST
+        // as `Basic git:<token>`, exactly like `nf22_tools_work_end_to_end_
+        // over_real_mcp`'s own `basic_auth` does for its one REST call.
+        let basic_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "review-gate-feature",
+                "files": [{"path": "review-gate.txt", "content": "hello\n"}], "message": "propose",
+                "author_name": "Review Gate Agent", "author_email": "review-gate-agent@example.com",
+            }),
+        )
+        .await;
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "review-gate-feature", "target_branch": "main", "title": "Review gate change", "is_draft": false }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected an mr id, got {opened}")).to_string();
+
+        let (status, closed) = post_empty_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/merge-requests/{mr_id}/close")).await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let rejected = mcp_call_tool(&app, &session_id, Some(&bearer), "submit_review", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id, "state": "approved" })).await;
+        let rejected_is_error = rejected["error"].is_object() || rejected["result"]["isError"] == serde_json::json!(true);
+        assert!(rejected_is_error, "reviewing a closed MR over MCP must be rejected, got {rejected}");
+
+        let (status, reopened) = post_empty_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/merge-requests/{mr_id}/reopen")).await;
+        assert_eq!(status, StatusCode::OK, "{reopened}");
+        let (status, merged) = post_empty_as(&app, Some(&basic_auth), &format!("/repos/{repo_id}/merge-requests/{mr_id}/merge")).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+
+        let session_id = mcp_initialize(&app).await;
+        let rejected_merged = mcp_call_tool(&app, &session_id, Some(&bearer), "submit_review", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id, "state": "approved" })).await;
+        let rejected_merged_is_error = rejected_merged["error"].is_object() || rejected_merged["result"]["isError"] == serde_json::json!(true);
+        assert!(rejected_merged_is_error, "reviewing a merged MR over MCP must be rejected, got {rejected_merged}");
     }
 
     /// NF-22's own named reuse requirement: `get_diff` on a **merged** MR

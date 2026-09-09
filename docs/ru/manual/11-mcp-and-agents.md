@@ -270,7 +270,7 @@ refuse"), но чинить это уже после пуша — лишний �
 |---|---|---|---|
 | `get_merge_request` | `repo_id`, `mr_id` | Полная детализация MR, включая `stacked_on_mr_id`. | Read |
 | `list_mr_reviews` | `repo_id`, `mr_id` | Список ревью. | Read |
-| `submit_review` | `repo_id`, `mr_id`, `state` (`approved`/`changes_requested`), `model_id?`, `prompt_hash?` | Записанное ревью. | Read |
+| `submit_review` | `repo_id`, `mr_id`, `state` (`approved`/`changes_requested`), `model_id?`, `prompt_hash?` | Записанное ревью. Только для MR со статусом `open` — на слитом или закрытом MR инструмент отклоняет вызов. | Read |
 | `get_diff` | `repo_id`, `mr_id` | Реальный дифф между целью и источником MR (постатейно, по хункам). | Read |
 | `list_comments` | `repo_id`, `sha` | Комментарии к коммиту (общие/построчные). | Read |
 | `post_comment` | `repo_id`, `sha`, `body`, `file_path?`, `line?` (оба вместе — построчный комментарий, оба отсутствуют — общий), `model_id?`, `prompt_hash?` | Созданный комментарий. Сочетается с `submit_review`: построчная и общая обратная связь здесь, итоговый вердикт (`approved`/`changes_requested`) — там, вместе — полноценное ревью. | **Write** |
