@@ -18015,6 +18015,71 @@ mod tests {
         assert_eq!(row.3, None, "agent_run_id is NULL -- the gap");
     }
 
+    /// `agent-writes-carry-their-trace` task 1.6 (REQ-AGENT-SDD-035, the
+    /// `MUST NOT be affected` half): a **human** token proposes a file
+    /// change and opens a merge request with no run and no task trace,
+    /// and both succeed. The trace requirement 1.2/1.3 add is gated on
+    /// `TokenKind::Agent` alone -- this test is the guard that it never
+    /// creeps onto the human path.
+    #[tokio::test]
+    async fn a_human_token_write_without_a_trace_is_never_rejected() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Human Write Org", common::OrgSlug::new(format!("humanwrite_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "human-writer", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("humanwrite-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // `create`, not `create_agent`: TokenKind::Human over the Bearer
+        // transport MCP requires.
+        let human_token = auth::pat::create(&pool, "human-writer", "human over mcp", None).await.unwrap();
+        let bearer = format!("Bearer {}", human_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "human-change",
+                "files": [{ "path": "src/h.rs", "content": "pub fn h() {}\n" }], "message": "human change",
+                "author_name": "Human Writer", "author_email": "human-writer@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "human-change", "a human write with no trace must pass: {proposed}");
+
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "human-change", "target_branch": "main", "title": "H", "is_draft": false }),
+        )
+        .await;
+        assert!(
+            opened["result"]["structuredContent"]["id"].as_str().is_some(),
+            "a human-opened merge request with no trace must pass: {opened}"
+        );
+    }
+
     /// The real point of 7A: an MCP tool call is authenticated (a PAT
     /// Bearer token, resolved through the exact same `auth::pat` every
     /// other HTTPS caller uses) and ACL-filtered per repository through
