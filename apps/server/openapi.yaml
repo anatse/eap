@@ -8166,13 +8166,17 @@ components:
           format: date-time
     AgentToolResponse:
       type: object
-      required: [name]
+      required: [name, input_schema]
       properties:
         name:
           type: string
         description:
           type: string
           nullable: true
+        input_schema:
+          type: object
+          description: The tool's argument JSON Schema (the `inputSchema` from MCP `tools/list`).
+          additionalProperties: true
     UserResponse:
       type: object
       required: [sub, username]

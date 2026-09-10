@@ -21107,7 +21107,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let tools = body.as_array().unwrap();
         assert!(tools.len() >= 14, "expected at least 14 registered tools, got {}: {body}", tools.len());
-        assert!(tools.iter().any(|t| t["name"] == "open_merge_request"), "expected open_merge_request to be listed, got {body}");
+        let omr = tools.iter().find(|t| t["name"] == "open_merge_request").unwrap_or_else(|| panic!("expected open_merge_request to be listed, got {body}"));
+        // The in-app agent reference renders each tool's parameters from
+        // this schema -- it must be a real JSON Schema object, not absent.
+        assert_eq!(omr["input_schema"]["type"], "object", "each tool must carry its argument JSON Schema, got {omr}");
+        assert!(omr["input_schema"]["properties"]["source_branch"].is_object(), "open_merge_request's schema must describe its params, got {omr}");
     }
 
     /// NF-26's own named REST route: `GET /users` against the real dev

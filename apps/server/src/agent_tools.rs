@@ -25,13 +25,17 @@ use serde::Serialize;
 pub struct AgentToolResponse {
     pub name: String,
     pub description: Option<String>,
+    /// The tool's argument JSON Schema (`tools/list`'s `inputSchema`).
+    pub input_schema: serde_json::Value,
 }
 
 pub async fn list_agent_tools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(response) = authn::authenticate(&state, &headers).await {
         return response;
     }
-    let tools: Vec<AgentToolResponse> =
-        agentgw::AgentGateway::registered_tool_names().into_iter().map(|t| AgentToolResponse { name: t.name, description: t.description }).collect();
+    let tools: Vec<AgentToolResponse> = agentgw::AgentGateway::registered_tool_names()
+        .into_iter()
+        .map(|t| AgentToolResponse { name: t.name, description: t.description, input_schema: t.input_schema })
+        .collect();
     Json(tools).into_response()
 }

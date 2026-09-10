@@ -27,6 +27,7 @@ import { RepoSettingsPage } from "@/pages/RepoSettingsPage";
 import { SshKeysPage } from "@/pages/SshKeysPage";
 import { AgentGrantsPage } from "@/pages/AgentGrantsPage";
 import { McpSetupPage } from "@/pages/McpSetupPage";
+import { AgentGuidePage } from "@/pages/AgentGuidePage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -137,6 +138,7 @@ function App() {
           <Route path="/ssh-keys" element={<SshKeysPage />} />
           <Route path="/agent-grants" element={<AgentGrantsPage />} />
           <Route path="/mcp-setup" element={<McpSetupPage />} />
+          <Route path="/agents" element={<AgentGuidePage />} />
         </Routes>
       </main>
     </UserDirectoryProvider>

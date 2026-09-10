@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bot, Building2, FolderGit2, GitBranch, KeyRound, LogOut, Plug, Search, Server, UserRound } from "lucide-react";
+import { BookOpen, Bot, Building2, FolderGit2, GitBranch, KeyRound, LogOut, Plug, Search, Server, UserRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { getCurrentUser, type CurrentUser } from "@/api";
@@ -63,6 +63,10 @@ export function AppHeader({ onSignOut }: { onSignOut: () => void }) {
         <Link to="/mcp-setup" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
           <Plug className="size-4" />
           {t("app_header.mcp_setup", { defaultValue: "MCP" })}
+        </Link>
+        <Link to="/agents" className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
+          <BookOpen className="size-4" />
+          {t("app_header.agent_guide", { defaultValue: "Агенты" })}
         </Link>
       </div>
       <div className="flex items-center gap-1">
