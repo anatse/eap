@@ -5202,21 +5202,19 @@ impl AgentGateway {
             None => spec::WorkingAgreementConfig::default(),
         };
 
-        let context_source = config.context.is_some().then_some(WorkingAgreementSource::Repository);
-        let rule = params.artifact_type.as_deref().and_then(|artifact_type| {
-            config.rules.get(artifact_type).map(|text| WorkingAgreementRuleOutput { artifact_type: artifact_type.to_string(), text: text.clone(), source: WorkingAgreementSource::Repository })
-        });
-        let available_artifact_types = if params.artifact_type.is_none() { config.rules.keys().cloned().collect() } else { Vec::new() };
-        let has_agreement = !config.is_empty();
+        // The one place this shape is assembled -- shared verbatim with
+        // `GET /repos/{id}/working-agreement` so the tool and the route
+        // cannot word the same answer two ways (REQ-AGENT-SDD-032).
+        let resolved = spec::resolve_agreement(&config, params.artifact_type.as_deref());
 
         Ok(Json(GetWorkingAgreementOutput {
             repo_id: params.repo_id,
-            context: config.context,
-            context_source,
-            rule,
-            available_artifact_types,
-            has_agreement,
-            incomplete_reason: (!has_agreement).then(|| "no working agreement is declared for this repository (no openspec/config.yaml context or rules)".to_string()),
+            context_source: resolved.context.is_some().then_some(WorkingAgreementSource::Repository),
+            context: resolved.context,
+            rule: resolved.rule.map(|rule| WorkingAgreementRuleOutput { artifact_type: rule.artifact_type, text: rule.text, source: WorkingAgreementSource::Repository }),
+            available_artifact_types: resolved.available_artifact_types,
+            has_agreement: resolved.has_agreement,
+            incomplete_reason: resolved.incomplete_reason,
         }))
     }
 

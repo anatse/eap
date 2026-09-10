@@ -1373,6 +1373,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
         .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // add-working-agreement-tool 1.5: this repository's own working
+        // agreement (openspec/config.yaml), same source as the
+        // get_working_agreement MCP tool.
+        .route("/repos/{id}/working-agreement", get(spec_api::get_working_agreement))
         // Phase 9 UX: expose whether the asynchronous projection is still
         // catching up with the repository's default branch.
         .route("/repos/{id}/spec/status", get(spec_api::get_spec_status))
@@ -1920,6 +1924,7 @@ mod tests {
             body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/status", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
@@ -10738,6 +10743,66 @@ mod tests {
             run_git(&["commit", "-m", "add OpenSpec changes"], dir).await;
             run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
             rev_parse_local(dir, "HEAD").await
+        }
+
+        /// `add-working-agreement-tool` task 1.5 / REQ-AGENT-SDD-032: the
+        /// REST route the MCP setup page reads answers with the same source
+        /// (this repository's own `openspec/config.yaml`) and the same
+        /// assembly (`spec::resolve_agreement`) as the `get_working_agreement`
+        /// MCP tool. A repository with no such file gets an explicit
+        /// "nothing declared" answer, never a silent default; a repository
+        /// the caller cannot read is refused.
+        #[tokio::test]
+        async fn get_working_agreement_over_http_reads_this_repos_own_config_only() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("wa-repo")).await;
+            let (bare_repo_id, bare_disk) = create_test_repo(&state, &unique("wa-bare")).await;
+
+            let config = "context: |\n  Repo context here.\nrules:\n  proposal: |\n    The proposal rule.\n  tasks: |\n    The tasks rule.\n";
+            init_branch_with_commit(&disk_path, "main", "openspec/config.yaml", config.as_bytes()).await;
+            // The bare repo still needs a commit so HEAD is born, just no config.yaml.
+            init_branch_with_commit(&bare_disk, "main", "README.md", b"nothing to declare\n").await;
+
+            let app = build_app(state);
+
+            // No artifact_type: context plus the *names* of declared rule types.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["has_agreement"], serde_json::json!(true), "{body}");
+            assert_eq!(body["context"], serde_json::json!("Repo context here.\n"), "{body}");
+            assert_eq!(body["context_source"], serde_json::json!("repository"));
+            assert!(body["rule"].is_null(), "no type asked for, no single rule: {body}");
+            let mut types = body["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+            types.sort_unstable();
+            assert_eq!(types, vec!["proposal", "tasks"], "{body}");
+
+            // Scoped: that one rule, no listing.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/working-agreement?artifact_type=proposal")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["rule"]["artifact_type"], serde_json::json!("proposal"));
+            assert_eq!(body["rule"]["text"], serde_json::json!("The proposal rule.\n"));
+            assert_eq!(body["rule"]["source"], serde_json::json!("repository"));
+            assert_eq!(body["available_artifact_types"], serde_json::json!([]), "{body}");
+
+            // A repository that declared nothing: an explicit answer, not a
+            // default, and not the other repo's content.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{bare_repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["has_agreement"], serde_json::json!(false), "{body}");
+            assert!(body["incomplete_reason"].as_str().is_some_and(|r| !r.is_empty()), "{body}");
+            assert!(body["context"].is_null(), "{body}");
+
+            // Same source as the MCP tool -- literally the shared reason string.
+            assert_eq!(body["incomplete_reason"], serde_json::json!(spec::NO_AGREEMENT_DECLARED));
+
+            // The route is gated: an unauthenticated request is refused
+            // before it can read anything (the same `Read`-on-repository
+            // posture `get_spec_status` uses -- auth itself is proven in
+            // `crates/auth`'s own matrix, not re-proven per route here).
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
     }
 

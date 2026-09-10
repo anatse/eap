@@ -3283,6 +3283,53 @@ paths:
           description: Authenticated, but lacks `read` on the System (SYSTEM scope) or the repository itself (REPOSITORY scope).
         "404":
           description: This repository has never declared an openspec/specs/ tree.
+  /repos/{id}/working-agreement:
+    get:
+      operationId: getWorkingAgreement
+      summary: This repository's own working agreement (add-working-agreement-tool 1.5).
+      description: >
+        The human-facing half of the `get_working_agreement` MCP tool: the
+        same source (this repository's `openspec/config.yaml` at its default
+        branch — `context` and `rules`) and the same assembly, so the MCP
+        setup page and an agent read the same words. Repo-level only for
+        now; organization/deployment levels and a platform-side declaration
+        channel are later tasks that extend the response's `source` values
+        without changing its shape. `has_agreement: false` (with
+        `incomplete_reason`) when nothing is declared — never a silent
+        default. Requires `read` on the repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: artifact_type
+          in: query
+          required: false
+          description: >
+            One of the keys this repository's `rules:` map uses (`proposal`,
+            `specs`, `tasks`, ...). Given: only that type's rule is
+            returned. Omitted: `available_artifact_types` lists every
+            declared type by name instead.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The resolved working agreement, or an explicit "nothing declared" answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkingAgreementResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "422":
+          description: openspec/config.yaml exists but is malformed or not valid UTF-8.
   /repos/{id}/spec/capabilities/{key}:
     get:
       operationId: getSpecCapability
@@ -6799,6 +6846,49 @@ components:
           type: string
           nullable: true
           description: Latest parser error, when status is error.
+    WorkingAgreementResponse:
+      type: object
+      required: [available_artifact_types, has_agreement]
+      properties:
+        context:
+          type: string
+          nullable: true
+          description: The repository's general project context, or null when none is declared.
+        context_source:
+          type: string
+          nullable: true
+          enum: [repository]
+        rule:
+          nullable: true
+          description: Present only when artifact_type was given and a rule for it is declared.
+          allOf:
+            - $ref: "#/components/schemas/WorkingAgreementRule"
+        available_artifact_types:
+          type: array
+          items:
+            type: string
+          description: >
+            Every artifact type with a declared rule, by name -- populated
+            only when artifact_type was NOT given.
+        has_agreement:
+          type: boolean
+          description: >
+            false means nothing is declared for this repository at any level
+            the caller can see; incomplete_reason then says so explicitly.
+        incomplete_reason:
+          type: string
+          nullable: true
+    WorkingAgreementRule:
+      type: object
+      required: [artifact_type, text, source]
+      properties:
+        artifact_type:
+          type: string
+        text:
+          type: string
+        source:
+          type: string
+          enum: [repository]
     SpecScenario:
       type: object
       required: [name, text]
