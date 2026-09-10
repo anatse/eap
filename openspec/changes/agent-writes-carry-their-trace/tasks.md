@@ -89,40 +89,56 @@ P2 и P3 решены пользователем (`design.md` Р2, Р3): отк�
 
 ### Agent Run открывает агент
 
-- [ ] 3.1 Тест: агентский токен (роль Developer) вызывает `create_agent_run`
-  под адоптированную задачу без предварительного создания run человеком —
-  **Sonnet**. Ловушка: `create_agent_run` уже требует лишь `Action::Write`;
-  задача — доказать тестом, а не менять код, если менять нечего
-- [ ] 3.2 Путь, где run без одобренного риска всё же авторизует запись, закрыт:
-  тест, что запись под таким run отклоняется до одобрения (REQ-AGENT-SDD-010,
-  новый сценарий) — **Sonnet**
-- [ ] 3.3 MODIFIED REQ-AGENT-SDD-010: сверить текст сценариев с реальным
-  поведением `agent_run_policy_approval` — **Sonnet**
+- [x] 3.1 Тест `an_agent_developer_token_opens_its_own_run_with_no_human`:
+  агентский Developer-токен делает `ensure_operations_change` → `create_task` →
+  `create_agent_run` под задачу без человека; строка `agent_run` привязана к
+  субъекту агента и к задаче. Кода менять не пришлось — `create_agent_run` уже
+  требовал лишь `Action::Write` — **Sonnet**
+- [x] 3.2 Покрыт существующим
+  `mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward`:
+  high-risk write → `escalate` → run `waiting_human` → self-approval агента
+  отклонена → человек одобряет → возобновление. Это и есть REQ-AGENT-SDD-010
+  «Risk approval gates the start of work» — **Sonnet**
+- [x] 3.3 MODIFIED REQ-AGENT-SDD-010: сценарии «An agent opens its own run»
+  (тест 3.1) и «Risk approval gates the start of work» (тест 3.2) сверены с
+  реальным поведением — **Sonnet**
 
 ### Доставка на старте
 
-- [ ] 4.1 Порядок работы в `openspec/config.yaml: context` (шаг 7)
-  разворачивается в петлю: для изменения контракта поведения — adopt →
-  create_agent_run под задачу → claim → правка с триплетом → MR со следом →
-  complete; для ad-hoc работы — `ensure_operations_change` → `create_task` на
-  пункт → create_agent_run → … Правило «свой MR не сливают» остаётся — **Opus**
-  (текст порядка). Ловушка: порядок — на реальных именах инструментов,
-  проверить по `tools/list`, что каждое имя существует
-- [ ] 4.2 `instructions` (`#[tool_handler(instructions = ...)]`) получает фразу,
-  что агентская запись без Agent Run и адоптированной задачи отклоняется —
-  указатель, не копия — **Sonnet**. Тест на реальном `initialize`
-- [ ] 4.3 `openspec/self-ident.md` / `IMPLEMENTATION_PRINCIPLES.md` —
-  повествовательная форма петли — **Haiku**
+- [x] 4.1 `openspec/config.yaml: context` — порядок теперь 10 шагов: новый
+  шаг 6 «Привязка» (adopt ЛИБО ensure_operations_change + create_task →
+  create_agent_run), шаг 7 «Написать» несёт триплет, шаг 8 «Предложить» с тем же
+  следом, шаг 9 «Записать и завершить» (+ complete_task/release_task).
+  «СВОЙ MERGE REQUEST НЕ СЛИВАЮТ» на месте. Тест
+  `mcp_get_working_agreement_carries_the_repositorys_own_working_order` расширен
+  (`ensure_operations_change`, `create_agent_run` в порядке) — **Sonnet** (петля
+  уже решена P3/P4, текст — разворачивание готового)
+- [x] 4.2 `instructions`: добавлена фраза — агентская запись без Agent Run и
+  адоптированной задачи отклоняется, и человек для этой последовательности не
+  нужен. Тест `mcp_initialize_hands_the_client_instructions_pointing_at_the_working_agreement`
+  расширен — **Sonnet**
+- [x] 4.3 `IMPLEMENTATION_PRINCIPLES.md` §5a «Agent work is attributed to a task
+  and a run» (петля по порядку); `self-ident.md` — запись в change log
+  2026-09-10 — **Sonnet** (вместо Haiku — контекст уже загружен)
 
 ## Демонстрация и свидетельства
 
-- [ ] 5.1 Сквозной прогон: агент, ничего не знающий о проекте, из
-  `initialize` + `tools/list` + `get_working_agreement` доходит до merge request
-  со следом, и MR виден в `get_change_trace` — **Sonnet**. Тот же вид теста, что
-  1.8 у `add-working-agreement-tool`
-- [ ] 5.2 Проверить, что четыре MR этой сессии (`test-suite-green`,
-  `working-agreement-verify`, `archive-fixup`, и этот) задним числом **не**
-  переписываются — правило действует вперёд, исторические MR без следа остаются
-  как есть, но новый агентский MR без следа платформа отклоняет — **Sonnet**
-- [ ] 5.3 `openspec/project.md`: счётчики capability (`agent-native-sdd`
-  34 → 38), запись в реестр change'ов — **Sonnet**
+- [x] 5.1 Тест `a_naive_agent_produces_a_traced_merge_request_from_the_tool_interface_alone`:
+  агент подключается, читает `instructions` и `get_working_agreement`, видит в
+  порядке шаг «Привязка», пробует записать без следа → отказ, следует порядку
+  (`ensure_operations_change` → `create_task` → `create_agent_run` → write) →
+  MR со следом; `agent_provenance` MR несёт триплет. Фикстура — реальный
+  `openspec/config.yaml`. Ни одного чтения файла репозитория, ни одной подсказки
+  человека. (В `get_change_trace` operations-MR не виден — оговорка 2.4; след
+  проверяется на `agent_provenance`.) — **Sonnet**
+- [x] 5.2 Структурно вперёд-действующее: `0100` добавляет
+  `agent_provenance.trace_policy_source` nullable без DEFAULT и без backfill,
+  `0101` даёт `kind DEFAULT 'spec'` существующим `repository_change`. Enforcement
+  — только на записи (`enforce_agent_write_trace` в момент вызова инструмента),
+  ни одного прохода по историческим строкам. MR этой и прошлых сессий без следа
+  остаются как есть; новый агентский write без следа отклоняется. Тест
+  `an_agent_token_write_without_a_run_is_rejected…` + human-путь
+  `a_human_token_write_without_a_trace_is_never_rejected` — **Sonnet**
+- [x] 5.3 `openspec/project.md`: запись в «Change'ы в работе». Слияние дельты
+  (REQ-AGENT-SDD-035…038 + MODIFIED 010) в `openspec/specs/agent-native-sdd/spec.md`
+  и счётчики (34 → 38) — при архивации, когда весь стек влит — **Sonnet**

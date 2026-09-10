@@ -47,24 +47,42 @@ context: |
      вручную: выданный id — резервирование, оставленный пробел законен,
      переиспользование id запрещено.
 
-  6. Написать. propose_file_change — всегда новая ветка, никогда
-     существующая. Изолированная проверка, если она нужна:
-     validate_proposed_change. Для работы над несколькими репозиториями
-     сразу: create_workspace → commit_workspace_changes → open_change_set.
+  6. Привязка. Агентская запись в репозиторий (propose_file_change,
+     open_merge_request) отклоняется без следа — платформа так устроена, а
+     не человек тебя направляет. Перед тем как писать:
+     — изменение контракта поведения (есть дельта спеки): adopt_spec_change
+       превращает строки tasks.md в claim_task-задачи;
+     — ad-hoc работа без изменения контракта (правки тестов, инфры,
+       оснастки, рефакторинг): ensure_operations_change(repo_id) один раз
+       на репозиторий, затем create_task(repository_change_id=…) на этот
+       пункт работы.
+     Затем create_agent_run под задачу (repository_change_id + agent_task_id).
+     Run открывает агент; человек нужен только там, где риск-политика требует
+     одобрения — тогда run ждёт, пока одобрят.
 
-  7. Предложить. open_merge_request. СВОЙ MERGE REQUEST НЕ СЛИВАЮТ — его
-     сливает человек. Это не вежливость, а устройство платформы: среди
+  7. Написать. propose_file_change — всегда новая ветка, никогда
+     существующая; несёт agent_run_id + repository_change_id + agent_task_id
+     той задачи, под которой открыт run. Изолированная проверка, если нужна:
+     validate_proposed_change. Несколько репозиториев сразу — только для
+     координированного spec-change: create_workspace →
+     commit_workspace_changes → open_change_set (workspace для ad-hoc работы
+     непригоден).
+
+  8. Предложить. open_merge_request с тем же следом (agent_run_id +
+     repository_change_id + agent_task_id). СВОЙ MERGE REQUEST НЕ СЛИВАЮТ —
+     его сливает человек. Это не вежливость, а устройство платформы: среди
      инструментов MCP слияния просто нет — есть get_merge_request,
      open_merge_request, но не merge.
 
-  8. Записать решение. record_decision на коммит или merge request — тогда
-     «почему так» находится тем же способом, что и всё остальное, а не
-     остаётся в переписке.
+  9. Записать и завершить. record_decision на коммит или merge request —
+     тогда «почему так» находится тем же способом, что и всё остальное, а
+     не остаётся в переписке. complete_task, когда инкремент готов;
+     release_task, если бросаешь задачу недоделанной.
 
-  9. Ревью чужого. get_diff, list_comments, post_comment, submit_review
-     (approved / changes_requested). Одобрение и запрос изменений
-     принимаются только на открытом merge request: на слитом или закрытом
-     они отклоняются.
+  10. Ревью чужого. get_diff, list_comments, post_comment, submit_review
+      (approved / changes_requested). Одобрение и запрос изменений
+      принимаются только на открытом merge request: на слитом или закрытом
+      они отклоняются.
 
 rules:
   proposal: |

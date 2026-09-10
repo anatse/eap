@@ -68,9 +68,16 @@ change самодостаточен. Порядок фиксируется в д
 
 | Change | Задач | Состояние | Порядок |
 |---|---|---|---|
+| `agent-writes-carry-their-trace` | 20/22 | реализация, стек из 4 MR | не зависит от гео |
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
+
+`agent-writes-carry-their-trace` (REQ-AGENT-SDD-035…038, MODIFIED 010): агентская
+запись в репозиторий отклоняется без следа (Agent Run + адоптированная задача);
+ad-hoc работа цепляется к постоянному `operations`-change; порядок работы с
+петлёй доставляется на старте через `get_working_agreement`. Дельта сольётся в
+`agent-native-sdd` (34 → 38) при архивации, когда весь стек MR влит.
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`

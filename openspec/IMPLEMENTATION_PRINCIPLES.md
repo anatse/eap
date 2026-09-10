@@ -72,6 +72,30 @@ Because the AI author starts cold each session, durable, in-repo tracking is not
 - These durable markdown files are the source of truth. The harness's ephemeral session task tools may be used within a session, but they do **not** replace the files — anything that must survive a context reset lives in `tasks/`.
 - Notable architecture-level decisions (a real change to `ARCHITECTURE.md`'s direction) are also reflected back into `ARCHITECTURE.md` so the compass stays current; small tactical decisions live in the phase context log.
 
+## 5a. Agent work is attributed to a task and a run
+
+A repository write made through the MCP tools with an agent token is
+rejected unless it carries its trace: an Agent Run and an adopted task
+(`agent-writes-carry-their-trace`, REQ-AGENT-SDD-035). This is the
+platform enforcing its own premise — work traces to specification — not a
+courtesy. The loop, in order:
+
+- **Attribute the work.** A behaviour-contract change: `adopt_spec_change`
+  turns the `tasks.md` lines into claimable tasks. Ad-hoc work that
+  changes no contract (test fixes, infra, tooling, refactors):
+  `ensure_operations_change(repo_id)` once, then `create_task` under it
+  per work item — no `openspec/changes/<slug>/` directory for a one-line
+  fix.
+- **Open the run.** `create_agent_run` bound to that task. The agent
+  opens it; a human is involved only where the risk policy needs an
+  approval.
+- **Carry the trace.** `propose_file_change` / `open_merge_request` pass
+  `agent_run_id` + `repository_change_id` + `agent_task_id`.
+- **Close it.** `complete_task` when the increment is done.
+
+The order also lives in `openspec/config.yaml: context` (delivered to any
+agent by `get_working_agreement`), so no human has to explain it.
+
 ## 6. Keep the compass current
 
 When implementation reveals that the target architecture was wrong or incomplete, we **update `ARCHITECTURE.md`** — we don't let the code and the compass silently diverge. A design doc that no longer matches the build is worse than no design doc.

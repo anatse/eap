@@ -17601,6 +17601,11 @@ mod tests {
             !instructions.contains("REQ-AWA"),
             "instructions must not carry any repository's own rules -- REQ-AGENT-SDD-031: {instructions:?}"
         );
+        // `agent-writes-carry-their-trace` task 4.2: the client is told, before
+        // its first call, that a traceless agent write is rejected -- and that
+        // it does not need a human to explain the sequence.
+        assert!(instructions.contains("Agent Run"), "instructions must mention the trace requirement: {instructions:?}");
+        assert!(instructions.to_lowercase().contains("without a human") || instructions.contains("do not need a human"), "instructions must say a human is not needed to explain it: {instructions:?}");
     }
 
     /// Calls one MCP tool over real HTTP and returns its parsed
@@ -18220,6 +18225,164 @@ mod tests {
         assert_eq!(prov.0, Some(Uuid::parse_str(&ops_id).unwrap()), "the MR provenance carries the operations change");
         assert_eq!(prov.1, Some(Uuid::parse_str(&task_id).unwrap()), "and the task");
         assert_eq!(prov.2, Some(Uuid::parse_str(&run_id).unwrap()), "and the run");
+    }
+
+    /// `agent-writes-carry-their-trace` task 3.1 (REQ-AGENT-SDD-010, the
+    /// rewritten "an agent opens its own run" scenario): a `Developer`
+    /// agent token opens an Agent Run bound to an adopted operations task
+    /// with no human creating it first, and the run record is attributed
+    /// to the agent's own subject. The risk-approval gate is proven
+    /// separately by `mcp_agent_run_human_gate_requires_human_approval_and_resumes_afterward`.
+    #[tokio::test]
+    async fn an_agent_developer_token_opens_its_own_run_with_no_human() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Own Run Org", common::OrgSlug::new(format!("ownrun_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        // Only the agent is bound -- there is no Owner/human in this org.
+        bind_and_invalidate(&state, org_id, "own-run-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("ownrun-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "own-run-agent", "own run agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        let ops = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_operations_change", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let ops_id = ops["result"]["structuredContent"]["repository_change_id"].as_str().unwrap().to_string();
+        let task = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "tidy a helper", "repository_change_id": ops_id })).await;
+        let task_id = task["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+
+        let run = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "claude", "repository_change_id": ops_id, "agent_task_id": task_id }),
+        )
+        .await;
+        let run_id = run["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("the agent must be able to open its own run: {run}")).to_string();
+
+        let subject: (String, Option<Uuid>) = sqlx::query_as("SELECT subject, agent_task_id FROM agent_run WHERE id = $1")
+            .bind(Uuid::parse_str(&run_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(subject.0, "own-run-agent", "the run is attributed to the agent that opened it");
+        assert_eq!(subject.1, Some(Uuid::parse_str(&task_id).unwrap()), "and bound to its task");
+    }
+
+    /// `agent-writes-carry-their-trace` task 5.1 (REQ-AGENT-SDD-037): the
+    /// whole path a fresh agent walks, using only the tool interface. It
+    /// connects, reads `instructions`, reads `get_working_agreement`,
+    /// follows the order it finds there -- establish the operations
+    /// change, create a task, open a run, write -- and produces a merge
+    /// request that carries its full trace. No human tells it the
+    /// sequence; no repository file is read.
+    #[tokio::test]
+    async fn a_naive_agent_produces_a_traced_merge_request_from_the_tool_interface_alone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Naive Trace Org", common::OrgSlug::new(format!("naivetrace_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "naive-trace-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("naivetrace-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        // The platform default -- require the trace. This test proves a
+        // naive agent still gets through it unaided.
+        {
+            use metadata::AgentWriteTracePolicyRepository as _;
+            metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone()).set_repo(repo_id, true, Some("owner")).await.unwrap();
+        }
+
+        // This platform's own real config.yaml is the fixture, so the
+        // order the agent follows is the real one.
+        let real_config = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../openspec/config.yaml")).expect("this repo's own openspec/config.yaml");
+        declare_agreement_on_default_branch(&state.storage.repo_dir(repo_id), &real_config).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "naive-trace-agent", "naive trace agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // Step 1: what the agreement says to do.
+        let agreement = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let order = agreement["result"]["structuredContent"]["context"].as_str().unwrap_or_else(|| panic!("expected the order: {agreement}"));
+        assert!(order.contains("ensure_operations_change") && order.contains("create_agent_run"), "the order must carry the trace loop: {order}");
+
+        // Step 2: an untraced write is refused (the agent learns the requirement is real).
+        let refused = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "new_branch": "premature", "files": [{ "path": "src/x.rs", "content": "x\n" }], "message": "m", "author_name": "A", "author_email": "a@e.com" }),
+        )
+        .await;
+        assert!(refused["error"].is_object(), "an untraced write must be refused: {refused}");
+
+        // Step 3: follow the order.
+        let ops_id = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_operations_change", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await
+            ["result"]["structuredContent"]["repository_change_id"].as_str().unwrap().to_string();
+        let task_id = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "first task", "repository_change_id": ops_id })).await
+            ["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+        let run_id = mcp_call_tool(&app, &session_id, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "claude", "repository_change_id": ops_id, "agent_task_id": task_id })).await
+            ["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+        let traced = serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "repository_change_id": ops_id, "agent_task_id": task_id });
+        let mut propose = traced.clone();
+        propose["new_branch"] = serde_json::json!("first-work");
+        propose["files"] = serde_json::json!([{ "path": "src/x.rs", "content": "x\n" }]);
+        propose["message"] = serde_json::json!("first work");
+        propose["author_name"] = serde_json::json!("A");
+        propose["author_email"] = serde_json::json!("a@e.com");
+        let proposed = mcp_call_tool(&app, &session_id, Some(&bearer), "propose_file_change", propose).await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "first-work", "{proposed}");
+
+        let mut open = traced.clone();
+        open["source_branch"] = serde_json::json!("first-work");
+        open["target_branch"] = serde_json::json!("main");
+        open["title"] = serde_json::json!("first work");
+        open["is_draft"] = serde_json::json!(false);
+        let mr_id = mcp_call_tool(&app, &session_id, Some(&bearer), "open_merge_request", open).await
+            ["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("the traced MR must open")).to_string();
+
+        let prov: (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT repository_change_id, agent_task_id, agent_run_id FROM agent_provenance WHERE action = 'open_merge_request' AND merge_request_id = $1",
+        )
+        .bind(Uuid::parse_str(&mr_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(prov.0.is_some() && prov.1.is_some() && prov.2.is_some(), "the MR the naive agent produced carries its full trace: {prov:?}");
     }
 
     /// `agent-writes-carry-their-trace` task 1.6 (REQ-AGENT-SDD-035, the
@@ -22352,6 +22515,9 @@ rules:
         assert!(context.contains("СВОЙ MERGE REQUEST НЕ СЛИВАЮТ"), "{context}");
         assert!(context.contains("allocate_requirement_ids"), "{context}");
         assert!(context.contains("Не решать внутри реализации"), "raising a fork rather than deciding it must be in the order: {context}");
+        // `agent-writes-carry-their-trace` task 4.1: the trace loop is in the order.
+        assert!(context.contains("ensure_operations_change"), "the ad-hoc attribution step must be in the order: {context}");
+        assert!(context.contains("create_agent_run"), "opening a run must be in the order: {context}");
 
         // And it arrives beside the artifact rules, not instead of them.
         let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
