@@ -38,10 +38,12 @@
 //!   requirement.
 
 mod change;
+mod config;
 mod parser;
 mod render;
 mod store;
 
+pub use config::{parse_config, ConfigParseError, WorkingAgreementConfig, MAX_CONFIG_BYTES};
 pub use change::{
     is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_tasks, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
     ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,

@@ -2500,6 +2500,63 @@ pub struct GetRequirementOutput {
     pub requirement: RequirementOutput,
 }
 
+/// `add-working-agreement-tool`, task 1.2. `artifact_type` is one of the
+/// keys `openspec/config.yaml`'s own `rules:` map uses (`"proposal"`,
+/// `"specs"`, `"tasks"`, ...) -- whatever the repository declared, not a
+/// closed enum the platform hardcodes.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkingAgreementParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub r#ref: String,
+    #[serde(default)]
+    pub artifact_type: Option<String>,
+}
+
+/// Where an effective rule or the general context came from. Only
+/// `"repository"` exists yet (task 1.2 reads `openspec/config.yaml` alone);
+/// `"organization"`/`"platform"` join it once 1.10 (level resolution) and
+/// 1.11 (platform-side declaration) land, per REQ-AGENT-SDD-033/034 -- the
+/// wire shape is stable across the whole change so those tasks extend this
+/// field's *values*, not the response shape itself.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingAgreementSource {
+    Repository,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct WorkingAgreementRuleOutput {
+    pub artifact_type: String,
+    pub text: String,
+    pub source: WorkingAgreementSource,
+}
+
+/// REQ-AGENT-SDD-028/030/031: one context/type-scoped read of the working
+/// agreement declared for `repo_id`, live off its own `openspec/config.yaml`
+/// -- never a platform-held copy, never another repository's content.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetWorkingAgreementOutput {
+    pub repo_id: Uuid,
+    /// `None` when no context is declared for this repository at all.
+    pub context: Option<String>,
+    pub context_source: Option<WorkingAgreementSource>,
+    /// Set only when `artifact_type` was given and a rule for it exists.
+    pub rule: Option<WorkingAgreementRuleOutput>,
+    /// Set only when `artifact_type` was *not* given: every type this
+    /// repository has a rule for, by name -- not their text, per
+    /// REQ-AGENT-SDD-030's "без указания типа виден перечень."
+    pub available_artifact_types: Vec<String>,
+    /// `false` means nothing at all was declared for this repository at
+    /// any level this tool can see yet (REQ-AGENT-SDD-031) -- distinct
+    /// from `true` with `rule: None`, which means *something* is declared
+    /// here, just not for the requested artifact type.
+    pub has_agreement: bool,
+    /// Set only when `has_agreement` is `false`: why, so the caller can
+    /// tell "nothing declared" from a transport error rather than guess.
+    pub incomplete_reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSpecChangesParams {
     pub system_id: Uuid,
@@ -5105,6 +5162,61 @@ impl AgentGateway {
                 scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
                 capability_key: capability_key.to_string(),
             },
+        }))
+    }
+
+    /// `add-working-agreement-tool`, task 1.2 (REQ-AGENT-SDD-028/030/031).
+    /// The one call an agent needs to learn *this repository's* working
+    /// agreement before doing anything else -- never a platform default,
+    /// never another repository's rules, and never a copy this platform
+    /// keeps of its own: every call reads `openspec/config.yaml` live off
+    /// `repo_id`'s own tree at the resolved ref, the same way
+    /// `get_file_content` reads any other blob. Repo-level only for now --
+    /// `design.md` Р2's organization/deployment levels and Р2а's
+    /// platform-side declaration channel are tasks 1.10/1.11, layered on
+    /// top of this without changing the response shape
+    /// (`WorkingAgreementSource` just grows more values).
+    #[tool(
+        name = "get_working_agreement",
+        description = "Get this repository's own working agreement (rules, project context, and how to work with the tools) before doing anything else -- optionally scoped to one artifact type"
+    )]
+    async fn get_working_agreement(
+        &self,
+        Parameters(params): Parameters<GetWorkingAgreementParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetWorkingAgreementOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "get_working_agreement", Some("openspec/config.yaml")).await?;
+
+        let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let blob = self.git_backend.read_blob_at_path(repo_id, oid, "openspec/config.yaml").await.map_err(|e| McpError::internal_error(format!("failed to read openspec/config.yaml: {e}"), None))?;
+        // No file at all is the same "nothing declared" case as a file
+        // present but empty -- both parse to the same
+        // `WorkingAgreementConfig::default()` (spec::config's own doc).
+        let config = match blob {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| McpError::invalid_request("openspec/config.yaml is not valid UTF-8", None))?;
+                spec::parse_config(&text).map_err(|e| McpError::invalid_request(format!("openspec/config.yaml is malformed: {e}"), None))?
+            }
+            None => spec::WorkingAgreementConfig::default(),
+        };
+
+        let context_source = config.context.is_some().then_some(WorkingAgreementSource::Repository);
+        let rule = params.artifact_type.as_deref().and_then(|artifact_type| {
+            config.rules.get(artifact_type).map(|text| WorkingAgreementRuleOutput { artifact_type: artifact_type.to_string(), text: text.clone(), source: WorkingAgreementSource::Repository })
+        });
+        let available_artifact_types = if params.artifact_type.is_none() { config.rules.keys().cloned().collect() } else { Vec::new() };
+        let has_agreement = !config.is_empty();
+
+        Ok(Json(GetWorkingAgreementOutput {
+            repo_id: params.repo_id,
+            context: config.context,
+            context_source,
+            rule,
+            available_artifact_types,
+            has_agreement,
+            incomplete_reason: (!has_agreement).then(|| "no working agreement is declared for this repository (no openspec/config.yaml context or rules)".to_string()),
         }))
     }
 
