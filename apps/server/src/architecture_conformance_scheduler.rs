@@ -99,7 +99,7 @@ pub fn spawn_debounce_flusher(pool: PgPool, deps: ConformanceDeps, node_id: Stri
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            flush_dirty(&pool, &deps, &node_id, COALESCE_WINDOW).await;
+            flush_dirty(&pool, &deps, &node_id, COALESCE_WINDOW, None).await;
         }
     })
 }
@@ -112,11 +112,24 @@ pub fn spawn_debounce_flusher(pool: PgPool, deps: ConformanceDeps, node_id: Stri
 /// rather than the constant baked in directly, so a test can pass
 /// `Duration::ZERO` and flush immediately instead of sleeping out a real
 /// wall-clock window.
+///
+/// `only_repo` scopes the tick to a single repository. Production always
+/// passes `None` (every node flushes the whole queue). Tests that share
+/// one database pass `Some(repo_id)` so a concurrently-running test's
+/// flush cannot claim and then drop this test's dirty row against a git
+/// backend that doesn't hold that repo.
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
-pub async fn flush_dirty(pool: &PgPool, deps: &ConformanceDeps, node_id: &str, coalesce_window: Duration) {
+pub async fn flush_dirty(pool: &PgPool, deps: &ConformanceDeps, node_id: &str, coalesce_window: Duration, only_repo: Option<RepoId>) {
     let settled_before = chrono::Utc::now() - chrono::Duration::from_std(coalesce_window).unwrap();
     let dirty: Vec<(uuid::Uuid, String, String, chrono::DateTime<chrono::Utc>)> =
-        match sqlx::query_as("SELECT repo_id, branch, sha, marked_at FROM architecture_conformance_dirty WHERE marked_at <= $1").bind(settled_before).fetch_all(pool).await {
+        match sqlx::query_as(
+            "SELECT repo_id, branch, sha, marked_at FROM architecture_conformance_dirty WHERE marked_at <= $1 AND ($2::uuid IS NULL OR repo_id = $2)",
+        )
+        .bind(settled_before)
+        .bind(only_repo.map(|r| r.as_uuid()))
+        .fetch_all(pool)
+        .await
+        {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::error!(error = %e, "architecture-conformance debounce flush: failed to list dirty entries, skipping this tick");
@@ -307,7 +320,7 @@ mod tests {
         let last = commit_and_push(&work, &bare_path, "main", "push 3 of a burst, the one that should win").await;
         mark_dirty(&pool, repo_id, "main", &last).await.unwrap();
 
-        flush_dirty(&pool, &deps, "test-node", Duration::ZERO).await;
+        flush_dirty(&pool, &deps, "test-node", Duration::ZERO, Some(repo_id)).await;
 
         assert_eq!(count.load(Ordering::SeqCst), 1, "three rapid pushes to the same branch must coalesce into exactly one real conformance run, not three");
         let published_sha: String = sqlx::query_scalar("SELECT sha FROM mr_status_check WHERE repo_id = $1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
@@ -327,7 +340,7 @@ mod tests {
 
         // The sweep independently resolves `main`'s own current tip --
         // the identical sha the dirty mark above already carries.
-        tokio::join!(run_once(&pool, &deps, "sweep-node"), flush_dirty(&pool, &deps, "flush-node", Duration::ZERO),);
+        tokio::join!(run_once(&pool, &deps, "sweep-node"), flush_dirty(&pool, &deps, "flush-node", Duration::ZERO, Some(repo_id)),);
 
         assert_eq!(count.load(Ordering::SeqCst), 1, "the sweep and the debounce flush must never both publish for the same sha, got {} real runs", count.load(Ordering::SeqCst));
     }

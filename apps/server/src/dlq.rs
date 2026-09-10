@@ -208,6 +208,35 @@ mod tests {
         producer.send(record, Duration::from_secs(5)).await.expect("failed to publish test message");
     }
 
+    /// Deletes a test's throwaway per-UUID topics from the broker when it
+    /// drops (scope exit or panic-unwind alike). Without this, every run
+    /// leaves its `dlq-*-<uuid>` and `<...>.dlq` topics behind, and a few
+    /// hundred stale ones later push a single-broker dev cluster past its
+    /// FD-derived partition ceiling — redpanda then rejects every further
+    /// `create_topics` with `topic_invalid_partitions_fd_limit`, surfaced
+    /// to the client as `InvalidPartitions`.
+    struct TopicCleanup(Vec<String>);
+
+    impl Drop for TopicCleanup {
+        fn drop(&mut self) {
+            let topics = std::mem::take(&mut self.0);
+            // A fresh thread + current-thread runtime: `drop` is sync and
+            // may run inside the `#[tokio::test]` runtime, where a nested
+            // `block_on` would panic.
+            let _ = std::thread::spawn(move || {
+                let Ok(admin) = ClientConfig::new().set("bootstrap.servers", BROKERS).create::<AdminClient<rdkafka::client::DefaultClientContext>>() else {
+                    return;
+                };
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let names: Vec<&str> = topics.iter().map(String::as_str).collect();
+                let _ = rt.block_on(admin.delete_topics(&names, &AdminOptions::new()));
+            })
+            .join();
+        }
+    }
+
     /// The DoD's own words: "a malformed event routes to the DLQ and the
     /// consumer group keeps advancing (offset not wedged)." Publishes a
     /// genuinely malformed payload, then a well-formed one, on the same
@@ -219,6 +248,7 @@ mod tests {
     async fn a_malformed_message_is_dead_lettered_and_the_consumer_keeps_advancing() {
         let topic = format!("dlq-test-{}", Uuid::new_v4());
         let dlq_topic = format!("{topic}.dlq");
+        let _cleanup = TopicCleanup(vec![topic.clone(), dlq_topic.clone()]);
         let group_id = format!("dlq-test-group-{}", Uuid::new_v4());
         ensure_topic_exists(BROKERS, &topic).await.unwrap();
         let producer = test_producer();
@@ -339,6 +369,7 @@ mod tests {
     async fn two_independent_consumers_use_separate_dlqs_and_advance_offsets() {
         let topic_a = format!("dlq-independent-a-{}", Uuid::new_v4());
         let topic_b = format!("dlq-independent-b-{}", Uuid::new_v4());
+        let _cleanup = TopicCleanup(vec![topic_a.clone(), topic_b.clone(), format!("{topic_a}.dlq"), format!("{topic_b}.dlq")]);
         let dlq_a = format!("{topic_a}.dlq");
         let dlq_b = format!("{topic_b}.dlq");
         let group_a = format!("dlq-independent-group-a-{}", Uuid::new_v4());
@@ -406,6 +437,7 @@ mod tests {
     async fn a_persistently_failing_handler_is_retried_then_dead_lettered() {
         let topic = format!("dlq-retry-test-{}", Uuid::new_v4());
         let dlq_topic = format!("{topic}.dlq");
+        let _cleanup = TopicCleanup(vec![topic.clone(), dlq_topic.clone()]);
         ensure_topic_exists(BROKERS, &topic).await.unwrap();
         let producer = test_producer();
 
