@@ -2148,6 +2148,7 @@ mod tests {
     /// these tests need Postgres and Redpanda but not a live Keycloak.
     async fn authz_test_state(repo_root: &std::path::Path, callback_base_url: String) -> AppState {
         let pool = test_support::ephemeral_db_pool().await;
+        relax_agent_write_trace_for_tests(&pool).await;
         build_state(
             repo_root,
             &repo_root.join(".search-index"),
@@ -9392,6 +9393,7 @@ mod tests {
     /// rather than a bypass that only tests suites use.
     async fn test_state_real_db(repo_root: &std::path::Path) -> AppState {
         let pool = test_support::ephemeral_db_pool().await;
+        relax_agent_write_trace_for_tests(&pool).await;
         build_state(
             repo_root,
             &repo_root.join(".search-index"),
@@ -9400,10 +9402,26 @@ mod tests {
             "http://127.0.0.1:0".to_string(),
             internal_tls::HookClientPaths::unused(),
             Arc::new(PlatformIdentityProvider::new(Arc::new(KeycloakJwtVerifier::empty_for_test()), pool)),
-        
+
         test_vault_config(),
         test_task_tracker_url(),
     ).await
+    }
+
+    /// `agent-writes-carry-their-trace`: the platform default is that an
+    /// agent-token write must carry its Agent Run + adopted-task trace
+    /// (REQ-AGENT-SDD-035). Almost every test in this binary uses an agent
+    /// token for a write while testing something else entirely (blame,
+    /// comments, the propose-file mechanics), so the shared test database
+    /// carries a deployment-level `required = false` row. A test that
+    /// actually exercises the requirement sets an organization- or
+    /// repository-level `required = true` to opt back in.
+    async fn relax_agent_write_trace_for_tests(pool: &sqlx::PgPool) {
+        use metadata::AgentWriteTracePolicyRepository as _;
+        metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone())
+            .set_deployment(false, Some("test-harness"))
+            .await
+            .expect("failed to seed the test-harness agent-write trace policy");
     }
 
     /// Mints a real PAT for `subject` straight into the test's ephemeral
@@ -17949,6 +17967,208 @@ mod tests {
         let refs = state.git_backend.list_refs(repo_id).await.unwrap();
         assert!(refs.iter().any(|reference| reference.name == "refs/heads/budget-first"), "the allowed action must create its branch");
         assert!(!refs.iter().any(|reference| reference.name == "refs/heads/budget-second"), "the denied action must not create its branch");
+    }
+
+    /// `agent-writes-carry-their-trace` tasks 1.2/1.3 (REQ-AGENT-SDD-035/038):
+    /// an agent token proposing a file change or opening a merge request
+    /// with no `agent_run_id` is rejected in a repository whose effective
+    /// `agent_write_trace_policy` requires the trace (the default), and
+    /// the message names the missing element -- not a generic error.
+    #[tokio::test]
+    async fn an_agent_token_write_without_a_run_is_rejected_and_the_message_names_the_missing_run() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Untraced Write Org", common::OrgSlug::new(format!("untraced_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "untraced-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("untraced-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // Opt this repo back in over the test harness's deployment-level relaxation.
+        {
+            use metadata::AgentWriteTracePolicyRepository as _;
+            metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone()).set_repo(repo_id, true, Some("owner")).await.unwrap();
+        }
+
+        let agent_token = auth::pat::create_agent(&pool, "untraced-agent", "untraced agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "untraced",
+                "files": [{ "path": "src/x.rs", "content": "pub fn x() {}\n" }], "message": "untraced change",
+                "author_name": "Untraced Agent", "author_email": "untraced-agent@example.com"
+            }),
+        )
+        .await;
+        assert!(proposed["error"].is_object(), "an agent write with no trace must be rejected: {proposed}");
+        let msg = proposed["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("Agent Run") && msg.contains("create_agent_run"), "the rejection must name the missing Agent Run and how to open one: {proposed}");
+        let refs = mcp_call_tool(&app, &session_id, Some(&bearer), "get_repo_tree", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "untraced" })).await;
+        assert!(refs["error"].is_object() || refs["result"]["isError"] == serde_json::json!(true), "the rejected write must not have created its branch: {refs}");
+
+        // Same repository, same missing trace, through the merge-request tool.
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "main", "target_branch": "main", "title": "T" }),
+        )
+        .await;
+        assert!(opened["error"].is_object(), "an agent-opened merge request with no trace must be rejected: {opened}");
+        assert!(opened["error"]["message"].as_str().unwrap_or_default().contains("Agent Run"), "{opened}");
+    }
+
+    /// `agent-writes-carry-their-trace` task 1.5 (REQ-AGENT-SDD-035, the
+    /// "repository explicitly turned it off" scenario): once the
+    /// repository's `agent_write_trace_policy` row says `required = false`,
+    /// the same traceless agent write passes, and its provenance row
+    /// records that the requirement was off at the repository level.
+    #[tokio::test]
+    async fn a_repository_that_turned_the_trace_requirement_off_lets_an_agent_write_through() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Opt Out Org", common::OrgSlug::new(format!("optout_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "optout-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("optout-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // The organization requires the trace; this repository overrides it off.
+        {
+            use metadata::AgentWriteTracePolicyRepository as _;
+            let policy = metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone());
+            policy.set_org(org_id, true, Some("org-admin")).await.unwrap();
+            policy.set_repo(repo_id, false, Some("owner")).await.unwrap();
+        }
+
+        let agent_token = auth::pat::create_agent(&pool, "optout-agent", "opt out agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "opted-out",
+                "files": [{ "path": "src/x.rs", "content": "pub fn x() {}\n" }], "message": "opted-out change",
+                "author_name": "Opt Out Agent", "author_email": "optout-agent@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "opted-out", "with the requirement off, the agent write passes: {proposed}");
+
+        let source: (Option<String>,) = sqlx::query_as(
+            "SELECT trace_policy_source FROM agent_provenance WHERE repo_id = $1 AND action = 'propose_file_change'",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(source.0.as_deref(), Some("repository"), "the provenance row must record that the repository is where the requirement was turned off: {source:?}");
+    }
+
+    /// `agent-writes-carry-their-trace` task 1.6 (REQ-AGENT-SDD-035, the
+    /// `MUST NOT be affected` half): a **human** token proposes a file
+    /// change and opens a merge request with no run and no task trace,
+    /// and both succeed. The trace requirement 1.2/1.3 add is gated on
+    /// `TokenKind::Agent` alone -- this test is the guard that it never
+    /// creeps onto the human path.
+    #[tokio::test]
+    async fn a_human_token_write_without_a_trace_is_never_rejected() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Human Write Org", common::OrgSlug::new(format!("humanwrite_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "human-writer", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("humanwrite-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // `create`, not `create_agent`: TokenKind::Human over the Bearer
+        // transport MCP requires.
+        let human_token = auth::pat::create(&pool, "human-writer", "human over mcp", None).await.unwrap();
+        let bearer = format!("Bearer {}", human_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "human-change",
+                "files": [{ "path": "src/h.rs", "content": "pub fn h() {}\n" }], "message": "human change",
+                "author_name": "Human Writer", "author_email": "human-writer@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "human-change", "a human write with no trace must pass: {proposed}");
+
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "human-change", "target_branch": "main", "title": "H", "is_draft": false }),
+        )
+        .await;
+        assert!(
+            opened["result"]["structuredContent"]["id"].as_str().is_some(),
+            "a human-opened merge request with no trace must pass: {opened}"
+        );
     }
 
     /// The real point of 7A: an MCP tool call is authenticated (a PAT

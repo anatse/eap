@@ -110,4 +110,6 @@
     <include file="0096-mr-requested-reviewer.sql" relativeToChangelogFile="true"/>
     <include file="0097-semantic-projection-coverage.sql" relativeToChangelogFile="true"/>
     <include file="0098-working-agreement-declaration.sql" relativeToChangelogFile="true"/>
+    <include file="0099-agent-write-trace-policy.sql" relativeToChangelogFile="true"/>
+    <include file="0100-agent-provenance-trace-policy-source.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

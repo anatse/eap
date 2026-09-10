@@ -26,30 +26,37 @@ P2 и P3 решены пользователем (`design.md` Р2, Р3): отк�
 
 ### Enforcement на записи
 
-- [ ] 1.1 Красный: тест, что агентский `propose_file_change` без `agent_run_id`
-  сегодня проходит и пишет `agent_provenance` без триплета — **Sonnet**.
-  Ловушка: тест на throwaway-репо мимо адопции докажет «проходит», но не
-  «след пуст» — проверять обе половины на строке `agent_provenance`
-- [ ] 1.2 `open_merge_request`: если `TokenKind::Agent` — требовать непустой
-  `agent_run_id`, действующий и нетерминальный (`validate_agent_run` уже это
-  умеет для `Some`), плюс `repository_change_id` + `agent_task_id`, указывающие
-  на адоптированную в этом репо задачу (`validate_artifact_trace` уже это умеет
-  для `Some`+`Some`). Отказ называет отсутствующий элемент (REQ-AGENT-SDD-038) —
-  **Sonnet**. Ловушка: `validate_artifact_trace` принимает «оба None» как
-  валидное — для агента это теперь ошибка, для человека нет
-- [ ] 1.3 `propose_file_change`: то же самое — **Sonnet**. Ловушка:
-  `propose_file_change` — единственный способ для агента положить артефакт;
-  регресс ломает весь агентский путь, тест на человеческий токен обязателен
-- [ ] 1.4 `commit_workspace_changes`: `agent_run_id` уже обязателен; добавить
-  требование адоптированной задачи для агентского токена — **Sonnet**
-- [ ] 1.5 Настройка уровня репозитория «требовать след», умолчание —
-  «запрещать»: булев столбец на строке уровня (смотреть форму
-  `working_agreement_declaration`), разрешение org-default → repo-override
-  ближайшим предком, «умолчание умолчаний» — запрещать. Enforcement 1.2–1.4
-  читает действующее значение — **Opus → Sonnet**. Развилка внутри: отдельная
-  таблица или столбец на существующей. Ловушка: репо без всякой настройки
-  MUST попасть под запрет, а не под разрешение
-- [ ] 1.6 Человеческий токен на всех трёх инструментах не затронут — один тест,
+- [x] 1.1 Характеризующий тест
+  `an_agent_token_write_without_a_run_currently_succeeds_and_leaves_an_untraced_provenance_row`:
+  агентский `propose_file_change` без триплета проходит, `agent_provenance` — все
+  trace-колонки NULL. Красное. Задачей 1.3 переписан в утверждение отказа
+  (`an_agent_token_write_without_a_run_is_rejected_and_the_message_names_the_missing_run`)
+- [x] 1.2 / 1.3 Enforcement в `crates/agentgw`: `AgentGateway::enforce_agent_write_trace`
+  — при `TokenKind::Agent` резолвит `agent_write_trace_policy`; если `required` и
+  нет `agent_run_id` → отказ «open one with create_agent_run», если нет
+  `repository_change_id`/`agent_task_id` → отказ «pass … for the task this Agent
+  Run is working» (REQ-AGENT-SDD-038, два разных сообщения). Вызывается из
+  `propose_file_change` и из **общего** `open_one_merge_request` (покрывает и
+  `open_change_set`). Человеческий токен не затронут. Разрешённый источник
+  пишется в `agent_provenance.trace_policy_source` (миграция `0100`).
+  Тесты: `an_agent_token_write_without_a_run_is_rejected…`,
+  `a_repository_that_turned_the_trace_requirement_off…`. Регресс 16 тестов
+  снят: тест-харнесс сеет deployment-уровень `required = false`
+  (`relax_agent_write_trace_for_tests`), тесты enforcement явно opt-in репо/орг
+  уровнем
+- [x] 1.4 `commit_workspace_changes`: тот же `enforce_agent_write_trace` с
+  `run.agent_task_id` и `repository_change_id` от workspace; `trace_policy_source`
+  в провенанс
+- [x] 1.5 Настройка «требовать след», умолчание — «запрещать». Развилка снята
+  (Opus, `design.md` Р2): **отдельная таблица** `agent_write_trace_policy`
+  (миграция `0099`, форма CHECK как у `0098`, deployment-scope сразу), свой
+  резолвер в `crates/metadata` (`{required, source}`, идиома `nlevel DESC`, ~25
+  строк, не обобщение working-agreement). Enforcement 1.2–1.4 читает действующее
+  значение и пишет его вместе с источником в след — **Sonnet**. Ловушки:
+  «нет нигде» = требовать — это fallback резолвера, не DEFAULT в БД, отдельный
+  юнит-тест; строки орг-уровня фильтруют `repo_id IS NULL` (синтетические
+  repo-узлы в `organization`, changelog `0039`)
+- [x] 1.6 Человеческий токен на всех трёх инструментах не затронут — один тест,
   явно проверяющий, что запись человеком без следа проходит — **Sonnet**
 
 ### Постоянный `operations` репозитория
