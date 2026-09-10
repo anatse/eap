@@ -25,6 +25,7 @@ pub mod agent_run;
 pub mod architecture_conformance;
 pub mod agent_run_feedback;
 pub mod branch_protection;
+pub mod working_agreement;
 pub mod check_run;
 pub mod context_pack;
 pub mod commit_comment;
@@ -60,6 +61,9 @@ pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, 
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
     OrgBranchProtectionDefault, PostgresBranchProtectionRepository,
+};
+pub use working_agreement::{
+    PlatformAgreementLayer, PostgresWorkingAgreementDeclarationRepository, WorkingAgreementDeclarationRepository,
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};

@@ -2513,44 +2513,61 @@ pub struct GetWorkingAgreementParams {
     pub artifact_type: Option<String>,
 }
 
-/// Where an effective rule or the general context came from. Only
-/// `"repository"` exists yet (task 1.2 reads `openspec/config.yaml` alone);
-/// `"organization"`/`"platform"` join it once 1.10 (level resolution) and
-/// 1.11 (platform-side declaration) land, per REQ-AGENT-SDD-033/034 -- the
-/// wire shape is stable across the whole change so those tasks extend this
-/// field's *values*, not the response shape itself.
+/// Where one resolved slot came from (REQ-AGENT-SDD-033/034): which of the
+/// three levels, which of the two channels, and -- for an organization
+/// level -- which ancestor's `ltree` path.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkingAgreementSource {
-    Repository,
+pub struct WorkingAgreementProvenance {
+    /// `"repository"`, `"organization"`, or `"deployment"`.
+    pub level: String,
+    /// `"file"` (`openspec/config.yaml`) or `"platform"` (a platform-side
+    /// setting).
+    pub channel: String,
+    /// The declaring organization's `ltree` path -- present only when
+    /// `level` is `"organization"`.
+    pub org_path: Option<String>,
+}
+
+impl From<spec::AgreementProvenance> for WorkingAgreementProvenance {
+    fn from(p: spec::AgreementProvenance) -> Self {
+        Self { level: p.level.as_str().to_string(), channel: p.channel.as_str().to_string(), org_path: p.org_path }
+    }
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct WorkingAgreementRuleOutput {
     pub artifact_type: String,
     pub text: String,
-    pub source: WorkingAgreementSource,
+    pub source: WorkingAgreementProvenance,
 }
 
-/// REQ-AGENT-SDD-028/030/031: one context/type-scoped read of the working
-/// agreement declared for `repo_id`, live off its own `openspec/config.yaml`
-/// -- never a platform-held copy, never another repository's content.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct WorkingAgreementArtifactTypeOutput {
+    pub artifact_type: String,
+    pub source: WorkingAgreementProvenance,
+}
+
+/// REQ-AGENT-SDD-028/030/031/033/034: one context/type-scoped read of the
+/// working agreement effective for `repo_id`, resolved across
+/// `openspec/config.yaml` and the platform-side declarations at
+/// repository / organization / deployment level -- never a platform-held
+/// copy, never another repository's content.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct GetWorkingAgreementOutput {
     pub repo_id: Uuid,
-    /// `None` when no context is declared for this repository at all.
+    /// `None` when no context is declared for this repository at any level.
     pub context: Option<String>,
-    pub context_source: Option<WorkingAgreementSource>,
-    /// Set only when `artifact_type` was given and a rule for it exists.
+    pub context_source: Option<WorkingAgreementProvenance>,
+    /// Set only when `artifact_type` was given and a rule for it is
+    /// declared at some level.
     pub rule: Option<WorkingAgreementRuleOutput>,
-    /// Set only when `artifact_type` was *not* given: every type this
-    /// repository has a rule for, by name -- not their text, per
-    /// REQ-AGENT-SDD-030's "без указания типа виден перечень."
-    pub available_artifact_types: Vec<String>,
-    /// `false` means nothing at all was declared for this repository at
-    /// any level this tool can see yet (REQ-AGENT-SDD-031) -- distinct
-    /// from `true` with `rule: None`, which means *something* is declared
-    /// here, just not for the requested artifact type.
+    /// Set only when `artifact_type` was *not* given: every type with a
+    /// declared rule, each pointing at where its rule resolves from --
+    /// REQ-AGENT-SDD-030's "перечень типов".
+    pub available_artifact_types: Vec<WorkingAgreementArtifactTypeOutput>,
+    /// `false` means nothing at all is declared for this repository at any
+    /// level (REQ-AGENT-SDD-031) -- distinct from `true` with `rule: None`,
+    /// which means something is declared, just not for the requested type.
     pub has_agreement: bool,
     /// Set only when `has_agreement` is `false`: why, so the caller can
     /// tell "nothing declared" from a transport error rather than guess.
@@ -5039,6 +5056,40 @@ mod image_allowlist_tests {
     }
 }
 
+/// Builds the ordered, most-specific-first layer stack
+/// `spec::resolve_agreement_layered` walks: the repository's own
+/// `openspec/config.yaml` first, then the platform-side declarations at
+/// repository / each organization ancestor / deployment level. Shared by
+/// the `get_working_agreement` MCP tool and the `GET
+/// /repos/{id}/working-agreement` REST route so the two can never resolve
+/// the same repository's agreement differently (REQ-AGENT-SDD-032).
+pub async fn working_agreement_layers(
+    file_config: spec::WorkingAgreementConfig,
+    working_agreement: &dyn metadata::WorkingAgreementDeclarationRepository,
+    repo_id: RepoId,
+) -> common::Result<Vec<spec::AgreementLayer>> {
+    let mut layers = vec![spec::AgreementLayer {
+        level: spec::AgreementLevel::Repository,
+        channel: spec::AgreementChannel::File,
+        org_path: None,
+        config: file_config,
+    }];
+    for platform in working_agreement.resolve_layers_for(repo_id).await? {
+        let level = match platform.level {
+            "repository" => spec::AgreementLevel::Repository,
+            "organization" => spec::AgreementLevel::Organization,
+            _ => spec::AgreementLevel::Deployment,
+        };
+        layers.push(spec::AgreementLayer {
+            level,
+            channel: spec::AgreementChannel::Platform,
+            org_path: platform.org_path,
+            config: spec::WorkingAgreementConfig { context: platform.context, rules: platform.rules },
+        });
+    }
+    Ok(layers)
+}
+
 // `#[tool_router]` only accepts one annotated `impl` block per type, so
 // every tool method lives in this one block, not one per tool. The
 // `server_handler` flag it used to carry is gone deliberately: that flag
@@ -5175,11 +5226,12 @@ impl AgentGateway {
     /// never another repository's rules, and never a copy this platform
     /// keeps of its own: every call reads `openspec/config.yaml` live off
     /// `repo_id`'s own tree at the resolved ref, the same way
-    /// `get_file_content` reads any other blob. Repo-level only for now --
-    /// `design.md` Р2's organization/deployment levels and Р2а's
-    /// platform-side declaration channel are tasks 1.10/1.11, layered on
-    /// top of this without changing the response shape
-    /// (`WorkingAgreementSource` just grows more values).
+    /// `get_file_content` reads any other blob -- then layered under the
+    /// platform-side declarations at repository / organization / deployment
+    /// level (`working_agreement_layers`), so a repository that never
+    /// adopted `openspec/` still gets whatever its organization or the
+    /// deployment declared (REQ-AGENT-SDD-033/034). Every effective slot
+    /// carries where it resolved from.
     #[tool(
         name = "get_working_agreement",
         description = "Get this repository's own working agreement (rules, project context, and how to work with the tools) before doing anything else -- optionally scoped to one artifact type"
@@ -5206,17 +5258,25 @@ impl AgentGateway {
             None => spec::WorkingAgreementConfig::default(),
         };
 
+        let working_agreement = metadata::PostgresWorkingAgreementDeclarationRepository::new(self.db_pool.clone());
+        let layers = working_agreement_layers(config, &working_agreement, repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the platform-side working agreement: {e}"), None))?;
         // The one place this shape is assembled -- shared verbatim with
         // `GET /repos/{id}/working-agreement` so the tool and the route
         // cannot word the same answer two ways (REQ-AGENT-SDD-032).
-        let resolved = spec::resolve_agreement(&config, params.artifact_type.as_deref());
+        let resolved = spec::resolve_agreement_layered(&layers, params.artifact_type.as_deref());
 
         Ok(Json(GetWorkingAgreementOutput {
             repo_id: params.repo_id,
-            context_source: resolved.context.is_some().then_some(WorkingAgreementSource::Repository),
+            context_source: resolved.context_provenance.map(WorkingAgreementProvenance::from),
             context: resolved.context,
-            rule: resolved.rule.map(|rule| WorkingAgreementRuleOutput { artifact_type: rule.artifact_type, text: rule.text, source: WorkingAgreementSource::Repository }),
-            available_artifact_types: resolved.available_artifact_types,
+            rule: resolved.rule.map(|rule| WorkingAgreementRuleOutput { artifact_type: rule.artifact_type, text: rule.text, source: rule.provenance.into() }),
+            available_artifact_types: resolved
+                .available_artifact_types
+                .into_iter()
+                .map(|t| WorkingAgreementArtifactTypeOutput { artifact_type: t.artifact_type, source: t.provenance.into() })
+                .collect(),
             has_agreement: resolved.has_agreement,
             incomplete_reason: resolved.incomplete_reason,
         }))

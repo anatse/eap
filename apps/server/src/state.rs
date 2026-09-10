@@ -16,7 +16,7 @@ use metadata::{
     CommitCommentRepository, CommitIndexRepository, MergeRequestRepository, MetadataRepository,
     MirrorRepository, MrReviewRepository, OrganizationRepository, ReleaseRepository,
     MrRequestedReviewerRepository, RepoDefaultReviewerRepository, RepoStarRepository, RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository,
-    TaskTrackerConnector, ContextPackRepository,
+    TaskTrackerConnector, ContextPackRepository, WorkingAgreementDeclarationRepository,
 };
 use secrets::SecretStore;
 use std::sync::Arc;
@@ -52,6 +52,11 @@ pub struct AppState {
     /// REST handlers; a separate trait for the same reason `role_bindings`
     /// is one rather than living on `metadata` directly.
     pub branch_protection: Arc<dyn BranchProtectionRepository>,
+    /// `working_agreement_declaration` rows: the platform-side channel of a
+    /// repository's working agreement (`add-working-agreement-tool`
+    /// 1.10/1.11). A separate trait for the same reason `branch_protection`
+    /// is one.
+    pub working_agreement: Arc<dyn WorkingAgreementDeclarationRepository>,
     /// `repo_star` rows (backlog item 2) — who starred which repository;
     /// a separate trait for the same reason `branch_protection` is one
     /// rather than living on `metadata` directly.

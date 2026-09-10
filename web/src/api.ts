@@ -2305,18 +2305,33 @@ export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {
 /// `GET /repos/{id}/working-agreement` -- the same source and wording the
 /// `get_working_agreement` MCP tool answers with, so the MCP setup page and
 /// an agent see one agreement, not two copies (REQ-AGENT-SDD-032).
+export interface WorkingAgreementProvenance {
+  level: "repository" | "organization" | "deployment";
+  channel: "file" | "platform";
+  org_path: string | null;
+}
 export interface WorkingAgreementRule {
   artifact_type: string;
   text: string;
-  source: "repository";
+  source: WorkingAgreementProvenance;
+}
+export interface WorkingAgreementArtifactType {
+  artifact_type: string;
+  source: WorkingAgreementProvenance;
 }
 export interface WorkingAgreementInfo {
   context: string | null;
-  context_source: "repository" | null;
+  context_source: WorkingAgreementProvenance | null;
   rule: WorkingAgreementRule | null;
-  available_artifact_types: string[];
+  available_artifact_types: WorkingAgreementArtifactType[];
   has_agreement: boolean;
   incomplete_reason: string | null;
+}
+
+/// Human-readable "where this came from" label for a resolved slot.
+export function workingAgreementProvenanceLabel(p: WorkingAgreementProvenance): string {
+  const level = p.level === "organization" && p.org_path ? `organization (${p.org_path})` : p.level;
+  return p.channel === "file" ? `${level}, openspec/config.yaml` : `${level}, platform setting`;
 }
 
 export async function getWorkingAgreement(repoId: string): Promise<WorkingAgreementInfo> {

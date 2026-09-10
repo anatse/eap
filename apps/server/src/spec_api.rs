@@ -167,26 +167,47 @@ pub struct WorkingAgreementQuery {
 }
 
 #[derive(Debug, Serialize)]
+pub struct WorkingAgreementProvenanceResponse {
+    /// `"repository"`, `"organization"`, or `"deployment"`.
+    pub level: &'static str,
+    /// `"file"` (`openspec/config.yaml`) or `"platform"`.
+    pub channel: &'static str,
+    /// The declaring organization's `ltree` path -- present only when
+    /// `level` is `"organization"`.
+    pub org_path: Option<String>,
+}
+
+impl From<spec::AgreementProvenance> for WorkingAgreementProvenanceResponse {
+    fn from(p: spec::AgreementProvenance) -> Self {
+        Self { level: p.level.as_str(), channel: p.channel.as_str(), org_path: p.org_path }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct WorkingAgreementRuleResponse {
     pub artifact_type: String,
     pub text: String,
-    /// Only `"repository"` yet -- `openspec/config.yaml` is the one
-    /// declaration channel wired so far (task 1.2/1.5); tasks 1.10/1.11 add
-    /// `"organization"`/`"platform"` without changing this shape.
-    pub source: &'static str,
+    pub source: WorkingAgreementProvenanceResponse,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkingAgreementArtifactTypeResponse {
+    pub artifact_type: String,
+    pub source: WorkingAgreementProvenanceResponse,
 }
 
 /// `GET /repos/{id}/working-agreement` -- the human-facing half of
-/// `get_working_agreement` (REQ-AGENT-SDD-032). Same source (`this`
-/// repository's `openspec/config.yaml`), same assembly
-/// (`spec::resolve_agreement`), so the MCP setup page and an agent read the
-/// same words.
+/// `get_working_agreement` (REQ-AGENT-SDD-032). Same source (this
+/// repository's `openspec/config.yaml` plus the platform-side declarations)
+/// and the same assembly (`agentgw::working_agreement_layers` +
+/// `spec::resolve_agreement_layered`), so the MCP setup page and an agent
+/// read the same words.
 #[derive(Debug, Serialize)]
 pub struct WorkingAgreementResponse {
     pub context: Option<String>,
-    pub context_source: Option<&'static str>,
+    pub context_source: Option<WorkingAgreementProvenanceResponse>,
     pub rule: Option<WorkingAgreementRuleResponse>,
-    pub available_artifact_types: Vec<String>,
+    pub available_artifact_types: Vec<WorkingAgreementArtifactTypeResponse>,
     pub has_agreement: bool,
     pub incomplete_reason: Option<String>,
 }
@@ -209,49 +230,120 @@ pub async fn get_working_agreement(
         return authn::forbidden(error);
     }
 
-    let head = match state.git_backend.resolve_head(repo_id).await {
-        Ok(Some(branch)) => branch,
-        // No commits yet -- there cannot be an openspec/config.yaml, which
-        // is the ordinary "nothing declared" case, not an error.
-        Ok(None) => {
-            return Json(WorkingAgreementResponse {
-                context: None,
-                context_source: None,
-                rule: None,
-                available_artifact_types: Vec::new(),
-                has_agreement: false,
-                incomplete_reason: Some(spec::NO_AGREEMENT_DECLARED.to_string()),
-            })
-            .into_response();
+    // The file channel: openspec/config.yaml at the default branch tip.
+    // An unborn HEAD or a missing file both mean "no file channel", not an
+    // error -- the platform channel below may still have content.
+    let file_config = match state.git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => {
+            let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
+                Ok(sha) => sha,
+                Err(e) => return error_response(e),
+            };
+            match state.git_backend.read_blob_at_path(repo_id, tip, "openspec/config.yaml").await {
+                Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                    Ok(text) => match spec::parse_config(&text) {
+                        Ok(config) => config,
+                        Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, format!("openspec/config.yaml is malformed: {e}")).into_response(),
+                    },
+                    Err(_) => return (StatusCode::UNPROCESSABLE_ENTITY, "openspec/config.yaml is not valid UTF-8").into_response(),
+                },
+                Ok(None) => spec::WorkingAgreementConfig::default(),
+                Err(e) => return error_response(e),
+            }
         }
-        Err(e) => return error_response(e),
-    };
-    let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &head).await {
-        Ok(sha) => sha,
-        Err(e) => return error_response(e),
-    };
-    let config = match state.git_backend.read_blob_at_path(repo_id, tip, "openspec/config.yaml").await {
-        Ok(Some(bytes)) => match String::from_utf8(bytes) {
-            Ok(text) => match spec::parse_config(&text) {
-                Ok(config) => config,
-                Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, format!("openspec/config.yaml is malformed: {e}")).into_response(),
-            },
-            Err(_) => return (StatusCode::UNPROCESSABLE_ENTITY, "openspec/config.yaml is not valid UTF-8").into_response(),
-        },
         Ok(None) => spec::WorkingAgreementConfig::default(),
         Err(e) => return error_response(e),
     };
 
-    let resolved = spec::resolve_agreement(&config, query.artifact_type.as_deref());
+    let layers = match agentgw::working_agreement_layers(file_config, state.working_agreement.as_ref(), repo_id).await {
+        Ok(layers) => layers,
+        Err(e) => return error_response(e),
+    };
+    let resolved = spec::resolve_agreement_layered(&layers, query.artifact_type.as_deref());
     Json(WorkingAgreementResponse {
-        context_source: resolved.context.is_some().then_some("repository"),
+        context_source: resolved.context_provenance.map(WorkingAgreementProvenanceResponse::from),
         context: resolved.context,
-        rule: resolved.rule.map(|rule| WorkingAgreementRuleResponse { artifact_type: rule.artifact_type, text: rule.text, source: "repository" }),
-        available_artifact_types: resolved.available_artifact_types,
+        rule: resolved.rule.map(|rule| WorkingAgreementRuleResponse { artifact_type: rule.artifact_type, text: rule.text, source: rule.provenance.into() }),
+        available_artifact_types: resolved
+            .available_artifact_types
+            .into_iter()
+            .map(|t| WorkingAgreementArtifactTypeResponse { artifact_type: t.artifact_type, source: t.provenance.into() })
+            .collect(),
         has_agreement: resolved.has_agreement,
         incomplete_reason: resolved.incomplete_reason,
     })
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutWorkingAgreementDeclarationRequest {
+    /// The general project context. `None` (absent or explicit `null`)
+    /// removes it; a string sets it.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// One entry per artifact type. This map is the complete desired set:
+    /// a type not listed is removed.
+    #[serde(default)]
+    pub rules: std::collections::BTreeMap<String, String>,
+}
+
+/// `PUT /repos/{id}/working-agreement/declaration` -- replace this
+/// repository's own *platform-side* working-agreement declaration
+/// (REQ-AGENT-SDD-034's second channel, for a repository that has not
+/// adopted `openspec/config.yaml`). `admin` on the repository, the same bar
+/// `branch_protection`'s own repo rules use. The file channel, when
+/// present, still wins over anything set here.
+pub async fn put_repo_working_agreement_declaration(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PutWorkingAgreementDeclarationRequest>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Admin).await {
+        return authn::forbidden(error);
+    }
+    let context = req.context.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let rules: std::collections::BTreeMap<String, String> = req.rules.into_iter().filter(|(_, v)| !v.trim().is_empty()).collect();
+    match state.working_agreement.replace_repo_declaration(repo_id, context, &rules).await {
+        Ok(()) => {
+            tracing::info!(actor = %claims.subject, repo_id = %repo_id, "repository working-agreement declaration replaced");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// `PUT /orgs/{id}/working-agreement/declaration` -- the organization-level
+/// default every repository under this org node inherits unless a more
+/// specific level declares the same slot. `admin` on the organization.
+pub async fn put_org_working_agreement_declaration(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PutWorkingAgreementDeclarationRequest>,
+) -> Response {
+    let org_id = OrgId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(org_id), Action::Admin).await {
+        return authn::forbidden(error);
+    }
+    let context = req.context.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let rules: std::collections::BTreeMap<String, String> = req.rules.into_iter().filter(|(_, v)| !v.trim().is_empty()).collect();
+    match state.working_agreement.replace_org_declaration(org_id, context, &rules).await {
+        Ok(()) => {
+            tracing::info!(actor = %claims.subject, org_id = %org_id, "organization working-agreement declaration replaced");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(e),
+    }
 }
 
 fn projection_status(

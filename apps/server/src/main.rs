@@ -92,7 +92,7 @@ mod webhooks;
 
 use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use config::{AppConfig, IntelligenceBackfillMode};
@@ -231,6 +231,8 @@ async fn build_state(
         Arc::new(PostgresSystemRepositoryRepository::new(db_pool.clone()));
     let branch_protection: Arc<dyn BranchProtectionRepository> =
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
+    let working_agreement: Arc<dyn metadata::WorkingAgreementDeclarationRepository> =
+        Arc::new(metadata::PostgresWorkingAgreementDeclarationRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
     let repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository> = Arc::new(PostgresRepoDefaultReviewerRepository::new(db_pool.clone()));
     let mr_requested_reviewers: Arc<dyn MrRequestedReviewerRepository> = Arc::new(PostgresMrRequestedReviewerRepository::new(db_pool.clone()));
@@ -414,6 +416,7 @@ async fn build_state(
         role_bindings,
         system_repositories,
         branch_protection,
+        working_agreement,
         repo_stars,
         repo_default_reviewers,
         mr_requested_reviewers,
@@ -1377,6 +1380,11 @@ fn build_app(state: AppState) -> Router {
         // agreement (openspec/config.yaml), same source as the
         // get_working_agreement MCP tool.
         .route("/repos/{id}/working-agreement", get(spec_api::get_working_agreement))
+        // add-working-agreement-tool 1.11: replace this repository's own
+        // platform-side working-agreement declaration (the channel for a
+        // repo without openspec/config.yaml).
+        .route("/repos/{id}/working-agreement/declaration", put(spec_api::put_repo_working_agreement_declaration))
+        .route("/orgs/{id}/working-agreement/declaration", put(spec_api::put_org_working_agreement_declaration))
         // Phase 9 UX: expose whether the asynchronous projection is still
         // catching up with the repository's default branch.
         .route("/repos/{id}/spec/status", get(spec_api::get_spec_status))
@@ -1925,6 +1933,8 @@ mod tests {
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
+        RouteSpec { method: "PUT", path: "/repos/{id}/working-agreement/declaration", body: Some("{}") },
+        RouteSpec { method: "PUT", path: "/orgs/{id}/working-agreement/declaration", body: Some("{}") },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/status", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
@@ -9498,6 +9508,19 @@ mod tests {
         (status, json)
     }
 
+    async fn put_json_as(app: &Router, auth: Option<&str>, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        let response = app.clone().oneshot(builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, json)
+    }
+
     /// P2-4: a bodyless `POST` (the state-machine action routes —
     /// close/mark-ready/merge), same response handling as `post_json_as`.
     async fn post_empty_as(app: &Router, auth: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -10772,9 +10795,10 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["has_agreement"], serde_json::json!(true), "{body}");
             assert_eq!(body["context"], serde_json::json!("Repo context here.\n"), "{body}");
-            assert_eq!(body["context_source"], serde_json::json!("repository"));
+            assert_eq!(body["context_source"]["level"], serde_json::json!("repository"));
+            assert_eq!(body["context_source"]["channel"], serde_json::json!("file"));
             assert!(body["rule"].is_null(), "no type asked for, no single rule: {body}");
-            let mut types = body["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+            let mut types = body["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
             types.sort_unstable();
             assert_eq!(types, vec!["proposal", "tasks"], "{body}");
 
@@ -10783,7 +10807,8 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["rule"]["artifact_type"], serde_json::json!("proposal"));
             assert_eq!(body["rule"]["text"], serde_json::json!("The proposal rule.\n"));
-            assert_eq!(body["rule"]["source"], serde_json::json!("repository"));
+            assert_eq!(body["rule"]["source"]["level"], serde_json::json!("repository"));
+            assert_eq!(body["rule"]["source"]["channel"], serde_json::json!("file"));
             assert_eq!(body["available_artifact_types"], serde_json::json!([]), "{body}");
 
             // A repository that declared nothing: an explicit answer, not a
@@ -10803,6 +10828,99 @@ mod tests {
             // `crates/auth`'s own matrix, not re-proven per route here).
             let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/working-agreement")).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// `add-working-agreement-tool` tasks 1.10/1.11 (REQ-AGENT-SDD-033/034):
+        /// the agreement resolves across both channels and all three levels,
+        /// slot by slot, most-specific-first. A repository that never adopted
+        /// `openspec/` still gets its organization's declaration; a repository
+        /// with a file overrides only the slots it names and inherits the
+        /// rest; the file beats a platform-side declaration for the same slot;
+        /// and every effective slot names where it came from.
+        #[tokio::test]
+        async fn working_agreement_resolves_both_channels_across_all_three_levels() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+
+            let root_id = common::OrgId::generate();
+            let root_slug = unique("acme").replace('-', "_");
+            state.organizations.create_organization(root_id, None, "Acme", common::OrgSlug::new(root_slug.clone()).unwrap()).await.unwrap();
+            let child_id = common::OrgId::generate();
+            let child_slug = unique("platform").replace('-', "_");
+            state.organizations.create_organization(child_id, Some(root_id), "Platform", common::OrgSlug::new(child_slug.clone()).unwrap()).await.unwrap();
+            bind_and_invalidate(&state, root_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+            // Two repositories under the child org: one with an
+            // openspec/config.yaml, one without.
+            async fn repo_under(state: &AppState, org_id: common::OrgId, name: &str) -> (RepoId, std::path::PathBuf) {
+                let id = RepoId::generate();
+                state.git_backend.create_repo(id).await.unwrap();
+                let disk = state.storage.repo_dir(id);
+                state.metadata.create_repository(id, common::RepoPath::new(name).unwrap(), Some(org_id.as_uuid()), &disk.to_string_lossy()).await.unwrap();
+                (id, disk)
+            }
+            let (with_file, with_file_disk) = repo_under(&state, child_id, &unique("wa-file")).await;
+            let (bare, _bare_disk) = repo_under(&state, child_id, &unique("wa-bare")).await;
+            init_branch_with_commit(&with_file_disk, "main", "openspec/config.yaml", b"context: |\n  from the repo file\nrules:\n  proposal: |\n    file proposal rule\n").await;
+
+            let app = build_app(state);
+
+            // Root org: a context + a tasks rule. Child org: overrides the
+            // context. Repo (platform side): a proposal rule the file beats.
+            // (Deployment-level resolution is a global row in the shared
+            // ephemeral DB, so it is proven in `crates/metadata`'s own unit
+            // tests instead of seeded here.)
+            let (status, _) = put_json_as(&app, Some(&alice), &format!("/repos/{with_file}/working-agreement/declaration"),
+                serde_json::json!({ "rules": { "proposal": "platform proposal rule -- should lose to the file" } })).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (status, _) = put_json_as(&app, Some(&alice), &format!("/orgs/{root_id}/working-agreement/declaration"),
+                serde_json::json!({ "context": "root org context", "rules": { "tasks": "root org tasks rule" } })).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (status, _) = put_json_as(&app, Some(&alice), &format!("/orgs/{child_id}/working-agreement/declaration"),
+                serde_json::json!({ "context": "child org context" })).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            // The repo with a file: file context + file proposal rule win
+            // their slots; tasks inherited from the root org; specs from
+            // deployment. The child org's context is shadowed by the file's.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{with_file}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["context"], serde_json::json!("from the repo file\n"), "{body}");
+            assert_eq!(body["context_source"]["level"], serde_json::json!("repository"));
+            assert_eq!(body["context_source"]["channel"], serde_json::json!("file"));
+
+            let by_type: std::collections::BTreeMap<String, serde_json::Value> = body["available_artifact_types"].as_array().unwrap()
+                .iter().map(|v| (v["artifact_type"].as_str().unwrap().to_string(), v["source"].clone())).collect();
+            assert_eq!(by_type["proposal"]["channel"], serde_json::json!("file"), "{body}");
+            assert_eq!(by_type["proposal"]["level"], serde_json::json!("repository"));
+            assert_eq!(by_type["tasks"]["level"], serde_json::json!("organization"), "{body}");
+            assert_eq!(by_type["tasks"]["org_path"], serde_json::json!(root_slug), "{body}");
+
+            let (_, proposal) = get_json_as(&app, Some(&alice), &format!("/repos/{with_file}/working-agreement?artifact_type=proposal")).await;
+            assert_eq!(proposal["rule"]["text"], serde_json::json!("file proposal rule\n"), "the file beats the platform-side rule for the same slot");
+
+            // The bare repo (no file): inherits everything -- child org
+            // context, root org tasks, deployment specs. No proposal rule
+            // anywhere for it.
+            let (status, bare_body) = get_json_as(&app, Some(&alice), &format!("/repos/{bare}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{bare_body}");
+            assert_eq!(bare_body["has_agreement"], serde_json::json!(true), "{bare_body}");
+            assert_eq!(bare_body["context"], serde_json::json!("child org context"), "{bare_body}");
+            assert_eq!(bare_body["context_source"]["level"], serde_json::json!("organization"));
+            assert_eq!(bare_body["context_source"]["org_path"], serde_json::json!(format!("{root_slug}.{child_slug}")));
+            let bare_by_type: std::collections::BTreeMap<String, serde_json::Value> = bare_body["available_artifact_types"].as_array().unwrap()
+                .iter().map(|v| (v["artifact_type"].as_str().unwrap().to_string(), v["source"].clone())).collect();
+            assert_eq!(bare_by_type["tasks"]["level"], serde_json::json!("organization"), "{bare_body}");
+            assert_eq!(bare_by_type["tasks"]["org_path"], serde_json::json!(root_slug), "the tasks rule is inherited from the root org, not the child");
+            assert!(!bare_by_type.contains_key("proposal"), "no proposal rule reaches the bare repo: {bare_body}");
+
+            // Writing a declaration needs `admin`, not just `read`: bob can
+            // read (org-less-open default) but not write.
+            let bob = authenticated_as(&pool, "bob").await;
+            let (status, _) = put_json_as(&app, Some(&bob), &format!("/repos/{bare}/working-agreement/declaration"),
+                serde_json::json!({ "context": "bob should not be able to set this" })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
         }
     }
 
@@ -21794,9 +21912,10 @@ rules:
         assert_eq!(a_general_content["has_agreement"], serde_json::json!(true), "{a_general}");
         assert_eq!(a_general_content["context"], serde_json::json!("Repo A's own context.
 "), "{a_general}");
-        assert_eq!(a_general_content["context_source"], serde_json::json!("repository"), "{a_general}");
+        assert_eq!(a_general_content["context_source"]["level"], serde_json::json!("repository"), "{a_general}");
+        assert_eq!(a_general_content["context_source"]["channel"], serde_json::json!("file"), "{a_general}");
         assert!(a_general_content["rule"].is_null(), "no artifact_type was given, no single rule should be singled out: {a_general}");
-        let mut a_types = a_general_content["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+        let mut a_types = a_general_content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
         a_types.sort_unstable();
         assert_eq!(a_types, vec!["proposal", "tasks"], "{a_general}");
 
@@ -21808,7 +21927,8 @@ rules:
         assert_eq!(a_scoped_content["rule"]["artifact_type"], serde_json::json!("proposal"), "{a_scoped}");
         assert_eq!(a_scoped_content["rule"]["text"], serde_json::json!("Repo A's proposal rule.
 "), "{a_scoped}");
-        assert_eq!(a_scoped_content["rule"]["source"], serde_json::json!("repository"), "{a_scoped}");
+        assert_eq!(a_scoped_content["rule"]["source"]["level"], serde_json::json!("repository"), "{a_scoped}");
+        assert_eq!(a_scoped_content["rule"]["source"]["channel"], serde_json::json!("file"), "{a_scoped}");
         assert_eq!(a_scoped_content["available_artifact_types"], serde_json::json!([]), "scoped to one type, the full listing must not also appear: {a_scoped}");
 
         // Repo B: genuinely different content from Repo A, proving this is
@@ -21819,7 +21939,8 @@ rules:
         assert_eq!(b_general_content["context"], serde_json::json!("Repo B's own, different context.
 "), "{b_general}");
         assert_ne!(b_general_content["context"], a_general_content["context"], "two repositories with two different declarations must not collapse to the same agreement");
-        assert_eq!(b_general_content["available_artifact_types"], serde_json::json!(["proposal"]), "{b_general}");
+        let b_types = b_general_content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(b_types, vec!["proposal"], "{b_general}");
 
         // Repo without its own openspec/config.yaml at all: an explicit
         // "nothing declared" answer -- never Repo A's or Repo B's content,
@@ -21891,7 +22012,7 @@ rules:
         assert!(context.contains("Не решать внутри реализации"), "raising a fork rather than deciding it must be in the order: {context}");
 
         // And it arrives beside the artifact rules, not instead of them.
-        let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+        let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
         types.sort_unstable();
         assert_eq!(types, vec!["proposal", "specs", "tasks"], "{answer}");
     }

@@ -3289,14 +3289,14 @@ paths:
       summary: This repository's own working agreement (add-working-agreement-tool 1.5).
       description: >
         The human-facing half of the `get_working_agreement` MCP tool: the
-        same source (this repository's `openspec/config.yaml` at its default
-        branch — `context` and `rules`) and the same assembly, so the MCP
-        setup page and an agent read the same words. Repo-level only for
-        now; organization/deployment levels and a platform-side declaration
-        channel are later tasks that extend the response's `source` values
-        without changing its shape. `has_agreement: false` (with
-        `incomplete_reason`) when nothing is declared — never a silent
-        default. Requires `read` on the repository.
+        same source and the same assembly, so the MCP setup page and an
+        agent read the same words. Resolved across `openspec/config.yaml`
+        (the file channel) and the platform-side declarations at
+        repository / organization / deployment level, most-specific-first,
+        rule by rule — every effective slot's `source` names the level and
+        channel it came from (REQ-AGENT-SDD-033/034). `has_agreement: false`
+        (with `incomplete_reason`) when nothing is declared anywhere — never
+        a silent default. Requires `read` on the repository.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -3330,6 +3330,73 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "422":
           description: openspec/config.yaml exists but is malformed or not valid UTF-8.
+  /repos/{id}/working-agreement/declaration:
+    put:
+      operationId: putRepoWorkingAgreementDeclaration
+      summary: Replace this repository's platform-side working-agreement declaration (add-working-agreement-tool 1.11).
+      description: >
+        The second of REQ-AGENT-SDD-034's two channels, for a repository
+        that has not adopted `openspec/config.yaml`. PUT replaces the whole
+        repository-level declaration: afterwards this repository's own
+        platform-side slots are exactly the `context` and `rules` sent.
+        When `openspec/config.yaml` also declares a slot, the file wins.
+        Requires `admin` on the repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutWorkingAgreementDeclarationRequest"
+      responses:
+        "204":
+          description: Declaration replaced.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+  /orgs/{id}/working-agreement/declaration:
+    put:
+      operationId: putOrgWorkingAgreementDeclaration
+      summary: Replace an organization's default working-agreement declaration (add-working-agreement-tool 1.10).
+      description: >
+        The organization-level default every repository under this org node
+        inherits unless a more specific level declares the same slot,
+        resolved with the same nearest-ancestor-wins idiom
+        `org_branch_protection_default` uses. Requires `admin` on the
+        organization.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutWorkingAgreementDeclarationRequest"
+      responses:
+        "204":
+          description: Declaration replaced.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this organization.
   /repos/{id}/spec/capabilities/{key}:
     get:
       operationId: getSpecCapability
@@ -6846,6 +6913,20 @@ components:
           type: string
           nullable: true
           description: Latest parser error, when status is error.
+    WorkingAgreementProvenance:
+      type: object
+      required: [level, channel]
+      properties:
+        level:
+          type: string
+          enum: [repository, organization, deployment]
+        channel:
+          type: string
+          enum: [file, platform]
+        org_path:
+          type: string
+          nullable: true
+          description: The declaring organization's ltree path -- present only when level is organization.
     WorkingAgreementResponse:
       type: object
       required: [available_artifact_types, has_agreement]
@@ -6853,28 +6934,29 @@ components:
         context:
           type: string
           nullable: true
-          description: The repository's general project context, or null when none is declared.
+          description: The effective general project context, or null when none is declared at any level.
         context_source:
-          type: string
           nullable: true
-          enum: [repository]
+          allOf:
+            - $ref: "#/components/schemas/WorkingAgreementProvenance"
         rule:
           nullable: true
-          description: Present only when artifact_type was given and a rule for it is declared.
+          description: Present only when artifact_type was given and a rule for it is declared at some level.
           allOf:
             - $ref: "#/components/schemas/WorkingAgreementRule"
         available_artifact_types:
           type: array
           items:
-            type: string
+            $ref: "#/components/schemas/WorkingAgreementArtifactType"
           description: >
-            Every artifact type with a declared rule, by name -- populated
-            only when artifact_type was NOT given.
+            Every artifact type with a declared rule, each pointing at where
+            its rule resolves from -- populated only when artifact_type was
+            NOT given.
         has_agreement:
           type: boolean
           description: >
-            false means nothing is declared for this repository at any level
-            the caller can see; incomplete_reason then says so explicitly.
+            false means nothing is declared for this repository at any
+            level; incomplete_reason then says so explicitly.
         incomplete_reason:
           type: string
           nullable: true
@@ -6887,8 +6969,29 @@ components:
         text:
           type: string
         source:
+          $ref: "#/components/schemas/WorkingAgreementProvenance"
+    WorkingAgreementArtifactType:
+      type: object
+      required: [artifact_type, source]
+      properties:
+        artifact_type:
           type: string
-          enum: [repository]
+        source:
+          $ref: "#/components/schemas/WorkingAgreementProvenance"
+    PutWorkingAgreementDeclarationRequest:
+      type: object
+      properties:
+        context:
+          type: string
+          nullable: true
+          description: The general project context. null or absent removes it.
+        rules:
+          type: object
+          additionalProperties:
+            type: string
+          description: >
+            One entry per artifact type; this map is the complete desired
+            set, so a type not listed is removed.
     SpecScenario:
       type: object
       required: [name, text]
