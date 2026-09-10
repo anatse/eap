@@ -17951,6 +17951,70 @@ mod tests {
         assert!(!refs.iter().any(|reference| reference.name == "refs/heads/budget-second"), "the denied action must not create its branch");
     }
 
+    /// `agent-writes-carry-their-trace` task 1.1 (characterization, the
+    /// red REQ-AGENT-SDD-035 closes): today an agent token proposes a
+    /// file change with no `agent_run_id` / `repository_change_id` /
+    /// `agent_task_id` at all, the write succeeds, and the
+    /// `agent_provenance` row lands with every trace column NULL.
+    /// `get_change_trace` can never see this work. Task 1.3 replaces this
+    /// with a rejection assertion.
+    #[tokio::test]
+    async fn an_agent_token_write_without_a_run_currently_succeeds_and_leaves_an_untraced_provenance_row() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Untraced Write Org", common::OrgSlug::new(format!("untraced_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "untraced-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("untraced-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "untraced-agent", "untraced agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "untraced",
+                "files": [{ "path": "src/x.rs", "content": "pub fn x() {}\n" }], "message": "untraced change",
+                "author_name": "Untraced Agent", "author_email": "untraced-agent@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "untraced", "an agent write with no trace succeeds today: {proposed}");
+
+        let row: (String, Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT token_kind, repository_change_id, agent_task_id, agent_run_id \
+             FROM agent_provenance WHERE repo_id = $1 AND action = 'propose_file_change'",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "agent", "the write was made by an agent token");
+        assert_eq!(row.1, None, "repository_change_id is NULL -- the gap");
+        assert_eq!(row.2, None, "agent_task_id is NULL -- the gap");
+        assert_eq!(row.3, None, "agent_run_id is NULL -- the gap");
+    }
+
     /// The real point of 7A: an MCP tool call is authenticated (a PAT
     /// Bearer token, resolved through the exact same `auth::pat` every
     /// other HTTPS caller uses) and ACL-filtered per repository through
