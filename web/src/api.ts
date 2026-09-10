@@ -2302,6 +2302,29 @@ export async function getSpecStatus(repoId: string): Promise<SpecStatusInfo> {
   return (await res.json()) as SpecStatusInfo;
 }
 
+/// `GET /repos/{id}/working-agreement` -- the same source and wording the
+/// `get_working_agreement` MCP tool answers with, so the MCP setup page and
+/// an agent see one agreement, not two copies (REQ-AGENT-SDD-032).
+export interface WorkingAgreementRule {
+  artifact_type: string;
+  text: string;
+  source: "repository";
+}
+export interface WorkingAgreementInfo {
+  context: string | null;
+  context_source: "repository" | null;
+  rule: WorkingAgreementRule | null;
+  available_artifact_types: string[];
+  has_agreement: boolean;
+  incomplete_reason: string | null;
+}
+
+export async function getWorkingAgreement(repoId: string): Promise<WorkingAgreementInfo> {
+  const res = await apiFetch(`/repos/${repoId}/working-agreement`);
+  await expectOk(res, "GET working agreement");
+  return (await res.json()) as WorkingAgreementInfo;
+}
+
 /// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list
 /// (with scenarios) for one capability, loaded lazily as each capability
 /// is expanded rather than all at once with `getSpec`.

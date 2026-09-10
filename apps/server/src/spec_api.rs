@@ -157,6 +157,103 @@ pub struct SpecStatusResponse {
     pub parse_error: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WorkingAgreementQuery {
+    /// `#[serde(default)]` for the same reason `AllocateRequirementIdsQuery`
+    /// documents: a required field fails axum's `Query` extraction before
+    /// this handler's auth check runs.
+    #[serde(default)]
+    pub artifact_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkingAgreementRuleResponse {
+    pub artifact_type: String,
+    pub text: String,
+    /// Only `"repository"` yet -- `openspec/config.yaml` is the one
+    /// declaration channel wired so far (task 1.2/1.5); tasks 1.10/1.11 add
+    /// `"organization"`/`"platform"` without changing this shape.
+    pub source: &'static str,
+}
+
+/// `GET /repos/{id}/working-agreement` -- the human-facing half of
+/// `get_working_agreement` (REQ-AGENT-SDD-032). Same source (`this`
+/// repository's `openspec/config.yaml`), same assembly
+/// (`spec::resolve_agreement`), so the MCP setup page and an agent read the
+/// same words.
+#[derive(Debug, Serialize)]
+pub struct WorkingAgreementResponse {
+    pub context: Option<String>,
+    pub context_source: Option<&'static str>,
+    pub rule: Option<WorkingAgreementRuleResponse>,
+    pub available_artifact_types: Vec<String>,
+    pub has_agreement: bool,
+    pub incomplete_reason: Option<String>,
+}
+
+pub async fn get_working_agreement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<WorkingAgreementQuery>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    // A repository's own agreement is a question about that repository, not
+    // its System's spec projection -- `read` on the repository itself, the
+    // same posture `get_spec_status`'s no-projection branch uses.
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+
+    let head = match state.git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => branch,
+        // No commits yet -- there cannot be an openspec/config.yaml, which
+        // is the ordinary "nothing declared" case, not an error.
+        Ok(None) => {
+            return Json(WorkingAgreementResponse {
+                context: None,
+                context_source: None,
+                rule: None,
+                available_artifact_types: Vec::new(),
+                has_agreement: false,
+                incomplete_reason: Some(spec::NO_AGREEMENT_DECLARED.to_string()),
+            })
+            .into_response();
+        }
+        Err(e) => return error_response(e),
+    };
+    let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &head).await {
+        Ok(sha) => sha,
+        Err(e) => return error_response(e),
+    };
+    let config = match state.git_backend.read_blob_at_path(repo_id, tip, "openspec/config.yaml").await {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => match spec::parse_config(&text) {
+                Ok(config) => config,
+                Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, format!("openspec/config.yaml is malformed: {e}")).into_response(),
+            },
+            Err(_) => return (StatusCode::UNPROCESSABLE_ENTITY, "openspec/config.yaml is not valid UTF-8").into_response(),
+        },
+        Ok(None) => spec::WorkingAgreementConfig::default(),
+        Err(e) => return error_response(e),
+    };
+
+    let resolved = spec::resolve_agreement(&config, query.artifact_type.as_deref());
+    Json(WorkingAgreementResponse {
+        context_source: resolved.context.is_some().then_some("repository"),
+        context: resolved.context,
+        rule: resolved.rule.map(|rule| WorkingAgreementRuleResponse { artifact_type: rule.artifact_type, text: rule.text, source: "repository" }),
+        available_artifact_types: resolved.available_artifact_types,
+        has_agreement: resolved.has_agreement,
+        incomplete_reason: resolved.incomplete_reason,
+    })
+    .into_response()
+}
+
 fn projection_status(
     has_spec_tree: bool,
     current_sha: Option<&str>,
