@@ -218,6 +218,16 @@ pub struct StoredRepositoryChange {
     pub status: RepositoryChangeStatus,
 }
 
+/// The standing per-repository `operations` change
+/// (`SpecStore::ensure_operations_change`, REQ-AGENT-SDD-036). It has no
+/// `spec_change_id` and no `system_id`/`slug`, so it never appears in a
+/// System's change listing or reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationsChange {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+}
+
 /// Durable facts used to reconcile one scoped repository change. Counts are
 /// deliberately derived from the task, provenance, check-run, and merge
 /// request tables instead of being maintained as mutable counters.
@@ -1301,6 +1311,34 @@ impl SpecStore {
         }
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit repository adoption: {e}")))?;
         Ok(StoredRepositoryChange { id, spec_change_id, repo_id, status: RepositoryChangeStatus::InProgress })
+    }
+
+    /// `agent-writes-carry-their-trace` (REQ-AGENT-SDD-036): the standing
+    /// per-repository `operations` change that ad-hoc agent work -- test
+    /// fixes, infra, tooling -- attaches to instead of a fresh
+    /// `openspec/changes/<slug>/` directory. Idempotent: one row per
+    /// repository, `kind = 'operations'`, no `spec_change_id`, permanently
+    /// `IN_PROGRESS` (the `0101` CHECK forbids any other status, so it is
+    /// never reported completed or archivable). Invisible to every
+    /// System-scoped read (`list_spec_changes`, `list_repository_changes`,
+    /// reconciliation) because those all join through `spec_change`.
+    pub async fn ensure_operations_change(&self, repo_id: RepoId) -> Result<OperationsChange> {
+        sqlx::query(
+            "INSERT INTO repository_change (id, repo_id, kind, status) \
+             VALUES (gen_random_uuid(), $1, 'operations', 'IN_PROGRESS') \
+             ON CONFLICT (repo_id) WHERE kind = 'operations' DO NOTHING",
+        )
+        .bind(repo_id.as_uuid())
+        .execute(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to ensure the operations change: {e}")))?;
+
+        let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM repository_change WHERE repo_id = $1 AND kind = 'operations'")
+            .bind(repo_id.as_uuid())
+            .fetch_one(&self.db_pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the operations change: {e}")))?;
+        Ok(OperationsChange { id, repo_id })
     }
 
     /// Every change projected for `system_id`, newest-slug-first is *not*

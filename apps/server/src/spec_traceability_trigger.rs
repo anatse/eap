@@ -84,7 +84,10 @@ async fn handle(
     };
     let repo_id = RepoId::new(repo_uuid);
     let has_changes: bool = match sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM repository_change WHERE repo_id = $1)",
+        // `spec_change_id IS NOT NULL` excludes the standing `operations`
+        // change (`agent-writes-carry-their-trace`): a repository that
+        // only has one has no spec traceability to run.
+        "SELECT EXISTS(SELECT 1 FROM repository_change WHERE repo_id = $1 AND spec_change_id IS NOT NULL)",
     )
     .bind(repo_id.as_uuid())
     .fetch_one(pool)

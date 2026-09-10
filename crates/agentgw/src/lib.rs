@@ -1403,12 +1403,15 @@ impl AgentGateway {
                 None,
             )),
             (Some(repository_change_id), Some(agent_task_id)) => {
-                let change_repo: Option<Uuid> = sqlx::query_scalar("SELECT repo_id FROM repository_change WHERE id = $1")
+                let change: Option<(Uuid, String)> = sqlx::query_as("SELECT repo_id, kind FROM repository_change WHERE id = $1")
                     .bind(repository_change_id)
                     .fetch_optional(&self.db_pool)
                     .await
                     .map_err(|e| McpError::internal_error(format!("failed to validate repository change: {e}"), None))?;
-                if change_repo != Some(repo_id.as_uuid()) {
+                let Some((change_repo, kind)) = change else {
+                    return Err(McpError::invalid_request("repository_change_id is not a known repository change", None));
+                };
+                if change_repo != repo_id.as_uuid() {
                     return Err(McpError::invalid_request("repository_change_id is not scoped to this repository", None));
                 }
                 let task = self
@@ -1416,11 +1419,21 @@ impl AgentGateway {
                     .get(agent_task_id)
                     .await
                     .map_err(|e| McpError::invalid_request(format!("agent_task_id is not a readable task: {e}"), None))?;
-                if task.repo_id != repo_id
-                    || task.repository_change_id != Some(repository_change_id)
-                    || task.spec_change_task_id.is_none()
-                {
-                    return Err(McpError::invalid_request("agent_task_id is not the adopted task for repository_change_id", None));
+                if task.repo_id != repo_id || task.repository_change_id != Some(repository_change_id) {
+                    return Err(McpError::invalid_request("agent_task_id is not a task of repository_change_id", None));
+                }
+                // A spec-kind change's task must be an adopted spec task; an
+                // operations-kind change's task must be a plain ad-hoc item
+                // (`agent-writes-carry-their-trace` REQ-AGENT-SDD-036).
+                match kind.as_str() {
+                    "operations" if task.spec_change_task_id.is_some() => {
+                        return Err(McpError::invalid_request("agent_task_id is an adopted spec task, not an operations item", None));
+                    }
+                    "operations" => {}
+                    _ if task.spec_change_task_id.is_none() => {
+                        return Err(McpError::invalid_request("agent_task_id is not the adopted task for repository_change_id", None));
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -2739,6 +2752,20 @@ pub struct AdoptSpecChangeOutput {
     pub repository_change_id: Uuid,
     pub repository_change_status: String,
     pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnsureOperationsChangeParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct EnsureOperationsChangeOutput {
+    pub repo_id: Uuid,
+    /// The standing operations change's id -- pass it as
+    /// `repository_change_id` to `create_task` for each ad-hoc work item,
+    /// then to `create_agent_run` and the write tools.
+    pub repository_change_id: Uuid,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4631,7 +4658,7 @@ pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 const AGENT_RUN_TOOLS: &[&str] = &[
     "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "list_change_tasks",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
@@ -5059,6 +5086,13 @@ pub struct CreateTaskParams {
     /// already-merged/closed MR is harmless bookkeeping, not an error).
     #[serde(default)]
     pub merge_request_id: Option<Uuid>,
+    /// `agent-writes-carry-their-trace`: the repository's standing
+    /// `operations` change (from `ensure_operations_change`), when this
+    /// task is one ad-hoc item of work that will carry the write trace.
+    /// Must be that repository's operations change; adopted spec-change
+    /// tasks come from `adopt_spec_change`, not here.
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
@@ -5620,6 +5654,35 @@ impl AgentGateway {
             repository_change_status: active.status.as_str().to_string(),
             tasks: tasks.into_iter().map(Into::into).collect(),
         }))
+    }
+
+    /// `agent-writes-carry-their-trace` (REQ-AGENT-SDD-036): establishes
+    /// this repository's standing `operations` change -- the home for
+    /// ad-hoc agent work (test fixes, infra, tooling) that changes no
+    /// behaviour contract and so does not deserve its own
+    /// `openspec/changes/<slug>/` directory. Idempotent: one per
+    /// repository. After this, `create_task(repository_change_id = ...)`
+    /// per work item, then `create_agent_run` and the write tools, so the
+    /// write carries its trace. `Write` on the repository -- an agent can
+    /// establish it itself, no admin.
+    #[tool(
+        name = "ensure_operations_change",
+        description = "Establish (idempotently) this repository's standing 'operations' change -- the home for ad-hoc agent work (tests, infra, tooling) that has no behaviour-contract change and no openspec/changes/<slug>/ directory. Returns its repository_change_id; create a task under it per work item with create_task, then create_agent_run, so an agent write carries its trace."
+    )]
+    async fn ensure_operations_change(
+        &self,
+        Parameters(params): Parameters<EnsureOperationsChangeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<EnsureOperationsChangeOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "ensure_operations_change", None).await?;
+        let operations = self
+            .spec
+            .ensure_operations_change(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to ensure the operations change: {e}"), None))?;
+        Ok(Json(EnsureOperationsChangeOutput { repo_id: params.repo_id, repository_change_id: operations.id }))
     }
 
     /// Phase 9/9c-3: gives a coordinator one traceability-aware view of the
@@ -8524,10 +8587,23 @@ impl AgentGateway {
         if let Some(mr_id) = params.merge_request_id {
             self.owned_mr(repo_id, mr_id).await?;
         }
+        if let Some(rc_id) = params.repository_change_id {
+            let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM repository_change WHERE id = $1 AND repo_id = $2")
+                .bind(rc_id)
+                .bind(repo_id.as_uuid())
+                .fetch_optional(&self.db_pool)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to check the repository change: {e}"), None))?;
+            match kind.as_deref() {
+                Some("operations") => {}
+                Some(_) => return Err(McpError::invalid_request("repository_change_id must be this repository's operations change -- adopted spec-change tasks come from adopt_spec_change", None)),
+                None => return Err(McpError::invalid_request("repository_change_id is not a change in this repository", None)),
+            }
+        }
 
         let task = self
             .agent_tasks
-            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id)
+            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id)
             .await
             .map_err(Self::map_task_error)?;
         Ok(Json(task.into()))

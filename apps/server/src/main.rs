@@ -18106,6 +18106,122 @@ mod tests {
         assert_eq!(source.0.as_deref(), Some("repository"), "the provenance row must record that the repository is where the requirement was turned off: {source:?}");
     }
 
+    /// `agent-writes-carry-their-trace` tasks 2.2/2.3 (REQ-AGENT-SDD-036):
+    /// the standing `operations` change is the home for ad-hoc agent work.
+    /// `ensure_operations_change` is idempotent; a task created under it,
+    /// a run bound to that task, and the write tools then all pass the
+    /// trace enforcement -- an agent can do infra/test work in a
+    /// trace-required repository without adopting a spec change.
+    #[tokio::test]
+    async fn the_operations_change_carries_ad_hoc_agent_work_through_the_trace_enforcement() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Ops Change Org", common::OrgSlug::new(format!("opschange_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "ops-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("opschange-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        {
+            use metadata::AgentWriteTracePolicyRepository as _;
+            metadata::PostgresAgentWriteTracePolicyRepository::new(pool.clone()).set_repo(repo_id, true, Some("owner")).await.unwrap();
+        }
+
+        let agent_token = auth::pat::create_agent(&pool, "ops-agent", "ops agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let session_id = mcp_initialize(&app).await;
+
+        // 2.2: idempotent -- two calls, same id.
+        let first = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_operations_change", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let ops_id = first["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("expected an id: {first}")).to_string();
+        let second = mcp_call_tool(&app, &session_id, Some(&bearer), "ensure_operations_change", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        assert_eq!(second["result"]["structuredContent"]["repository_change_id"].as_str(), Some(ops_id.as_str()), "ensure_operations_change must be idempotent: {second}");
+
+        // The operations change never shows as an ordinary System change,
+        // and its status can only ever be IN_PROGRESS.
+        let row: (String, Option<Uuid>) = sqlx::query_as("SELECT status, spec_change_id FROM repository_change WHERE id = $1")
+            .bind(Uuid::parse_str(&ops_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.0, "IN_PROGRESS");
+        assert_eq!(row.1, None, "the operations change has no spec_change_id");
+
+        // 2.3: a task under it, a run bound to that task, then a write.
+        let task = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "bump a flaky test timeout", "repository_change_id": ops_id }),
+        )
+        .await;
+        let task_id = task["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a task id: {task}")).to_string();
+
+        let run = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "claude", "repository_change_id": ops_id, "agent_task_id": task_id }),
+        )
+        .await;
+        let run_id = run["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a run id: {run}")).to_string();
+
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "repository_change_id": ops_id, "agent_task_id": task_id,
+                "new_branch": "ops-work", "files": [{ "path": "src/x.rs", "content": "pub fn x() {}\n" }], "message": "ops work",
+                "author_name": "Ops Agent", "author_email": "ops-agent@example.com"
+            }),
+        )
+        .await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], "ops-work", "an operations-traced agent write must pass: {proposed}");
+
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "repository_change_id": ops_id, "agent_task_id": task_id,
+                "source_branch": "ops-work", "target_branch": "main", "title": "ops work", "is_draft": false
+            }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("an operations-traced MR must open: {opened}")).to_string();
+
+        let prov: (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT repository_change_id, agent_task_id, agent_run_id FROM agent_provenance WHERE repo_id = $1 AND action = 'open_merge_request' AND merge_request_id = $2",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(Uuid::parse_str(&mr_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(prov.0, Some(Uuid::parse_str(&ops_id).unwrap()), "the MR provenance carries the operations change");
+        assert_eq!(prov.1, Some(Uuid::parse_str(&task_id).unwrap()), "and the task");
+        assert_eq!(prov.2, Some(Uuid::parse_str(&run_id).unwrap()), "and the run");
+    }
+
     /// `agent-writes-carry-their-trace` task 1.6 (REQ-AGENT-SDD-035, the
     /// `MUST NOT be affected` half): a **human** token proposes a file
     /// change and opens a merge request with no run and no task trace,
@@ -20570,7 +20686,7 @@ mod tests {
             .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-race-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
             .await
             .unwrap();
-        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice", None).await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
 
         let bearer_a = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-a", "a", None).await.unwrap().token);
         let bearer_b = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-b", "b", None).await.unwrap().token);

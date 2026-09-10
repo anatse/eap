@@ -61,22 +61,31 @@ P2 и P3 решены пользователем (`design.md` Р2, Р3): отк�
 
 ### Постоянный `operations` репозитория
 
-- [ ] 2.1 `repository_change` вида `operations`: столбец/enum `kind` на
-  `repository_change` (или отдельная таблица — развилка внутри, смотреть, как
-  `repository_change` различает адоптированные change'ы и трогает ли это
-  `get_change_trace`/`coordinated_change`), освобождение от правила архивации,
-  репозиторий в `crates/metadata` — **Opus → Sonnet**. Ловушка: `operations` не
-  должен выглядеть как обычный change в `list_spec_changes` и не должен
-  сообщаться завершённым
-- [ ] 2.2 Инструмент `ensure_operations_change(repo_id)` — идемпотентный,
-  `Action::Write` (не admin), вызывается агентом, возвращает id постоянного
-  change — **Sonnet**. Ловушка: два параллельных вызова не должны завести два
-  `operations` на один репо
-- [ ] 2.3 Ad-hoc агентская правка: `ensure_operations_change` → `create_task`
-  под него на этот пункт работы → `create_agent_run` → правка → MR со следом,
-  MR виден в `get_change_trace` — сквозной тест — **Sonnet**. Зависит от 2.1, 2.2
-- [ ] 2.4 `get_change_trace` и `coordinated_change` на детали MR показывают
-  ad-hoc MR через задачу `operations` так же, как MR обычного change — **Sonnet**
+- [x] 2.1 Развилка снята Opus (`design.md` Р3): **столбец `kind` на
+  `repository_change`**, `spec_change_id` nullable. Миграция `0101`:
+  `kind IN ('spec','operations')`, `CHECK ((kind='spec') = (spec_change_id IS NOT NULL))`,
+  `CHECK (kind<>'operations' OR status='IN_PROGRESS')` (COMPLETED/VERIFIED/MERGED
+  непредставимо), `UNIQUE(repo_id) WHERE kind='operations'`; `0070`
+  биусловный chk ослаблен до `spec_change_task_id IS NULL OR repository_change_id IS NOT NULL`.
+  `SpecStore::ensure_operations_change` + `OperationsChange`. `spec_traceability_trigger`
+  фильтрует `spec_change_id IS NOT NULL`. Невидимость `list_spec_changes` —
+  структурная (нет join через `spec_change`), не фильтром — **Sonnet**
+- [x] 2.2 Инструмент `ensure_operations_change(repo_id)` — идемпотентный
+  (`ON CONFLICT (repo_id) WHERE kind='operations' DO NOTHING`), `Action::Write`,
+  в `AGENT_RUN_TOOLS`. Тест
+  `the_operations_change_carries_ad_hoc_agent_work_through_the_trace_enforcement`
+  проверяет два вызова → один id — **Sonnet**
+- [x] 2.3 Ad-hoc правка сквозным тестом: `ensure_operations_change` →
+  `create_task(repository_change_id=ops)` (`CreateTaskParams` получил поле;
+  проверяется, что это именно operations-change репо) → `create_agent_run` под
+  задачу → `propose_file_change`+`open_merge_request` со следом проходят;
+  `agent_provenance` MR несёт триплет. `validate_artifact_trace` получил
+  kind-ветку: `spec` требует `spec_change_task_id`, `operations` — его отсутствия;
+  реальные адоптированные задачи не ослаблены — **Sonnet**
+- [~] 2.4 `get_change_trace`/`coordinated_change` для operations-MR: у operations
+  нет `system_id`/`slug`, поэтому `coordinated_change` даёт `null` (принятая
+  оговорка Opus, `design.md` Р3). След при этом полон в `agent_provenance` (тест
+  2.3). Репо-скоупная витрина operations — отдельный follow-up, не в этом change
 
 ### Agent Run открывает агент
 
