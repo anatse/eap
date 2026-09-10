@@ -1373,6 +1373,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
         .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // add-working-agreement-tool 1.5: this repository's own working
+        // agreement (openspec/config.yaml), same source as the
+        // get_working_agreement MCP tool.
+        .route("/repos/{id}/working-agreement", get(spec_api::get_working_agreement))
         // Phase 9 UX: expose whether the asynchronous projection is still
         // catching up with the repository's default branch.
         .route("/repos/{id}/spec/status", get(spec_api::get_spec_status))
@@ -1920,6 +1924,7 @@ mod tests {
             body: Some(r#"{"source_sha":"x","path":"x","content":"x","branch":"x","title":"x"}"#),
         },
         RouteSpec { method: "GET", path: "/repos/{id}/spec", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/working-agreement", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/status", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/capabilities/{key}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/spec/requirements/{requirement_key}", body: None },
@@ -10739,6 +10744,66 @@ mod tests {
             run_git(&["push", disk_path.to_str().unwrap(), branch], dir).await;
             rev_parse_local(dir, "HEAD").await
         }
+
+        /// `add-working-agreement-tool` task 1.5 / REQ-AGENT-SDD-032: the
+        /// REST route the MCP setup page reads answers with the same source
+        /// (this repository's own `openspec/config.yaml`) and the same
+        /// assembly (`spec::resolve_agreement`) as the `get_working_agreement`
+        /// MCP tool. A repository with no such file gets an explicit
+        /// "nothing declared" answer, never a silent default; a repository
+        /// the caller cannot read is refused.
+        #[tokio::test]
+        async fn get_working_agreement_over_http_reads_this_repos_own_config_only() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("wa-repo")).await;
+            let (bare_repo_id, bare_disk) = create_test_repo(&state, &unique("wa-bare")).await;
+
+            let config = "context: |\n  Repo context here.\nrules:\n  proposal: |\n    The proposal rule.\n  tasks: |\n    The tasks rule.\n";
+            init_branch_with_commit(&disk_path, "main", "openspec/config.yaml", config.as_bytes()).await;
+            // The bare repo still needs a commit so HEAD is born, just no config.yaml.
+            init_branch_with_commit(&bare_disk, "main", "README.md", b"nothing to declare\n").await;
+
+            let app = build_app(state);
+
+            // No artifact_type: context plus the *names* of declared rule types.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["has_agreement"], serde_json::json!(true), "{body}");
+            assert_eq!(body["context"], serde_json::json!("Repo context here.\n"), "{body}");
+            assert_eq!(body["context_source"], serde_json::json!("repository"));
+            assert!(body["rule"].is_null(), "no type asked for, no single rule: {body}");
+            let mut types = body["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+            types.sort_unstable();
+            assert_eq!(types, vec!["proposal", "tasks"], "{body}");
+
+            // Scoped: that one rule, no listing.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/working-agreement?artifact_type=proposal")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["rule"]["artifact_type"], serde_json::json!("proposal"));
+            assert_eq!(body["rule"]["text"], serde_json::json!("The proposal rule.\n"));
+            assert_eq!(body["rule"]["source"], serde_json::json!("repository"));
+            assert_eq!(body["available_artifact_types"], serde_json::json!([]), "{body}");
+
+            // A repository that declared nothing: an explicit answer, not a
+            // default, and not the other repo's content.
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{bare_repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["has_agreement"], serde_json::json!(false), "{body}");
+            assert!(body["incomplete_reason"].as_str().is_some_and(|r| !r.is_empty()), "{body}");
+            assert!(body["context"].is_null(), "{body}");
+
+            // Same source as the MCP tool -- literally the shared reason string.
+            assert_eq!(body["incomplete_reason"], serde_json::json!(spec::NO_AGREEMENT_DECLARED));
+
+            // The route is gated: an unauthenticated request is refused
+            // before it can read anything (the same `Read`-on-repository
+            // posture `get_spec_status` uses -- auth itself is proven in
+            // `crates/auth`'s own matrix, not re-proven per route here).
+            let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/working-agreement")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
     }
 
     /// Phase 9, task 9a-6 (`tasks/phase-9-context.md` D4/D5):
@@ -17346,6 +17411,56 @@ mod tests {
         response.headers().get("mcp-session-id").expect("initialize should assign a session id").to_str().unwrap().to_string()
     }
 
+    /// `add-working-agreement-tool` task 1.3 (REQ-AGENT-SDD-029): the
+    /// protocol's own `instructions` field, the one place an agent is told
+    /// what to do *before* its first tool call, actually reaches the client
+    /// on `initialize`. Asserts the pointer is there and that it is a
+    /// pointer -- not a baked-in copy of any repository's rules, which
+    /// REQ-AGENT-SDD-031 forbids the platform to hold.
+    #[tokio::test]
+    async fn mcp_initialize_hands_the_client_instructions_pointing_at_the_working_agreement() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let app = build_app(state);
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let payload = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("data: ").filter(|rest| !rest.trim().is_empty()))
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .unwrap_or_else(|| panic!("initialize should answer with a JSON payload, got {raw}"));
+
+        let instructions = payload["result"]["instructions"]
+            .as_str()
+            .unwrap_or_else(|| panic!("initialize must carry instructions, got {payload}"));
+        assert!(
+            instructions.contains("get_working_agreement"),
+            "the instructions must point at the working agreement, got {instructions:?}"
+        );
+        // A pointer, not a copy: the platform holds no repository's rules.
+        assert!(
+            !instructions.contains("REQ-AWA"),
+            "instructions must not carry any repository's own rules -- REQ-AGENT-SDD-031: {instructions:?}"
+        );
+    }
+
     /// Calls one MCP tool over real HTTP and returns its parsed
     /// `structuredContent` (or the whole JSON-RPC response, if the call
     /// itself failed at the JSON-RPC level rather than inside the tool).
@@ -21596,6 +21711,189 @@ mod tests {
         let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "get_blame", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid(), "path": "blamed.txt" })).await;
         let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
         assert!(denied_is_error, "blaming a file in a repo the agent cannot read must be rejected, got {denied}");
+    }
+
+    /// `add-working-agreement-tool`, task 1.2 (REQ-AGENT-SDD-028/030/031).
+    /// Real proof of the task's own DoD: two real repositories with two
+    /// different real `openspec/config.yaml` files get two different real
+    /// agreements, and a third repository that never declared one gets
+    /// neither -- an explicit "nothing declared" answer, not a silent
+    /// platform default and not the other two repos' content.
+    #[tokio::test]
+    async fn mcp_get_working_agreement_reads_each_repositorys_own_config_and_never_anothers() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Working Agreement Org", common::OrgSlug::new(format!("wa_org_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "wa-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+
+        async fn new_repo(state: &AppState, org_id: common::OrgId, slug_prefix: &str) -> RepoId {
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            state
+                .metadata
+                .create_repository(repo_id, common::RepoPath::new(format!("{slug_prefix}-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+                .await
+                .unwrap();
+            seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+            repo_id
+        }
+        let repo_a = new_repo(&state, org_id, "wa-repo-a").await;
+        let repo_b = new_repo(&state, org_id, "wa-repo-b").await;
+        let repo_bare = new_repo(&state, org_id, "wa-repo-bare").await;
+
+        let agent_token = auth::pat::create_agent(&pool, "wa-agent", "working agreement agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let config_a = "context: |
+  Repo A's own context.
+rules:
+  proposal: |
+    Repo A's proposal rule.
+  tasks: |
+    Repo A's tasks rule.
+";
+        let config_b = "context: |
+  Repo B's own, different context.
+rules:
+  proposal: |
+    Repo B's own, different proposal rule.
+";
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app, &session_id, Some(&bearer), "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_a.as_uuid(), "new_branch": "wa-config", "files": [{"path": "openspec/config.yaml", "content": config_a}],
+                "message": "declare working agreement", "author_name": "WA Agent", "author_email": "wa-agent@example.com",
+            }),
+        ).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app, &session_id, Some(&bearer), "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_b.as_uuid(), "new_branch": "wa-config", "files": [{"path": "openspec/config.yaml", "content": config_b}],
+                "message": "declare working agreement", "author_name": "WA Agent", "author_email": "wa-agent@example.com",
+            }),
+        ).await;
+
+        // Repo A: no artifact_type -- general context plus the *names* of
+        // declared rule types, not their text (REQ-AGENT-SDD-030).
+        let session_id = mcp_initialize(&app).await;
+        let a_general = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_a.as_uuid(), "ref": "wa-config" })).await;
+        let a_general_content = &a_general["result"]["structuredContent"];
+        assert_eq!(a_general_content["has_agreement"], serde_json::json!(true), "{a_general}");
+        assert_eq!(a_general_content["context"], serde_json::json!("Repo A's own context.
+"), "{a_general}");
+        assert_eq!(a_general_content["context_source"], serde_json::json!("repository"), "{a_general}");
+        assert!(a_general_content["rule"].is_null(), "no artifact_type was given, no single rule should be singled out: {a_general}");
+        let mut a_types = a_general_content["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+        a_types.sort_unstable();
+        assert_eq!(a_types, vec!["proposal", "tasks"], "{a_general}");
+
+        // Repo A: scoped to one artifact type -- that type's real rule, and
+        // no listing of the other declared types.
+        let session_id = mcp_initialize(&app).await;
+        let a_scoped = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_a.as_uuid(), "ref": "wa-config", "artifact_type": "proposal" })).await;
+        let a_scoped_content = &a_scoped["result"]["structuredContent"];
+        assert_eq!(a_scoped_content["rule"]["artifact_type"], serde_json::json!("proposal"), "{a_scoped}");
+        assert_eq!(a_scoped_content["rule"]["text"], serde_json::json!("Repo A's proposal rule.
+"), "{a_scoped}");
+        assert_eq!(a_scoped_content["rule"]["source"], serde_json::json!("repository"), "{a_scoped}");
+        assert_eq!(a_scoped_content["available_artifact_types"], serde_json::json!([]), "scoped to one type, the full listing must not also appear: {a_scoped}");
+
+        // Repo B: genuinely different content from Repo A, proving this is
+        // a live per-repository read, not one cached/shared answer.
+        let session_id = mcp_initialize(&app).await;
+        let b_general = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_b.as_uuid(), "ref": "wa-config" })).await;
+        let b_general_content = &b_general["result"]["structuredContent"];
+        assert_eq!(b_general_content["context"], serde_json::json!("Repo B's own, different context.
+"), "{b_general}");
+        assert_ne!(b_general_content["context"], a_general_content["context"], "two repositories with two different declarations must not collapse to the same agreement");
+        assert_eq!(b_general_content["available_artifact_types"], serde_json::json!(["proposal"]), "{b_general}");
+
+        // Repo without its own openspec/config.yaml at all: an explicit
+        // "nothing declared" answer -- never Repo A's or Repo B's content,
+        // and never a silent platform default (REQ-AGENT-SDD-031).
+        let session_id = mcp_initialize(&app).await;
+        let bare = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_bare.as_uuid() })).await;
+        let bare_content = &bare["result"]["structuredContent"];
+        assert_eq!(bare_content["has_agreement"], serde_json::json!(false), "{bare}");
+        assert!(bare_content["incomplete_reason"].as_str().is_some_and(|r| !r.is_empty()), "an undeclared repository must say why, not just omit fields: {bare}");
+        assert!(bare_content["context"].is_null(), "{bare}");
+        assert_eq!(bare_content["available_artifact_types"], serde_json::json!([]), "{bare}");
+    }
+
+    /// `add-working-agreement-tool` task 1.4: the working *order* -- which
+    /// tool, in which sequence -- reaches an agent through the agreement's
+    /// own answer, from the repository's `openspec/config.yaml: context`
+    /// (`design.md` Р3), not from a tool description and not from a new
+    /// capability. Uses this platform's own real config.yaml as the
+    /// fixture, so the test fails if the order is ever dropped from it.
+    #[tokio::test]
+    async fn mcp_get_working_agreement_carries_the_repositorys_own_working_order() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Order Org", common::OrgSlug::new(format!("wa_order_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "order-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("wa-order-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "order-agent", "order agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // This platform's own real config.yaml -- not a hand-written
+        // fixture, so dropping the order from the real file fails here.
+        let real_config = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../openspec/config.yaml")).expect("this repo's own openspec/config.yaml");
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(
+            &app, &session_id, Some(&bearer), "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "wa-order", "files": [{"path": "openspec/config.yaml", "content": real_config}],
+                "message": "declare the working order", "author_name": "Order Agent", "author_email": "order-agent@example.com",
+            }),
+        ).await;
+
+        let session_id = mcp_initialize(&app).await;
+        let answer = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "wa-order" })).await;
+        let content = &answer["result"]["structuredContent"];
+        let context = content["context"].as_str().unwrap_or_else(|| panic!("expected a context, got {answer}"));
+
+        // The order itself, and the two rules that only exist in it.
+        assert!(context.contains("ПОРЯДОК РАБОТЫ"), "the working order must reach the agent: {context}");
+        assert!(context.contains("СВОЙ MERGE REQUEST НЕ СЛИВАЮТ"), "{context}");
+        assert!(context.contains("allocate_requirement_ids"), "{context}");
+        assert!(context.contains("Не решать внутри реализации"), "raising a fork rather than deciding it must be in the order: {context}");
+
+        // And it arrives beside the artifact rules, not instead of them.
+        let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+        types.sort_unstable();
+        assert_eq!(types, vec!["proposal", "specs", "tasks"], "{answer}");
     }
 
     /// User-reported (manual §11.7's former "missing" listing): `list_comments`

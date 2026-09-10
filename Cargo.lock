@@ -7835,6 +7835,7 @@ dependencies = [
  "common",
  "regex",
  "serde",
+ "serde_yaml",
  "sqlx",
  "test-support",
  "thiserror 2.0.20",

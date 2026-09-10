@@ -1,8 +1,11 @@
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { config } from "@/config";
 import { CopyButton } from "@/components/CopyButton";
 import { Card } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { getWorkingAgreement, listRepos, type RepoSummary, type WorkingAgreementInfo } from "@/api";
 
 // Backlog item 14 (tasks/improve_25-08.md): the platform's MCP endpoint
 // was documented only in demo scripts and openspec (docs/ru/AGENT_DEMO_SCENARIOS.md,
@@ -42,6 +45,112 @@ function Section({ title, body, code }: { title: string; body: string; code: str
       <h2 className="mb-2 text-sm font-medium">{title}</h2>
       <p className="mb-3 text-sm text-muted-foreground">{body}</p>
       <CodeBlock code={code} />
+    </Card>
+  );
+}
+
+// add-working-agreement-tool 1.6 / REQ-AGENT-SDD-032: the person deciding
+// which repositories to grant an agent access to, and on what terms, sees
+// each repository's own working agreement right here -- from the same
+// `GET /repos/{id}/working-agreement` route the `get_working_agreement`
+// MCP tool answers with, so this is never a second copy that could drift.
+function WorkingAgreementSection() {
+  const { t } = useTranslation();
+  const [repos, setRepos] = useState<RepoSummary[] | null>(null);
+  const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
+  const [agreement, setAgreement] = useState<WorkingAgreementInfo | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void listRepos()
+      .then((r) => setRepos(r.slice().sort((a, b) => a.path.localeCompare(b.path))))
+      .catch((e: unknown) => setError(String(e)));
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRepoId) return;
+    setLoading(true);
+    setError(null);
+    setAgreement(null);
+    void getWorkingAgreement(selectedRepoId)
+      .then(setAgreement)
+      .catch((e: unknown) => setError(String(e)))
+      .finally(() => setLoading(false));
+  }, [selectedRepoId]);
+
+  const selectedPath = useMemo(() => repos?.find((r) => r.id === selectedRepoId)?.path ?? null, [repos, selectedRepoId]);
+
+  return (
+    <Card className="mb-6 p-4">
+      <h2 className="mb-2 text-sm font-medium">
+        {t("mcp_setup_page.agreement_title", { defaultValue: "Agent working agreement" })}
+      </h2>
+      <p className="mb-3 text-sm text-muted-foreground">
+        {t("mcp_setup_page.agreement_body", {
+          defaultValue:
+            "Each repository declares its own rules of engagement for agents in its openspec/config.yaml. This is exactly what get_working_agreement returns to a connected agent -- check it for the repositories you are about to grant access to.",
+        })}
+      </p>
+
+      <div className="mb-3 max-w-sm">
+        <Select value={selectedRepoId ?? undefined} onValueChange={setSelectedRepoId}>
+          <SelectTrigger>
+            <SelectValue placeholder={t("mcp_setup_page.agreement_pick_repo", { defaultValue: "Choose a repository" })} />
+          </SelectTrigger>
+          <SelectContent>
+            {(repos ?? []).map((r) => (
+              <SelectItem key={r.id} value={r.id}>
+                {r.path}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      {loading && <p className="text-sm text-muted-foreground">{t("common.loading", { defaultValue: "Loading..." })}</p>}
+      {error && <p className="text-sm text-destructive">{error}</p>}
+
+      {agreement && !agreement.has_agreement && (
+        <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+          {t("mcp_setup_page.agreement_none", {
+            repo: selectedPath ?? "",
+            defaultValue: "{{repo}} declares no working agreement (no openspec/config.yaml with context or rules). An agent gets an explicit \"nothing declared\" answer, not a default.",
+          })}
+        </p>
+      )}
+
+      {agreement && agreement.has_agreement && (
+        <div className="flex flex-col gap-4">
+          {agreement.context && (
+            <div>
+              <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                {t("mcp_setup_page.agreement_context", { defaultValue: "Project context" })}
+              </h3>
+              <pre className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs whitespace-pre-wrap">{agreement.context}</pre>
+            </div>
+          )}
+          {agreement.available_artifact_types.length > 0 && (
+            <div>
+              <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                {t("mcp_setup_page.agreement_rules", { defaultValue: "Rules by artifact type" })}
+              </h3>
+              <ul className="flex flex-wrap gap-2">
+                {agreement.available_artifact_types.map((type) => (
+                  <li key={type} className="rounded-md bg-muted px-2 py-1 font-mono text-xs">
+                    {type}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t("mcp_setup_page.agreement_rules_hint", {
+                  defaultValue: "An agent asks get_working_agreement with an artifact_type to get the full text of one rule.",
+                })}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
     </Card>
   );
 }
@@ -99,6 +208,8 @@ export function McpSetupPage() {
         </p>
         <CodeBlock code={mcpUrl} />
       </Card>
+
+      <WorkingAgreementSection />
 
       <Section
         title="Claude Code (CLI)"
