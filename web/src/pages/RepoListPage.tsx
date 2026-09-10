@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, BookOpen, CheckCircle2, Download, FolderGit2, Plus, RefreshCw, Search } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, FolderGit2, Plus, RefreshCw, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
@@ -181,22 +181,6 @@ export function RepoListPage() {
           </Button>
         </div>
       </div>
-
-      <Card className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1 p-3 text-sm">
-        <span className="flex items-center gap-1.5 font-medium">
-          <BookOpen className="size-4 text-muted-foreground" />
-          {t("repo_list_page.docs_title", { defaultValue: "Документация" })}
-        </span>
-        <Link to="/docs" className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {t("repo_list_page.docs_manual", { defaultValue: "Руководство пользователя" })}
-        </Link>
-        <Link to="/agents" className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {t("repo_list_page.docs_agents", { defaultValue: "Как и зачем запускать агента" })}
-        </Link>
-        <Link to="/mcp-setup" className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {t("repo_list_page.docs_mcp", { defaultValue: "Подключение MCP-клиента" })}
-        </Link>
-      </Card>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
