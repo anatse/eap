@@ -8688,7 +8688,7 @@ impl AgentGateway {
 /// configuration and reaches the agent through `get_working_agreement`'s
 /// own answer (`design.md` Р3), not from here.
 #[tool_handler(
-    instructions = "Before doing any work in a repository here, call get_working_agreement(repo_id). One call returns that repository's own rules for agents, its project context, and the order to work in. Every repository declares its own agreement -- there is no platform-wide default, and a repository that declares none says so explicitly instead of returning one. Pass artifact_type (proposal, specs, tasks, ...) to get the rule for whatever you are about to write."
+    instructions = "Before doing any work in a repository here, call get_working_agreement(repo_id). One call returns that repository's own rules for agents, its project context, and the order to work in. Every repository declares its own agreement -- there is no platform-wide default, and a repository that declares none says so explicitly instead of returning one. Pass artifact_type (proposal, specs, tasks, ...) to get the rule for whatever you are about to write. Note: a repository write made with an agent token (proposing a file change, opening a merge request) is rejected unless it is attributed to an Agent Run and an adopted task; the working agreement's order explains how to establish that. You do not need a human to tell you this sequence."
 )]
 impl ServerHandler for AgentGateway {}
 
