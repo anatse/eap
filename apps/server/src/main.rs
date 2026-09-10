@@ -22023,6 +22023,207 @@ rules:
         assert_eq!(types, vec!["proposal", "specs", "tasks"], "{answer}");
     }
 
+    /// Commits `openspec/config.yaml` onto an already-seeded bare repo's
+    /// default branch (clone, write, commit, push HEAD:main). Re-runnable:
+    /// a second call is a second real commit, the way an agent revising
+    /// the declared agreement would land it.
+    async fn declare_agreement_on_default_branch(bare_repo: &std::path::Path, config_yaml: &str) {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        run_git(&["clone", bare_repo.to_str().unwrap(), "."], dir).await;
+        run_git(&["config", "user.email", "wa@example.com"], dir).await;
+        run_git(&["config", "user.name", "WA"], dir).await;
+        let path = work.path().join("openspec/config.yaml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, config_yaml).unwrap();
+        run_git(&["add", "openspec/config.yaml"], dir).await;
+        run_git(&["commit", "-m", "declare working agreement"], dir).await;
+        run_git(&["push", "origin", "HEAD:main"], dir).await;
+    }
+
+    /// `add-working-agreement-tool` task 1.8 (REQ-AGENT-SDD-028/029): the
+    /// whole path a fresh agent walks with no prior knowledge of the
+    /// project. `initialize` hands it a pointer before any call; the
+    /// `tools/list` it then reads names `get_working_agreement`; and that
+    /// one call returns the project context, the artifact rules, and the
+    /// working order together. Every step is the tool interface only --
+    /// nothing here reads a repository file.
+    #[tokio::test]
+    async fn mcp_a_naive_agent_reaches_the_rules_and_the_working_order_from_the_tool_interface_alone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Naive Agent Org", common::OrgSlug::new(format!("wa_naive_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "naive-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("wa-naive-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        // This platform's own real config.yaml, so the working order the
+        // agent must reach is the real one, not a hand-written stand-in.
+        let real_config = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../openspec/config.yaml")).expect("this repo's own openspec/config.yaml");
+        declare_agreement_on_default_branch(&state.storage.repo_dir(repo_id), &real_config).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "naive-agent", "naive agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        // Step 1: the agent connects and does nothing else -- the pointer
+        // must already be in its hands.
+        let raw_init = {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "naive", "version": "0" } }
+            });
+            let request = Request::builder()
+                .method("POST").uri("/mcp").header("host", "127.0.0.1")
+                .header("content-type", "application/json").header("accept", "application/json, text/event-stream")
+                .body(Body::from(body.to_string())).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let session_id = response.headers().get("mcp-session-id").expect("a session id").to_str().unwrap().to_string();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let raw = String::from_utf8_lossy(&bytes).to_string();
+            let payload = raw
+                .lines()
+                .find_map(|line| line.strip_prefix("data: ").filter(|rest| !rest.trim().is_empty()))
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .unwrap_or_else(|| panic!("initialize should answer with a JSON payload, got {raw}"));
+            (session_id, payload)
+        };
+        let (session_id, init_payload) = raw_init;
+        let instructions = init_payload["result"]["instructions"].as_str().unwrap_or_else(|| panic!("initialize must carry instructions: {init_payload}"));
+        assert!(instructions.contains("get_working_agreement"), "the pointer must name the call: {instructions:?}");
+        assert!(!instructions.contains("REQ-AWA"), "the pointer must not carry a copy of any repo's rules: {instructions:?}");
+
+        // Step 2: the agent reads the list of actions available to it.
+        // `get_working_agreement` must be discoverable there, described.
+        let list_body = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let list_req = Request::builder()
+            .method("POST").uri("/mcp").header("host", "127.0.0.1")
+            .header("content-type", "application/json").header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session_id).header("authorization", &bearer)
+            .body(Body::from(list_body.to_string())).unwrap();
+        let list_resp = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX).await.unwrap();
+        let list_raw = String::from_utf8_lossy(&list_bytes).to_string();
+        let list_payload = list_raw
+            .lines()
+            .find_map(|line| line.strip_prefix("data: ").filter(|rest| !rest.trim().is_empty()))
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .unwrap_or_else(|| panic!("tools/list should answer with a JSON payload, got {list_raw}"));
+        let tool = list_payload["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("tools/list must return a tools array: {list_payload}"))
+            .iter()
+            .find(|t| t["name"] == serde_json::json!("get_working_agreement"))
+            .unwrap_or_else(|| panic!("get_working_agreement must appear in the tool list: {list_payload}"));
+        assert!(tool["description"].as_str().is_some_and(|d| !d.trim().is_empty()), "the discoverable entry must be described: {tool}");
+
+        // Step 3: the agent makes the one call it just learned about, with
+        // nothing but the repo id -- and gets everything it needs.
+        let general = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let content = &general["result"]["structuredContent"];
+        assert_eq!(content["has_agreement"], serde_json::json!(true), "{general}");
+        let context = content["context"].as_str().unwrap_or_else(|| panic!("the project context must be in the answer: {general}"));
+        assert!(context.contains("ПОРЯДОК РАБОТЫ"), "the working order must reach the agent from the one call: {context}");
+        assert!(context.contains("allocate_requirement_ids"), "{context}");
+        assert!(context.contains("СВОЙ MERGE REQUEST НЕ СЛИВАЮТ"), "{context}");
+        let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
+        types.sort_unstable();
+        assert_eq!(types, vec!["proposal", "specs", "tasks"], "the rule types must be named so the agent knows what it can ask for: {general}");
+
+        // Step 4: naming the artifact it is about to create gets its rule.
+        let scoped = mcp_call_tool(&app, &session_id, Some(&bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_id.as_uuid(), "artifact_type": "proposal" })).await;
+        let scoped_content = &scoped["result"]["structuredContent"];
+        assert_eq!(scoped_content["rule"]["artifact_type"], serde_json::json!("proposal"), "{scoped}");
+        assert!(scoped_content["rule"]["text"].as_str().is_some_and(|t| !t.trim().is_empty()), "the proposal rule text must be there: {scoped}");
+    }
+
+    /// `add-working-agreement-tool` task 1.9 (REQ-AGENT-SDD-031/032): the
+    /// agreement is read live from one source, never copied. Editing the
+    /// declared rule changes both what the MCP tool hands an agent and
+    /// what `GET /repos/{id}/working-agreement` hands the MCP setup page,
+    /// the two always agree, and the superseded wording is returned
+    /// nowhere afterwards.
+    #[tokio::test]
+    async fn a_change_to_the_declared_agreement_shows_in_the_tool_and_the_setup_page_and_the_old_wording_is_gone() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Live Read Org", common::OrgSlug::new(format!("wa_live_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "live-read-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("wa-live-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let bare_dir = state.storage.repo_dir(repo_id);
+
+        let agent_token = auth::pat::create_agent(&pool, "live-read-agent", "live read agent", None).await.unwrap();
+        // The agent calls MCP over `Bearer`; the setup page is an ordinary
+        // authenticated web request. Same token, same identity, same
+        // authorization -- only the transport differs.
+        let bearer = format!("Bearer {}", agent_token.token);
+        let page_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let app = build_app(state);
+
+        // The MCP setup page reads exactly this route; both surfaces
+        // resolve the same layered agreement.
+        async fn read_both(app: &Router, bearer: &str, page_auth: &str, repo_id: RepoId) -> (serde_json::Value, serde_json::Value) {
+            let session_id = mcp_initialize(app).await;
+            let tool = mcp_call_tool(app, &session_id, Some(bearer), "get_working_agreement", serde_json::json!({ "repo_id": repo_id.as_uuid(), "artifact_type": "proposal" })).await;
+            let (status, page) = get_json_as(app, Some(page_auth), &format!("/repos/{repo_id}/working-agreement?artifact_type=proposal")).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            (tool["result"]["structuredContent"].clone(), page)
+        }
+
+        let v1 = "context: |\n  Live-read project context.\nrules:\n  proposal: |\n    Proposal rule, first wording.\n";
+        declare_agreement_on_default_branch(&bare_dir, v1).await;
+
+        let (tool_v1, page_v1) = read_both(&app, &bearer, &page_auth, repo_id).await;
+        assert_eq!(tool_v1["rule"]["text"], serde_json::json!("Proposal rule, first wording.\n"), "{tool_v1}");
+        assert_eq!(page_v1["rule"]["text"], tool_v1["rule"]["text"], "the page and the agent must see the same wording: page={page_v1} tool={tool_v1}");
+
+        let v2 = "context: |\n  Live-read project context.\nrules:\n  proposal: |\n    Proposal rule, revised wording.\n";
+        declare_agreement_on_default_branch(&bare_dir, v2).await;
+
+        let (tool_v2, page_v2) = read_both(&app, &bearer, &page_auth, repo_id).await;
+        assert_eq!(tool_v2["rule"]["text"], serde_json::json!("Proposal rule, revised wording.\n"), "the tool must return the revised wording: {tool_v2}");
+        assert_eq!(page_v2["rule"]["text"], tool_v2["rule"]["text"], "the page must track the same change: page={page_v2} tool={tool_v2}");
+        for surface in [&tool_v2, &page_v2] {
+            assert!(
+                !surface.to_string().contains("first wording"),
+                "the superseded wording must be returned nowhere after the change: {surface}"
+            );
+        }
+    }
+
     /// User-reported (manual §11.7's former "missing" listing): `list_comments`
     /// existed as a read-only MCP tool with no way to actually post one --
     /// an agent could see a review's comments but not leave feedback of

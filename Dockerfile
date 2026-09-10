@@ -34,7 +34,7 @@
 # image's libraries are all trixie-glibc-compatible together, not a
 # bookworm/trixie mix.
 
-FROM docker.io/library/rust:1.97-slim-trixie AS builder
+FROM docker.io/library/rust:1.98.1-slim-trixie AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libssl-dev libsasl2-dev zlib1g-dev \

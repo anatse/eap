@@ -53,14 +53,14 @@ change самодостаточен. Порядок фиксируется в д
 
 | Capability | Требований | Откуда |
 |---|---|---|
-| `agent-native-sdd` | 27 | архив (4 change'а) |
+| `agent-native-sdd` | 34 | архив (5 change'ов) |
 | `operational-resource-efficiency` | 9 | архив (2 change'а) |
 | `agent-working-agreement` | 10 | правила работы в нормативной форме |
 | `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
 | `code-review` | 6 | архив `mr-mergeability-status` |
 | `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
 
-Всего 59 требований. Проверяется разбором собственным парсером платформы:
+Всего 66 требований. Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -76,6 +76,11 @@ change самодостаточен. Порядок фиксируется в д
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
 архивирован без слияния — он объявлял `skip_specs: true`, потому что менял
 конвенции, а не поведение системы.
+
+`add-working-agreement-tool` заархивирован 2026-09-10: семь требований
+(REQ-AGENT-SDD-028…034) слиты в `agent-native-sdd` — инструмент
+`get_working_agreement`, обнаружимость через `InitializeResult.instructions`,
+раздел на странице настройки MCP, разрешение по уровням и двум каналам.
 
 ### Порядок работ по трём незакрытым
 
