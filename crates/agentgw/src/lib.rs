@@ -188,7 +188,7 @@ use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{tool, tool_router, ErrorData as McpError};
+use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -5039,10 +5039,14 @@ mod image_allowlist_tests {
     }
 }
 
-// `#[tool_router(server_handler)]` only accepts one annotated `impl`
-// block per type (it generates the merged `ServerHandler` impl from it),
-// so every tool method lives in this one block, not one per tool.
-#[tool_router(server_handler)]
+// `#[tool_router]` only accepts one annotated `impl` block per type, so
+// every tool method lives in this one block, not one per tool. The
+// `server_handler` flag it used to carry is gone deliberately: that flag
+// emits the `impl ServerHandler` block itself and gives no way to set the
+// protocol's own `instructions` field, which is where an agent is told
+// what to do before its first tool call (see the hand-written
+// `#[tool_handler(instructions = ...)]` impl below).
+#[tool_router]
 impl AgentGateway {
     /// Lists every repository the calling identity may read — the exact
     /// ACL-filtered shape `apps/server::repos::list_repos` already
@@ -6820,7 +6824,7 @@ impl AgentGateway {
     /// the write/delete/binary-content shapes each entry may take.
     #[tool(
         name = "propose_file_change",
-        description = "Commit one or more file changes (writes, with a real mode, or deletes) onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch"
+        description = "Commit one or more file changes (writes, with a real mode, or deletes) onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
     )]
     async fn propose_file_change(
         &self,
@@ -8459,6 +8463,29 @@ impl AgentGateway {
         Ok(Json(task.into()))
     }
 }
+
+/// `add-working-agreement-tool` task 1.3 (REQ-AGENT-SDD-029). The MCP
+/// protocol reserves exactly one place for "how to use this server":
+/// `InitializeResult.instructions`, handed to the client on `initialize` —
+/// that is, **before any tool call**, which is what the requirement asks
+/// for and what no tool description can offer on its own.
+///
+/// This is why the `#[tool_router]` above no longer carries
+/// `server_handler`: that flag generates this impl and offers no way to set
+/// `instructions`. Written by hand, the macro still fills in `call_tool`,
+/// `list_tools` and `get_info` — only the instructions text is ours.
+///
+/// **The text stays a pointer, never a copy of the agreement.** What the
+/// rules actually say is per-repository and lives in that repository's own
+/// declaration (REQ-AGENT-SDD-031); an instructions string baked into the
+/// binary would be exactly the platform-wide default the same requirement
+/// forbids. The working *order* likewise lives in the repository's
+/// configuration and reaches the agent through `get_working_agreement`'s
+/// own answer (`design.md` Р3), not from here.
+#[tool_handler(
+    instructions = "Before doing any work in a repository here, call get_working_agreement(repo_id). One call returns that repository's own rules for agents, its project context, and the order to work in. Every repository declares its own agreement -- there is no platform-wide default, and a repository that declares none says so explicitly instead of returning one. Pass artifact_type (proposal, specs, tasks, ...) to get the rule for whatever you are about to write."
+)]
+impl ServerHandler for AgentGateway {}
 
 #[cfg(test)]
 mod context_manifest_tests {
