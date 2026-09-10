@@ -53,14 +53,14 @@ change самодостаточен. Порядок фиксируется в д
 
 | Capability | Требований | Откуда |
 |---|---|---|
-| `agent-native-sdd` | 34 | архив (5 change'ов) |
+| `agent-native-sdd` | 38 | архив (6 change'ов) |
 | `operational-resource-efficiency` | 9 | архив (2 change'а) |
 | `agent-working-agreement` | 10 | правила работы в нормативной форме |
 | `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
 | `code-review` | 6 | архив `mr-mergeability-status` |
 | `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
 
-Всего 66 требований. Проверяется разбором собственным парсером платформы:
+Всего 70 требований. Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -68,16 +68,9 @@ change самодостаточен. Порядок фиксируется в д
 
 | Change | Задач | Состояние | Порядок |
 |---|---|---|---|
-| `agent-writes-carry-their-trace` | 20/22 | реализация, стек из 4 MR | не зависит от гео |
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
-
-`agent-writes-carry-their-trace` (REQ-AGENT-SDD-035…038, MODIFIED 010): агентская
-запись в репозиторий отклоняется без следа (Agent Run + адоптированная задача);
-ad-hoc работа цепляется к постоянному `operations`-change; порядок работы с
-петлёй доставляется на старте через `get_working_agreement`. Дельта сольётся в
-`agent-native-sdd` (34 → 38) при архивации, когда весь стек MR влит.
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
@@ -88,6 +81,15 @@ ad-hoc работа цепляется к постоянному `operations`-ch
 (REQ-AGENT-SDD-028…034) слиты в `agent-native-sdd` — инструмент
 `get_working_agreement`, обнаружимость через `InitializeResult.instructions`,
 раздел на странице настройки MCP, разрешение по уровням и двум каналам.
+
+`agent-writes-carry-their-trace` заархивирован 2026-09-10: четыре требования
+(REQ-AGENT-SDD-035…038) слиты в `agent-native-sdd`, REQ-AGENT-SDD-010 переписан
+(run открывает агент, риск-одобрение — человек). Агентская запись в репозиторий
+отклоняется без следа (Agent Run + адоптированная задача, настройка уровня репо,
+умолчание — требовать); ad-hoc работа цепляется к постоянному `operations`-change
+(`kind` на `repository_change`); порядок работы с петлёй доставляется на старте.
+Дельта прошла стеком из 4 MR; 20/22 задачи (2.4 — принятая оговорка: operations-MR
+не виден `get_change_trace`; репо-скоупная витрина — follow-up).
 
 ### Порядок работ по трём незакрытым
 
