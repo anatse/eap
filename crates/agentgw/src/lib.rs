@@ -176,7 +176,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
     observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority,
-    AgentTaskRepository, AgentTaskStatus, Annotation, BranchProtectionRepository, CheckConclusion,
+    AgentTaskRepository, AgentTaskStatus, AgentWriteTracePolicyRepository, Annotation, BranchProtectionRepository, CheckConclusion,
     CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
     ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
     MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
@@ -422,6 +422,12 @@ pub struct ProvenanceMeta {
     agent_run_id: Option<Uuid>,
     commit_sha: Option<String>,
     merge_request_id: Option<Uuid>,
+    /// `agent-writes-carry-their-trace`: which level of
+    /// `agent_write_trace_policy` decided the trace requirement for this
+    /// write (`"repository"` / `"organization"` / `"deployment"` /
+    /// `"default"`). `None` when the policy was not evaluated -- a
+    /// human-token write.
+    trace_policy_source: Option<String>,
 }
 
 /// NF-20: use the repository's existing Git-style glob implementation for
@@ -1334,8 +1340,8 @@ impl AgentGateway {
         };
         let outcome_at = outcome.map(|_| chrono::Utc::now());
         if let Err(e) = sqlx::query(
-            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id, agent_run_id) \
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id, agent_run_id, trace_policy_source) \
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(repo_id.as_uuid())
         .bind(subject)
@@ -1352,6 +1358,7 @@ impl AgentGateway {
         .bind(&meta.commit_sha)
         .bind(meta.merge_request_id)
         .bind(meta.agent_run_id)
+        .bind(&meta.trace_policy_source)
         .execute(&self.db_pool)
         .await
         {
@@ -1418,6 +1425,50 @@ impl AgentGateway {
                 Ok(())
             }
         }
+    }
+
+    /// `agent-writes-carry-their-trace` (REQ-AGENT-SDD-035/038): an
+    /// agent-token repository write must be attributed to an Agent Run and
+    /// an adopted task when this repository's effective
+    /// `agent_write_trace_policy` requires it (the default). A human-token
+    /// write is never affected. Runs *after* `validate_agent_run` and
+    /// `validate_artifact_trace`, so a malformed run id or task pair is
+    /// reported by those first; this only catches an *absent* trace.
+    /// Returns the resolved policy source for the provenance row, so a
+    /// repository that turned the requirement off is visible in the audit
+    /// trail rather than silently absent.
+    async fn enforce_agent_write_trace(
+        &self,
+        repo_id: RepoId,
+        kind: auth::pat::TokenKind,
+        agent_run_id: Option<Uuid>,
+        repository_change_id: Option<Uuid>,
+        agent_task_id: Option<Uuid>,
+    ) -> Result<Option<String>, McpError> {
+        if !matches!(kind, auth::pat::TokenKind::Agent) {
+            return Ok(None);
+        }
+        let policy = metadata::PostgresAgentWriteTracePolicyRepository::new(self.db_pool.clone())
+            .resolve_for(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the agent-write trace policy: {e}"), None))?;
+        let source = Some(policy.source.as_str().to_string());
+        if !policy.required {
+            return Ok(source);
+        }
+        if agent_run_id.is_none() {
+            return Err(McpError::invalid_request(
+                "this repository requires an agent write to be attributed to an Agent Run -- open one with create_agent_run and pass its agent_run_id",
+                None,
+            ));
+        }
+        if repository_change_id.is_none() || agent_task_id.is_none() {
+            return Err(McpError::invalid_request(
+                "this repository requires an agent write to name its adopted task -- pass repository_change_id and agent_task_id for the task this Agent Run is working",
+                None,
+            ));
+        }
+        Ok(source)
     }
 
     /// Pilot Track PT-1: an action may be attributed to one active run only
@@ -6904,6 +6955,10 @@ impl AgentGateway {
 
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
 
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, params.agent_run_id, params.repository_change_id, params.agent_task_id)
+            .await?;
+
         if let Some(agent_run_id) = params.agent_run_id {
             let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
             self.enforce_run_policy(
@@ -6951,6 +7006,7 @@ impl AgentGateway {
             agent_task_id: params.agent_task_id,
             agent_run_id: params.agent_run_id,
             commit_sha: Some(commit.to_string()),
+            trace_policy_source,
             ..Default::default()
         };
         self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", &params.new_branch, None, &meta).await;
@@ -7040,6 +7096,10 @@ impl AgentGateway {
             )
             .await?;
         }
+
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, Some(params.agent_run_id), Some(repository_change_id), run.agent_task_id)
+            .await?;
 
         let (paths, contains_deletion, contains_binary, changes_permission_mode) = policy_file_facts(&params.files);
         self.enforce_run_policy(
@@ -7132,6 +7192,7 @@ impl AgentGateway {
             agent_task_id: run.agent_task_id,
             agent_run_id: Some(params.agent_run_id),
             commit_sha: Some(commit.to_string()),
+            trace_policy_source,
             ..Default::default()
         };
         self.record_provenance(
@@ -7235,6 +7296,14 @@ impl AgentGateway {
         mut meta: ProvenanceMeta,
     ) -> Result<MergeRequest, McpError> {
         let repo_id = spec.repo_id;
+
+        // Both `open_merge_request` and `open_change_set` land here -- the
+        // trace requirement is enforced on the shared path so the set
+        // route can never be a way around it (REQ-AGENT-SDD-035).
+        meta.trace_policy_source = self
+            .enforce_agent_write_trace(repo_id, kind, meta.agent_run_id, meta.repository_change_id, meta.agent_task_id)
+            .await?;
+
         let target_branch = if let Some(parent_id) = spec.stacked_on_mr_id {
             let parent = self.owned_mr(repo_id, parent_id).await?;
             if parent.status != MergeRequestStatus::Open {
