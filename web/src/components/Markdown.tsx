@@ -19,6 +19,12 @@ function MarkdownAnchor({ href, children, repoId, basePath, refName, repoPath, .
   if (markdownContext) {
     return <Link to={markdownContext} state={repoPath ? { repoPath } : undefined}>{children}</Link>;
   }
+  // An app-internal absolute path (e.g. a manual page's cross-link, already
+  // rewritten to `/docs/...`) -- keep it a client-side navigation, not a
+  // full reload. An external URL or a bare `#anchor` stays a plain <a>.
+  if ((href ?? "").startsWith("/")) {
+    return <Link to={href ?? ""}>{children}</Link>;
+  }
   return <a href={href} {...props}>{children}</a>;
 }
 

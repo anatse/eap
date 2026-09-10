@@ -9,7 +9,10 @@
     "agent_grants": "Agent grants",
     "sign_out": "Sign out",
     "language": "Language",
-    "signed_in_as": "Signed in as {{subject}}"
+    "signed_in_as": "Signed in as {{subject}}",
+    "agent_guide": "MCP tools",
+    "docs": "Documentation",
+    "mcp_setup": "Connect MCP"
   },
   "repo_list_page": {
     "title": "Repositories",
@@ -57,7 +60,8 @@
   "common": {
     "repositories": "Repositories",
     "something_went_wrong": "Something went wrong",
-    "not_found": "Not found"
+    "not_found": "Not found",
+    "loading": "Loading…"
   },
   "markdown": {
     "copy_code": "Copy code",
@@ -818,5 +822,42 @@
   "check_runs_panel": {
     "view_in_jenkins": "View in Jenkins",
     "view_result": "View check result"
+  },
+  "manual_page": {
+    "sections": "Sections",
+    "not_found": "Section not found.",
+    "to_index": "Back to contents"
+  },
+  "mcp_setup_page": {
+    "title": "MCP setup",
+    "intro": "Connect a coding agent -- Claude Code, Claude Desktop, Cursor, or any other MCP client -- to this platform over the real Model Context Protocol, the same interface an autonomous Agent Run uses.",
+    "step1_title": "1. Create a token",
+    "step1_body_start": "Every MCP client authenticates with its own scoped token -- which repositories it can see, which tools it may call, and for how long. Create one on the",
+    "step1_body_end": "page and copy it once -- it is never shown again.",
+    "step2_title": "2. The endpoint",
+    "step2_body": "One Streamable HTTP endpoint, the same one every client below talks to:",
+    "claude_code_body": "Run once, from any directory -- Claude Code remembers it from then on:",
+    "claude_desktop_body": "Add this server to claude_desktop_config.json, then restart Claude Desktop:",
+    "cursor_body": "Add this server to .cursor/mcp.json (project-local) or ~/.cursor/mcp.json (every project):",
+    "other_title": "Any other client",
+    "other_body": "The endpoint speaks plain JSON-RPC 2.0 over MCP's Streamable HTTP transport. A client that only supports local stdio servers needs a small local process bridging its stdin/stdout to this URL with the same bearer token. A raw request, to confirm the endpoint itself answers:",
+    "agreement_title": "Agent working agreement",
+    "agreement_body": "Each repository declares its own rules of engagement for agents in its openspec/config.yaml. This is exactly what get_working_agreement returns to a connected agent -- check it for the repositories you are about to grant access to.",
+    "agreement_pick_repo": "Choose a repository",
+    "agreement_none": "{{repo}} declares no working agreement (no openspec/config.yaml with context or rules). An agent gets an explicit \"nothing declared\" answer, not a default.",
+    "agreement_context": "Project context",
+    "agreement_rules": "Rules by artifact type",
+    "agreement_rules_hint": "An agent asks get_working_agreement with an artifact_type to get the full text of one rule."
+  },
+  "agent_guide_page": {
+    "title": "MCP tools",
+    "intro": "The full reference of the tools an agent can call over MCP. Why and how to run an agent, the trace loop to the spec, the plan for a human --",
+    "intro_manual_link": "the \"AI agents and MCP\" section of the manual",
+    "intro_end": ". Connecting a client --",
+    "tools_title": "Tool reference",
+    "tools_body": "The list and arguments come straight from the protocol's tools/list, not a hand-maintained copy. * -- required parameter, ? -- optional.",
+    "tools_search": "Filter by name or description",
+    "tools_none": "Nothing found.",
+    "tools_no_params": "no parameters"
   }
 }

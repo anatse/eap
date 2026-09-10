@@ -23,6 +23,11 @@ COPY web/package.json web/package-lock.json* ./
 RUN npm ci
 
 COPY web/ ./
+# The user manual's single source is docs/ru/manual/ (repo root). `COPY
+# web/` above does not reach it; place it where `scripts/sync-manual.mjs`
+# would have (it then finds no `../docs` and no-ops). Bundled into the SPA
+# by `src/manualContent.ts`.
+COPY docs/ru/manual ./src/manual
 
 # 127.0.0.1, not localhost -- see web/src/config.ts's own doc: Keycloak's
 # `iss` claim is stamped from whichever literal host the browser used to
