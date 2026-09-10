@@ -92,11 +92,91 @@ pub fn parse_config(content: &str) -> Result<WorkingAgreementConfig, ConfigParse
 pub const NO_AGREEMENT_DECLARED: &str =
     "no working agreement is declared for this repository (no openspec/config.yaml context or rules)";
 
-/// One artifact type's rule, resolved out of [`WorkingAgreementConfig`].
+/// Which of REQ-AGENT-SDD-033's three levels a resolved slot came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgreementLevel {
+    Repository,
+    Organization,
+    Deployment,
+}
+
+impl AgreementLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgreementLevel::Repository => "repository",
+            AgreementLevel::Organization => "organization",
+            AgreementLevel::Deployment => "deployment",
+        }
+    }
+}
+
+/// Which of REQ-AGENT-SDD-034's two channels a resolved slot came from --
+/// the repository's own `openspec/config.yaml`, or a platform-side setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgreementChannel {
+    /// `openspec/config.yaml` in the repository itself.
+    File,
+    /// A platform-side declaration (the `working_agreement_declaration` table).
+    Platform,
+}
+
+impl AgreementChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgreementChannel::File => "file",
+            AgreementChannel::Platform => "platform",
+        }
+    }
+}
+
+/// Where one resolved slot (the general context, or one artifact rule)
+/// actually came from -- REQ-AGENT-SDD-033's "по каждому правилу видно, на
+/// каком уровне оно объявлено" and REQ-AGENT-SDD-034's "каким из двух
+/// способов".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgreementProvenance {
+    pub level: AgreementLevel,
+    pub channel: AgreementChannel,
+    /// The declaring organization's own `ltree` path (e.g. `acme.platform`)
+    /// -- `Some` only when `level` is [`AgreementLevel::Organization`], so
+    /// a viewer can tell *which* ancestor a rule was inherited from.
+    pub org_path: Option<String>,
+}
+
+/// One layer of the ordered stack `resolve_agreement_layered` walks. The
+/// caller builds this vector most-specific-first -- the file channel, then
+/// the platform channel at repository / each organization ancestor /
+/// deployment -- so the pure resolution here is just "first layer that has
+/// a slot wins that slot".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgreementLayer {
+    pub level: AgreementLevel,
+    pub channel: AgreementChannel,
+    pub org_path: Option<String>,
+    pub config: WorkingAgreementConfig,
+}
+
+impl AgreementLayer {
+    fn provenance(&self) -> AgreementProvenance {
+        AgreementProvenance { level: self.level, channel: self.channel, org_path: self.org_path.clone() }
+    }
+}
+
+/// One artifact type's rule, resolved out of the layer stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRule {
     pub artifact_type: String,
     pub text: String,
+    pub provenance: AgreementProvenance,
+}
+
+/// One entry of the artifact-type menu -- a name plus where its rule
+/// resolves from (REQ-AGENT-SDD-030's "перечень типов, для которых заданы
+/// правила", now with provenance so the menu is not level-blind).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableArtifactType {
+    pub artifact_type: String,
+    pub provenance: AgreementProvenance,
 }
 
 /// The shape both `get_working_agreement` (MCP) and `GET
@@ -106,40 +186,76 @@ pub struct ResolvedRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAgreement {
     pub context: Option<String>,
-    /// `Some` only when an `artifact_type` was asked for *and* declared.
+    /// Where the effective `context` came from -- `Some` iff `context` is.
+    pub context_provenance: Option<AgreementProvenance>,
+    /// `Some` only when an `artifact_type` was asked for *and* declared at
+    /// some layer.
     pub rule: Option<ResolvedRule>,
-    /// Every artifact type with a rule, by name -- populated only when no
-    /// `artifact_type` was asked for (REQ-AGENT-SDD-030's "без указания
-    /// типа виден перечень").
-    pub available_artifact_types: Vec<String>,
+    /// Every artifact type with a rule at some layer -- populated only when
+    /// no `artifact_type` was asked for.
+    pub available_artifact_types: Vec<AvailableArtifactType>,
     /// `false` means nothing at all is declared for this repository at any
-    /// level the caller could see -- distinct from `true` with `rule:
-    /// None`, which means something is declared, just not for the asked
-    /// artifact type.
+    /// level -- distinct from `true` with `rule: None`, which means
+    /// something is declared, just not for the asked artifact type.
     pub has_agreement: bool,
     /// Set only when `has_agreement` is `false`: [`NO_AGREEMENT_DECLARED`].
     pub incomplete_reason: Option<String>,
 }
 
-/// Turns a parsed [`WorkingAgreementConfig`] into the answer surface, with
-/// `artifact_type` narrowing `rules` per REQ-AGENT-SDD-030. Pure: the
-/// caller has already done the git I/O to get `config`. Repo level only --
-/// once tasks 1.10/1.11 add organization/deployment and the platform-side
-/// channel, they merge their [`WorkingAgreementConfig`]s *before* calling
-/// this, so this function never grows a notion of "level".
-pub fn resolve_agreement(config: &WorkingAgreementConfig, artifact_type: Option<&str>) -> ResolvedAgreement {
-    let has_agreement = !config.is_empty();
+/// Resolves the agreement across an ordered, most-specific-first stack of
+/// layers, slot by slot (REQ-AGENT-SDD-033's "правило за правилом, а не
+/// целиком"): the first layer declaring a slot wins it, and every other
+/// slot keeps resolving independently down the stack. Pure -- the caller
+/// has already done the git and Postgres I/O to build `layers`.
+pub fn resolve_agreement_layered(layers: &[AgreementLayer], artifact_type: Option<&str>) -> ResolvedAgreement {
+    let context = layers.iter().find_map(|layer| layer.config.context.clone().map(|text| (text, layer.provenance())));
+    let (context, context_provenance) = match context {
+        Some((text, prov)) => (Some(text), Some(prov)),
+        None => (None, None),
+    };
+
     let rule = artifact_type.and_then(|artifact_type| {
-        config.rules.get(artifact_type).map(|text| ResolvedRule { artifact_type: artifact_type.to_string(), text: text.clone() })
+        layers.iter().find_map(|layer| {
+            layer.config.rules.get(artifact_type).map(|text| ResolvedRule {
+                artifact_type: artifact_type.to_string(),
+                text: text.clone(),
+                provenance: layer.provenance(),
+            })
+        })
     });
-    let available_artifact_types = if artifact_type.is_none() { config.rules.keys().cloned().collect() } else { Vec::new() };
+
+    let available_artifact_types = if artifact_type.is_none() {
+        let mut seen = std::collections::BTreeMap::new();
+        for layer in layers {
+            for name in layer.config.rules.keys() {
+                seen.entry(name.clone()).or_insert_with(|| layer.provenance());
+            }
+        }
+        seen.into_iter().map(|(artifact_type, provenance)| AvailableArtifactType { artifact_type, provenance }).collect()
+    } else {
+        Vec::new()
+    };
+
+    let has_agreement = context.is_some() || layers.iter().any(|layer| !layer.config.rules.is_empty());
     ResolvedAgreement {
-        context: config.context.clone(),
+        context,
+        context_provenance,
         rule,
         available_artifact_types,
         has_agreement,
         incomplete_reason: (!has_agreement).then(|| NO_AGREEMENT_DECLARED.to_string()),
     }
+}
+
+/// Single-layer convenience: the repository's own `openspec/config.yaml`
+/// and nothing else. The multi-level callers use
+/// [`resolve_agreement_layered`] directly; this stays for a test or a
+/// caller that genuinely has only the file channel.
+pub fn resolve_agreement(config: &WorkingAgreementConfig, artifact_type: Option<&str>) -> ResolvedAgreement {
+    resolve_agreement_layered(
+        &[AgreementLayer { level: AgreementLevel::Repository, channel: AgreementChannel::File, org_path: None, config: config.clone() }],
+        artifact_type,
+    )
 }
 
 #[cfg(test)]
@@ -215,19 +331,27 @@ mod tests {
         parse_config("context: |\n  Ctx.\nrules:\n  proposal: |\n    P rule.\n  tasks: |\n    T rule.\n").unwrap()
     }
 
+    fn names(r: &ResolvedAgreement) -> Vec<&str> {
+        r.available_artifact_types.iter().map(|a| a.artifact_type.as_str()).collect()
+    }
+
     #[test]
     fn resolve_without_a_type_lists_names_not_text() {
         let r = resolve_agreement(&filled(), None);
         assert!(r.has_agreement);
         assert_eq!(r.context.as_deref(), Some("Ctx.\n"));
+        assert_eq!(r.context_provenance.as_ref().map(|p| (p.level, p.channel)), Some((AgreementLevel::Repository, AgreementChannel::File)));
         assert!(r.rule.is_none());
-        assert_eq!(r.available_artifact_types, vec!["proposal".to_string(), "tasks".to_string()]);
+        assert_eq!(names(&r), vec!["proposal", "tasks"]);
     }
 
     #[test]
     fn resolve_with_a_type_returns_only_that_rule() {
         let r = resolve_agreement(&filled(), Some("proposal"));
-        assert_eq!(r.rule, Some(ResolvedRule { artifact_type: "proposal".into(), text: "P rule.\n".into() }));
+        let rule = r.rule.unwrap();
+        assert_eq!(rule.artifact_type, "proposal");
+        assert_eq!(rule.text, "P rule.\n");
+        assert_eq!(rule.provenance.channel, AgreementChannel::File);
         assert!(r.available_artifact_types.is_empty(), "a type was asked for, the full listing must not also appear");
     }
 
@@ -245,5 +369,92 @@ mod tests {
         assert_eq!(r.incomplete_reason.as_deref(), Some(NO_AGREEMENT_DECLARED));
         assert!(r.context.is_none());
         assert!(r.available_artifact_types.is_empty());
+    }
+
+    fn layer(level: AgreementLevel, channel: AgreementChannel, org_path: Option<&str>, yaml: &str) -> AgreementLayer {
+        AgreementLayer { level, channel, org_path: org_path.map(String::from), config: parse_config(yaml).unwrap() }
+    }
+
+    #[test]
+    fn a_more_specific_layer_wins_a_slot_but_others_keep_inheriting() {
+        // Org declares context + a proposal rule; the repo file overrides
+        // only the proposal rule. Context stays inherited from the org.
+        let layers = vec![
+            layer(AgreementLevel::Repository, AgreementChannel::File, None, "rules:
+  proposal: |
+    repo proposal rule
+"),
+            layer(AgreementLevel::Organization, AgreementChannel::Platform, Some("acme"), "context: |
+  org context
+rules:
+  proposal: |
+    org proposal rule
+  tasks: |
+    org tasks rule
+"),
+        ];
+        let r = resolve_agreement_layered(&layers, None);
+        assert_eq!(r.context.as_deref(), Some("org context
+"));
+        assert_eq!(r.context_provenance.as_ref().unwrap().level, AgreementLevel::Organization);
+        assert_eq!(r.context_provenance.as_ref().unwrap().org_path.as_deref(), Some("acme"));
+
+        let proposal = resolve_agreement_layered(&layers, Some("proposal")).rule.unwrap();
+        assert_eq!(proposal.text, "repo proposal rule
+");
+        assert_eq!(proposal.provenance.level, AgreementLevel::Repository);
+        assert_eq!(proposal.provenance.channel, AgreementChannel::File);
+
+        let tasks = resolve_agreement_layered(&layers, Some("tasks")).rule.unwrap();
+        assert_eq!(tasks.text, "org tasks rule
+", "the untouched slot stays inherited, not dropped");
+        assert_eq!(tasks.provenance.level, AgreementLevel::Organization);
+    }
+
+    #[test]
+    fn the_file_channel_beats_the_platform_channel_at_the_same_level() {
+        let layers = vec![
+            layer(AgreementLevel::Repository, AgreementChannel::File, None, "context: |
+  from the file
+"),
+            layer(AgreementLevel::Repository, AgreementChannel::Platform, None, "context: |
+  from platform config
+"),
+        ];
+        let r = resolve_agreement_layered(&layers, None);
+        assert_eq!(r.context.as_deref(), Some("from the file
+"));
+        assert_eq!(r.context_provenance.unwrap().channel, AgreementChannel::File);
+    }
+
+    #[test]
+    fn the_menu_unions_types_across_layers_each_pointing_at_where_it_resolves() {
+        let layers = vec![
+            layer(AgreementLevel::Repository, AgreementChannel::File, None, "rules:
+  proposal: |
+    r
+"),
+            layer(AgreementLevel::Deployment, AgreementChannel::Platform, None, "rules:
+  proposal: |
+    d
+  design: |
+    d
+"),
+        ];
+        let r = resolve_agreement_layered(&layers, None);
+        assert_eq!(names(&r), vec!["design", "proposal"]);
+        let by_name: std::collections::BTreeMap<_, _> = r.available_artifact_types.iter().map(|a| (a.artifact_type.as_str(), a.provenance.level)).collect();
+        assert_eq!(by_name["proposal"], AgreementLevel::Repository, "the nearest layer that has it wins the menu entry");
+        assert_eq!(by_name["design"], AgreementLevel::Deployment);
+    }
+
+    #[test]
+    fn no_layer_has_anything_names_the_absence() {
+        let r = resolve_agreement_layered(&[], None);
+        assert!(!r.has_agreement);
+        assert_eq!(r.incomplete_reason.as_deref(), Some(NO_AGREEMENT_DECLARED));
+
+        let all_empty = vec![layer(AgreementLevel::Repository, AgreementChannel::File, None, "")];
+        assert!(!resolve_agreement_layered(&all_empty, None).has_agreement);
     }
 }

@@ -5,7 +5,7 @@ import { config } from "@/config";
 import { CopyButton } from "@/components/CopyButton";
 import { Card } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { getWorkingAgreement, listRepos, type RepoSummary, type WorkingAgreementInfo } from "@/api";
+import { getWorkingAgreement, listRepos, workingAgreementProvenanceLabel, type RepoSummary, type WorkingAgreementInfo } from "@/api";
 
 // Backlog item 14 (tasks/improve_25-08.md): the platform's MCP endpoint
 // was documented only in demo scripts and openspec (docs/ru/AGENT_DEMO_SCENARIOS.md,
@@ -126,6 +126,9 @@ function WorkingAgreementSection() {
             <div>
               <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 {t("mcp_setup_page.agreement_context", { defaultValue: "Project context" })}
+                {agreement.context_source && (
+                  <span className="ml-2 lowercase font-normal">({workingAgreementProvenanceLabel(agreement.context_source)})</span>
+                )}
               </h3>
               <pre className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs whitespace-pre-wrap">{agreement.context}</pre>
             </div>
@@ -135,10 +138,11 @@ function WorkingAgreementSection() {
               <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 {t("mcp_setup_page.agreement_rules", { defaultValue: "Rules by artifact type" })}
               </h3>
-              <ul className="flex flex-wrap gap-2">
-                {agreement.available_artifact_types.map((type) => (
-                  <li key={type} className="rounded-md bg-muted px-2 py-1 font-mono text-xs">
-                    {type}
+              <ul className="flex flex-col gap-1">
+                {agreement.available_artifact_types.map((entry) => (
+                  <li key={entry.artifact_type} className="flex items-baseline gap-2 text-xs">
+                    <span className="rounded-md bg-muted px-2 py-1 font-mono">{entry.artifact_type}</span>
+                    <span className="text-muted-foreground">{workingAgreementProvenanceLabel(entry.source)}</span>
                   </li>
                 ))}
               </ul>
