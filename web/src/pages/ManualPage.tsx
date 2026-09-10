@@ -22,7 +22,7 @@ function rewriteManualLinks(md: string): string {
 function ManualSidebar({ currentSlug }: { currentSlug: string }) {
   const { t } = useTranslation();
   return (
-    <nav className="flex shrink-0 flex-col gap-0.5 sm:w-56">
+    <nav className="flex shrink-0 flex-col gap-0.5 overflow-y-auto py-8 pr-2 sm:w-60">
       <div className="mb-1 px-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
         {t("manual_page.sections", { defaultValue: "Разделы" })}
       </div>
@@ -42,6 +42,7 @@ function ManualSidebar({ currentSlug }: { currentSlug: string }) {
 }
 
 export function ManualPage() {
+  const { t } = useTranslation();
   const { slug } = useParams<{ slug?: string }>();
   const effectiveSlug = slug ?? MANUAL_PAGES[0]?.slug ?? "";
   const page = useMemo(() => manualPageBySlug(effectiveSlug), [effectiveSlug]);
@@ -53,20 +54,25 @@ export function ManualPage() {
 
   if (!page) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-8">
-        <p className="text-sm text-destructive">Раздел не найден.</p>
+      <div className="px-6 py-8">
+        <p className="text-sm text-destructive">{t("manual_page.not_found", { defaultValue: "Раздел не найден." })}</p>
         <Link to="/docs" className="text-sm underline underline-offset-2">
-          К оглавлению
+          {t("manual_page.to_index", { defaultValue: "К оглавлению" })}
         </Link>
       </div>
     );
   }
 
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-6 px-4 py-8 sm:flex-row">
+    // Full-window width; the section list and the section body scroll
+    // independently -- the outer box is pinned to the viewport below the
+    // header and each column owns its own overflow.
+    <div className="flex h-[calc(100vh-3.25rem)] gap-8 px-6">
       <ManualSidebar currentSlug={page.slug} />
-      <article className="min-w-0 flex-1">
-        <Markdown>{body}</Markdown>
+      <article key={page.slug} className="min-w-0 flex-1 overflow-y-auto py-8">
+        <div className="max-w-4xl">
+          <Markdown>{body}</Markdown>
+        </div>
       </article>
     </div>
   );
