@@ -100,11 +100,58 @@ changelog'ов: строки настроек, к которой булев фл
 `agent_task_id` снова `Option`, и `validate_artifact_trace` теряет смысл для
 ad-hoc работы. C держит одну форму следа для всей агентской записи.
 
-**Открытый под-вопрос, решить в задаче 2.1:** `kind = 'operations'` — новый
-столбец/enum на `repository_change`, или отдельная таблица
-`repository_operations_change`? Смотреть на то, как `repository_change`
-сегодня различает адоптированные change'ы, и на то, трогает ли это
-`get_change_trace`/`coordinated_change`.
+**Под-вопрос 2.1 решён (Opus, эта сессия): столбец `kind` на `repository_change`,
+`spec_change_id` становится nullable.** Каждый System-путь чтения доходит до
+`repository_change` через `JOIN spec_change ON sc.id = rc.spec_change_id` по
+`(system_id, slug)` (`list_repository_changes`, `advance_repository_change`,
+`reconcile_repository_change`, `mark_repository_change_in_progress`,
+`spec_traceability`, `coordinated_change_for`, join'ы workspace). Строка с
+`spec_change_id IS NULL` невидима им всем **бесплатно** — ни одного
+`WHERE kind <> 'operations'` добавлять и потом не забыть. Отдельная таблица
+(вариант B) заставила бы ветвиться каждого потребителя `repository_change_id`
+(`agent_run`, `agent_provenance`, `agent_task`, `agent_workspace_repository`).
+Зарезервированный `spec_change` (вариант C) кладёт фальшивую строку в таблицу,
+которую `replace_changes` целиком удаляет и пересоздаёт при импорте.
+
+Миграция (`0101`):
+- `repository_change`: `spec_change_id` → nullable; `kind TEXT NOT NULL DEFAULT 'spec' CHECK (kind IN ('spec','operations'))`; `CHECK ((kind='spec') = (spec_change_id IS NOT NULL))`; `CHECK (kind <> 'operations' OR status = 'IN_PROGRESS')` — «COMPLETED/VERIFIED/MERGED» для operations непредставимо; `UNIQUE (repo_id) WHERE kind='operations'` (частичный индекс, т.к. `UNIQUE(spec_change_id, repo_id)` не ограничивает NULL).
+- `0070`: биусловный `agent_task_spec_links_pair_chk` ослабляется до
+  `CHECK (spec_change_task_id IS NULL OR repository_change_id IS NOT NULL)` —
+  operations-задачи несут `repository_change_id` без `spec_change_task_id`.
+
+Не трогается: `list_repository_changes`, `advance_repository_change`,
+`reconcile_repository_change`, `mark_repository_change_in_progress`,
+`replace_changes`, `lifecycle_blockers`, `repository_change_response`,
+`list_spec_changes`, `adopt_spec_change`, `get_change_trace`,
+`coordinated_change_for`. `StoredRepositoryChange.spec_change_id` остаётся
+не-`Option` (join'ы гарантируют non-NULL).
+
+Новое: `SpecStore::ensure_operations_change(repo_id)` (идемпотентно,
+`INSERT ... ON CONFLICT ... DO NOTHING` + `SELECT`); `AgentTaskRepository::create`
+получает `repository_change_id: Option<Uuid>`; инструмент
+`ensure_operations_change` (`Action::Write`).
+
+`validate_artifact_trace`: запрос `SELECT repo_id, kind FROM repository_change
+WHERE id = $1`; при `kind='spec'` — прежняя проверка `task.spec_change_task_id.is_none()`
+(отказ), при `kind='operations'` — обратная (`spec_change_task_id` MUST быть None) +
+те же `task.repo_id`/`task.repository_change_id`. Реальные адоптированные задачи не
+ослаблены.
+
+**Оговорки (design):**
+- Ослабление биусловного CHECK в `0070` — реальное послабление схемы; инвариант
+  теперь наполовину в SQL, наполовину в kind-ветке `validate_artifact_trace` —
+  тестировать обе стороны.
+- У operations-change нет `system_id`/`slug` → ad-hoc работа **невидима
+  `get_change_trace` и `coordinated_change`** (operations-MR даёт `null`).
+  Репо-скоупная витрина operations — follow-up.
+- `spec_traceability_trigger.rs:87` `EXISTS(SELECT 1 FROM repository_change WHERE
+  repo_id=$1)` сработал бы для репо только с operations → добавить
+  `AND spec_change_id IS NOT NULL`.
+- `agent_workspace.spec_change_id` — `NOT NULL` → `commit_workspace_changes`
+  непригоден для operations-работы. **Принято:** ad-hoc агент пишет только через
+  `propose_file_change`; workspace остаётся для координированных spec-change.
+- `agent_provenance` растёт неограниченно под одной незакрывающейся строкой —
+  любое чтение таймлайна по ней должно пагинироваться.
 
 ## Р4. Agent Run открывает агент (принято)
 

@@ -162,7 +162,7 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         }
     }
 
-    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id).await {
+    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id, None).await {
         Ok(task) => (StatusCode::CREATED, Json(AgentTaskResponse::from(task))).into_response(),
         Err(e) => error_response(e),
     }
