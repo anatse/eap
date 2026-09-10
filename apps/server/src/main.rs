@@ -9949,15 +9949,21 @@ mod tests {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let alice = authenticated_as(&state.db_pool, "alice").await;
+        // A subject unique to this test -- every other test in this
+        // binary mints PATs for "alice" against the same shared database,
+        // so "the newest PAT for alice" is a global race; a fresh subject
+        // is the only value only this test ever writes.
+        let subject = format!("pat-newest-{}", Uuid::new_v4().simple());
+        auth::pat::create(&state.db_pool, &subject, "first token", None).await.unwrap();
         // A second, newer PAT for the same subject -- proves "newest
         // name wins," not just "a name exists."
-        auth::pat::create(&state.db_pool, "alice", "alice's second token", None).await.unwrap();
+        auth::pat::create(&state.db_pool, &subject, "second token", None).await.unwrap();
         let app = build_app(state);
 
         let (status, identities) = get_json_as(&app, Some(&alice), "/pat-identities").await;
         assert_eq!(status, StatusCode::OK, "{identities}");
-        let alice_entry = identities.as_array().unwrap().iter().find(|e| e["subject"] == "alice").unwrap_or_else(|| panic!("expected an entry for alice: {identities}"));
-        assert_eq!(alice_entry["name"], "alice's second token", "the newest PAT's own name should win");
+        let entry = identities.as_array().unwrap().iter().find(|e| e["subject"] == subject).unwrap_or_else(|| panic!("expected an entry for {subject}: {identities}"));
+        assert_eq!(entry["name"], "second token", "the newest PAT's own name should win");
     }
 
     /// Backlog item 8: real users created directly against the real dev
@@ -12465,7 +12471,7 @@ mod tests {
             // Before the MR exists, the branch is genuinely not dirty --
             // a flush right now must have nothing to do.
             let deps = conformance_deps(&state).await;
-            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO, Some(repo_id)).await;
             let feature_sha = common::Oid::new(rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/feature").await).unwrap();
             let checks_before = state.check_runs.list_check_runs(repo_id, &feature_sha).await.unwrap();
             assert!(checks_before.is_empty(), "sanity: nothing should have reported before the MR (and thus the audience) existed");
@@ -12478,7 +12484,7 @@ mod tests {
             // The one real fix under test: opening the MR must itself have
             // marked the source branch dirty, so this flush (which would
             // otherwise have nothing new to claim) now finds real work.
-            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO, Some(repo_id)).await;
 
             let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);
@@ -12513,7 +12519,7 @@ mod tests {
             let app = build_app(state.clone());
 
             let deps = conformance_deps(&state).await;
-            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO, Some(repo_id)).await;
             let feature_sha = common::Oid::new(rev_parse_local(disk_path.to_str().unwrap(), "refs/heads/feature").await).unwrap();
             let checks_before = state.check_runs.list_check_runs(repo_id, &feature_sha).await.unwrap();
             assert!(checks_before.is_empty(), "sanity: nothing should have reported before the MR (and thus the audience) existed");
@@ -12541,7 +12547,7 @@ mod tests {
             // The one real fix under test: open_one_merge_request must
             // itself have marked the source branch dirty, exactly like the
             // REST route already does, so this flush finds real work.
-            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO).await;
+            architecture_conformance_scheduler::flush_dirty(&state.db_pool, &deps, "test-node", std::time::Duration::ZERO, Some(repo_id)).await;
 
             let (status, after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}")).await;
             assert_eq!(status, StatusCode::OK);

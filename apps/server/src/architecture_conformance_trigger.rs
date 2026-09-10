@@ -256,7 +256,8 @@ mod tests {
     /// under test, not the debounce window's timing.
     async fn handle_and_flush(pool: &sqlx::PgPool, deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, event: &RepositoryUpdated) -> HandlerOutcome {
         let outcome = handle(pool, deps, merge_requests, &serde_json::to_vec(event).unwrap()).await;
-        crate::architecture_conformance_scheduler::flush_dirty(pool, deps, "test-node", Duration::ZERO).await;
+        let only_repo = RepoId::new(event.repo.parse().unwrap());
+        crate::architecture_conformance_scheduler::flush_dirty(pool, deps, "test-node", Duration::ZERO, Some(only_repo)).await;
         outcome
     }
 
