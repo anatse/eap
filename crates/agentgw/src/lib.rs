@@ -2307,7 +2307,15 @@ impl AgentGateway {
     /// (an associated function, not a method) since the tool set itself
     /// is static, known at compile time.
     pub fn registered_tool_names() -> Vec<AgentToolInfo> {
-        Self::tool_router().list_all().into_iter().map(|t| AgentToolInfo { name: t.name.to_string(), description: t.description.map(|d| d.to_string()) }).collect()
+        Self::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| AgentToolInfo {
+                name: t.name.to_string(),
+                description: t.description.map(|d| d.to_string()),
+                input_schema: serde_json::Value::Object((*t.input_schema).clone()),
+            })
+            .collect()
     }
 }
 
@@ -2316,6 +2324,11 @@ impl AgentGateway {
 pub struct AgentToolInfo {
     pub name: String,
     pub description: Option<String>,
+    /// The tool's JSON Schema for its arguments -- the same object
+    /// `tools/list` returns as `inputSchema`. Used by the in-app agent
+    /// reference to render each tool's parameters without a
+    /// hand-maintained list.
+    pub input_schema: serde_json::Value,
 }
 
 /// Real, minimal shell-quoting for the caller's own `command` -- each

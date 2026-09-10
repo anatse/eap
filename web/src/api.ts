@@ -1963,6 +1963,27 @@ export async function revokePat(id: string): Promise<void> {
 export interface AgentToolInfo {
   name: string;
   description?: string;
+  /// The tool's argument JSON Schema (MCP `tools/list`'s `inputSchema`).
+  /// The agent guide renders each tool's parameters from this.
+  input_schema: JsonSchemaObject;
+}
+
+/// The subset of JSON Schema the agent guide reads to render a tool's
+/// parameters -- an object schema with named properties.
+export interface JsonSchemaObject {
+  type?: string;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+}
+
+export interface JsonSchemaProperty {
+  type?: string | string[];
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  format?: string;
+  items?: JsonSchemaProperty;
+  anyOf?: JsonSchemaProperty[];
 }
 
 /// `GET /agent-tools` (NF-20).
