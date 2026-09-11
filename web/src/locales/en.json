@@ -79,6 +79,7 @@
     "mirrors": "Mirrors",
     "webhooks": "Webhooks",
     "agent_activity": "Agent activity",
+    "approvals": "Approvals",
     "access": "Access",
     "branch_protection": "Branch protection",
     "default_reviewers": "Default reviewers",
@@ -87,6 +88,15 @@
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
+  },
+  "repo_approvals_page": {
+    "description": "Agent Run actions currently blocked on a human decision -- approving one here unblocks the agent's retried action, the same effect the old DevTools fetch() had, now a real button.",
+    "open_run": "Open run",
+    "run_context": "{{harness}} · {{subject}} · {{date}}",
+    "reason_placeholder": "Reason (optional)",
+    "approve": "Approve",
+    "approving": "Approving…",
+    "no_pending": "Nothing is waiting on a human decision right now."
   },
   "repo_browse_page": {
     "clone_title": "Clone {{repoName}}",
@@ -478,6 +488,8 @@
     "timeline_run_finished": "Run finished",
     "timeline_feedback": "Feedback received",
     "timeline_policy": "Policy evaluation: {{verdict}} · risk {{risk}}",
+    "approve": "Approve",
+    "approving": "Approving…",
     "statuses": {
       "created": "created",
       "running": "running",
