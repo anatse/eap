@@ -30,6 +30,12 @@ This is the packaged, "just try it" version: two real container images
   Disk: a few GB free for images and repository data. Semantic indexing
   additionally requires a locally provisioned embedding bundle; the server
   never downloads it at runtime.
+  **This `server` figure is for the default, `APP_INTELLIGENCE_ENABLED=false`
+  configuration only.** With intelligence on, `server`'s own RAM is
+  materially higher — see "Offline embedding bundle" below and
+  `docs/sizing.md`'s own real measurements (~270 MB just from the ONNX
+  model being loaded, up to ~0.9–1.1 GB while it actively replays a real
+  corpus) — budget accordingly, not the 90-140 MB figure above.
 
 ## Quick start
 
@@ -112,6 +118,53 @@ The directory must contain `onnx/model.onnx` (or `model.onnx`) and
 is reported as an actionable startup/inference error; there is no
 Hugging Face or other network fallback.
 
+**Memory, once this is on** (real numbers, `docs/sizing.md`): idle-but-loaded
+(`APP_INTELLIGENCE_BACKFILL_MODE=off`, no corpus replay) adds roughly ~210 MB
+`RssAnon` on top of the ~60 MB idle baseline — call it ~270 MB total for
+`server`, not the 90-140 MB this doc's own Prerequisites section quotes for
+the default (intelligence-disabled) configuration. Turning backfill *on*
+(replaying an existing corpus into the semantic index) is a real,
+data-dependent workload on top of that: the bounded demo profile
+(`APP_EMBEDDING_INTRA_THREADS=4`, `APP_EMBEDDING_BATCH_SIZE=1` — the
+server's own compiled-in defaults, `min(host CPUs, 4)` and `1`
+respectively; this compose file doesn't override either) reached ~0.9-1.1
+GB `VmRSS` and stayed flat; an *uncapped* profile (unbounded threads and
+batch size) reached 13 GB in ~90 seconds in that same measurement. A
+`server` process using well over 1 GB with intelligence enabled is expected,
+not a leak — see `docs/sizing.md` for the full formula and the resource
+controls (`APP_EMBEDDING_INTRA_THREADS`, `APP_EMBEDDING_BATCH_SIZE`,
+`APP_INDEX_BACKFILL_CONCURRENCY`) that keep it bounded.
+
+### Alternative: `:server-intelligence` image (model baked in)
+
+Provisioning a host directory is the only option for the plain `:server`
+image, but the same bundle ([intfloat/multilingual-e5-small][e5-small],
+MIT-licensed) can also be baked directly into the image, so no host
+directory or volume mount is needed at all. The Docker Hub image
+`anatolse/entegit:server-intelligence` (built from this repo's `Dockerfile`,
+`runtime-intelligence` target) already has it at
+`/opt/platform/models/multilingual-e5-small`. To use it:
+
+1. In `docker-compose.demo.yml`'s `server` service, change `image:` to
+   `anatolse/entegit:server-intelligence`.
+2. **Delete** the `${APP_EMBEDDING_MODEL_HOST_DIR:-./data/embedding-model}:/opt/platform/models/multilingual-e5-small:ro`
+   volume line entirely — a mount at that path, even of an empty directory,
+   shadows the image's own baked-in bundle (this is exactly what produces
+   "failed to load the offline embedding model bundle" even though the
+   image already has the model).
+3. `export APP_INTELLIGENCE_ENABLED=true APP_INTELLIGENCE_BACKFILL_MODE=off`
+   and `docker compose -f docker-compose.demo.yml up -d` as usual (no
+   `--build` needed if you're pulling the published tag rather than
+   building locally).
+
+To build it yourself instead of pulling: `docker build --target
+runtime-intelligence -t anatolse/entegit:server-intelligence .` (the plain
+`docker build .`/`docker compose build`, with no `--target`, still produces
+the small base `runtime` image — see the Dockerfile's own comment on why
+that pin matters).
+
+[e5-small]: https://huggingface.co/intfloat/multilingual-e5-small
+
 ## Configuring
 
 Everything below is set via `environment:` in `docker-compose.demo.yml`.
@@ -129,7 +182,7 @@ only the published image has no source to do at all).
 | Ports (web/API/SSH/Postgres/Keycloak/Kafka/Vault) | `web/nginx.conf`'s `listen`, and each service's own bound port | Changing a port means updating it in the service's own bind, `server`'s `APP_KEYCLOAK_JWKS_URL`/`APP_GIT_CLONE_BASE_URL`, and `web`'s matching `environment:` variable (above) — no rebuild needed for that last one any more. See "Why host networking?" for why these have to stay in lock-step. |
 | Demo login / seeded content | `demo/seed-demo-data.sh` | Edit and re-run (`docker compose -f docker-compose.demo.yml run --rm seed`) to change what gets seeded. It's idempotent — re-running after the `demo` org already exists is a no-op. |
 | Passwords/secrets (Postgres, Vault root token, Keycloak admin) | `docker-compose.demo.yml`'s `environment:` blocks | These are fixed **dev-mode defaults**, identical to the ones the contributor dev stack uses (`./docker-compose.yml`) — fine for a local demo, not for anything internet-facing. If you expose this beyond your own machine, change them. |
-| Offline embedding bundle | `APP_EMBEDDING_MODEL_HOST_DIR` mounted read-only into `server` | Required only when `APP_INTELLIGENCE_ENABLED=true`; keep the bundle outside the repository and provision it through image or volume. |
+| Offline embedding bundle | `APP_EMBEDDING_MODEL_HOST_DIR` mounted read-only into `server`, or switch to the `anatolse/entegit:server-intelligence` image (model baked in, no mount) | Required only when `APP_INTELLIGENCE_ENABLED=true`; see "Offline embedding bundle" above for both options. |
 | Reaching the server under a non-loopback name | `APP_MCP_ALLOWED_HOSTS` | `POST /mcp` (the MCP tool endpoint) accepts only the `Host` header values listed here — `localhost,127.0.0.1,::1` by default. Reachable via a real domain, a LAN IP, or a port-forward instead? Every `/mcp` call fails with "disallowed Host header" until that name is added: `APP_MCP_ALLOWED_HOSTS="localhost,127.0.0.1,::1,your-host:8080" docker compose -f docker-compose.demo.yml up -d`. |
 | Data persistence | Named volumes `egp_postgres_data`, `egp_redpanda_data`, `egp_repo_data` | `docker compose -f docker-compose.demo.yml down` keeps them (restart picks up where you left off); add `-v` to wipe everything and start fresh. |
 
