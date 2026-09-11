@@ -25101,6 +25101,96 @@ rules:
             assert!(completed["completed_at"].is_string());
         }
 
+        /// task-webhooks 1.5 (REQ-TWH-004): `GET .../tasks` and
+        /// `GET .../tasks/{id}` resolve and return the same identifying
+        /// OpenSpec linkage `RepoSpecPage.tsx` already shows from the
+        /// spec side -- a real database join, not a bare id the frontend
+        /// would have no way to label -- and a plain task carries none.
+        #[tokio::test]
+        async fn list_and_get_resolve_openspec_linkage_for_an_adopted_task_and_omit_it_for_a_plain_one() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("twh-task-link")).await;
+            let app = build_app(state);
+
+            let system_id = Uuid::new_v4();
+            let spec_change_id = Uuid::new_v4();
+            let spec_change_task_id = Uuid::new_v4();
+            let repository_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+                .bind(system_id)
+                .bind(format!("twh-task-link-system-{system_id}"))
+                .bind(format!("twh_task_link_sys_{}", &system_id.simple().to_string()[..16]))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+                .bind(repo_id.as_uuid())
+                .bind(system_id)
+                .bind("a".repeat(40))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'twh-task-link-change', $4)")
+                .bind(spec_change_id)
+                .bind(system_id)
+                .bind(repo_id.as_uuid())
+                .bind("a".repeat(40))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+                 VALUES ($1, $2, 'Delivery', '1.5', 'Show the linkage on the task itself', false, 0)",
+            )
+            .bind(spec_change_task_id)
+            .bind(spec_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+                .bind(repository_change_id)
+                .bind(spec_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let adopted_task_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO agent_task (id, repo_id, title, author_subject, spec_change_task_id, repository_change_id) \
+                 VALUES ($1, $2, 'adopted task', 'alice', $3, $4)",
+            )
+            .bind(adopted_task_id)
+            .bind(repo_id.as_uuid())
+            .bind(spec_change_task_id)
+            .bind(repository_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // A plain, ad-hoc task, side by side, to prove it gets no linkage.
+            let (status, plain) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain task" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks")).await;
+            assert_eq!(status, StatusCode::OK);
+            let tasks = listed.as_array().unwrap();
+            let adopted_in_list =
+                tasks.iter().find(|t| t["id"] == serde_json::json!(adopted_task_id)).unwrap_or_else(|| panic!("adopted task missing from list: {listed}"));
+            assert_eq!(adopted_in_list["openspec"]["change_slug"], serde_json::json!("twh-task-link-change"));
+            assert_eq!(adopted_in_list["openspec"]["section"], serde_json::json!("Delivery"));
+            assert_eq!(adopted_in_list["openspec"]["number"], serde_json::json!("1.5"));
+            let plain_in_list = tasks.iter().find(|t| t["title"] == "plain task").unwrap();
+            assert!(plain_in_list.get("openspec").is_none(), "a plain task must not carry a made-up linkage: {plain_in_list}");
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{adopted_task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{fetched}");
+            assert_eq!(fetched["openspec"]["change_slug"], serde_json::json!("twh-task-link-change"));
+            assert_eq!(fetched["openspec"]["number"], serde_json::json!("1.5"));
+        }
+
         #[tokio::test]
         async fn a_released_task_can_be_claimed_by_someone_else() {
             let repo_root = tempfile::tempdir().unwrap();

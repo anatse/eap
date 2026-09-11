@@ -142,6 +142,23 @@ pub struct AgentTaskResponse {
     /// reviewer follow-up tied to one specific merge request, not just an
     /// ordinary queue entry.
     pub merge_request_id: Option<Uuid>,
+    /// task-webhooks (REQ-TWH-004): the same identifying information
+    /// `RepoSpecPage.tsx` already shows from the spec side, resolved
+    /// server-side so the task list itself can show it without a
+    /// second round trip per task. `None` for a task that isn't
+    /// adopted from an OpenSpec change (`spec_change_task_id` is also
+    /// `None` then) -- populated by [`attach_openspec_linkage`], not by
+    /// `From` below, since resolving it needs a database read `From`
+    /// can't do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openspec: Option<TaskOpenSpecLinkage>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct TaskOpenSpecLinkage {
+    pub change_slug: String,
+    pub section: Option<String>,
+    pub number: Option<String>,
 }
 
 impl From<AgentTask> for AgentTaskResponse {
@@ -162,8 +179,46 @@ impl From<AgentTask> for AgentTaskResponse {
             spec_change_task_id: t.spec_change_task_id,
             repository_change_id: t.repository_change_id,
             merge_request_id: t.merge_request_id,
+            openspec: None,
         }
     }
+}
+
+/// task-webhooks (REQ-TWH-004): resolves every response's own OpenSpec
+/// linkage in one batched query (`= ANY($1)`), not one lookup per task --
+/// the same "one extra query for the whole list" shape
+/// `resolve_openspec_linkage`'s own webhook-payload counterpart
+/// (`crates/agentgw/src/lib.rs`) uses for a single task, generalized to
+/// a list. Best-effort: a lookup failure logs and leaves `openspec: None`
+/// on every affected row rather than failing the whole list for a
+/// display-only enrichment.
+async fn attach_openspec_linkage(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Vec<AgentTaskResponse> {
+    let ids: Vec<Uuid> = responses.iter().filter_map(|r| r.spec_change_task_id).collect();
+    if ids.is_empty() {
+        return responses;
+    }
+    type OpenSpecLinkageRow = (Uuid, String, Option<String>, Option<String>);
+    let rows: Result<Vec<OpenSpecLinkageRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT sct.id, sc.slug, sct.section, sct.number FROM spec_change_task sct JOIN spec_change sc ON sc.id = sct.spec_change_id WHERE sct.id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to resolve OpenSpec linkage for a task list");
+            return responses;
+        }
+    };
+    let by_id: std::collections::HashMap<Uuid, TaskOpenSpecLinkage> =
+        rows.into_iter().map(|(id, change_slug, section, number)| (id, TaskOpenSpecLinkage { change_slug, section, number })).collect();
+    for r in &mut responses {
+        if let Some(sct_id) = r.spec_change_task_id {
+            r.openspec = by_id.get(&sct_id).cloned();
+        }
+    }
+    responses
 }
 
 // Deliberate: see authn.rs's own note on this idiom.
@@ -258,10 +313,14 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         // anything in practice -- but the route is repo-scoped and must
         // stay that way even if that invariant is ever violated.
         let tasks: Vec<_> = tasks.into_iter().filter(|t| t.repo_id == repo_id && status.is_none_or(|s| t.status == s)).collect();
-        return Json(tasks.into_iter().map(AgentTaskResponse::from).collect::<Vec<_>>()).into_response();
+        let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+        return Json(responses).into_response();
     }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
-        Ok(tasks) => Json(tasks.into_iter().map(AgentTaskResponse::from).collect::<Vec<_>>()).into_response(),
+        Ok(tasks) => {
+            let responses = attach_openspec_linkage(&state.db_pool, tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+            Json(responses).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -272,7 +331,10 @@ pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((i
         return response;
     }
     match get_owned(&state, repo_id, task_id).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            let mut responses = attach_openspec_linkage(&state.db_pool, vec![AgentTaskResponse::from(task)]).await;
+            Json(responses.remove(0)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
