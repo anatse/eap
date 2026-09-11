@@ -30,7 +30,7 @@ members = [
 # granted at all here (Additional Use Grant: None, see the repo root's
 # own LICENSE), only non-production testing/evaluation/development.
 [workspace.package]
-edition = "2021"
+edition = "2024"
 version = "0.0.0"
 license = "BUSL-1.1"
 rust-version = "1.97"
