@@ -410,6 +410,10 @@
     "rotate_signing_secret": "Rotate signing secret",
     "delete_webhook": "Delete webhook",
     "no_webhooks": "No webhooks configured.",
+    "events_label": "Events",
+    "event_push": "Push",
+    "event_task_status_changed": "Task status changed",
+    "task_status_changed_badge": "task status",
     "create_dialog": {
       "title": "New webhook",
       "url_placeholder": "https://example.com/hooks/git",
@@ -420,7 +424,7 @@
       "create": "Create"
     },
     "edit_dialog": {
-      "title": "Edit webhook URL",
+      "title": "Edit webhook",
       "url_placeholder": "https://example.com/hooks/git",
       "saving": "Saving…",
       "save": "Save"

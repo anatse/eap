@@ -53,14 +53,20 @@ export function WebhookDeliveriesPanel({ repoId, webhookId }: { repoId: string; 
           {deliveries.map((d) => (
             <li key={d.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                {d.ref_name} {shortOid(d.old_oid)}…{shortOid(d.new_oid)}
+                {d.event_type === "task_status_changed" ? `${d.old_status} → ${d.new_status}` : `${d.ref_name} ${shortOid(d.old_oid)}…${shortOid(d.new_oid)}`}
               </span>
               <DeliveryStatusBadge delivery={d} />
               <span className="text-xs text-muted-foreground">{d.attempt_count} attempt(s)</span>
               <span className="text-xs text-muted-foreground">{new Date(d.delivered_at ?? d.created_at).toLocaleString()}</span>
-              <Button variant="ghost" size="sm" title="Redeliver" disabled={redelivering === d.id} onClick={() => void redeliver(d.id)}>
-                <RotateCw className="size-3.5" />
-              </Button>
+              {/* task-webhooks: a task_status_changed row's original payload
+                  isn't stored (only its transition key), so the server
+                  refuses to redeliver it -- hide the button rather than
+                  offer an action that always 400s. */}
+              {d.event_type === "push" && (
+                <Button variant="ghost" size="sm" title="Redeliver" disabled={redelivering === d.id} onClick={() => void redeliver(d.id)}>
+                  <RotateCw className="size-3.5" />
+                </Button>
+              )}
             </li>
           ))}
           {deliveries.length === 0 && <li className="px-3 py-3 text-center text-xs text-muted-foreground">No deliveries yet for this webhook.</li>}
@@ -70,8 +76,8 @@ export function WebhookDeliveriesPanel({ repoId, webhookId }: { repoId: string; 
   );
 }
 
-function shortOid(oid: string): string {
-  return oid.slice(0, 7);
+function shortOid(oid: string | undefined): string {
+  return oid?.slice(0, 7) ?? "";
 }
 
 /// NF-13 landed `response_status`/`response_body` on the same delivery
