@@ -19,7 +19,7 @@
 CARGO ?= cargo
 NPM ?= npm
 
-.PHONY: help check fmt fmt-check lint lint-deps build build-release test web-build web-lint web-install pr ci clean
+.PHONY: help check fmt fmt-check lint lint-deps audit build build-release test web-build web-lint web-install pr ci clean
 
 help:
 	@echo "Targets:"
@@ -28,6 +28,7 @@ help:
 	@echo "  fmt-check     cargo fmt --all -- --check"
 	@echo "  lint          cargo clippy --workspace --all-targets -D warnings + lint-deps (via xtask clippy-report)"
 	@echo "  lint-deps     xtask lint-deps (crate dependency-direction check)"
+	@echo "  audit         cargo deny check (advisories/bans/licenses/sources) + cargo audit -- needs cargo-deny/cargo-audit installed"
 	@echo "  build         cargo build --workspace"
 	@echo "  build-release cargo build --workspace --release"
 	@echo "  test          cargo test --workspace --release (needs real infra)"
@@ -62,6 +63,20 @@ lint: lint-deps
 
 lint-deps:
 	$(CARGO) run --release -p xtask -- lint-deps
+
+# Real dependency-supply-chain gate: advisories/license/banned-crate/
+# source checks against `deny.toml`'s own committed, dated, Russian-
+# triaged `[advisories.ignore]` (every entry there explains what the
+# finding is, why it's accepted for now, and when to re-check it -- not
+# a blanket suppression). `cargo audit` runs too, for its own
+# standalone-tool visibility (reads `.cargo/audit.toml`, kept in sync
+# with `deny.toml`'s ignore list) -- deliberately not wired into `pr`/
+# `ci` yet: both tools need network access to fetch the advisory DB and
+# aren't assumed pre-installed in every environment this Makefile runs
+# in, unlike everything `pr` already requires.
+audit:
+	$(CARGO) deny check
+	cargo audit
 
 build:
 	$(CARGO) build --workspace
