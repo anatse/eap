@@ -1115,6 +1115,17 @@ export interface AgentTaskInfo {
   /// Backlog item 10: set when this task is a reviewer follow-up tied to
   /// one specific merge request, not just an ordinary queue entry.
   merge_request_id?: string;
+  /// task-webhooks (REQ-TWH-004): present only when this task was
+  /// adopted from an OpenSpec change -- the same identifying
+  /// information `RepoSpecPage.tsx` already shows from the spec side,
+  /// resolved server-side.
+  openspec?: AgentTaskOpenSpecLinkage;
+}
+
+export interface AgentTaskOpenSpecLinkage {
+  change_slug: string;
+  section?: string;
+  number?: string;
 }
 
 export async function listTasks(repoId: string, status?: AgentTaskInfo["status"], mergeRequestId?: string): Promise<AgentTaskInfo[]> {

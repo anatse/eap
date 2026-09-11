@@ -189,6 +189,7 @@
     "release": "Release back to the queue",
     "cancel": "Cancel",
     "view_activity": "View agent activity for this task",
+    "openspec_linkage_title": "Adopted from OpenSpec change \"{{slug}}\" -- open its specification",
     "edit": "Edit",
     "delete": "Delete",
     "no_tasks": "No tasks.",

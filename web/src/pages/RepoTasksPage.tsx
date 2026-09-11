@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -215,6 +215,18 @@ export function RepoTasksPage() {
                     <Badge variant={PRIORITY_VARIANT[task.priority]} className="capitalize">
                       {priorityLabel(task.priority)}
                     </Badge>
+                    {task.openspec && (
+                      <Link
+                        to={`/repos/${repoId}/spec?q=${encodeURIComponent(task.openspec.change_slug)}`}
+                        title={t("repo_tasks_page.openspec_linkage_title", { slug: task.openspec.change_slug })}
+                      >
+                        <Badge variant="outline" className="gap-1 font-mono">
+                          <FileText className="size-3" />
+                          {task.openspec.change_slug}
+                          {task.openspec.number ? ` · ${task.openspec.number}` : ""}
+                        </Badge>
+                      </Link>
+                    )}
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
