@@ -723,7 +723,22 @@
     "deleting": "Удаление…",
     "delete_dialog_title": "Удалить {{name}}?",
     "delete_dialog_desc": "Это действие нельзя отменить. Восстановить репозиторий после удаления невозможно.",
-    "delete_dialog_type_prompt": "Чтобы подтвердить, введите название репозитория:"
+    "delete_dialog_type_prompt": "Чтобы подтвердить, введите название репозитория:",
+    "path_policy_title": "Политика путей Agent Run",
+    "path_policy_desc": "Какие glob-шаблоны путей разрешено записывать Agent Run с низким/средним риском без эскалации к человеку. Пустой список всегда означает, что собственное переопределение репозитория сброшено, а не «запретить всё» — пустой список отклоняется при сохранении.",
+    "path_policy_source": "Сейчас применяется {{source}}",
+    "path_policy_source_repository": "собственное переопределение репозитория",
+    "path_policy_source_organization": "умолчание ближайшей организации",
+    "path_policy_source_deployment": "умолчание уровня деплоя",
+    "path_policy_source_default": "умолчание платформы",
+    "path_policy_empty": "Нет шаблонов путей.",
+    "path_policy_remove_glob": "Удалить {{glob}}",
+    "path_policy_add_placeholder": "например, docs/**",
+    "path_policy_add": "Добавить",
+    "path_policy_save": "Сохранить переопределение",
+    "path_policy_saving": "Сохраняем…",
+    "path_policy_reset": "Сбросить к умолчанию",
+    "path_policy_resetting": "Сбрасываем…"
   },
   "role_bindings_panel": {
     "title": "Права доступа",
