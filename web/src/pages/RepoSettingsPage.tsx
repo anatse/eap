@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Settings as SettingsIcon, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, Settings as SettingsIcon, Shield, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
-import { deleteRepo, getRepo } from "@/api";
+import { clearAgentRunPathPolicy, deleteRepo, getAgentRunPathPolicy, getRepo, setAgentRunPathPolicy, type AgentRunPathPolicy } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 /// User-reported ("Как удалить репозиторий? Нужна кнопка в UI"):
@@ -116,6 +118,8 @@ export function RepoSettingsPage() {
         </Alert>
       )}
 
+      <AgentRunPathPolicySection repoId={repoId} />
+
       <Card className="border-destructive/50 p-4">
         <div className="flex items-center gap-1.5 font-medium text-destructive">
           <AlertTriangle className="size-4" />
@@ -154,5 +158,148 @@ export function RepoSettingsPage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/// `repo-scoped-agent-path-policy` task 1.7 (REQ-AEP-002): the settings
+/// surface for what used to be a single, global, restart-to-change env var
+/// (`APP_AGENT_RUN_ALLOWED_PATH_GLOBS`) -- shows the *effective* glob list
+/// for this repository (its own override, else the nearest organization
+/// ancestor's, else the deployment default, else the caller's hardcoded
+/// fallback) and which of those it came from, plus a form to set or clear
+/// this repository's own override. Lives on the existing settings page
+/// (design's own call, per its "a new section on an existing repo-settings
+/// page if one exists" note) rather than a new route -- this is exactly
+/// the kind of repo-wide structural toggle the rest of this page already
+/// hosts.
+function AgentRunPathPolicySection({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
+  const [policy, setPolicy] = useState<AgentRunPathPolicy | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<string[]>([]);
+  const [newGlob, setNewGlob] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  async function load() {
+    try {
+      const next = await getAgentRunPathPolicy(repoId);
+      setPolicy(next);
+      setDraft(next.allowed_path_globs);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    setPolicy(null);
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repoId]);
+
+  function addGlob() {
+    const value = newGlob.trim();
+    if (!value || draft.includes(value)) return;
+    setDraft((prev) => [...prev, value]);
+    setNewGlob("");
+  }
+
+  function removeGlob(value: string) {
+    setDraft((prev) => prev.filter((g) => g !== value));
+  }
+
+  async function save() {
+    setError(null);
+    setSaving(true);
+    try {
+      setPolicy(await setAgentRunPathPolicy(repoId, draft));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function reset() {
+    setError(null);
+    setClearing(true);
+    try {
+      await clearAgentRunPathPolicy(repoId);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  const draftChanged = policy !== null && (draft.length !== policy.allowed_path_globs.length || draft.some((g, i) => g !== policy.allowed_path_globs[i]));
+
+  return (
+    <Card className="mb-4 p-4">
+      <div className="flex items-center gap-1.5 font-medium">
+        <Shield className="size-4 text-muted-foreground" />
+        {t("repo_settings_page.path_policy_title")}
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">{t("repo_settings_page.path_policy_desc")}</p>
+
+      {error && (
+        <Alert variant="destructive" className="mt-3">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {policy === null && !error ? (
+        <Skeleton className="mt-3 h-24 w-full rounded-lg" />
+      ) : (
+        <>
+          {policy && (
+            <p className="mt-3 text-xs text-muted-foreground">
+              {t("repo_settings_page.path_policy_source", { source: t(`repo_settings_page.path_policy_source_${policy.source}`) })}
+              {policy.source_org_path ? ` (${policy.source_org_path})` : ""}
+            </p>
+          )}
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {draft.map((glob) => (
+              <Badge key={glob} variant="secondary" className="gap-1 font-mono">
+                {glob}
+                <button type="button" onClick={() => removeGlob(glob)} aria-label={t("repo_settings_page.path_policy_remove_glob", { glob })} className="hover:text-destructive">
+                  <X className="size-3" />
+                </button>
+              </Badge>
+            ))}
+            {draft.length === 0 && <span className="text-sm text-muted-foreground">{t("repo_settings_page.path_policy_empty")}</span>}
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <Input
+              value={newGlob}
+              onChange={(e) => setNewGlob(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addGlob();
+                }
+              }}
+              placeholder={t("repo_settings_page.path_policy_add_placeholder")}
+              className="h-8 font-mono"
+            />
+            <Button variant="outline" size="sm" onClick={addGlob} disabled={!newGlob.trim()}>
+              <Plus className="size-3.5" />
+              {t("repo_settings_page.path_policy_add")}
+            </Button>
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <Button size="sm" disabled={saving || draft.length === 0 || !draftChanged} onClick={() => void save()}>
+              {saving ? t("repo_settings_page.path_policy_saving") : t("repo_settings_page.path_policy_save")}
+            </Button>
+            {policy?.source === "repository" && (
+              <Button variant="outline" size="sm" disabled={clearing} onClick={() => void reset()}>
+                {clearing ? t("repo_settings_page.path_policy_resetting") : t("repo_settings_page.path_policy_reset")}
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+    </Card>
   );
 }
