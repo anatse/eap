@@ -22249,6 +22249,84 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "the REST route must be ACL-gated the same way the MCP tool is");
     }
 
+    /// `agent-call-observability` REQ-AOBS-001: a read-only MCP tool call
+    /// is now recorded the same way a write action already was, both when
+    /// it succeeds and when it's refused -- proven against `list_agent_runs`
+    /// (a plain, `Action::Read` tool untouched by this feature's own
+    /// `list_agent_activity` exclusion, so this test's own two calls don't
+    /// inflate the very log they're checking). Asserted directly against
+    /// `agent_provenance`, not through `list_agent_activity` itself, for
+    /// the same reason.
+    #[tokio::test]
+    async fn read_only_mcp_tool_calls_are_recorded_on_success_and_on_denial() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Read Obs Org", common::OrgSlug::new(format!("read_obs_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "read-obs-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("read-obs-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let unreadable_org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(unreadable_org_id, None, "Read Obs Other Org", common::OrgSlug::new(format!("read_obs_other_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        let unreadable_repo_id = RepoId::generate();
+        state.git_backend.create_repo(unreadable_repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(unreadable_repo_id, common::RepoPath::new(format!("read-obs-unreadable-{}", Uuid::new_v4().simple())).unwrap(), Some(unreadable_org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "read-obs-agent", "read obs agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_runs", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        assert!(listed["result"]["structuredContent"].is_object(), "list_agent_runs should succeed for a readable repo: {listed}");
+
+        let session_id = mcp_initialize(&app).await;
+        let denied = mcp_call_tool(&app, &session_id, Some(&bearer), "list_agent_runs", serde_json::json!({ "repo_id": unreadable_repo_id.as_uuid() })).await;
+        let denied_is_error = denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true);
+        assert!(denied_is_error, "list_agent_runs against an unreadable repo must be rejected, got {denied}");
+
+        let success_row: (String, Option<String>) =
+            sqlx::query_as("SELECT action, outcome FROM agent_provenance WHERE repo_id = $1 AND action = 'list_agent_runs'")
+                .bind(repo_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("the successful list_agent_runs call must be recorded: {e}"));
+        assert_eq!(success_row.0, "list_agent_runs");
+        assert!(success_row.1.is_none(), "a successful call must record no outcome, matching every existing write-tool call site's own convention, got {:?}", success_row.1);
+
+        let denied_row: (String, Option<String>) =
+            sqlx::query_as("SELECT action, outcome FROM agent_provenance WHERE repo_id = $1 AND action = 'list_agent_runs'")
+                .bind(unreadable_repo_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("the denied list_agent_runs call must be recorded too: {e}"));
+        assert_eq!(denied_row.0, "list_agent_runs");
+        assert!(denied_row.1.as_deref().is_some_and(|o| o.starts_with("error: ")), "a denied call must record an error outcome, got {:?}", denied_row.1);
+    }
+
     /// Pushes a real, tiny, dependency-free Rust crate -- standalone
     /// (no workspace `Cargo.toml`) so a real `rust-analyzer scip` run
     /// against the exported checkout doesn't need to resolve this whole
