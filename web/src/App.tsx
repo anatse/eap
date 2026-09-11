@@ -30,6 +30,7 @@ import { McpSetupPage } from "@/pages/McpSetupPage";
 import { AgentGuidePage } from "@/pages/AgentGuidePage";
 import { ManualPage } from "@/pages/ManualPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
+import { RepoApprovalsPage } from "@/pages/RepoApprovalsPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -132,6 +133,7 @@ function App() {
           <Route path="/repos/:repoId/releases" element={<RepoReleasesPage />} />
           <Route path="/repos/:repoId/tasks" element={<RepoTasksPage />} />
           <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
+          <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
           <Route path="/search" element={<SearchPage />} />

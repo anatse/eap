@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
+import { approveAgentRunPolicy, getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -62,10 +63,17 @@ export function AgentActivityPage() {
       .catch((e: unknown) => setError(String(e)));
   }, [repoId]);
 
+  async function loadRuns() {
+    try {
+      setRuns(await listAgentRuns(repoId));
+    } catch {
+      setRuns([]);
+    }
+  }
+
   useEffect(() => {
-    listAgentRuns(repoId)
-      .then(setRuns)
-      .catch(() => setRuns([]));
+    void loadRuns();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId]);
 
   useEffect(() => {
@@ -299,7 +307,7 @@ export function AgentActivityPage() {
                 pane above (a long run timeline must not carry the run
                 list away with it). */}
             <div className="min-w-0 flex-1 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
-              {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} />}
+              {selectedRun && <RunDetail run={selectedRun} entries={entries} t={t} repoId={repoId} onRunsChanged={loadRuns} />}
               {selectedEntry && <ActivityEntryDetail entry={selectedEntry} currentUser={currentUser} t={t} i18n={i18n} repoId={repoId} />}
               {!selectedRun && !selectedEntry && hasAnyToSearch && (
                 <Card className="p-6 text-center text-sm text-muted-foreground">{t("agent_activity_page.select_hint")}</Card>
@@ -409,35 +417,45 @@ function RunDetail({
   entries,
   t,
   repoId,
+  onRunsChanged,
 }: {
   run: AgentRunInfo;
   entries: AgentActivityEntry[];
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
+  onRunsChanged: () => Promise<void>;
 }) {
   const [feedback, setFeedback] = useState<AgentRunFeedbackEvent[] | null>(null);
   const [policyEvaluations, setPolicyEvaluations] = useState<AgentRunPolicyEvaluation[] | null>(null);
   const [evidenceError, setEvidenceError] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
 
+  async function loadEvidence() {
+    try {
+      const [nextFeedback, nextPolicyEvaluations] = await Promise.all([listAgentRunFeedback(repoId, run.id), listAgentRunPolicyEvaluations(repoId, run.id)]);
+      setFeedback(nextFeedback);
+      setPolicyEvaluations(nextPolicyEvaluations);
+    } catch {
+      setEvidenceError(true);
+    }
+  }
+
   useEffect(() => {
-    let active = true;
     setFeedback(null);
     setPolicyEvaluations(null);
     setEvidenceError(false);
-    Promise.all([listAgentRunFeedback(repoId, run.id), listAgentRunPolicyEvaluations(repoId, run.id)])
-      .then(([nextFeedback, nextPolicyEvaluations]) => {
-        if (!active) return;
-        setFeedback(nextFeedback);
-        setPolicyEvaluations(nextPolicyEvaluations);
-      })
-      .catch(() => {
-        if (active) setEvidenceError(true);
-      });
-    return () => {
-      active = false;
-    };
+    void loadEvidence();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, run.id]);
+
+  /// Approving a gate here should also update the run's own status in the
+  /// left pane (`waiting_human` -> `running`, once the retried action
+  /// resumes it) and this pane's own timeline -- both are otherwise stale
+  /// snapshots taken before the approval.
+  async function handleApproved() {
+    await loadEvidence();
+    await onRunsChanged();
+  }
 
   useEffect(() => {
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
@@ -468,7 +486,7 @@ function RunDetail({
         </div>
       )}
       <p className="mt-3 font-mono text-xs text-muted-foreground">{run.id}</p>
-      <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} />
+      <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} onApproved={handleApproved} />
     </Card>
   );
 }
@@ -484,6 +502,7 @@ function AgentRunTimeline({
   error,
   t,
   repoId,
+  onApproved,
 }: {
   run: AgentRunInfo;
   entries: AgentActivityEntry[];
@@ -492,6 +511,7 @@ function AgentRunTimeline({
   error: boolean;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
+  onApproved: () => Promise<void>;
 }) {
   const items: TimelineItem[] = [
     { kind: "run" as const, at: run.created_at },
@@ -502,6 +522,15 @@ function AgentRunTimeline({
     ...(policyEvaluations ?? []).map((evaluation) => ({ kind: "policy" as const, at: evaluation.created_at, policy: evaluation })),
     ...(run.finished_at ? [{ kind: "finish" as const, at: run.finished_at }] : []),
   ].sort((left, right) => left.at.localeCompare(right.at));
+
+  // A run only ever has one *currently* blocking gate: the most recent
+  // gated evaluation, and only while the run itself still reports
+  // `waiting_human`. Earlier gated evaluations in the same timeline were
+  // already resolved (the run couldn't have progressed past them
+  // otherwise) -- showing "Approve" on every one of them, including
+  // stale/already-decided ones, would be misleading, not just noisy.
+  const lastGatedPolicy = [...items].reverse().find((item) => item.kind === "policy" && isGatedVerdict(item.policy?.verdict));
+  const blockingItem = run.status === "waiting_human" ? lastGatedPolicy : undefined;
 
   return (
     <div className="mt-4 border-t pt-3" data-testid={`agent-run-timeline-${run.id}`}>
@@ -522,13 +551,17 @@ function AgentRunTimeline({
                 <span className="font-medium">{timelineTitle(t, item)}</span>
                 <time className="text-muted-foreground" dateTime={item.at}>{new Date(item.at).toLocaleString()}</time>
               </div>
-              <TimelineDetails item={item} t={t} repoId={repoId} />
+              <TimelineDetails item={item} t={t} repoId={repoId} runId={run.id} canApprove={item === blockingItem} onApproved={onApproved} />
             </li>
           ))}
         </ol>
       )}
     </div>
   );
+}
+
+function isGatedVerdict(verdict: string | undefined): boolean {
+  return verdict === "human_gate" || verdict === "escalate";
 }
 
 function timelineTitle(t: (key: string, options?: Record<string, unknown>) => string, item: TimelineItem) {
@@ -543,11 +576,32 @@ function TimelineDetails({
   item,
   t,
   repoId,
+  runId,
+  canApprove,
+  onApproved,
 }: {
   item: TimelineItem;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
+  runId: string;
+  canApprove: boolean;
+  onApproved: () => Promise<void>;
 }) {
+  const [approving, setApproving] = useState(false);
+  const [approveError, setApproveError] = useState<string | null>(null);
+
+  async function approve(policyEvaluationId: string) {
+    setApproveError(null);
+    setApproving(true);
+    try {
+      await approveAgentRunPolicy(repoId, runId, policyEvaluationId);
+      await onApproved();
+    } catch (e) {
+      setApproveError(String(e));
+    } finally {
+      setApproving(false);
+    }
+  }
   if (item.kind === "action" && item.entry) {
     const entry = item.entry;
     return (
@@ -573,11 +627,20 @@ function TimelineDetails({
     );
   }
   if (item.kind === "policy" && item.policy) {
+    const evaluationId = item.policy.id;
     return (
       <div className="mt-1 space-y-1 text-muted-foreground">
         <p>{item.policy.action} · {item.policy.policy_version}</p>
         <p className="break-words">{item.policy.reason}</p>
         {item.policy.requested_paths.length > 0 && <p className="break-words font-mono">{item.policy.requested_paths.join(", ")}</p>}
+        {canApprove && (
+          <div className="pt-1">
+            <Button size="sm" disabled={approving} onClick={() => void approve(evaluationId)}>
+              {approving ? t("agent_activity_page.approving") : t("agent_activity_page.approve")}
+            </Button>
+            {approveError && <p className="mt-1 text-xs text-destructive">{approveError}</p>}
+          </div>
+        )}
       </div>
     );
   }

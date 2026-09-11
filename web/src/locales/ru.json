@@ -79,6 +79,7 @@
     "mirrors": "Зеркала",
     "webhooks": "Вебхуки",
     "agent_activity": "Активность агентов",
+    "approvals": "Апрувы",
     "access": "Доступ",
     "branch_protection": "Защита веток",
     "default_reviewers": "Дефолтные ревьюверы",
@@ -87,6 +88,15 @@
   },
   "repo_branch_protection_page": {
     "description": "Правила, которые блокируют слияние в подходящие ветки — обязательные одобрения, обязательные одобрения от людей, обязательные CI-проверки и кто может пушить напрямую. Это и есть реальная настройка Merge Gate."
+  },
+  "repo_approvals_page": {
+    "description": "Действия Agent Run, которые сейчас заблокированы и ждут решения человека — одобрение здесь разблокирует повтор действия агента, тот же эффект, что раньше давал fetch() из DevTools, теперь настоящая кнопка.",
+    "open_run": "Открыть запуск",
+    "run_context": "{{harness}} · {{subject}} · {{date}}",
+    "reason_placeholder": "Причина (необязательно)",
+    "approve": "Одобрить",
+    "approving": "Одобряем…",
+    "no_pending": "Сейчас ничего не ждёт решения человека."
   },
   "repo_browse_page": {
     "clone_title": "Клонировать {{repoName}}",
@@ -478,6 +488,8 @@
     "timeline_run_finished": "Запуск завершён",
     "timeline_feedback": "Получена обратная связь",
     "timeline_policy": "Проверка политики: {{verdict}} · риск {{risk}}",
+    "approve": "Одобрить",
+    "approving": "Одобряем…",
     "statuses": {
       "created": "создан",
       "running": "в работе",
