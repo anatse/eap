@@ -113,4 +113,5 @@
     <include file="0099-agent-write-trace-policy.sql" relativeToChangelogFile="true"/>
     <include file="0100-agent-provenance-trace-policy-source.sql" relativeToChangelogFile="true"/>
     <include file="0101-repository-change-operations-kind.sql" relativeToChangelogFile="true"/>
+    <include file="0102-agent-run-path-policy.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

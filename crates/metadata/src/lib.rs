@@ -22,6 +22,7 @@
 
 pub mod agent_task;
 pub mod agent_run;
+pub mod agent_run_path_policy;
 pub mod agent_write_trace_policy;
 pub mod architecture_conformance;
 pub mod agent_run_feedback;
@@ -65,6 +66,9 @@ pub use branch_protection::{
 };
 pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy, TracePolicySource,
+};
+pub use agent_run_path_policy::{
+    AgentRunPathPolicyRepository, PathPolicySource, PostgresAgentRunPathPolicyRepository, ResolvedPathPolicy,
 };
 pub use working_agreement::{
     PlatformAgreementLayer, PostgresWorkingAgreementDeclarationRepository, WorkingAgreementDeclarationRepository,
