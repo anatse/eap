@@ -347,10 +347,10 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<(String, TokenKind
     if revoked_at.is_some() {
         return Err(Error::InvalidInput("PAT rejected".to_string()));
     }
-    if let Some(expires_at) = expires_at {
-        if expires_at < Utc::now() {
-            return Err(Error::InvalidInput("PAT rejected".to_string()));
-        }
+    if let Some(expires_at) = expires_at
+        && expires_at < Utc::now()
+    {
+        return Err(Error::InvalidInput("PAT rejected".to_string()));
     }
 
     let hash = PasswordHash::new(&token_hash).map_err(|e| Error::Other(format!("stored PAT hash is corrupt: {e}")))?;

@@ -448,10 +448,10 @@ pub async fn create_merge_request(
             // view will expose that parent's title/branch, so the caller
             // needs `Read` on it too -- otherwise a child MR's detail
             // page could leak a repo the caller never got standing on.
-            if parent.target_repo_id != target_repo_id {
-                if let Err(response) = authorize(&state, &headers, parent.target_repo_id, Action::Read).await {
-                    return response;
-                }
+            if parent.target_repo_id != target_repo_id
+                && let Err(response) = authorize(&state, &headers, parent.target_repo_id, Action::Read).await
+            {
+                return response;
             }
             parent.source_branch.clone()
         }
@@ -1466,14 +1466,14 @@ const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "doc
 /// this, and diverging would risk disagreeing about which two commits
 /// an MR's diff is even between.
 async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
-    if mr.status == MergeRequestStatus::Merged {
-        if let Some(merge_commit_oid) = &mr.merge_commit_oid {
-            let commits = state.git_backend.commit_log_page(target_repo_id, merge_commit_oid.clone(), 1).await?;
-            if let Some(merge_commit) = commits.into_iter().next() {
-                if let [target_tip, source_tip] = &merge_commit.parents[..] {
-                    return Ok((target_tip.clone(), source_tip.clone()));
-                }
-            }
+    if mr.status == MergeRequestStatus::Merged
+        && let Some(merge_commit_oid) = &mr.merge_commit_oid
+    {
+        let commits = state.git_backend.commit_log_page(target_repo_id, merge_commit_oid.clone(), 1).await?;
+        if let Some(merge_commit) = commits.into_iter().next()
+            && let [target_tip, source_tip] = &merge_commit.parents[..]
+        {
+            return Ok((target_tip.clone(), source_tip.clone()));
         }
     }
 

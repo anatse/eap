@@ -347,10 +347,9 @@ pub async fn delete_rule(
                 Ok(rules) if rules.is_empty() => {
                     if let Err(e) =
                         tokio::fs::remove_file(state.storage.repo_dir(repo_id).join(storage::BRANCH_PROTECTION_MARKER_FILE)).await
+                        && e.kind() != std::io::ErrorKind::NotFound
                     {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(error = %e, repo_id = %repo_id, "failed to remove the branch-protection marker file after the last rule was deleted -- pre-receive will keep failing closed on an unreachable check for this repo");
-                        }
+                        tracing::warn!(error = %e, repo_id = %repo_id, "failed to remove the branch-protection marker file after the last rule was deleted -- pre-receive will keep failing closed on an unreachable check for this repo");
                     }
                 }
                 Ok(_) => {}

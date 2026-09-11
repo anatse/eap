@@ -201,12 +201,11 @@ pub async fn create_repo(
     };
     // Authorize *before* creating anything on disk: a denied request must
     // leave no trace, and `create_repo` below is not transactional.
-    if let Some(org_id) = req.org_id {
-        if let Err(e) =
+    if let Some(org_id) = req.org_id
+        && let Err(e) =
             state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await
-        {
-            return authn::forbidden(e);
-        }
+    {
+        return authn::forbidden(e);
     } else if state.authorizer.is_strict_org_scoping() {
         // NF-12 follow-up (found live, not assumed): under strict mode,
         // `CasbinAuthorizer::enforce` denies *every* caller, including
@@ -540,12 +539,11 @@ pub async fn fork_repo(
     // forking into an org is exactly as privileged as creating any other
     // repo there, no more, no less. Never implicitly grants anything back
     // on the source: this check is entirely about the *destination*.
-    if let Some(org_id) = req.org_id {
-        if let Err(e) =
+    if let Some(org_id) = req.org_id
+        && let Err(e) =
             state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Admin).await
-        {
-            return authn::forbidden(e);
-        }
+    {
+        return authn::forbidden(e);
     }
 
     let source = match state.metadata.get_repository(source_id).await {
@@ -717,10 +715,10 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
     } else {
         None
     };
-    if let Some(handle) = &lease_handle {
-        if let Err(e) = crate::lease::release(&state.db_pool, handle).await {
-            tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to release the mirror lease after the first sync");
-        }
+    if let Some(handle) = &lease_handle
+        && let Err(e) = crate::lease::release(&state.db_pool, handle).await
+    {
+        tracing::error!(error = %e, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to release the mirror lease after the first sync");
     }
 
     match sync_result {

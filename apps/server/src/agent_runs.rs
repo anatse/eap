@@ -685,12 +685,12 @@ pub async fn transition_agent_run(
         .await
     {
         Ok(run) => {
-            if run.status.is_terminal() {
-                if let Some(grant_id) = run.grant_id {
-                    match auth::pat::revoke(&state.db_pool, grant_id, &claims.subject).await {
-                        Ok(()) => record_grant_revocation(&state, repo_id, &claims.subject, token_kind(&state, &headers).await, run.id, grant_id).await,
-                        Err(error) => tracing::warn!(%error, %grant_id, "failed to revoke terminal Agent Run grant"),
-                    }
+            if run.status.is_terminal()
+                && let Some(grant_id) = run.grant_id
+            {
+                match auth::pat::revoke(&state.db_pool, grant_id, &claims.subject).await {
+                    Ok(()) => record_grant_revocation(&state, repo_id, &claims.subject, token_kind(&state, &headers).await, run.id, grant_id).await,
+                    Err(error) => tracing::warn!(%error, %grant_id, "failed to revoke terminal Agent Run grant"),
                 }
             }
             match agent_run_response(&state, run).await {

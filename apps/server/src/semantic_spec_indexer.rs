@@ -164,10 +164,10 @@ pub async fn backfill_all_repositories(metadata: Arc<dyn MetadataRepository>, po
             .fetch_optional(&pool)
             .await
             .unwrap_or(None);
-        if let Some(source_sha) = source_sha {
-            if let Ok(count) = index_repository(&pool, embedder.as_ref(), vector_index.as_ref(), repo_id, &source_sha).await {
-                total += count;
-            }
+        if let Some(source_sha) = source_sha
+            && let Ok(count) = index_repository(&pool, embedder.as_ref(), vector_index.as_ref(), repo_id, &source_sha).await
+        {
+            total += count;
         }
     }
     total

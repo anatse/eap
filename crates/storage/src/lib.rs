@@ -214,13 +214,13 @@ impl<S: RepositoryStorage> RepositoryStorage for ForkAwareRepositoryStorage<S> {
     /// to see the full set.
     async fn list_objects(&self, id: RepoId, prefix: &str) -> Result<Vec<String>> {
         let mut names = self.inner.list_objects(id, prefix).await?;
-        if let Some(network_root) = self.fork_network_of(id) {
-            if network_root != id {
-                let mut upstream = self.inner.list_objects(network_root, prefix).await?;
-                names.append(&mut upstream);
-                names.sort();
-                names.dedup();
-            }
+        if let Some(network_root) = self.fork_network_of(id)
+            && network_root != id
+        {
+            let mut upstream = self.inner.list_objects(network_root, prefix).await?;
+            names.append(&mut upstream);
+            names.sort();
+            names.dedup();
         }
         Ok(names)
     }

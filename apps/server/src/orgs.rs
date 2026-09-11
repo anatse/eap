@@ -227,10 +227,10 @@ pub async fn create_org(
     // A sub-org needs `admin` on its parent. A root org has no parent to
     // check — see the module doc for why that is open, and why the
     // auto-`Owner` binding below is what keeps it from being a hole.
-    if let Some(parent_id) = parent_id {
-        if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(parent_id), Action::Admin).await {
-            return authn::forbidden(e);
-        }
+    if let Some(parent_id) = parent_id
+        && let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(parent_id), Action::Admin).await
+    {
+        return authn::forbidden(e);
     }
 
     let slug = match OrgSlug::new(req.slug) {

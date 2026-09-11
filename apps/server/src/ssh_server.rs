@@ -50,10 +50,10 @@ pub fn load_or_generate_host_key(path: &Path) -> PrivateKey {
         return key;
     }
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("failed to generate an SSH host key");
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(error = %e, path = %parent.display(), "failed to create the SSH host key's parent directory");
-        }
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(error = %e, path = %parent.display(), "failed to create the SSH host key's parent directory");
     }
     key.write_openssh_file(path, LineEnding::default())
         .unwrap_or_else(|e| panic!("failed to persist the generated SSH host key to {}: {e}", path.display()));
@@ -305,10 +305,10 @@ impl server::Handler for SshSession {
             if let Some(task) = renew_task {
                 task.abort();
             }
-            if let Some(lh) = lease_handle {
-                if let Err(e) = lease::release(&db_pool, &lh).await {
-                    tracing::error!(error = %e, repo_id = %lh.repo_id, "SSH: failed to release the repository write lease");
-                }
+            if let Some(lh) = lease_handle
+                && let Err(e) = lease::release(&db_pool, &lh).await
+            {
+                tracing::error!(error = %e, repo_id = %lh.repo_id, "SSH: failed to release the repository write lease");
             }
 
             let _ = handle.exit_status_request(channel, exit_code).await;
@@ -324,12 +324,11 @@ impl server::Handler for SshSession {
     /// pack-data stream -- forwarded straight to the subprocess's stdin,
     /// no interpretation.
     async fn data(&mut self, channel: ChannelId, data: &[u8], _session: &mut Session) -> Result<(), Self::Error> {
-        if let Some(state) = self.channels.get_mut(&channel) {
-            if let Some(stdin) = state.stdin.as_mut() {
-                if let Err(e) = stdin.write_all(data).await {
-                    tracing::warn!(error = %e, "SSH: failed to write to git subprocess stdin");
-                }
-            }
+        if let Some(state) = self.channels.get_mut(&channel)
+            && let Some(stdin) = state.stdin.as_mut()
+            && let Err(e) = stdin.write_all(data).await
+        {
+            tracing::warn!(error = %e, "SSH: failed to write to git subprocess stdin");
         }
         Ok(())
     }

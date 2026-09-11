@@ -8363,10 +8363,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let delivery = loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "delivered" {
-                    break row.clone();
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                break row.clone();
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'delivered': {body}");
@@ -8428,10 +8428,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let delivery = loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "dead_lettered" {
-                    break row.clone();
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "dead_lettered"
+            {
+                break row.clone();
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'dead_lettered': {body}");
@@ -8541,10 +8541,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "delivered" {
-                    break;
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                break;
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'delivered': {body}");
@@ -8657,10 +8657,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let delivery = loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "dead_lettered" {
-                    break row.clone();
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "dead_lettered"
+            {
+                break row.clone();
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'dead_lettered': {body}");
@@ -8764,10 +8764,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let dead_letter = loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "dead_lettered" {
-                    break row.clone();
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "dead_lettered"
+            {
+                break row.clone();
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'dead_lettered': {body}");
@@ -8863,10 +8863,10 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
-            if let Some(row) = body.as_array().and_then(|rows| rows.first()) {
-                if row["status"] == "delivered" {
-                    break;
-                }
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                break;
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!("webhook delivery never reached 'delivered' before rotation: {body}");
@@ -14367,6 +14367,52 @@ mod tests {
             assert!(
                 denied["error"]["message"].as_str().unwrap_or_default().contains("outside the run risk policy"),
                 "the denial reason should name the path-glob check specifically: {denied}"
+            );
+        }
+
+        /// `repo-scoped-agent-path-policy` task 1.2 (REQ-AEP-002): a
+        /// repository-level override widens the sandbox for that repository
+        /// specifically, without touching the deployment default the sibling
+        /// test above still runs under. Same `docs/architecture-notes.md`
+        /// path that test proves is denied by default -- here it is allowed
+        /// once (and only for) this repository's own override row.
+        #[tokio::test]
+        async fn a_repository_level_override_widens_the_allowlist_for_that_repository_only() {
+            use metadata::AgentRunPathPolicyRepository;
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let alice_bearer = format!("Bearer {}", auth::pat::create(&state.db_pool, "alice", "mcp", None).await.unwrap().token);
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("path-policy-override-repo")).await;
+            init_branch_with_commit(&disk_path, "main", "f.txt", b"base\n").await;
+
+            metadata::PostgresAgentRunPathPolicyRepository::new(state.db_pool.clone())
+                .set_repo(repo_id, &["**/src/**".to_string(), "**/tests/**".to_string(), "docs/**".to_string()], Some("test"))
+                .await
+                .unwrap();
+
+            let app = build_app(state);
+
+            let created_run_raw = mcp_call_tool(&app, &mcp_initialize(&app).await, Some(&alice_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "codex" })).await;
+            let created_run = &created_run_raw["result"]["structuredContent"];
+            let run_id = created_run["id"].as_str().unwrap_or_else(|| panic!("create_agent_run should return an id, got {created_run}")).to_string();
+            let agent_bearer = format!("Bearer {}", created_run["grant_token"].as_str().unwrap());
+
+            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let allowed = mcp_call_tool(
+                &app,
+                &mcp_initialize(&app).await,
+                Some(&agent_bearer),
+                "propose_file_change",
+                serde_json::json!({ "repo_id": repo_id.as_uuid(), "agent_run_id": run_id, "new_branch": "docs-change-via-override", "files": [{ "path": "docs/architecture-notes.md", "content": "notes\n" }], "message": "add a docs file", "author_name": "Agent", "author_email": "agent@example.com" }),
+            )
+            .await;
+            assert_eq!(
+                allowed["result"]["structuredContent"]["branch"], "docs-change-via-override",
+                "docs/** is outside the deployment default but inside this repository's own override: {allowed}"
             );
         }
     }
