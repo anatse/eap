@@ -138,7 +138,7 @@ RUN mkdir -p /rootfs/usr/lib && cp -a /usr/lib/git-core /rootfs/usr/lib/git-core
 # built image for real, not assumed.
 RUN mkdir -p /rootfs/tmp /rootfs/data
 
-FROM scratch
+FROM scratch AS runtime
 
 COPY --from=builder /rootfs/ /
 
@@ -156,4 +156,50 @@ ENV PATH=/usr/bin:/usr/local/bin:/bin \
 
 EXPOSE 8080 2233
 ENTRYPOINT ["/usr/local/bin/server"]
+
+# ---------------------------------------------------------------------------
+# Optional `:server-intelligence` variant -- identical to `runtime` above,
+# plus the multilingual-e5-small embedding model baked in at
+# APP_EMBEDDING_MODEL_DIR, so `APP_INTELLIGENCE_ENABLED=true` works with
+# *no* volume mount at all ("а можно базовую модель зашить в образ?",
+# пользователь, 2026-09). Kept as a separate final stage, built only when
+# explicitly requested (`--target runtime-intelligence`), so the base
+# `runtime` image above stays small and its build stays offline-safe --
+# see DEMO.md and docker-compose.demo.yml's own `target: runtime` for why
+# that pin matters (Docker/Buildx default to the *last* stage in the file
+# when no `--target` is given, which would otherwise silently make every
+# plain `docker build .` pull down this ~465MB model).
+#
+# intfloat/multilingual-e5-small is MIT-licensed (confirmed via
+# https://huggingface.co/api/models/intfloat/multilingual-e5-small).
+# Fetched here from huggingface.co at *build* time -- the same "the image
+# build has internet access, the running container never does" precedent
+# already used above for the Postgres JDBC driver.
+FROM docker.io/library/debian:trixie-slim AS model-fetcher
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# crates/intelligence::load_local_embedding_model reads exactly these five
+# files (`onnx/model.onnx` preferred over a bare `model.onnx`, plus the
+# four tokenizer JSON files at the bundle root) -- see its own doc comment.
+RUN set -eu; \
+    base=https://huggingface.co/intfloat/multilingual-e5-small/resolve/main; \
+    mkdir -p /model/onnx; \
+    curl -sfL -o /model/onnx/model.onnx "$base/onnx/model.onnx"; \
+    curl -sfL -o /model/tokenizer.json "$base/tokenizer.json"; \
+    curl -sfL -o /model/config.json "$base/config.json"; \
+    curl -sfL -o /model/special_tokens_map.json "$base/special_tokens_map.json"; \
+    curl -sfL -o /model/tokenizer_config.json "$base/tokenizer_config.json"
+
+FROM runtime AS runtime-intelligence
+
+COPY --from=model-fetcher /model /opt/platform/models/multilingual-e5-small
+
+# Matches docker-compose.demo.yml's own override for the base image, so the
+# baked-in bundle is found with zero compose changes -- just the image tag,
+# `APP_INTELLIGENCE_ENABLED=true`, and (important) *not* bind-mounting
+# anything on top of this path, since a mount here -- even an empty one --
+# shadows the image's own baked-in files. See DEMO.md.
+ENV APP_EMBEDDING_MODEL_DIR=/opt/platform/models/multilingual-e5-small
 

@@ -236,6 +236,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # Dockerfile's last stage is `runtime-intelligence` (an optional,
+      # ~465MB-heavier variant with the embedding model baked in -- see its
+      # own doc comment there and DEMO.md). Docker/Buildx default to the
+      # *last* stage when no target is given, so this pin is what keeps a
+      # plain `docker compose build` producing the small `runtime` image,
+      # not silently building and pulling down the model every time.
+      target: runtime
     image: anatolse/entegit:server
     network_mode: host
     depends_on:
@@ -288,6 +295,13 @@ services:
       # The model is never downloaded by the server. Mount a complete
       # multilingual-e5-small bundle read-only; an empty default directory
       # keeps the demo usable with intelligence disabled.
+      #
+      # Using the `:server-intelligence` image instead (model baked in, see
+      # Dockerfile's `runtime-intelligence` stage and DEMO.md)? Delete this
+      # line entirely -- a mount here, even of an empty directory, shadows
+      # the image's own baked-in bundle at the same path and reproduces the
+      # exact "failed to load the offline embedding model bundle" panic
+      # this volume exists to avoid in the first place.
       - ${APP_EMBEDDING_MODEL_HOST_DIR:-./data/embedding-model}:/opt/platform/models/multilingual-e5-small:ro
     # No container-level healthcheck: the runtime image is `FROM scratch`
     # -- it does have a minimal BusyBox `sh` and a real `curl` (the git
