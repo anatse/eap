@@ -8947,6 +8947,36 @@ mod tests {
         assert_eq!(webhooks_after[0]["url"], serde_json::json!("http://example.invalid/new-webhook-url"), "the rejected empty-url patch must not have applied");
     }
 
+    /// task-webhooks 1.6: found live on dogfood -- a URL missing its
+    /// `http(s)://` scheme (e.g. `127.0.0.1:18099`) was accepted at
+    /// registration and only ever surfaced later as an opaque
+    /// `request failed: builder error` on every delivery attempt, since
+    /// `reqwest` validates the URL lazily at `.send()`, not at
+    /// `.post(url)`. `create_webhook`/`patch_webhook` now reject it with a
+    /// real 400 at the one place a human can still fix it in one step.
+    #[tokio::test]
+    async fn create_and_patch_webhook_reject_a_url_with_no_scheme() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("twh-url-validation-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state);
+
+        let (status, body) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks"), serde_json::json!({ "url": "127.0.0.1:18099", "secret": "s" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a schemeless url must be rejected at creation, not accepted and silently undeliverable: {body}");
+
+        let (status, created) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks"), serde_json::json!({ "url": "http://127.0.0.1:18099/", "secret": "s" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let webhook_id = created["id"].as_str().unwrap();
+
+        let (status, body) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}"), serde_json::json!({ "url": "127.0.0.1:18099" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the same rejection must apply on edit, not only on creation: {body}");
+        let (_, unchanged) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks")).await;
+        assert_eq!(unchanged[0]["url"], serde_json::json!("http://127.0.0.1:18099/"), "the rejected patch must not have applied");
+    }
+
     /// NF-13's third gap, the dangerous half, verbatim from the plan's own
     /// DoD: "rotate in place -- delete+recreate would `CASCADE`-destroy
     /// the delivery log (`0014-webhook.sql:42`)." Drives one real
