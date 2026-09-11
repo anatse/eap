@@ -126,10 +126,3 @@ ci: pr test
 clean:
 	$(CARGO) clean
 	rm -rf web/dist
-
-# repo-scoped-agent-path-policy task 1.8 e2e demo marker (harmless, to be
-# reverted): this exact file, Makefile, is the same root-level tooling
-# file that hard-denied propose_file_change earlier in this session,
-# before this feature existed -- proving a repository-level path-policy
-# override actually widens the sandbox for it now, live, with no server
-# restart needed once the override itself is in place.
