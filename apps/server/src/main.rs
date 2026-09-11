@@ -13317,6 +13317,66 @@ mod tests {
             assert_eq!(closed.0["status"], "closed");
         }
 
+        /// task-webhooks 1.2 (REQ-TWH-002/003): every REST transition on a
+        /// plain (non-adopted) task publishes `task-status-changed` to the
+        /// outbox, in order, with no `openspec` linkage in the payload --
+        /// proven against a real database, not read off the handler source.
+        #[tokio::test]
+        async fn task_status_changed_event_is_published_over_rest_for_every_transition_without_openspec_linkage() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _disk_path) = create_test_repo(&state, &unique("twh-rest")).await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain task" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let task_id = created["id"].as_str().unwrap().to_string();
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/release")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/complete")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let rows: Vec<(serde_json::Value,)> =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1 ORDER BY created_at").bind(&task_id).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows.len(), 4, "claim, release, claim, complete should each publish their own row: {rows:?}");
+            let transitions: Vec<(String, String)> =
+                rows.iter().map(|(p,)| (p["old_status"].as_str().unwrap().to_string(), p["new_status"].as_str().unwrap().to_string())).collect();
+            assert_eq!(
+                transitions,
+                vec![
+                    ("open".to_string(), "in_progress".to_string()),
+                    ("in_progress".to_string(), "open".to_string()),
+                    ("open".to_string(), "in_progress".to_string()),
+                    ("in_progress".to_string(), "done".to_string()),
+                ]
+            );
+            for (payload,) in &rows {
+                assert!(payload["openspec"].is_null(), "a plain task must not carry a made-up openspec linkage, got {payload}");
+                assert_eq!(payload["task_id"], serde_json::json!(task_id));
+                assert_eq!(payload["repo_id"], serde_json::json!(repo_id.as_uuid().to_string()));
+                assert_eq!(payload["title"], serde_json::json!("plain task"));
+            }
+
+            // cancel, on a fresh task -- a transition the claim/release/complete
+            // cycle above never exercises.
+            let (status, created2) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "to be cancelled" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{created2}");
+            let task2_id = created2["id"].as_str().unwrap().to_string();
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task2_id}/cancel")).await;
+            assert_eq!(status, StatusCode::OK);
+            let cancelled: (serde_json::Value,) =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(&task2_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(cancelled.0["old_status"], serde_json::json!("open"));
+            assert_eq!(cancelled.0["new_status"], serde_json::json!("cancelled"));
+        }
+
         #[tokio::test]
         async fn submitting_an_unknown_review_state_is_rejected() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -21154,6 +21214,124 @@ mod tests {
         let completed_structured = &completed["result"]["structuredContent"];
         assert_eq!(completed_structured["status"], serde_json::json!("done"), "got {completed}");
         assert!(!completed_structured["completed_at"].is_null());
+    }
+
+    /// task-webhooks 1.2 (REQ-TWH-002/003): every MCP transition
+    /// (`claim_task`/`release_task`/`complete_task`) publishes the same
+    /// `task-status-changed` outbox event the REST path does, and an
+    /// adopted task's payload carries the OpenSpec linkage -- change
+    /// slug plus the originating requirement line's own section/number/
+    /// text -- while a plain task's payload carries none.
+    #[tokio::test]
+    async fn mcp_task_transitions_publish_task_status_changed_and_carry_openspec_linkage_when_adopted() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "TWH Org", common::OrgSlug::new(format!("twh_mcp_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "twh-mcp-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("twh-mcp-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        // A plain task, over MCP -- proves the MCP path publishes at all,
+        // and that a non-adopted task's payload carries no linkage.
+        let agent_token = auth::pat::create_agent(&pool, "twh-mcp-agent", "twh mcp agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "plain mcp task" })).await;
+        let plain_task_id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a task id, got {created}")).to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": plain_task_id })).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "release_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": plain_task_id })).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": plain_task_id })).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "complete_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": plain_task_id })).await;
+
+        let plain_rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1 ORDER BY created_at").bind(&plain_task_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(plain_rows.len(), 4, "claim, release, claim, complete over MCP should each publish their own row: {plain_rows:?}");
+        for (payload,) in &plain_rows {
+            assert!(payload["openspec"].is_null(), "a plain task must not carry a made-up openspec linkage, got {payload}");
+        }
+
+        // An adopted task, over MCP -- same shape as
+        // `mcp_adopt_spec_change_tool_...`'s own seed: a real
+        // spec_change/spec_change_task/repository_change, adopted for
+        // real through `adopt_spec_change`, not hand-inserted as an
+        // agent_task row.
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("twh-adoption-system-{system_id}"))
+            .bind(format!("twh_adopt_sys_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, common::OrgId::new(system_id), "twh-mcp-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(repo_id.as_uuid())
+            .bind(system_id)
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'twh-adopt-change', $4)")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Delivery', '1.1', 'Emit the webhook event', false, 0)")
+            .bind(Uuid::new_v4())
+            .bind(spec_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(Uuid::new_v4())
+            .bind(spec_change_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let session_id = mcp_initialize(&app).await;
+        let adopted =
+            mcp_call_tool(&app, &session_id, Some(&bearer), "adopt_spec_change", serde_json::json!({ "system_id": system_id, "slug": "twh-adopt-change", "repo_id": repo_id.as_uuid() })).await;
+        let adopted_tasks = adopted["result"]["structuredContent"]["tasks"].as_array().unwrap_or_else(|| panic!("expected an adopted tasks array, got {adopted}"));
+        assert_eq!(adopted_tasks.len(), 1, "{adopted}");
+        let adopted_task_id = adopted_tasks[0]["id"].as_str().unwrap().to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": adopted_task_id })).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "complete_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": adopted_task_id })).await;
+
+        let adopted_rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1 ORDER BY created_at").bind(&adopted_task_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(adopted_rows.len(), 2, "{adopted_rows:?}");
+        for (payload,) in &adopted_rows {
+            let openspec = &payload["openspec"];
+            assert_eq!(openspec["change_slug"], serde_json::json!("twh-adopt-change"), "{payload}");
+            assert_eq!(openspec["section"], serde_json::json!("Delivery"));
+            assert_eq!(openspec["number"], serde_json::json!("1.1"));
+            assert_eq!(openspec["text"], serde_json::json!("Emit the webhook event"));
+        }
     }
 
     /// Backlog item 10 (tasks/improve_25-08.md), MCP surface: `create_task`

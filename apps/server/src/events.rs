@@ -71,6 +71,19 @@ pub const CHECK_RUN_COMPLETED_TOPIC: &str = "check-run-completed";
 /// reasoning `SECRET_DECRYPTED_TOPIC` already gives), but a per-resource
 /// key still gives a human something to grep an audit UI for.
 pub const MCP_TOOL_CALL_TOPIC: &str = "mcp-tool-call";
+/// task-webhooks (REQ-TWH-002). Published from
+/// `apps/server::agent_tasks`'s own claim/release/complete/cancel
+/// handlers and, independently, from `crates/agentgw`'s MCP
+/// `claim_task`/`release_task`/`complete_task` tools -- `agentgw` cannot
+/// depend on this crate (a library depending on a bin-only crate; see
+/// `TaskTrackerConnector`'s own doc for the identical constraint), so
+/// each path builds and inserts its own outbox row for the same logical
+/// event, the same shape `MERGE_REQUEST_OPENED_TOPIC` already accepts
+/// from its own MCP-side publisher. Keyed by `task_id` -- a consumer
+/// (this crate's own `webhooks::spawn_consumer`) cares about one task's
+/// own transition history, not cross-task ordering.
+pub const TASK_STATUS_CHANGED_TOPIC: &str = "task-status-changed";
+
 /// `NF-37`. Published once a repository's `repository` row (and every
 /// row that cascades from it via `ON DELETE CASCADE`) is gone from
 /// Postgres — the signal `search_indexer`/`code_search_indexer` need to
@@ -101,6 +114,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     REVIEW_SUBMITTED_TOPIC,
     CHECK_RUN_COMPLETED_TOPIC,
     MCP_TOOL_CALL_TOPIC,
+    TASK_STATUS_CHANGED_TOPIC,
     REPOSITORY_DELETED_TOPIC,
 ];
 
@@ -229,6 +243,38 @@ pub struct McpToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryDeleted {
     pub repo: String,
+}
+
+/// task-webhooks (REQ-TWH-002/003). One real status transition of one
+/// `agent_task` row, published from both REST and MCP entry points
+/// (see [`TASK_STATUS_CHANGED_TOPIC`]'s own doc for why they publish
+/// independently rather than sharing code).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskStatusChanged {
+    pub task_id: String,
+    pub repo_id: String,
+    pub title: String,
+    pub old_status: String,
+    pub new_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    pub occurred_at: String,
+    /// Present only when the task was adopted from an OpenSpec change --
+    /// the same identifying information `RepoSpecPage.tsx` already shows
+    /// from the spec side (REQ-TWH-003), not a bare id a receiver would
+    /// have to resolve itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openspec: Option<TaskOpenSpecLinkage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskOpenSpecLinkage {
+    pub change_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    pub text: String,
 }
 
 #[derive(Clone)]
