@@ -542,6 +542,154 @@
       "submit_review": {
         "title": "Agent submitted a review",
         "description": "The agent submitted a result of reviewing the change."
+      },
+      "adopt_spec_change": {
+        "title": "Agent adopted a specification change",
+        "description": "The agent turned a specification change's checklist into claimable tasks."
+      },
+      "allocate_requirement_ids": {
+        "title": "Agent allocated requirement ids",
+        "description": "The agent reserved new stable requirement identifiers before writing their text."
+      },
+      "claim_task": {
+        "title": "Agent claimed a task",
+        "description": "The agent took ownership of an open task in the queue."
+      },
+      "complete_task": {
+        "title": "Agent completed a task",
+        "description": "The agent marked a claimed task as done."
+      },
+      "create_agent_run": {
+        "title": "Agent started a run",
+        "description": "The agent began a new durable execution."
+      },
+      "create_context_pack": {
+        "title": "Agent created a context pack",
+        "description": "The agent pinned an ACL-filtered, immutable snapshot of context for this run."
+      },
+      "create_task": {
+        "title": "Agent created a task",
+        "description": "The agent added a new item to the task queue."
+      },
+      "ensure_operations_change": {
+        "title": "Agent opened an operations change",
+        "description": "The agent established this repository's standing change for ad-hoc work."
+      },
+      "ensure_system_for_repository": {
+        "title": "Agent registered a System",
+        "description": "The agent linked this repository to a System for specification-driven work."
+      },
+      "explain_commit": {
+        "title": "Agent explained a commit",
+        "description": "The agent traced a commit back to its decisions, Merge Request, and linked tasks."
+      },
+      "find_code_references": {
+        "title": "Agent searched code references",
+        "description": "The agent looked up where a symbol is used across the codebase."
+      },
+      "find_task_references": {
+        "title": "Agent searched task references",
+        "description": "The agent looked up commits mentioning a task."
+      },
+      "get_agent_run": {
+        "title": "Agent read a run",
+        "description": "The agent checked the status of one durable execution."
+      },
+      "get_blame": {
+        "title": "Agent read blame",
+        "description": "The agent attributed a file's lines to the commits that introduced them."
+      },
+      "get_context_pack": {
+        "title": "Agent read a context pack",
+        "description": "The agent verified and read an immutable context snapshot."
+      },
+      "get_diff": {
+        "title": "Agent read a diff",
+        "description": "The agent computed the real diff between a Merge Request's two tips."
+      },
+      "get_file_content": {
+        "title": "Agent read a file",
+        "description": "The agent read one file's content from the repository."
+      },
+      "get_merge_request": {
+        "title": "Agent read a Merge Request",
+        "description": "The agent fetched one Merge Request's full details."
+      },
+      "get_repo_tree": {
+        "title": "Agent browsed the repository tree",
+        "description": "The agent listed files and directories at a path."
+      },
+      "get_requirement": {
+        "title": "Agent read a requirement",
+        "description": "The agent looked up one specification requirement by id."
+      },
+      "get_working_agreement": {
+        "title": "Agent read the working agreement",
+        "description": "The agent checked this repository's own rules for agent work."
+      },
+      "index_repository": {
+        "title": "Agent indexed the repository",
+        "description": "The agent triggered code-intelligence indexing for this repository."
+      },
+      "list_agent_runs": {
+        "title": "Agent listed runs",
+        "description": "The agent listed this repository's durable executions."
+      },
+      "list_capabilities": {
+        "title": "Agent listed capabilities",
+        "description": "The agent listed this repository's projected specification capabilities."
+      },
+      "list_comments": {
+        "title": "Agent listed comments",
+        "description": "The agent listed the comments left on a commit."
+      },
+      "list_mr_reviews": {
+        "title": "Agent listed reviews",
+        "description": "The agent listed the reviews submitted on a Merge Request."
+      },
+      "list_open_tasks": {
+        "title": "Agent listed open tasks",
+        "description": "The agent listed this repository's unclaimed tasks."
+      },
+      "post_check_run": {
+        "title": "Agent posted a check run",
+        "description": "The agent reported a check's status for a commit."
+      },
+      "release_task": {
+        "title": "Agent released a task",
+        "description": "The agent gave up a claimed task, returning it to the queue."
+      },
+      "resolve_task_references": {
+        "title": "Agent resolved task references",
+        "description": "The agent resolved a task reference to a real link and title."
+      },
+      "semantic_search_architecture": {
+        "title": "Agent searched architecture",
+        "description": "The agent searched architecture elements by meaning."
+      },
+      "semantic_search_commits": {
+        "title": "Agent searched commits",
+        "description": "The agent searched commit history by meaning, not just keywords."
+      },
+      "semantic_search_decisions": {
+        "title": "Agent searched decisions",
+        "description": "The agent searched recorded decisions by meaning."
+      },
+      "semantic_search_files": {
+        "title": "Agent searched files",
+        "description": "The agent searched file content by meaning."
+      },
+      "semantic_search_merge_requests": {
+        "title": "Agent searched Merge Requests",
+        "description": "The agent searched Merge Requests by meaning."
+      },
+      "semantic_search_specifications": {
+        "title": "Agent searched specifications",
+        "description": "The agent searched specification requirements by meaning."
+      },
+      "transition_agent_run": {
+        "title": "Agent transitioned a run",
+        "description": "The agent advanced a run's lifecycle status."
       }
     }
   },
