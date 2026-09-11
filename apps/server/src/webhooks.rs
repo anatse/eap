@@ -87,6 +87,37 @@ const TRANSFORM_WASM_LIMITS: plugin::WasmLimits = plugin::WasmLimits { fuel: 10_
 // Admin CRUD API
 // ---------------------------------------------------------------------
 
+/// task-webhooks (REQ-TWH-001): the user-facing event vocabulary
+/// (`webhook_config.events`, `webhook_config_events_valid_chk`) -- kept
+/// distinct from the internal Kafka topic slugs (`events::
+/// REPOSITORY_UPDATED_TOPIC`/`events::TASK_STATUS_CHANGED_TOPIC`) since a
+/// caller subscribes to a *kind* of thing ("push"), not a wire-level
+/// topic name. [`deliver`] is the one place that maps a topic back to
+/// which of these two kinds it is.
+const EVENT_PUSH: &str = "push";
+const EVENT_TASK_STATUS_CHANGED: &str = "task_status_changed";
+/// The only two event types a webhook can subscribe to today. Kept as a
+/// plain allowlist, not an enum with a `FromStr`/`Display` derive
+/// machine -- two known values, checked in one place, is not worth the
+/// derive ceremony.
+const KNOWN_EVENTS: &[&str] = &[EVENT_PUSH, EVENT_TASK_STATUS_CHANGED];
+
+/// task-webhooks (REQ-TWH-001): rejects an empty subscription or an
+/// unrecognized event name with a real 400, rather than letting a typo
+/// reach `webhook_config_events_valid_chk` and surface as an opaque
+/// database error.
+fn validate_events(events: &[String]) -> Result<(), Error> {
+    if events.is_empty() {
+        return Err(Error::InvalidInput("events must not be empty".to_string()));
+    }
+    for e in events {
+        if !KNOWN_EVENTS.contains(&e.as_str()) {
+            return Err(Error::InvalidInput(format!("unrecognized event {e:?}; must be one of {}", KNOWN_EVENTS.join(", "))));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateWebhookRequest {
     pub url: String,
@@ -102,6 +133,13 @@ pub struct CreateWebhookRequest {
     /// means "deliver the raw `RepositoryUpdated` JSON," unchanged.
     #[serde(default)]
     pub transform_wasm_base64: Option<String>,
+    /// task-webhooks (REQ-TWH-001): which event types this webhook
+    /// should receive. `None` (the default) means `["push"]` -- the
+    /// same behavior every webhook already had before this field
+    /// existed, so a caller that has never heard of `task_status_changed`
+    /// keeps working unchanged.
+    #[serde(default)]
+    pub events: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +153,9 @@ pub struct WebhookConfigResponse {
     /// shape `secret`/`transform_wasm_base64` above already has no read
     /// path for either.
     pub has_transform: bool,
+    /// task-webhooks (REQ-TWH-001): the event types this webhook is
+    /// actually subscribed to.
+    pub events: Vec<String>,
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -154,6 +195,10 @@ pub async fn create_webhook(
     if req.url.is_empty() || req.secret.is_empty() {
         return error_response(Error::InvalidInput("url and secret must both be non-empty".to_string()));
     }
+    let webhook_events = req.events.clone().unwrap_or_else(|| vec![EVENT_PUSH.to_string()]);
+    if let Err(e) = validate_events(&webhook_events) {
+        return error_response(e);
+    }
 
     // Fail fast, at registration time, if the module doesn't even compile
     // -- catching a bad plugin here, in a synchronous request the caller
@@ -180,27 +225,28 @@ pub async fn create_webhook(
     };
 
     let row: Result<(Uuid, DateTime<Utc>), sqlx::Error> = sqlx::query_as(
-        "INSERT INTO webhook_config (repo_id, url, secret_id, transform_wasm) VALUES ($1, $2, $3, $4) RETURNING id, created_at",
+        "INSERT INTO webhook_config (repo_id, url, secret_id, transform_wasm, events) VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at",
     )
     .bind(id)
     .bind(&req.url)
     .bind(secret_id.as_uuid())
     .bind(&transform_wasm)
+    .bind(&webhook_events)
     .fetch_one(&state.db_pool)
     .await;
 
     match row {
         Ok((webhook_id, created_at)) => (
             StatusCode::CREATED,
-            Json(WebhookConfigResponse { id: webhook_id, repo_id: id, url: req.url, created_at, has_transform: transform_wasm.is_some() }),
+            Json(WebhookConfigResponse { id: webhook_id, repo_id: id, url: req.url, created_at, has_transform: transform_wasm.is_some(), events: webhook_events }),
         )
             .into_response(),
         Err(e) => error_response(Error::Other(format!("failed to store webhook config: {e}"))),
     }
 }
 
-/// `(id, repo_id, url, created_at, transform_wasm)`.
-type WebhookRow = (Uuid, Uuid, String, DateTime<Utc>, Option<Vec<u8>>);
+/// `(id, repo_id, url, created_at, transform_wasm, events)`.
+type WebhookRow = (Uuid, Uuid, String, DateTime<Utc>, Option<Vec<u8>>, Vec<String>);
 
 pub async fn list_webhooks(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
@@ -208,7 +254,7 @@ pub async fn list_webhooks(State(state): State<AppState>, headers: HeaderMap, Pa
         return response;
     }
     let rows: Result<Vec<WebhookRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT id, repo_id, url, created_at, transform_wasm FROM webhook_config WHERE repo_id = $1 ORDER BY created_at",
+        "SELECT id, repo_id, url, created_at, transform_wasm, events FROM webhook_config WHERE repo_id = $1 ORDER BY created_at",
     )
     .bind(id)
     .fetch_all(&state.db_pool)
@@ -216,12 +262,13 @@ pub async fn list_webhooks(State(state): State<AppState>, headers: HeaderMap, Pa
     match rows {
         Ok(rows) => Json(
             rows.into_iter()
-                .map(|(id, repo_id, url, created_at, transform_wasm)| WebhookConfigResponse {
+                .map(|(id, repo_id, url, created_at, transform_wasm, events)| WebhookConfigResponse {
                     id,
                     repo_id,
                     url,
                     created_at,
                     has_transform: transform_wasm.is_some(),
+                    events,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -254,6 +301,12 @@ pub async fn delete_webhook(State(state): State<AppState>, headers: HeaderMap, P
 #[derive(Debug, Deserialize)]
 pub struct PatchWebhookRequest {
     pub url: String,
+    /// task-webhooks (REQ-TWH-001): when given, replaces the webhook's
+    /// event subscription; when omitted, the existing subscription is
+    /// left untouched -- a URL-only edit must not silently reset it back
+    /// to `["push"]`.
+    #[serde(default)]
+    pub events: Option<Vec<String>>,
 }
 
 pub async fn patch_webhook(
@@ -269,20 +322,26 @@ pub async fn patch_webhook(
     if req.url.is_empty() {
         return error_response(Error::InvalidInput("url must not be empty".to_string()));
     }
+    if let Some(events) = &req.events
+        && let Err(e) = validate_events(events)
+    {
+        return error_response(e);
+    }
 
     let row: Result<Option<WebhookRow>, sqlx::Error> = sqlx::query_as(
-        "UPDATE webhook_config SET url = $1 WHERE id = $2 AND repo_id = $3 \
-         RETURNING id, repo_id, url, created_at, transform_wasm",
+        "UPDATE webhook_config SET url = $1, events = COALESCE($2, events) WHERE id = $3 AND repo_id = $4 \
+         RETURNING id, repo_id, url, created_at, transform_wasm, events",
     )
     .bind(&req.url)
+    .bind(&req.events)
     .bind(webhook_id)
     .bind(id)
     .fetch_optional(&state.db_pool)
     .await;
 
     match row {
-        Ok(Some((id, repo_id, url, created_at, transform_wasm))) => {
-            Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some() }).into_response()
+        Ok(Some((id, repo_id, url, created_at, transform_wasm, events))) => {
+            Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some(), events }).into_response()
         }
         Ok(None) => error_response(Error::NotFound(format!("webhook {webhook_id} on repo {id}"))),
         Err(e) => error_response(Error::Other(format!("failed to update webhook config: {e}"))),
@@ -336,7 +395,7 @@ pub async fn rotate_webhook_secret(
 
     let row: Result<Option<WebhookRow>, sqlx::Error> = sqlx::query_as(
         "UPDATE webhook_config SET secret_id = $1 WHERE id = $2 AND repo_id = $3 \
-         RETURNING id, repo_id, url, created_at, transform_wasm",
+         RETURNING id, repo_id, url, created_at, transform_wasm, events",
     )
     .bind(new_secret_id.as_uuid())
     .bind(webhook_id)
@@ -354,17 +413,29 @@ pub async fn rotate_webhook_secret(
         tracing::warn!(error = %e, webhook_id = %webhook_id, "failed to delete the old webhook secret after rotation (the new one is already live)");
     }
 
-    let (id, repo_id, url, created_at, transform_wasm) = row;
-    Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some() }).into_response()
+    let (id, repo_id, url, created_at, transform_wasm, events) = row;
+    Json(WebhookConfigResponse { id, repo_id, url, created_at, has_transform: transform_wasm.is_some(), events }).into_response()
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct WebhookDeliveryResponse {
     pub id: Uuid,
-    pub repo: String,
-    pub ref_name: String,
-    pub old_oid: String,
-    pub new_oid: String,
+    /// task-webhooks: `"push"` or `"task_status_changed"` --
+    /// `webhook_delivery.event_type`, always set (defaults to `push` for
+    /// every row that predates this column).
+    pub event_type: String,
+    /// `None` for a `task_status_changed` row (`webhook_delivery_event_shape_chk`
+    /// keeps these four columns and the task-status columns below
+    /// mutually exclusive).
+    pub repo: Option<String>,
+    pub ref_name: Option<String>,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    /// task-webhooks (REQ-TWH-002): `None` for a `push` row.
+    pub agent_task_id: Option<Uuid>,
+    pub old_status: Option<String>,
+    pub new_status: Option<String>,
+    pub occurred_at: Option<DateTime<Utc>>,
     pub status: String,
     pub attempt_count: i32,
     pub last_error: Option<String>,
@@ -413,8 +484,8 @@ pub async fn list_deliveries(
     let result = match query.before {
         Some(before) => {
             sqlx::query_as::<_, WebhookDeliveryResponse>(
-                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
-                 response_status, response_body \
+                "SELECT id, event_type, repo, ref_name, old_oid, new_oid, agent_task_id, old_status, new_status, occurred_at, \
+                 status, attempt_count, last_error, delivered_at, created_at, response_status, response_body \
                  FROM webhook_delivery WHERE webhook_config_id = $1 AND created_at < $2 ORDER BY created_at DESC LIMIT $3",
             )
             .bind(webhook_id)
@@ -425,8 +496,8 @@ pub async fn list_deliveries(
         }
         None => {
             sqlx::query_as::<_, WebhookDeliveryResponse>(
-                "SELECT id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
-                 response_status, response_body \
+                "SELECT id, event_type, repo, ref_name, old_oid, new_oid, agent_task_id, old_status, new_status, occurred_at, \
+                 status, attempt_count, last_error, delivered_at, created_at, response_status, response_body \
                  FROM webhook_delivery WHERE webhook_config_id = $1 ORDER BY created_at DESC LIMIT $2",
             )
             .bind(webhook_id)
@@ -459,6 +530,19 @@ pub async fn list_deliveries(
 /// `dead_lettered`, since a manual redelivery is itself the final word
 /// (there's no automatic follow-up retry after one, unlike the bounded
 /// background retries `deliver` below performs).
+///
+/// task-webhooks: a `task_status_changed` row cannot be redelivered here
+/// -- unlike a push, its full original payload (title, `claimed_by`, the
+/// OpenSpec linkage) is never stored in `webhook_delivery`, only the
+/// four columns that identify *which* transition it was. Reconstructing
+/// a payload from those would mean either re-querying `agent_task` for
+/// whatever it looks like *now* (silently wrong once the task has moved
+/// on further) or fabricating a payload missing real fields -- both
+/// worse than a named, honest 400.
+/// `(event_type, repo, ref_name, old_oid, new_oid)` -- the four push
+/// columns are `None` for a `task_status_changed` row.
+type PushDeliveryLookupRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+
 pub async fn redeliver_delivery(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -469,8 +553,8 @@ pub async fn redeliver_delivery(
         return response;
     }
 
-    let delivery: Option<(String, String, String, String)> = sqlx::query_as(
-        "SELECT wd.repo, wd.ref_name, wd.old_oid, wd.new_oid FROM webhook_delivery wd \
+    let delivery: Option<PushDeliveryLookupRow> = sqlx::query_as(
+        "SELECT wd.event_type, wd.repo, wd.ref_name, wd.old_oid, wd.new_oid FROM webhook_delivery wd \
          JOIN webhook_config wc ON wc.id = wd.webhook_config_id \
          WHERE wd.id = $1 AND wd.webhook_config_id = $2 AND wc.repo_id = $3",
     )
@@ -480,8 +564,16 @@ pub async fn redeliver_delivery(
     .fetch_optional(&state.db_pool)
     .await
     .unwrap_or(None);
-    let Some((repo, ref_name, old_oid, new_oid)) = delivery else {
+    let Some((event_type, repo, ref_name, old_oid, new_oid)) = delivery else {
         return error_response(Error::NotFound(format!("delivery {delivery_id} on webhook {webhook_id}")));
+    };
+    if event_type != EVENT_PUSH {
+        return error_response(Error::InvalidInput(format!(
+            "redelivery is not supported for {event_type} deliveries: only its transition key is stored, not the original payload"
+        )));
+    }
+    let (Some(repo), Some(ref_name), Some(old_oid), Some(new_oid)) = (repo, ref_name, old_oid, new_oid) else {
+        return error_response(Error::Other(format!("delivery {delivery_id} is a push row missing one of its push columns")));
     };
 
     let config: Option<(String, Uuid, Option<Vec<u8>>)> =
@@ -504,8 +596,8 @@ pub async fn redeliver_delivery(
          response_status = $3, response_body = $4, \
          delivered_at = CASE WHEN $5 THEN now() ELSE delivered_at END \
          WHERE id = $6 \
-         RETURNING id, repo, ref_name, old_oid, new_oid, status, attempt_count, last_error, delivered_at, created_at, \
-         response_status, response_body",
+         RETURNING id, event_type, repo, ref_name, old_oid, new_oid, agent_task_id, old_status, new_status, occurred_at, \
+         status, attempt_count, last_error, delivered_at, created_at, response_status, response_body",
     )
     .bind(new_status)
     .bind(&outcome.error)
@@ -553,31 +645,56 @@ pub fn spawn_consumer(
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the webhook notifier consumer: {e}"));
-    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC]).expect("failed to subscribe to the repository-updated topic");
+    consumer
+        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::TASK_STATUS_CHANGED_TOPIC])
+        .expect("failed to subscribe to the repository-updated and task-status-changed topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, WEBHOOK_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, attempt| {
+        run_with_dlq(consumer, &brokers, WEBHOOK_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, attempt| {
             let db_pool = db_pool.clone();
             let secret_store = secret_store.clone();
             let wasm_host = wasm_host.clone();
             let http = http.clone();
-            async move { deliver(&db_pool, &secret_store, &wasm_host, &http, &payload, attempt).await }
+            async move { deliver(&db_pool, &secret_store, &wasm_host, &http, &topic, &payload, attempt).await }
         })
         .await;
     })
 }
 
-/// One handler invocation: look up every webhook registered on the
-/// pushed-to repository, attempt (or skip, if already delivered by an
-/// earlier attempt) delivery to each, and report back whether *every*
-/// target is now `delivered` (`Handled`) or at least one still needs
-/// another attempt (`Retry`) — `run_with_dlq` decides, from `attempt`
-/// alone, whether that means "try again" or "give up," which is exactly
-/// why this function also uses `attempt` to know when *it* should mark a
-/// still-failing row `dead_lettered` rather than leaving it `pending`
-/// forever once the wrapper stops calling back in.
+/// task-webhooks (REQ-TWH-001/002): dispatches to the delivery logic for
+/// whichever real domain event this topic carries. The two shapes share
+/// nothing but `attempt_delivery` itself (HMAC-sign and POST the raw
+/// bytes) — everything about *which* `webhook_config` rows qualify and
+/// how the delivery-log row is keyed differs per shape, hence two
+/// separate functions rather than one branching on a payload field.
 async fn deliver(
+    db_pool: &PgPool,
+    secret_store: &Arc<dyn SecretStore>,
+    wasm_host: &Arc<plugin::WasmHost>,
+    http: &reqwest::Client,
+    topic: &str,
+    payload: &[u8],
+    attempt: u32,
+) -> HandlerOutcome {
+    match topic {
+        events::REPOSITORY_UPDATED_TOPIC => deliver_push(db_pool, secret_store, wasm_host, http, payload, attempt).await,
+        events::TASK_STATUS_CHANGED_TOPIC => deliver_task_status(db_pool, secret_store, wasm_host, http, payload, attempt).await,
+        other => HandlerOutcome::Poison(format!("webhook consumer received an unexpected topic: {other}")),
+    }
+}
+
+/// One handler invocation: look up every webhook registered on the
+/// pushed-to repository *and subscribed to push events*, attempt (or
+/// skip, if already delivered by an earlier attempt) delivery to each,
+/// and report back whether *every* target is now `delivered` (`Handled`)
+/// or at least one still needs another attempt (`Retry`) — `run_with_dlq`
+/// decides, from `attempt` alone, whether that means "try again" or
+/// "give up," which is exactly why this function also uses `attempt` to
+/// know when *it* should mark a still-failing row `dead_lettered` rather
+/// than leaving it `pending` forever once the wrapper stops calling back
+/// in.
+async fn deliver_push(
     db_pool: &PgPool,
     secret_store: &Arc<dyn SecretStore>,
     wasm_host: &Arc<plugin::WasmHost>,
@@ -593,10 +710,14 @@ async fn deliver(
         return HandlerOutcome::Poison(format!("RepositoryUpdated.repo is not a UUID: {}", event.repo));
     };
 
+    // task-webhooks (REQ-TWH-001): only a webhook that actually opted
+    // into `push` gets a delivery -- unaffected in practice for any
+    // webhook that predates this column, since it defaults to `{push}`.
     let configs: Vec<(Uuid, String, Uuid, Option<Vec<u8>>)> = match sqlx::query_as(
-        "SELECT id, url, secret_id, transform_wasm FROM webhook_config WHERE repo_id = $1",
+        "SELECT id, url, secret_id, transform_wasm FROM webhook_config WHERE repo_id = $1 AND $2 = ANY(events)",
     )
     .bind(repo_uuid)
+    .bind(EVENT_PUSH)
     .fetch_all(db_pool)
     .await
     {
@@ -686,6 +807,144 @@ async fn deliver(
 
     if any_pending {
         HandlerOutcome::Retry(format!("at least one webhook delivery for repo {repo_uuid} is still not delivered"))
+    } else {
+        HandlerOutcome::Handled
+    }
+}
+
+/// The `task_status_changed` counterpart to [`deliver_push`] — same
+/// idempotent-row-then-attempt shape, over `webhook_delivery`'s
+/// task-status columns (`db/changelogs/0103-task-webhook-events.sql`)
+/// instead of its push columns, and gated on a webhook actually having
+/// opted into `task_status_changed` (REQ-TWH-001) rather than being
+/// unconditional the way push always was before this event existed.
+async fn deliver_task_status(
+    db_pool: &PgPool,
+    secret_store: &Arc<dyn SecretStore>,
+    wasm_host: &Arc<plugin::WasmHost>,
+    http: &reqwest::Client,
+    payload: &[u8],
+    attempt: u32,
+) -> HandlerOutcome {
+    let event: serde_json::Value = match serde_json::from_slice(payload) {
+        Ok(e) => e,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed TaskStatusChanged payload: {e}")),
+    };
+    let Some(repo_uuid) = event.get("repo_id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse_str(s).ok()) else {
+        return HandlerOutcome::Poison(format!("TaskStatusChanged.repo_id missing or not a UUID: {event}"));
+    };
+    let Some(task_uuid) = event.get("task_id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse_str(s).ok()) else {
+        return HandlerOutcome::Poison(format!("TaskStatusChanged.task_id missing or not a UUID: {event}"));
+    };
+    let Some(old_status) = event.get("old_status").and_then(|v| v.as_str()) else {
+        return HandlerOutcome::Poison(format!("TaskStatusChanged.old_status missing: {event}"));
+    };
+    let Some(new_status) = event.get("new_status").and_then(|v| v.as_str()) else {
+        return HandlerOutcome::Poison(format!("TaskStatusChanged.new_status missing: {event}"));
+    };
+    let Some(occurred_at) =
+        event.get("occurred_at").and_then(|v| v.as_str()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|dt| dt.with_timezone(&Utc))
+    else {
+        return HandlerOutcome::Poison(format!("TaskStatusChanged.occurred_at missing or not RFC3339: {event}"));
+    };
+
+    let configs: Vec<(Uuid, String, Uuid, Option<Vec<u8>>)> = match sqlx::query_as(
+        "SELECT id, url, secret_id, transform_wasm FROM webhook_config WHERE repo_id = $1 AND $2 = ANY(events)",
+    )
+    .bind(repo_uuid)
+    .bind(EVENT_TASK_STATUS_CHANGED)
+    .fetch_all(db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return HandlerOutcome::Retry(format!("failed to list webhook configs for repo {repo_uuid}: {e}")),
+    };
+    if configs.is_empty() {
+        return HandlerOutcome::Handled;
+    }
+
+    let mut any_pending = false;
+    for (config_id, url, secret_id, transform_wasm) in configs {
+        // Idempotent row creation: a retried attempt for the same
+        // (config, task, transition, moment) upserts the same row rather
+        // than creating a new delivery-log entry -- the same reasoning
+        // deliver_push's own comment gives, over the task-status partial
+        // unique index instead of the push one.
+        if let Err(e) = sqlx::query(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
+             VALUES ($1, 'task_status_changed', $2, $3, $4, $5) \
+             ON CONFLICT (webhook_config_id, agent_task_id, old_status, new_status, occurred_at) WHERE event_type = 'task_status_changed' DO NOTHING",
+        )
+        .bind(config_id)
+        .bind(task_uuid)
+        .bind(old_status)
+        .bind(new_status)
+        .bind(occurred_at)
+        .execute(db_pool)
+        .await
+        {
+            any_pending = true;
+            tracing::error!(error = %e, config_id = %config_id, "failed to record a task-status webhook_delivery row");
+            continue;
+        }
+
+        let status: Option<(String,)> = sqlx::query_as(
+            "SELECT status FROM webhook_delivery WHERE webhook_config_id = $1 AND agent_task_id = $2 AND old_status = $3 AND new_status = $4 AND occurred_at = $5",
+        )
+        .bind(config_id)
+        .bind(task_uuid)
+        .bind(old_status)
+        .bind(new_status)
+        .bind(occurred_at)
+        .fetch_optional(db_pool)
+        .await
+        .ok()
+        .flatten();
+        if status.as_ref().map(|(s,)| s.as_str()) == Some("delivered") {
+            continue; // an earlier attempt already got this one -- don't redeliver.
+        }
+
+        let outcome = attempt_delivery(secret_store, http, wasm_host, &url, secret_id, payload, transform_wasm.as_deref()).await;
+        let is_final_attempt = attempt >= MAX_RETRIES;
+        if outcome.success {
+            let _ = sqlx::query(
+                "UPDATE webhook_delivery SET status = 'delivered', delivered_at = now(), attempt_count = attempt_count + 1, \
+                 response_status = $1, response_body = $2 \
+                 WHERE webhook_config_id = $3 AND agent_task_id = $4 AND old_status = $5 AND new_status = $6 AND occurred_at = $7",
+            )
+            .bind(outcome.status)
+            .bind(&outcome.body)
+            .bind(config_id)
+            .bind(task_uuid)
+            .bind(old_status)
+            .bind(new_status)
+            .bind(occurred_at)
+            .execute(db_pool)
+            .await;
+        } else {
+            any_pending = true;
+            let delivery_status = if is_final_attempt { "dead_lettered" } else { "pending" };
+            let _ = sqlx::query(
+                "UPDATE webhook_delivery SET attempt_count = attempt_count + 1, last_error = $1, status = $2, \
+                 response_status = $3, response_body = $4 \
+                 WHERE webhook_config_id = $5 AND agent_task_id = $6 AND old_status = $7 AND new_status = $8 AND occurred_at = $9",
+            )
+            .bind(&outcome.error)
+            .bind(delivery_status)
+            .bind(outcome.status)
+            .bind(&outcome.body)
+            .bind(config_id)
+            .bind(task_uuid)
+            .bind(old_status)
+            .bind(new_status)
+            .bind(occurred_at)
+            .execute(db_pool)
+            .await;
+        }
+    }
+
+    if any_pending {
+        HandlerOutcome::Retry(format!("at least one task-status webhook delivery for repo {repo_uuid} is still not delivered"))
     } else {
         HandlerOutcome::Handled
     }

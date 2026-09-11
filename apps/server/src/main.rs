@@ -9352,6 +9352,109 @@ mod tests {
             .unwrap();
     }
 
+    /// task-webhooks 1.3 (REQ-TWH-001/002): a real end-to-end delivery
+    /// through `webhooks::spawn_consumer` -- a webhook subscribed to
+    /// `task_status_changed` actually receives a real, HMAC-signed HTTP
+    /// POST when a task's status changes, and a webhook that never
+    /// subscribed to it (the `push`-only default) receives nothing at
+    /// all, not an empty/filtered delivery. Proves REQ-TWH-001's own
+    /// "opt in, not silently everyone" over the real pipeline, not just
+    /// the SQL filter in isolation.
+    #[tokio::test]
+    async fn webhook_subscribed_to_task_status_changed_is_delivered_while_an_unsubscribed_one_is_not() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("twh-delivery-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+
+        let subscribed_secret = "twh-subscribed-secret";
+        let unsubscribed_secret = "twh-unsubscribed-secret";
+        let subscribed_receiver = spawn_webhook_receiver(subscribed_secret, 0);
+        let unsubscribed_receiver = spawn_webhook_receiver(unsubscribed_secret, 0);
+
+        let (status, subscribed_webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": format!("http://{}/webhook", subscribed_receiver.addr), "secret": subscribed_secret, "events": ["task_status_changed"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{subscribed_webhook}");
+        assert_eq!(subscribed_webhook["events"], serde_json::json!(["task_status_changed"]));
+        let subscribed_webhook_id = subscribed_webhook["id"].as_str().unwrap().to_string();
+
+        // The push-only default -- never told about task_status_changed.
+        let (status, unsubscribed_webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": format!("http://{}/webhook", unsubscribed_receiver.addr), "secret": unsubscribed_secret }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{unsubscribed_webhook}");
+        assert_eq!(unsubscribed_webhook["events"], serde_json::json!(["push"]));
+        let unsubscribed_webhook_id = unsubscribed_webhook["id"].as_str().unwrap().to_string();
+
+        // A fresh group id per test, not the real production literal --
+        // see webhooks::spawn_consumer's own doc.
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "delivery e2e task" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["id"].as_str().unwrap();
+        let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+        drop(_outbox_guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{subscribed_webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                assert_eq!(row["event_type"], serde_json::json!("task_status_changed"));
+                assert_eq!(row["old_status"], serde_json::json!("open"));
+                assert_eq!(row["new_status"], serde_json::json!("in_progress"));
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("subscribed webhook's task_status_changed delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let received = subscribed_receiver.received_bodies.lock().await;
+        // >= 1, not == 1: the already-delivered guard `deliver_task_status`
+        // shares with `deliver_push` is a real, accepted TOCTOU race (see
+        // webhooks.rs's own module doc) -- a genuine Kafka redelivery of
+        // the same message can legitimately produce a second real HTTP
+        // call even once the delivery row itself already reads
+        // `delivered`, the same reasoning the push chaos test above
+        // already accepts for the identical race.
+        assert!(!received.is_empty(), "the subscribed receiver should have gotten at least one real HTTP request: {received:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&received[0]).unwrap();
+        assert_eq!(payload["task_id"], serde_json::json!(task_id));
+        assert_eq!(payload["old_status"], serde_json::json!("open"));
+        assert_eq!(payload["new_status"], serde_json::json!("in_progress"));
+        assert!(payload["openspec"].is_null(), "a plain task's delivered payload must not carry a made-up linkage: {payload}");
+        drop(received);
+
+        let (_, unsubscribed_deliveries) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{unsubscribed_webhook_id}/deliveries")).await;
+        assert_eq!(unsubscribed_deliveries.as_array().unwrap().len(), 0, "an unsubscribed webhook must have no delivery row at all, not a filtered/empty one");
+        assert_eq!(unsubscribed_receiver.received_bodies.lock().await.len(), 0, "the unsubscribed receiver must never have been called");
+    }
+
     /// Polls `drain_once` (global, exactly as the real relay would) until
     /// the given repo's outbox row is marked sent — tolerant of other
     /// concurrently-running tests sharing the same ephemeral database's
