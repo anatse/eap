@@ -590,6 +590,27 @@ export interface AgentRunPolicyEvaluation {
   created_at: string;
 }
 
+/// One `agent_run_policy_evaluation` row still awaiting a human decision,
+/// with enough of its parent run's own context to render a repo-wide
+/// approvals inbox without a second round-trip per row --
+/// `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003).
+export interface PendingAgentRunPolicyEvaluation extends AgentRunPolicyEvaluation {
+  run_harness: string;
+  run_subject: string;
+  run_started_at?: string;
+}
+
+/// `GET /repos/{id}/agent-run-path-policy`'s own response shape --
+/// `repo-scoped-agent-path-policy` task 1.3 (REQ-AEP-002). `source` is
+/// `"repository" | "organization" | "deployment" | "default"`;
+/// `source_org_path` is only set when `source === "organization"`.
+export interface AgentRunPathPolicy {
+  repo_id: string;
+  allowed_path_globs: string[];
+  source: "repository" | "organization" | "deployment" | "default";
+  source_org_path?: string;
+}
+
 export interface ContextPackInfo {
   id: string;
   run_id: string;
@@ -654,7 +675,7 @@ async function apiFetch(path: string): Promise<Response> {
 
 /// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
 /// prior slice only ever needed `apiFetch`'s plain `GET`.
-async function apiMutate(path: string, method: "POST" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
+async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     method,
     headers: {
@@ -1806,6 +1827,47 @@ export async function listAgentRunFeedback(repoId: string, runId: string): Promi
 export async function listAgentRunPolicyEvaluations(repoId: string, runId: string): Promise<AgentRunPolicyEvaluation[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/policy-evaluations`), "GET agent run policy evaluations");
   return (await res.json()) as AgentRunPolicyEvaluation[];
+}
+
+/// `POST /repos/{id}/agent-runs/{run_id}/policy-approvals` -- a human-only
+/// credential approves one `human_gate`/`escalate` policy evaluation on
+/// that run, unblocking its retried action. `repo-scoped-agent-path-
+/// policy` task 1.5 (REQ-AEP-003): the typed client for what used to be a
+/// hand-typed DevTools `fetch()`.
+export async function approveAgentRunPolicy(repoId: string, runId: string, policyEvaluationId: string, reason?: string): Promise<void> {
+  await expectOk(
+    await apiMutate(`/repos/${repoId}/agent-runs/${runId}/policy-approvals`, "POST", { policy_evaluation_id: policyEvaluationId, reason }),
+    "POST agent run policy approval",
+  );
+}
+
+/// `GET /repos/{id}/agent-runs/policy-evaluations/pending` -- every
+/// `human_gate`/`escalate` evaluation across this repository's Agent Runs
+/// with no matching approval yet, oldest first.
+export async function listPendingAgentRunPolicyEvaluations(repoId: string): Promise<PendingAgentRunPolicyEvaluation[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/policy-evaluations/pending`), "GET pending agent run policy evaluations");
+  return (await res.json()) as PendingAgentRunPolicyEvaluation[];
+}
+
+/// `GET /repos/{id}/agent-run-path-policy` -- requires `read` on the repo.
+export async function getAgentRunPathPolicy(repoId: string): Promise<AgentRunPathPolicy> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-run-path-policy`), "GET agent run path policy");
+  return (await res.json()) as AgentRunPathPolicy;
+}
+
+/// `PUT /repos/{id}/agent-run-path-policy` -- requires `admin` on the repo.
+/// `allowedPathGlobs` must be non-empty (the server rejects an empty list).
+export async function setAgentRunPathPolicy(repoId: string, allowedPathGlobs: string[]): Promise<AgentRunPathPolicy> {
+  const res = await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "PUT", { allowed_path_globs: allowedPathGlobs });
+  await expectOk(res, "PUT agent run path policy");
+  return (await res.json()) as AgentRunPathPolicy;
+}
+
+/// `DELETE /repos/{id}/agent-run-path-policy` -- requires `admin` on the
+/// repo. Reverts this repository to the nearest organization/deployment
+/// default.
+export async function clearAgentRunPathPolicy(repoId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "DELETE"), "DELETE agent run path policy");
 }
 
 export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {
