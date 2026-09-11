@@ -977,7 +977,17 @@ impl AgentGateway {
     /// four fixed ones every call site needs regardless of which tool.
     async fn authorize_and_record(&self, parts: &http::request::Parts, claims: &Claims, kind: auth::pat::TokenKind, call: ToolCall<'_>) -> Result<(), McpError> {
         let ToolCall { repo_id, action, tool, path, resource_ref } = call;
-        let meta = ProvenanceMeta { session_id: Self::session_id_header(parts), ..Default::default() };
+        // `agent-call-observability` REQ-AOBS-002's own "a run's timeline
+        // shows both classes of action" scenario needs `agent_run_id` set
+        // on these rows -- found live, verifying task 1.3: a run-scoped
+        // child grant already carries its own bound run in
+        // `claims.agent_scope.agent_run_id` (`crates/auth/src/pat.rs`'s
+        // own `AgentScope`), the same field `validate_agent_run`/
+        // `validate_bound_run` already read elsewhere in this file. No
+        // read-tool's own params need a new `agent_run_id` field for
+        // this -- it was already available at every call site, just
+        // unused here until now.
+        let meta = ProvenanceMeta { session_id: Self::session_id_header(parts), agent_run_id: claims.agent_scope.agent_run_id, ..Default::default() };
         match self.authorize_tool(claims, repo_id, action, tool, path).await {
             Ok(()) => {
                 self.record_provenance(repo_id, &claims.subject, kind, tool, resource_ref, None, &meta).await;

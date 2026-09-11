@@ -22327,6 +22327,65 @@ mod tests {
         assert!(denied_row.1.as_deref().is_some_and(|o| o.starts_with("error: ")), "a denied call must record an error outcome, got {:?}", denied_row.1);
     }
 
+    /// `agent-call-observability` REQ-AOBS-002: found live while verifying
+    /// task 1.3 -- the first cut of task 1.1 recorded a read-only call's
+    /// `agent_provenance` row with `agent_run_id` always `None`, so it
+    /// could never show up in that specific run's own timeline
+    /// (`agent_run_timeline`'s query filters `WHERE agent_run_id = $1`),
+    /// only in the repo-wide `list_agent_activity` view -- silently
+    /// falling short of this requirement's own "a run's timeline shows
+    /// both classes of action" scenario. Fixed by reading the run-scoped
+    /// child grant's own bound run id (`claims.agent_scope.agent_run_id`,
+    /// already set on every grant `create_agent_run` mints) into
+    /// `ProvenanceMeta.agent_run_id` -- no new tool parameter needed, the
+    /// data was already there. This proves the fix, not just the fact
+    /// that a row gets written at all (already covered above).
+    #[tokio::test]
+    async fn a_read_only_call_through_a_run_scoped_grant_appears_in_that_runs_own_timeline() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Read Run Obs Org", common::OrgSlug::new(format!("read_run_obs_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "read-run-obs-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("read-run-obs-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "read-run-obs-agent", "read run obs agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session_id, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "read-run-obs-test" })).await;
+        let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().expect("create_agent_run failed")).unwrap();
+        let grant_bearer = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+
+        let session_id = mcp_initialize(&app).await;
+        let capabilities = mcp_call_tool(&app, &session_id, Some(&grant_bearer), "list_capabilities", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        assert!(capabilities["result"]["structuredContent"].is_object() || capabilities["error"].is_object(), "got {capabilities}");
+
+        let session_id = mcp_initialize(&app).await;
+        let run = mcp_call_tool(&app, &session_id, Some(&bearer), "get_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id })).await;
+        let timeline = run["result"]["structuredContent"]["timeline"].as_array().unwrap_or_else(|| panic!("expected a timeline array, got {run}"));
+        assert!(
+            timeline.iter().any(|entry| entry["action"] == serde_json::json!("list_capabilities")),
+            "the run-scoped list_capabilities call must appear in this exact run's own timeline, got {timeline:?}"
+        );
+    }
+
     /// Pushes a real, tiny, dependency-free Rust crate -- standalone
     /// (no workspace `Cargo.toml`) so a real `rust-analyzer scip` run
     /// against the exported checkout doesn't need to resolve this whole
