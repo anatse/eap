@@ -631,7 +631,15 @@ export interface WebhookConfigInfo {
   url: string;
   created_at: string;
   has_transform: boolean;
+  /// task-webhooks (REQ-TWH-001): which event types this webhook
+  /// receives -- `["push"]` for every webhook registered before this
+  /// field existed.
+  events: WebhookEventType[];
 }
+
+/// task-webhooks: the only two event types a webhook can subscribe to
+/// today (`webhooks.rs::KNOWN_EVENTS`).
+export type WebhookEventType = "push" | "task_status_changed";
 
 /// One row of a webhook's delivery log (`GET
 /// /repos/{id}/webhooks/{webhook_id}/deliveries`). `response_status`/
@@ -639,10 +647,19 @@ export interface WebhookConfigInfo {
 /// that migration, or if every attempt so far failed to even connect.
 export interface WebhookDeliveryInfo {
   id: string;
-  repo: string;
-  ref_name: string;
-  old_oid: string;
-  new_oid: string;
+  /// task-webhooks: `"push"` or `"task_status_changed"` -- which of the
+  /// two column groups below is actually populated for this row.
+  event_type: WebhookEventType;
+  repo?: string;
+  ref_name?: string;
+  old_oid?: string;
+  new_oid?: string;
+  /// task-webhooks (REQ-TWH-002): present only for an `event_type ===
+  /// "task_status_changed"` row.
+  agent_task_id?: string;
+  old_status?: string;
+  new_status?: string;
+  occurred_at?: string;
   status: "pending" | "delivered" | "dead_lettered";
   attempt_count: number;
   last_error?: string;
@@ -1909,9 +1926,10 @@ export async function listWebhooks(repoId: string): Promise<WebhookConfigInfo[]>
 /// `POST /repos/{id}/webhooks` -- `secret` is the raw HMAC signing key,
 /// accepted exactly once and never returned (`webhooks.rs`'s own doc).
 /// `transformWasmBase64` is UI-12's own out-of-scope input (no upload UI
-/// yet) -- always omitted from here.
-export async function createWebhook(repoId: string, url: string, secret: string): Promise<WebhookConfigInfo> {
-  const res = await apiMutate(`/repos/${repoId}/webhooks`, "POST", { url, secret });
+/// yet) -- always omitted from here. `events` omitted (the default,
+/// `["push"]`) when not given -- task-webhooks (REQ-TWH-001).
+export async function createWebhook(repoId: string, url: string, secret: string, events?: WebhookEventType[]): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks`, "POST", { url, secret, ...(events ? { events } : {}) });
   await expectOk(res, "POST webhook");
   return (await res.json()) as WebhookConfigInfo;
 }
@@ -1931,10 +1949,12 @@ export async function listWebhookDeliveries(repoId: string, webhookId: string): 
   return (await res.json()) as WebhookDeliveryInfo[];
 }
 
-/// `PATCH /repos/{id}/webhooks/{webhook_id}` (UI-13, `NF-13`) -- URL-only
-/// edit; the signing secret has its own dedicated rotation call below.
-export async function patchWebhook(repoId: string, webhookId: string, url: string): Promise<WebhookConfigInfo> {
-  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "PATCH", { url });
+/// `PATCH /repos/{id}/webhooks/{webhook_id}` (UI-13, `NF-13`) -- URL and
+/// (task-webhooks, REQ-TWH-001) event subscription; the signing secret
+/// has its own dedicated rotation call below. `events` omitted leaves
+/// the existing subscription untouched (`webhooks.rs`'s own `COALESCE`).
+export async function patchWebhook(repoId: string, webhookId: string, url: string, events?: WebhookEventType[]): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "PATCH", { url, ...(events ? { events } : {}) });
   await expectOk(res, "PATCH webhook");
   return (await res.json()) as WebhookConfigInfo;
 }

@@ -2,13 +2,14 @@ import { useEffect, useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, KeyRound, Pencil, Plus, Trash2, Webhook } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, rotateWebhookSecret, type WebhookConfigInfo } from "@/api";
+import { createWebhook, deleteWebhook, listWebhooks, patchWebhook, rotateWebhookSecret, type WebhookConfigInfo, type WebhookEventType } from "@/api";
 import { WebhookDeliveriesPanel } from "@/components/WebhookDeliveriesPanel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -141,6 +142,7 @@ export function RepoWebhooksPage() {
                       <p className="mt-0.5 text-xs text-muted-foreground">{t("repo_webhooks_page.registered", { date: new Date(hook.created_at).toLocaleString(i18n.language) })}</p>
                     </div>
                   </button>
+                  {hook.events.includes("task_status_changed") && <Badge variant="outline">{t("repo_webhooks_page.task_status_changed_badge")}</Badge>}
                   {hook.has_transform && <Badge variant="outline">{t("repo_webhooks_page.transform")}</Badge>}
                   <Button variant="ghost" size="sm" title={t("repo_webhooks_page.edit_webhook_url")} onClick={() => setEditing(hook)}>
                     <Pencil className="size-3.5" />
@@ -167,6 +169,31 @@ export function RepoWebhooksPage() {
   );
 }
 
+/// task-webhooks (REQ-TWH-001): the two known event types, shared by the
+/// create and edit dialogs below. Not a `<select multiple>` -- two known
+/// values read better as two checkboxes than as a list box.
+function EventsCheckboxes({ events, onChange }: { events: WebhookEventType[]; onChange: (events: WebhookEventType[]) => void }) {
+  const { t } = useTranslation();
+
+  function toggle(event: WebhookEventType) {
+    onChange(events.includes(event) ? events.filter((e) => e !== event) : [...events, event]);
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-xs font-medium text-muted-foreground">{t("repo_webhooks_page.events_label")}</p>
+      <label className="flex items-center gap-2 text-sm">
+        <Checkbox checked={events.includes("push")} onCheckedChange={() => toggle("push")} />
+        {t("repo_webhooks_page.event_push")}
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        <Checkbox checked={events.includes("task_status_changed")} onCheckedChange={() => toggle("task_status_changed")} />
+        {t("repo_webhooks_page.event_task_status_changed")}
+      </label>
+    </div>
+  );
+}
+
 function CreateWebhookDialog({
   repoId,
   open,
@@ -181,6 +208,7 @@ function CreateWebhookDialog({
   const { t } = useTranslation();
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
+  const [events, setEvents] = useState<WebhookEventType[]>(["push"]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -188,9 +216,10 @@ function CreateWebhookDialog({
     setSubmitting(true);
     setError(null);
     try {
-      await createWebhook(repoId, url, secret);
+      await createWebhook(repoId, url, secret, events);
       setUrl("");
       setSecret("");
+      setEvents(["push"]);
       onOpenChange(false);
       await onCreated();
     } catch (e) {
@@ -220,6 +249,7 @@ function CreateWebhookDialog({
             <code>X-Hub-Signature-256</code>
             {t("repo_webhooks_page.create_dialog.secret_notice_suffix")}
           </p>
+          <EventsCheckboxes events={events} onChange={setEvents} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -227,7 +257,7 @@ function CreateWebhookDialog({
           )}
         </div>
         <DialogFooter>
-          <Button onClick={() => void submit()} disabled={submitting || !url.trim() || !secret.trim()}>
+          <Button onClick={() => void submit()} disabled={submitting || !url.trim() || !secret.trim() || events.length === 0}>
             {submitting ? t("repo_webhooks_page.create_dialog.creating") : t("repo_webhooks_page.create_dialog.create")}
           </Button>
         </DialogFooter>
@@ -254,12 +284,14 @@ function EditWebhookDialog({
 }) {
   const { t } = useTranslation();
   const [url, setUrl] = useState("");
+  const [events, setEvents] = useState<WebhookEventType[]>(["push"]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (webhook) {
       setUrl(webhook.url);
+      setEvents(webhook.events);
       setError(null);
     }
   }, [webhook]);
@@ -269,7 +301,7 @@ function EditWebhookDialog({
     setSubmitting(true);
     setError(null);
     try {
-      await patchWebhook(repoId, webhook.id, url.trim());
+      await patchWebhook(repoId, webhook.id, url.trim(), events);
       onOpenChange(false);
       await onUpdated();
     } catch (e) {
@@ -287,6 +319,7 @@ function EditWebhookDialog({
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <Input placeholder={t("repo_webhooks_page.edit_dialog.url_placeholder")} value={url} onChange={(e) => setUrl(e.target.value)} />
+          <EventsCheckboxes events={events} onChange={setEvents} />
           {error && (
             <Alert variant="destructive">
               <AlertDescription>{error}</AlertDescription>
@@ -294,7 +327,7 @@ function EditWebhookDialog({
           )}
         </div>
         <DialogFooter>
-          <Button onClick={() => void submit()} disabled={submitting || !url.trim()}>
+          <Button onClick={() => void submit()} disabled={submitting || !url.trim() || events.length === 0}>
             {submitting ? t("repo_webhooks_page.edit_dialog.saving") : t("repo_webhooks_page.edit_dialog.save")}
           </Button>
         </DialogFooter>

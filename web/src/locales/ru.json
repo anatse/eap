@@ -410,6 +410,10 @@
     "rotate_signing_secret": "Сменить подписывающий секрет",
     "delete_webhook": "Удалить вебхук",
     "no_webhooks": "Вебхуки не настроены.",
+    "events_label": "События",
+    "event_push": "Push",
+    "event_task_status_changed": "Смена статуса задачи",
+    "task_status_changed_badge": "статус задачи",
     "create_dialog": {
       "title": "Новый вебхук",
       "url_placeholder": "https://example.com/hooks/git",
@@ -420,7 +424,7 @@
       "create": "Создать"
     },
     "edit_dialog": {
-      "title": "Изменить URL вебхука",
+      "title": "Изменить вебхук",
       "url_placeholder": "https://example.com/hooks/git",
       "saving": "Сохранение…",
       "save": "Сохранить"
