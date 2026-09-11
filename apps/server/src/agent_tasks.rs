@@ -22,6 +22,7 @@
 //! `AgentTaskRepository::claim`'s own atomic CAS, shared by both surfaces.
 
 use crate::authn;
+use crate::events;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -63,6 +64,62 @@ async fn get_owned(state: &AppState, repo_id: RepoId, task_id: Uuid) -> Result<A
         return Err(Error::NotFound(format!("task {task_id} on repo {repo_id}")));
     }
     Ok(task)
+}
+
+/// task-webhooks (REQ-TWH-002/003): publishes `TaskStatusChanged` to the
+/// outbox after a real transition has already committed -- best-effort,
+/// same convention every other outbox publisher in this codebase follows
+/// (the transition itself must not fail just because this write does).
+async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_status: AgentTaskStatus) {
+    let openspec = match task.spec_change_task_id {
+        Some(sct_id) => resolve_openspec_linkage(&state.db_pool, sct_id).await,
+        None => None,
+    };
+    let event = events::TaskStatusChanged {
+        task_id: task.id.to_string(),
+        repo_id: task.repo_id.as_uuid().to_string(),
+        title: task.title.clone(),
+        old_status: old_status.as_str().to_string(),
+        new_status: task.status.as_str().to_string(),
+        claimed_by: task.claimed_by.clone(),
+        occurred_at: task.updated_at.to_rfc3339(),
+        openspec,
+    };
+    let payload = match serde_json::to_value(&event) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, task_id = %task.id, "failed to serialize task_status_changed event");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query("INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)")
+        .bind(task.repo_id.as_uuid())
+        .bind(events::TASK_STATUS_CHANGED_TOPIC)
+        .bind(task.id.to_string())
+        .bind(payload)
+        .execute(&state.db_pool)
+        .await
+    {
+        tracing::error!(error = %e, task_id = %task.id, "failed to record task_status_changed event in the outbox");
+    }
+}
+
+/// Resolves the same identifying info `RepoSpecPage.tsx` already shows
+/// from the spec side (REQ-TWH-003) -- change slug plus the originating
+/// requirement line's own section/number/text, not a bare id a receiver
+/// would otherwise have to resolve itself.
+async fn resolve_openspec_linkage(pool: &sqlx::PgPool, spec_change_task_id: Uuid) -> Option<events::TaskOpenSpecLinkage> {
+    let row: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT sc.slug, sct.section, sct.number, sct.text \
+         FROM spec_change_task sct JOIN spec_change sc ON sc.id = sct.spec_change_id \
+         WHERE sct.id = $1",
+    )
+    .bind(spec_change_task_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(change_slug, section, number, text)| events::TaskOpenSpecLinkage { change_slug, section, number, text })
 }
 
 #[derive(Debug, Serialize)]
@@ -260,11 +317,15 @@ pub async fn claim_task(State(state): State<AppState>, headers: HeaderMap, Path(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
-    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
     match state.agent_tasks.claim(task_id, &claims.subject).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -277,11 +338,15 @@ pub async fn release_task(State(state): State<AppState>, headers: HeaderMap, Pat
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
-    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
     match state.agent_tasks.release(task_id, &claims.subject).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -294,11 +359,15 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
-    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
     match state.agent_tasks.complete(task_id, &claims.subject).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -314,11 +383,15 @@ pub async fn cancel_task(State(state): State<AppState>, headers: HeaderMap, Path
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
         return response;
     }
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
-    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
     match state.agent_tasks.cancel(task_id).await {
-        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

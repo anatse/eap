@@ -1467,6 +1467,50 @@ impl AgentGateway {
         }
     }
 
+    /// task-webhooks (REQ-TWH-002/003): publishes `task-status-changed`
+    /// through the same generic outbox writer as `record_feedback_event`
+    /// above -- built independently from `apps/server::events::
+    /// TaskStatusChanged`'s own construction (same field shape, no shared
+    /// code) for the identical crate-boundary reason that doc already
+    /// gives: this crate cannot depend on `apps/server`.
+    async fn publish_task_status_changed(&self, task: &metadata::AgentTask, old_status: metadata::AgentTaskStatus) {
+        let openspec = match task.spec_change_task_id {
+            Some(sct_id) => self.resolve_openspec_linkage(sct_id).await,
+            None => None,
+        };
+        let payload = serde_json::json!({
+            "task_id": task.id.to_string(),
+            "repo_id": task.repo_id.as_uuid().to_string(),
+            "title": task.title,
+            "old_status": old_status.as_str(),
+            "new_status": task.status.as_str(),
+            "claimed_by": task.claimed_by,
+            "occurred_at": task.updated_at.to_rfc3339(),
+            "openspec": openspec,
+        });
+        self.record_feedback_event(task.repo_id, "task-status-changed", &task.id.to_string(), payload).await;
+    }
+
+    /// Resolves the same identifying info `RepoSpecPage.tsx` already
+    /// shows from the spec side (REQ-TWH-003) -- change slug plus the
+    /// originating requirement line's own section/number/text, not a
+    /// bare id a receiver would otherwise have to resolve itself.
+    async fn resolve_openspec_linkage(&self, spec_change_task_id: Uuid) -> Option<serde_json::Value> {
+        let row: Option<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT sc.slug, sct.section, sct.number, sct.text \
+             FROM spec_change_task sct JOIN spec_change sc ON sc.id = sct.spec_change_id \
+             WHERE sct.id = $1",
+        )
+        .bind(spec_change_task_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .ok()
+        .flatten();
+        row.map(|(change_slug, section, number, text)| {
+            serde_json::json!({ "change_slug": change_slug, "section": section, "number": number, "text": text })
+        })
+    }
+
     /// Validates the optional specification origin supplied by a write tool.
     /// Both ids are required together and must already be the adopted pair
     /// for this repository; callers cannot attach an unrelated task merely
@@ -8762,9 +8806,10 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "claim_task", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
+        let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        self.publish_task_status_changed(&task, existing.status).await;
         Ok(Json(task.into()))
     }
 
@@ -8776,9 +8821,10 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "release_task", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
+        let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        self.publish_task_status_changed(&task, existing.status).await;
         Ok(Json(task.into()))
     }
 
@@ -8792,9 +8838,10 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "complete_task", path: None, resource_ref: "" }).await?;
-        self.owned_task(repo_id, params.task_id).await?;
+        let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        self.publish_task_status_changed(&task, existing.status).await;
         Ok(Json(task.into()))
     }
 }
