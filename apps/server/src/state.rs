@@ -57,6 +57,17 @@ pub struct AppState {
     /// 1.10/1.11). A separate trait for the same reason `branch_protection`
     /// is one.
     pub working_agreement: Arc<dyn WorkingAgreementDeclarationRepository>,
+    /// `agent_run_path_policy` rows (`repo-scoped-agent-path-policy` task
+    /// 1.3, REQ-AEP-002): a repository's own override of the Agent Run
+    /// path-glob allowlist `agentgw::AgentGateway` otherwise falls back to
+    /// `agent_run_path_policy_config` for (below). Written through
+    /// `agent_run_path_policy.rs`'s REST handlers; read both there (for the
+    /// GET route's "effective value" answer) and by `agentgw` itself
+    /// (constructed ad-hoc from `db_pool` there, mirroring
+    /// `agent_write_trace_policy`'s own access pattern -- this field exists
+    /// for `apps/server`'s own REST surface, not because `agentgw` needs it
+    /// injected).
+    pub agent_run_path_policy: Arc<dyn metadata::AgentRunPathPolicyRepository>,
     /// `repo_star` rows (backlog item 2) — who starred which repository;
     /// a separate trait for the same reason `branch_protection` is one
     /// rather than living on `metadata` directly.
