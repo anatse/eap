@@ -1349,13 +1349,32 @@ impl SpecStore {
     /// without loading every change's full task list.
     pub async fn get_changes(&self, system_id: Uuid) -> Result<Vec<StoredChangeSummary>> {
         type ChangeSummaryRow = (Uuid, String, Option<String>, String, Option<DateTime<Utc>>, i64, i64, i64);
+        // `t.done` is a one-shot snapshot of the `tasks.md` checkbox taken
+        // at import time and never updated afterward -- once a task is
+        // adopted (`adopt_spec_change`), its real progress lives in
+        // `agent_task.status`, updated live by `claim_task`/`complete_task`.
+        // Found live (user-reported, 2026-09-11): a change's own summary
+        // kept reporting "0 of 8, not started" while its adopted-task list
+        // (sourced from `agent_task` directly, `get_spec_change_tasks`)
+        // correctly showed progress -- the two views read different
+        // columns for the same fact. A checklist item counts as completed
+        // here only once *every* repository it was adopted into reports it
+        // `done` (`bool_and`); one never adopted anywhere still counts
+        // toward `task_count` but never `completed_task_count`, matching
+        // "listed, not yet started" rather than silently vanishing.
         let rows: Vec<ChangeSummaryRow> = sqlx::query_as(
             "SELECT c.repo_id, c.slug, c.title, c.created_from_sha, c.archived_at, \
                     COUNT(DISTINCT d.id), COUNT(DISTINCT t.id), \
-                    COUNT(DISTINCT t.id) FILTER (WHERE t.done) \
+                    COUNT(DISTINCT t.id) FILTER (WHERE at_done.all_done) \
              FROM spec_change c \
              LEFT JOIN spec_change_delta d ON d.spec_change_id = c.id \
              LEFT JOIN spec_change_task t ON t.spec_change_id = c.id \
+             LEFT JOIN ( \
+                 SELECT spec_change_task_id, bool_and(status = 'done') AS all_done \
+                 FROM agent_task \
+                 WHERE spec_change_task_id IS NOT NULL \
+                 GROUP BY spec_change_task_id \
+             ) at_done ON at_done.spec_change_task_id = t.id \
              WHERE c.system_id = $1 \
              GROUP BY c.id, c.slug, c.title, c.created_from_sha, c.archived_at \
              ORDER BY c.slug",
@@ -1418,8 +1437,23 @@ impl SpecStore {
             .collect();
 
         type TaskRow = (Uuid, Option<String>, Option<String>, String, bool, i32);
+        // Same fix as `get_changes`'s own `completed_task_count` above:
+        // `done` here must reflect live `agent_task.status`, not the
+        // one-shot `tasks.md` checkbox snapshot -- this is exactly what
+        // fed the detail view's own progress banner
+        // (`RepoSpecPage.tsx`'s `doneTasks = detail.tasks.filter(t =>
+        // t.done)`), so leaving `t.done` unjoined here would have fixed
+        // the list summary while leaving the detail banner still wrong.
         let task_rows: Vec<TaskRow> = sqlx::query_as(
-            "SELECT id, section, number, text, done, position FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position",
+            "SELECT t.id, t.section, t.number, t.text, COALESCE(at_done.all_done, false), t.position \
+             FROM spec_change_task t \
+             LEFT JOIN ( \
+                 SELECT spec_change_task_id, bool_and(status = 'done') AS all_done \
+                 FROM agent_task \
+                 WHERE spec_change_task_id IS NOT NULL \
+                 GROUP BY spec_change_task_id \
+             ) at_done ON at_done.spec_change_task_id = t.id \
+             WHERE t.spec_change_id = $1 ORDER BY t.position",
         )
         .bind(id)
         .fetch_all(&self.db_pool)
@@ -2072,5 +2106,99 @@ mod tests {
         let row = store.list_repository_changes(system_id, "lifecycle-test").await.unwrap().pop().unwrap();
         assert_eq!(row.id, repository_change_id);
         assert_eq!(row.status, RepositoryChangeStatus::InProgress);
+    }
+
+    /// User-reported (2026-09-11): a change's own list-page summary and its
+    /// detail-page progress banner both kept reporting "0 of N, not
+    /// started" for a change whose adopted tasks were genuinely in
+    /// progress/done. Root cause: both read `spec_change_task.done`, a
+    /// one-shot snapshot of the `tasks.md` checkbox taken at import time
+    /// and never updated again -- real progress lives in
+    /// `agent_task.status`, live-updated by `claim_task`/`complete_task`.
+    /// This proves `get_changes`/`get_change` now derive "done" from the
+    /// adopted task's own status instead, even though the stale
+    /// `spec_change_task.done` column is left `false` on purpose here, to
+    /// prove the fix isn't just coincidentally reading the right value.
+    #[tokio::test]
+    async fn task_progress_reflects_live_agent_task_status_not_the_stale_markdown_checkbox() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("progress-{repo_id}"))
+            .bind(format!("/tmp/progress-{repo_id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'spec-sha')")
+            .bind(repo_id.as_uuid())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'progress-test', 'spec-sha')")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let done_task_id = Uuid::new_v4();
+        let open_task_id = Uuid::new_v4();
+        for (task_id, position) in [(done_task_id, 0), (open_task_id, 1)] {
+            sqlx::query(
+                "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+                 VALUES ($1, $2, 'Задачи', $3, 'A task', false, $4)",
+            )
+            .bind(task_id)
+            .bind(spec_change_id)
+            .bind(format!("1.{position}"))
+            .bind(position)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_task (id, repo_id, title, status, priority, completed_at, author_subject, spec_change_task_id, repository_change_id) \
+             VALUES (gen_random_uuid(), $1, 'Done task', 'done', 'normal', now(), 'agent-test', $2, $3)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(done_task_id)
+        .bind(repository_change_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_task (id, repo_id, title, status, priority, author_subject, spec_change_task_id, repository_change_id) \
+             VALUES (gen_random_uuid(), $1, 'Open task', 'in_progress', 'normal', 'agent-test', $2, $3)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(open_task_id)
+        .bind(repository_change_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let store = SpecStore::new(pool.clone());
+
+        let summary = store.get_changes(system_id).await.unwrap().into_iter().find(|c| c.slug == "progress-test").unwrap();
+        assert_eq!(summary.task_count, 2, "{summary:?}");
+        assert_eq!(summary.completed_task_count, 1, "only the adopted-and-done task should count, despite spec_change_task.done being false for both: {summary:?}");
+
+        let detail = store.get_change(system_id, "progress-test").await.unwrap().unwrap();
+        let done = detail.tasks.iter().find(|t| t.id == Some(done_task_id)).unwrap();
+        let open = detail.tasks.iter().find(|t| t.id == Some(open_task_id)).unwrap();
+        assert!(done.done, "the done adopted task must report done=true even though its own spec_change_task.done row is false");
+        assert!(!open.done, "the in_progress adopted task must not report done=true");
     }
 }
