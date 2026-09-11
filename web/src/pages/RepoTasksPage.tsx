@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
@@ -244,6 +244,11 @@ export function RepoTasksPage() {
                       <CircleX className="size-3.5" />
                     </Button>
                   )}
+                  <Button variant="ghost" size="sm" title={t("repo_tasks_page.view_activity")} asChild>
+                    <Link to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(task.id)}`}>
+                      <Activity className="size-3.5" />
+                    </Link>
+                  </Button>
                   <Button variant="ghost" size="sm" title={t("repo_tasks_page.edit")} onClick={() => setEditing(task)}>
                     <Pencil className="size-3.5" />
                   </Button>

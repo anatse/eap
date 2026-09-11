@@ -264,6 +264,7 @@ export function AgentActivityPage() {
                       <RunListItem
                         key={run.id}
                         run={run}
+                        entries={entries}
                         selected={selection?.kind === "run" && selection.id === run.id}
                         currentUser={currentUser}
                         t={t}
@@ -342,14 +343,37 @@ function entrySearchText(entry: AgentActivityEntry, currentUser: CurrentUser | n
     .toLowerCase();
 }
 
+/// Most runs never get an explicit `transition_agent_run(summary=...)`
+/// call before finishing -- `propose_file_change`/`open_merge_request`/
+/// `complete_task` don't set it either, so `run.summary` is NULL far more
+/// often than not. User-reported (2026-09-11): every such run showed the
+/// same uninformative placeholder even though real, descriptive data
+/// already exists for it elsewhere (a recorded decision's own title, or
+/// simply which actions it took). Prefer that real data over the generic
+/// placeholder, which is now reserved for the genuinely-empty case: a run
+/// with no summary and no actions yet.
+function synthesizeRunSummary(run: AgentRunInfo, entries: AgentActivityEntry[], t: (key: string, options?: Record<string, unknown>) => string): string {
+  if (run.summary) return run.summary;
+  const ownEntries = entries.filter((entry) => entry.agent_run_id === run.id);
+  const latestDecision = [...ownEntries].reverse().find((entry) => entry.decision_title);
+  if (latestDecision?.decision_title) return latestDecision.decision_title;
+  if (ownEntries.length > 0) {
+    const distinctActions = [...new Set(ownEntries.map((entry) => actionTitle(t, entry.action)))];
+    return t("agent_activity_page.run_summary_from_actions", { actions: distinctActions.join(", ") });
+  }
+  return t("agent_activity_page.run_without_summary");
+}
+
 function RunListItem({
   run,
+  entries,
   selected,
   currentUser,
   t,
   onSelect,
 }: {
   run: AgentRunInfo;
+  entries: AgentActivityEntry[];
   selected: boolean;
   currentUser: CurrentUser | null;
   t: (key: string, options?: Record<string, unknown>) => string;
@@ -370,7 +394,7 @@ function RunListItem({
           <span className="truncate font-medium">{actor}</span>
           <Badge variant="outline" className="shrink-0 text-[10px]">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
         </div>
-        <p className="mt-0.5 truncate text-xs text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
       </div>
     </button>
   );
@@ -471,7 +495,7 @@ function RunDetail({
         <TokenKindBadge kind={run.token_kind} />
         <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
       </div>
-      <p className="mt-1 text-sm text-muted-foreground">{run.summary ?? t("agent_activity_page.run_without_summary")}</p>
+      <p className="mt-1 text-sm text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
       <p className="mt-2 text-xs text-muted-foreground">{t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}</p>
       {run.context_pack_id && (
         <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 p-2 text-xs">
