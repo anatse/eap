@@ -1763,7 +1763,7 @@ impl AgentGateway {
             if matches!(verdict, "human_gate" | "escalate")
                 && let Ok(run) = self.agent_runs.get(agent_run_id).await
                 && run.status == AgentRunStatus::Running
-                && let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None).await
+                && let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None, &metadata::AgentRunUsageReport::default()).await
             {
                 tracing::warn!(%error, %agent_run_id, "policy gate was recorded but Agent Run could not enter waiting_human");
             }
@@ -4656,6 +4656,16 @@ pub struct TransitionAgentRunParams {
     pub status: String,
     #[serde(default)] pub summary: Option<String>,
     #[serde(default)] pub outcome: Option<String>,
+    /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own
+    /// self-report of what this run cost -- the server cannot compute
+    /// this itself. All four optional; `COALESCE`d onto the run rather
+    /// than overwritten, so a later transition that omits them doesn't
+    /// erase an earlier report (see `metadata::AgentRunUsageReport`'s own
+    /// doc).
+    #[serde(default)] pub input_tokens: Option<i64>,
+    #[serde(default)] pub output_tokens: Option<i64>,
+    #[serde(default)] pub reported_cost_micros: Option<i64>,
+    #[serde(default)] pub usage_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -8086,7 +8096,7 @@ impl AgentGateway {
         ).await {
             Ok(grant) => grant,
             Err(error) => {
-                let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("failed to mint the run-scoped grant"), Some("grant_creation_failed")).await;
+                let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("failed to mint the run-scoped grant"), Some("grant_creation_failed"), &metadata::AgentRunUsageReport::default()).await;
                 return Err(McpError::internal_error(format!("failed to mint agent run grant: {error}"), None));
             }
         };
@@ -8177,7 +8187,13 @@ impl AgentGateway {
         }
         Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
         let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
-        let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
+        let usage = metadata::AgentRunUsageReport {
+            input_tokens: params.input_tokens,
+            output_tokens: params.output_tokens,
+            reported_cost_micros: params.reported_cost_micros,
+            usage_source: params.usage_source.clone(),
+        };
+        let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
         if next.is_terminal()
             && let Some(grant_id) = run.grant_id
         {

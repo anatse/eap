@@ -132,6 +132,23 @@ pub struct NewAgentRun {
     pub model_id: Option<String>,
 }
 
+/// `agent-run-usage-reporting` (REQ-AOBS-003): a harness's own self-report
+/// of what one Agent Run cost -- the server has no way to compute this
+/// itself (tokenizer, prompt caching, and tool-definition context overhead
+/// are all harness-side facts it never sees). Grouped into one struct
+/// rather than four more parameters on `transition`, both because
+/// `clippy::too_many_arguments` would flag it and because it's one
+/// logical unit: a harness either has real numbers to report or it
+/// doesn't, and passing `&AgentRunUsageReport::default()` reads more
+/// clearly at a call site than four `None`s.
+#[derive(Debug, Clone, Default)]
+pub struct AgentRunUsageReport {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub reported_cost_micros: Option<i64>,
+    pub usage_source: Option<String>,
+}
+
 #[async_trait]
 pub trait AgentRunRepository: Send + Sync {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun>;
@@ -139,6 +156,11 @@ pub trait AgentRunRepository: Send + Sync {
     async fn set_context_pack_id(&self, id: Uuid, subject: &str, context_pack_id: Uuid) -> Result<AgentRun>;
     async fn get(&self, id: Uuid) -> Result<AgentRun>;
     async fn list_for_repo(&self, repo_id: RepoId, limit: i64) -> Result<Vec<AgentRun>>;
+    /// `usage`'s own fields `COALESCE` onto the run the same way
+    /// `summary`/`outcome` already do -- a later transition that doesn't
+    /// report usage must not erase an earlier one that did, since final
+    /// numbers are typically only known at the run's own terminal
+    /// transition, not every intermediate one.
     async fn transition(
         &self,
         id: Uuid,
@@ -146,6 +168,7 @@ pub trait AgentRunRepository: Send + Sync {
         next: AgentRunStatus,
         summary: Option<&str>,
         outcome: Option<&str>,
+        usage: &AgentRunUsageReport,
     ) -> Result<AgentRun>;
 }
 
@@ -294,6 +317,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         next: AgentRunStatus,
         summary: Option<&str>,
         outcome: Option<&str>,
+        usage: &AgentRunUsageReport,
     ) -> Result<AgentRun> {
         let current = self.get(id).await?;
         if current.subject != subject {
@@ -309,7 +333,12 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             )));
         }
         let query = format!(
-            "UPDATE agent_run SET status = $3, summary = COALESCE($4, summary), outcome = COALESCE($5, outcome), started_at = CASE WHEN $3 = 'running' AND started_at IS NULL THEN now() ELSE started_at END, finished_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled', 'timed_out') THEN now() ELSE finished_at END, updated_at = now() WHERE id = $1 AND subject = $2 AND status = $6 RETURNING {RUN_COLUMNS}"
+            "UPDATE agent_run SET status = $3, summary = COALESCE($4, summary), outcome = COALESCE($5, outcome), \
+             input_tokens = COALESCE($7, input_tokens), output_tokens = COALESCE($8, output_tokens), \
+             reported_cost_micros = COALESCE($9, reported_cost_micros), usage_source = COALESCE($10, usage_source), \
+             started_at = CASE WHEN $3 = 'running' AND started_at IS NULL THEN now() ELSE started_at END, \
+             finished_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled', 'timed_out') THEN now() ELSE finished_at END, \
+             updated_at = now() WHERE id = $1 AND subject = $2 AND status = $6 RETURNING {RUN_COLUMNS}"
         );
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
@@ -318,6 +347,10 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(summary)
             .bind(outcome)
             .bind(current.status.as_str())
+            .bind(usage.input_tokens)
+            .bind(usage.output_tokens)
+            .bind(usage.reported_cost_micros)
+            .bind(&usage.usage_source)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -329,7 +362,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentRunRepository, AgentRunStatus, NewAgentRun, PostgresAgentRunRepository};
+    use super::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
     use common::{Error, RepoId};
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -404,6 +437,7 @@ mod tests {
                 AgentRunStatus::Running,
                 Some("started"),
                 None,
+                &AgentRunUsageReport::default(),
             )
             .await
             .unwrap();
@@ -416,6 +450,7 @@ mod tests {
                 AgentRunStatus::WaitingFeedback,
                 None,
                 None,
+                &AgentRunUsageReport::default(),
             )
             .await
             .unwrap_err();
@@ -431,17 +466,21 @@ mod tests {
                 AgentRunStatus::WaitingFeedback,
                 Some("need review"),
                 None,
+                &AgentRunUsageReport::default(),
             )
             .await
             .unwrap();
         assert_eq!(waiting.summary.as_deref(), Some("need review"));
 
         let resumed = repository
-            .transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None)
+            .transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default())
             .await
             .unwrap();
         assert_eq!(resumed.status, AgentRunStatus::Running);
 
+        // `agent-run-usage-reporting` (REQ-AOBS-003): a real usage report
+        // on the terminal transition persists, proving the COALESCE wiring
+        // actually reaches these four columns, not just compiles.
         let completed = repository
             .transition(
                 run_id,
@@ -449,14 +488,22 @@ mod tests {
                 AgentRunStatus::Completed,
                 None,
                 Some("verified"),
+                &AgentRunUsageReport { input_tokens: Some(1234), output_tokens: Some(567), reported_cost_micros: Some(89), usage_source: Some("claude-code-cli".to_string()) },
             )
             .await
             .unwrap();
         assert!(completed.finished_at.is_some());
         assert_eq!(completed.outcome.as_deref(), Some("verified"));
+        assert_eq!(completed.input_tokens, Some(1234));
+        assert_eq!(completed.output_tokens, Some(567));
+        assert_eq!(completed.reported_cost_micros, Some(89));
+        assert_eq!(completed.usage_source.as_deref(), Some("claude-code-cli"));
 
+        // A later transition that reports no usage must not erase what
+        // the terminal one above already recorded -- design.md's own
+        // Развилка 2.
         let reopen = repository
-            .transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None)
+            .transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default())
             .await
             .unwrap_err();
         assert!(matches!(reopen, Error::Conflict(_)), "got {reopen:?}");
@@ -464,5 +511,46 @@ mod tests {
             repository.get(run_id).await.unwrap().status,
             AgentRunStatus::Completed
         );
+    }
+
+    /// `agent-run-usage-reporting` (REQ-AOBS-003), design.md Развилка 2:
+    /// a run can transition several times before reaching a terminal
+    /// status, and final usage numbers are typically only known at that
+    /// terminal transition -- an intermediate transition that reports no
+    /// usage must not wipe out what an earlier one already recorded.
+    /// Uses a non-terminal round trip (`Running` -> `WaitingFeedback` ->
+    /// `Running` again), unlike the lifecycle test above which can only
+    /// prove usage persists once, on its own terminal transition.
+    #[tokio::test]
+    async fn a_later_transition_without_usage_does_not_erase_an_earlier_reported_value() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let run_id = Uuid::new_v4();
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        repository
+            .create(NewAgentRun { id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None, subject: "agent-pilot".to_string(), token_kind: "agent".to_string(), harness: "claude".to_string(), provider: None, model_id: None })
+            .await
+            .unwrap();
+
+        let running = repository
+            .transition(
+                run_id,
+                "agent-pilot",
+                AgentRunStatus::Running,
+                None,
+                None,
+                &AgentRunUsageReport { input_tokens: Some(100), output_tokens: Some(50), reported_cost_micros: None, usage_source: Some("claude-code-cli".to_string()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(running.input_tokens, Some(100));
+
+        let waiting = repository.transition(run_id, "agent-pilot", AgentRunStatus::WaitingFeedback, None, None, &AgentRunUsageReport::default()).await.unwrap();
+        assert_eq!(waiting.input_tokens, Some(100), "a transition reporting no usage must not erase the earlier reported value");
+        assert_eq!(waiting.output_tokens, Some(50));
+        assert_eq!(waiting.usage_source.as_deref(), Some("claude-code-cli"));
+
+        let resumed = repository.transition(run_id, "agent-pilot", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default()).await.unwrap();
+        assert_eq!(resumed.input_tokens, Some(100), "still not erased after a second usage-less transition");
     }
 }

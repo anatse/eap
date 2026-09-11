@@ -22386,6 +22386,96 @@ mod tests {
         );
     }
 
+    /// `agent-run-usage-reporting` (REQ-AOBS-003): a harness reports its
+    /// own usage on `transition_agent_run` (both MCP and REST), the
+    /// values persist, and a later transition that omits them does not
+    /// erase what an earlier one reported -- the same `COALESCE`
+    /// contract `crates/metadata/src/agent_run.rs`'s own unit tests
+    /// already prove at the repository layer, proven here end to end
+    /// through the real MCP and REST surfaces a harness actually calls.
+    #[tokio::test]
+    async fn transition_agent_run_records_self_reported_usage_over_mcp_and_rest_without_erasure() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Usage Report Org", common::OrgSlug::new(format!("usage_report_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "usage-report-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("usage-report-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "usage-report-agent", "usage report agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &session_id, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "usage-report-test" })).await;
+        let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().expect("create_agent_run failed")).unwrap();
+        let grant_bearer = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+
+        // Transition to `running`, self-reporting usage in the same call.
+        let session_id = mcp_initialize(&app).await;
+        let running = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running",
+                "input_tokens": 1000, "output_tokens": 250, "reported_cost_micros": 4200, "usage_source": "claude-code-cli",
+            }),
+        )
+        .await;
+        assert_eq!(running["result"]["structuredContent"]["input_tokens"], serde_json::json!(1000), "got {running}");
+        assert_eq!(running["result"]["structuredContent"]["output_tokens"], serde_json::json!(250));
+        assert_eq!(running["result"]["structuredContent"]["reported_cost_micros"], serde_json::json!(4200));
+        assert_eq!(running["result"]["structuredContent"]["usage_source"], serde_json::json!("claude-code-cli"));
+
+        // A later transition that reports no usage must not erase it.
+        let session_id = mcp_initialize(&app).await;
+        let waiting = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&grant_bearer),
+            "transition_agent_run",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "waiting_feedback" }),
+        )
+        .await;
+        assert_eq!(waiting["result"]["structuredContent"]["input_tokens"], serde_json::json!(1000), "a usage-less transition must not erase the earlier reported value, got {waiting}");
+        assert_eq!(waiting["result"]["structuredContent"]["usage_source"], serde_json::json!("claude-code-cli"));
+
+        // The REST route mirrors the same contract -- resume, then report
+        // fresh usage on the terminal transition through REST this time.
+        let rest_bearer = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let (status, resumed) = post_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"), serde_json::json!({ "status": "running" })).await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["input_tokens"], serde_json::json!(1000), "resuming with no usage fields over REST must not erase the earlier MCP-reported value either, got {resumed}");
+
+        let (status, completed) = post_json_as(
+            &app,
+            Some(&rest_bearer),
+            &format!("/repos/{repo_id}/agent-runs/{run_id}/transition"),
+            serde_json::json!({ "status": "completed", "input_tokens": 5000, "output_tokens": 1200, "usage_source": "claude-code-cli" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        assert_eq!(completed["input_tokens"], serde_json::json!(5000), "REST's own usage report must overwrite the earlier MCP-reported value when actually provided, got {completed}");
+        assert_eq!(completed["output_tokens"], serde_json::json!(1200));
+    }
+
     /// Pushes a real, tiny, dependency-free Rust crate -- standalone
     /// (no workspace `Cargo.toml`) so a real `rust-analyzer scip` run
     /// against the exported checkout doesn't need to resolve this whole
