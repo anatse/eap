@@ -221,6 +221,18 @@ pub struct TransitionAgentRunRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub outcome: Option<String>,
+    /// `agent-run-usage-reporting` (REQ-AOBS-003): see
+    /// `agentgw::TransitionAgentRunParams`'s own doc for the identical
+    /// MCP-side fields this mirrors -- REST and MCP report usage the same
+    /// way, `COALESCE`d onto the run, never overwritten by an omission.
+    #[serde(default)]
+    pub input_tokens: Option<i64>,
+    #[serde(default)]
+    pub output_tokens: Option<i64>,
+    #[serde(default)]
+    pub reported_cost_micros: Option<i64>,
+    #[serde(default)]
+    pub usage_source: Option<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -734,6 +746,12 @@ pub async fn transition_agent_run(
     if let Err(error) = get_owned(&state, repo_id, run_id).await {
         return error_response(error);
     }
+    let usage = metadata::AgentRunUsageReport {
+        input_tokens: request.input_tokens,
+        output_tokens: request.output_tokens,
+        reported_cost_micros: request.reported_cost_micros,
+        usage_source: request.usage_source.clone(),
+    };
     match state
         .agent_runs
         .transition(
@@ -742,6 +760,7 @@ pub async fn transition_agent_run(
             status,
             request.summary.as_deref(),
             request.outcome.as_deref(),
+            &usage,
         )
         .await
     {

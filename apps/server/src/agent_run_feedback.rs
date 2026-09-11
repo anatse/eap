@@ -160,6 +160,7 @@ async fn handle(
                     AgentRunStatus::WaitingFeedback,
                     Some(&summary),
                     None,
+                    &metadata::AgentRunUsageReport::default(),
                 )
                 .await
             {

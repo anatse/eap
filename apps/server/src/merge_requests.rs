@@ -771,7 +771,7 @@ async fn reconcile_one_agent_run(state: &AppState, run_id: Uuid) {
     let resumed = if run.status == AgentRunStatus::WaitingFeedback {
         match state
             .agent_runs
-            .transition(run_id, &subject, AgentRunStatus::Running, Some("Feedback received: every merge request this run opened reached a terminal state."), None)
+            .transition(run_id, &subject, AgentRunStatus::Running, Some("Feedback received: every merge request this run opened reached a terminal state."), None, &metadata::AgentRunUsageReport::default())
             .await
         {
             Ok(r) => r,
@@ -785,7 +785,7 @@ async fn reconcile_one_agent_run(state: &AppState, run_id: Uuid) {
     };
     if let Err(e) = state
         .agent_runs
-        .transition(run_id, &resumed.subject, AgentRunStatus::Completed, Some("Auto-completed: every merge request this run opened has reached a terminal state (merged/closed)."), Some("completed"))
+        .transition(run_id, &resumed.subject, AgentRunStatus::Completed, Some("Auto-completed: every merge request this run opened has reached a terminal state (merged/closed)."), Some("completed"), &metadata::AgentRunUsageReport::default())
         .await
     {
         tracing::error!(error = %e, run_id = %run_id, "failed to auto-complete agent run during merge-request reconciliation");
