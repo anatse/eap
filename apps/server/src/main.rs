@@ -9253,6 +9253,105 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "the correct (repo, webhook) pairing should still work");
     }
 
+    /// task-webhooks 1.1: proves the new `webhook_delivery` task-status
+    /// shape and `webhook_config.events` allowed-values list are enforced
+    /// by real Postgres constraints, not merely present in the migration
+    /// file -- a real insert against a real database, not a reading of the
+    /// SQL.
+    #[tokio::test]
+    async fn webhook_delivery_task_status_shape_and_events_column_are_enforced_by_real_constraints() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let app = build_app(state.clone());
+
+        let (_, repo) = post_json_as(&app, Some(&alice), "/repos", serde_json::json!({ "path": format!("twhschema-{}", Uuid::new_v4().simple()) })).await;
+        let repo_id = repo["id"].as_str().unwrap();
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "secret": "s" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let webhook_config_id = Uuid::parse_str(webhook["id"].as_str().unwrap()).unwrap();
+        let repo_uuid = Uuid::parse_str(repo_id).unwrap();
+
+        // events defaults to {push} for a webhook created before this column mattered.
+        let events: Vec<String> = sqlx::query_scalar("SELECT events FROM webhook_config WHERE id = $1").bind(webhook_config_id).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(events, vec!["push".to_string()]);
+
+        // An invalid event name is rejected by the CHECK, not silently accepted.
+        let bad_events = sqlx::query("UPDATE webhook_config SET events = ARRAY['not_a_real_event'] WHERE id = $1").bind(webhook_config_id).execute(&state.db_pool).await;
+        assert!(bad_events.is_err(), "an unrecognized event name should violate webhook_config_events_valid_chk");
+
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'schema shape test task', 'alice')")
+            .bind(task_id)
+            .bind(repo_uuid)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+
+        let occurred_at = chrono::Utc::now();
+
+        // A valid task_status_changed row is accepted.
+        sqlx::query(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
+             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
+        )
+        .bind(webhook_config_id)
+        .bind(task_id)
+        .bind(occurred_at)
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        // A mixed shape (task_status_changed carrying push-shaped columns instead) is rejected.
+        let mixed = sqlx::query(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, repo, ref_name, old_oid, new_oid) \
+             VALUES ($1, 'task_status_changed', 'r', 'refs/heads/main', 'a', 'b')",
+        )
+        .bind(webhook_config_id)
+        .execute(&state.db_pool)
+        .await;
+        assert!(mixed.is_err(), "a task_status_changed row carrying push-shaped columns should violate webhook_delivery_event_shape_chk");
+
+        // The same (webhook, task, transition, moment) can't be inserted twice.
+        let dup = sqlx::query(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
+             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
+        )
+        .bind(webhook_config_id)
+        .bind(task_id)
+        .bind(occurred_at)
+        .execute(&state.db_pool)
+        .await;
+        assert!(dup.is_err(), "an identical (webhook, task, transition, occurred_at) should violate webhook_delivery_task_status_uq");
+
+        // The same transition happening again later (a fresh occurred_at) is
+        // a genuinely new delivery, not a collision -- a task can be
+        // released and re-claimed, and each cycle deserves its own row.
+        sqlx::query(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
+             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
+        )
+        .bind(webhook_config_id)
+        .bind(task_id)
+        .bind(occurred_at + chrono::Duration::seconds(1))
+        .execute(&state.db_pool)
+        .await
+        .unwrap();
+
+        // A push row (the pre-existing shape) is unaffected by the new check.
+        sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, repo, ref_name, old_oid, new_oid) VALUES ($1, 'r', 'refs/heads/main', 'a', 'c')")
+            .bind(webhook_config_id)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
+    }
+
     /// Polls `drain_once` (global, exactly as the real relay would) until
     /// the given repo's outbox row is marked sent — tolerant of other
     /// concurrently-running tests sharing the same ephemeral database's
