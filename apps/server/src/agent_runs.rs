@@ -239,6 +239,31 @@ pub struct AgentRunPolicyEvaluationResponse {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// One `agent_run_policy_evaluation` row awaiting a human decision, with
+/// enough of its parent Agent Run's own context (`repo-scoped-agent-path-
+/// policy` task 1.4, REQ-AEP-003) for a repo-wide "what needs my attention"
+/// list to be useful without a second round-trip per row -- the same reason
+/// `AgentRunPolicyEvaluationResponse` alone (scoped to one already-known
+/// run) isn't enough here.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PendingAgentRunPolicyEvaluationResponse {
+    pub id: Uuid,
+    pub agent_run_id: Uuid,
+    pub action: String,
+    pub verdict: String,
+    pub policy_version: String,
+    pub risk_class: String,
+    pub facts: serde_json::Value,
+    pub decision: serde_json::Value,
+    pub reason: String,
+    pub requested_paths: Vec<String>,
+    pub facts_hash: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub run_harness: String,
+    pub run_subject: String,
+    pub run_started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApproveAgentRunPolicyRequest {
     pub policy_evaluation_id: Uuid,
@@ -564,6 +589,42 @@ pub async fn get_agent_run_policy_evaluations(
     match rows {
         Ok(rows) => Json(rows).into_response(),
         Err(error) => error_response(Error::Other(format!("failed to list policy evaluations: {error}"))),
+    }
+}
+
+/// `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): every
+/// `human_gate`/`escalate` evaluation across this repository's Agent Runs
+/// that has no matching `agent_run_policy_approval` row yet -- the
+/// aggregate "what's waiting on me" list `get_agent_run_policy_evaluations`
+/// above can't answer, since it's scoped to one already-known `run_id`.
+/// `allow`/`deny`-verdict rows are excluded: neither one is ever
+/// approvable (`approve_agent_run_policy`'s own `verdict` check below), so
+/// listing them here would just be noise in an approvals inbox.
+pub async fn list_pending_agent_run_policy_evaluations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let rows: Result<Vec<PendingAgentRunPolicyEvaluationResponse>, sqlx::Error> = sqlx::query_as(
+        "SELECT e.id, e.agent_run_id, e.action, e.verdict, e.policy_version, e.risk_class, e.facts, e.decision,
+                e.reason, e.requested_paths, e.facts_hash, e.created_at,
+                r.harness AS run_harness, r.subject AS run_subject, r.started_at AS run_started_at
+         FROM agent_run_policy_evaluation e
+         JOIN agent_run r ON r.id = e.agent_run_id
+         LEFT JOIN agent_run_policy_approval a ON a.agent_run_id = e.agent_run_id AND a.policy_evaluation_id = e.id
+         WHERE r.repo_id = $1 AND e.verdict IN ('human_gate', 'escalate') AND a.id IS NULL
+         ORDER BY e.created_at ASC",
+    )
+    .bind(repo_id.as_uuid())
+    .fetch_all(&state.db_pool)
+    .await;
+    match rows {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => error_response(Error::Other(format!("failed to list pending policy evaluations: {error}"))),
     }
 }
 

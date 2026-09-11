@@ -1309,6 +1309,10 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
+        // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
+        // repo-wide approvals inbox, registered before `{run_id}` below so
+        // the literal `policy-evaluations` segment is never captured as one.
+        .route("/repos/{id}/agent-runs/policy-evaluations/pending", get(agent_runs::list_pending_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}", get(agent_runs::get_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/context-pack", get(agent_runs::get_agent_run_context_pack))
         .route("/repos/{id}/agent-runs/{run_id}/feedback", get(agent_runs::get_agent_run_feedback))
@@ -1992,6 +1996,7 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/context-pack", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/policy-evaluations/pending", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs/{run_id}/policy-evaluations", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/policy-approvals", body: Some(r#"{"policy_evaluation_id":"00000000-0000-0000-0000-000000000000"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs/{run_id}/transition", body: Some(r#"{"status":"running"}"#) },
@@ -17915,6 +17920,141 @@ mod tests {
         )
         .await;
         assert!(revoked_call["error"].is_object(), "the terminal transition must revoke the child grant: {revoked_call}");
+    }
+
+    /// `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the repo-wide
+    /// pending-approvals inbox (`GET /repos/{id}/agent-runs/policy-
+    /// evaluations/pending`) aggregates `human_gate`/`escalate` evaluations
+    /// across every Agent Run on a repository, not just one already-known
+    /// `run_id` (`get_agent_run_policy_evaluations`'s own scope) -- and
+    /// stops listing an evaluation the moment it's approved, and never lists
+    /// another repository's own evaluations.
+    #[tokio::test]
+    async fn pending_policy_evaluations_aggregates_across_runs_and_excludes_approved_and_other_repos() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Pending Gate Org", common::OrgSlug::new(format!("pending_gate_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "pending-gate-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org_id, "pending-gate-human", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+        async fn seed_repo(state: &AppState, org_id: common::OrgId) -> RepoId {
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            state
+                .metadata
+                .create_repository(repo_id, common::RepoPath::new(format!("pending-gate-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+                .await
+                .unwrap();
+            seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+            repo_id
+        }
+        let repo_id = seed_repo(&state, org_id).await;
+        let other_repo_id = seed_repo(&state, org_id).await;
+
+        let caller = auth::pat::create_agent(&pool, "pending-gate-agent", "pending gate caller", None).await.unwrap();
+        let human = auth::pat::create(&pool, "pending-gate-human", "pending gate approver", None).await.unwrap();
+        let agent_bearer = format!("Bearer {}", caller.token);
+        let rest_bearer = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", human.token)));
+        let app = build_app(state.clone());
+
+        /// Creates a run on `target_repo` and escalates one HIGH-risk
+        /// `propose_file_change`, returning the evaluation id `approve_
+        /// agent_run_policy` would need.
+        async fn escalate_once(app: &Router, agent_bearer: &str, target_repo: RepoId) -> Uuid {
+            let created = mcp_call_tool(
+                app,
+                &mcp_initialize(app).await,
+                Some(agent_bearer),
+                "create_agent_run",
+                serde_json::json!({ "repo_id": target_repo.as_uuid(), "harness": "pending-gate-test" }),
+            )
+            .await;
+            let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().expect("create_agent_run failed")).unwrap();
+            let grant_bearer = format!("Bearer {}", created["result"]["structuredContent"]["grant_token"].as_str().unwrap());
+            mcp_call_tool(
+                app,
+                &mcp_initialize(app).await,
+                Some(&grant_bearer),
+                "transition_agent_run",
+                serde_json::json!({ "repo_id": target_repo.as_uuid(), "run_id": run_id, "status": "running" }),
+            )
+            .await;
+            let gated = mcp_call_tool(
+                app,
+                &mcp_initialize(app).await,
+                Some(&grant_bearer),
+                "propose_file_change",
+                serde_json::json!({
+                    "repo_id": target_repo.as_uuid(), "agent_run_id": run_id,
+                    "new_branch": format!("pending-gate-{}", Uuid::new_v4().simple()),
+                    "files": [{ "path": "src/auth/security.rs", "content": "pub fn authenticated() -> bool { true }\n" }],
+                    "message": "add authentication guard",
+                    "author_name": "Pending Gate Agent", "author_email": "pending-gate-agent@example.com"
+                }),
+            )
+            .await;
+            let evaluation_id = gated["error"]["data"]["policy_evaluation_id"].as_str()
+                .or_else(|| gated["result"]["structuredContent"]["policy_evaluation_id"].as_str())
+                .unwrap_or_else(|| panic!("a gated action should return its evaluation id: {gated}"));
+            Uuid::parse_str(evaluation_id).unwrap()
+        }
+
+        let evaluation_a = escalate_once(&app, &agent_bearer, repo_id).await;
+        let evaluation_b = escalate_once(&app, &agent_bearer, repo_id).await;
+        let evaluation_other_repo = escalate_once(&app, &agent_bearer, other_repo_id).await;
+
+        let (status, pending) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-runs/policy-evaluations/pending")).await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        let pending_ids: Vec<String> = pending.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+        assert!(pending_ids.contains(&evaluation_a.to_string()), "{pending}");
+        assert!(pending_ids.contains(&evaluation_b.to_string()), "{pending}");
+        assert!(!pending_ids.contains(&evaluation_other_repo.to_string()), "another repository's evaluation must not leak into this repo's inbox: {pending}");
+        assert!(
+            pending.as_array().unwrap().iter().all(|e| matches!(e["verdict"].as_str(), Some("human_gate") | Some("escalate"))),
+            "only gated verdicts belong in an approvals inbox: {pending}"
+        );
+
+        // Approve `evaluation_a` -- it must drop out of the pending list
+        // while `evaluation_b`, still unapproved, remains.
+        let (_, evaluation_a_run) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-runs/policy-evaluations/pending")).await;
+        let run_for_a = evaluation_a_run
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == evaluation_a.to_string())
+            .expect("evaluation_a should still be pending before approval")["agent_run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _) = post_json_as(
+            &app,
+            Some(&rest_bearer),
+            &format!("/repos/{repo_id}/agent-runs/{run_for_a}/policy-approvals"),
+            serde_json::json!({ "policy_evaluation_id": evaluation_a }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, pending_after) = get_json_as(&app, Some(&rest_bearer), &format!("/repos/{repo_id}/agent-runs/policy-evaluations/pending")).await;
+        let pending_after_ids: Vec<String> = pending_after.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+        assert!(!pending_after_ids.contains(&evaluation_a.to_string()), "an approved evaluation must leave the pending inbox: {pending_after}");
+        assert!(pending_after_ids.contains(&evaluation_b.to_string()), "{pending_after}");
+
+        // A subject with no standing on the repo is refused the read too --
+        // this is Agent Run data, not public.
+        let stranger = auth::pat::create(&pool, "pending-gate-stranger", "no standing", None).await.unwrap();
+        let stranger_bearer = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", stranger.token)));
+        let (status, _) = get_json_as(&app, Some(&stranger_bearer), &format!("/repos/{repo_id}/agent-runs/policy-evaluations/pending")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// PT-6.4: the action budget is a real per-run boundary, not the
