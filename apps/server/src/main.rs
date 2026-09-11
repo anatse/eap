@@ -45,6 +45,7 @@ mod gitlab_import;
 mod agent_activity;
 mod agent_runs;
 mod agent_run_feedback;
+mod agent_run_path_policy;
 mod history;
 mod hooks;
 mod indexer;
@@ -233,6 +234,8 @@ async fn build_state(
         Arc::new(PostgresBranchProtectionRepository::new(db_pool.clone()));
     let working_agreement: Arc<dyn metadata::WorkingAgreementDeclarationRepository> =
         Arc::new(metadata::PostgresWorkingAgreementDeclarationRepository::new(db_pool.clone()));
+    let agent_run_path_policy: Arc<dyn metadata::AgentRunPathPolicyRepository> =
+        Arc::new(metadata::PostgresAgentRunPathPolicyRepository::new(db_pool.clone()));
     let repo_stars: Arc<dyn RepoStarRepository> = Arc::new(PostgresRepoStarRepository::new(db_pool.clone()));
     let repo_default_reviewers: Arc<dyn RepoDefaultReviewerRepository> = Arc::new(PostgresRepoDefaultReviewerRepository::new(db_pool.clone()));
     let mr_requested_reviewers: Arc<dyn MrRequestedReviewerRepository> = Arc::new(PostgresMrRequestedReviewerRepository::new(db_pool.clone()));
@@ -417,6 +420,7 @@ async fn build_state(
         system_repositories,
         branch_protection,
         working_agreement,
+        agent_run_path_policy,
         repo_stars,
         repo_default_reviewers,
         mr_requested_reviewers,
@@ -1250,6 +1254,16 @@ fn build_app(state: AppState) -> Router {
             get(branch_protection::list_rules).post(branch_protection::create_rule),
         )
         .route("/repos/{id}/branch-protection/{rule_id}", axum::routing::delete(branch_protection::delete_rule))
+        // `repo-scoped-agent-path-policy` task 1.3 (REQ-AEP-002): the
+        // repo-level override of the Agent Run path-glob sandbox
+        // (`agent_run_path_policy.rs`), mirroring `branch_protection`'s own
+        // read/write/clear shape above.
+        .route(
+            "/repos/{id}/agent-run-path-policy",
+            get(agent_run_path_policy::get_effective_policy)
+                .put(agent_run_path_policy::set_repo_policy)
+                .delete(agent_run_path_policy::clear_repo_policy),
+        )
         // Backlog item 3: repo-scoped default-reviewer list
         // (`default_reviewers.rs`).
         .route(
@@ -1952,6 +1966,9 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/branch-protection", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/branch-protection", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/branch-protection/{rule_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/agent-run-path-policy", body: None },
+        RouteSpec { method: "PUT", path: "/repos/{id}/agent-run-path-policy", body: Some(r#"{"allowed_path_globs":["**/src/**"]}"#) },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/agent-run-path-policy", body: None },
         RouteSpec { method: "GET", path: "/orgs/{id}/branch-protection-defaults", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/branch-protection-defaults", body: Some(r#"{"pattern":"main"}"#) },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/branch-protection-defaults/{rule_id}", body: None },
@@ -5174,6 +5191,101 @@ mod tests {
 
         let (_, listed_after) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/branch-protection")).await;
         assert!(listed_after["rules"].as_array().unwrap().is_empty(), "the deleted rule must be gone");
+    }
+
+    /// `repo-scoped-agent-path-policy` task 1.3 (REQ-AEP-002): the
+    /// `agent_run_path_policy.rs` admin API round-trips over the real REST
+    /// routes -- GET needs only `read` (any authenticated subject with repo
+    /// access sees the effective policy, mirroring `branch_protection`'s
+    /// own GET), PUT/DELETE need `admin`. With no override set, GET
+    /// reflects the deployment-default `AgentRunPathPolicyConfig` a fresh
+    /// `AppState` carries; a PUT widens it for this repo only, and GET
+    /// reflects that immediately (no server restart, the whole point of
+    /// this feature); DELETE reverts to the default again.
+    #[tokio::test]
+    async fn agent_run_path_policy_admin_api_round_trips_and_write_requires_admin_on_the_repo() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let alice = authenticated_as(&pool, "alice").await;
+        let mallory = authenticated_as(&pool, "mallory").await;
+        let default_globs = state.agent_run_path_policy_config.allowed_path_globs.clone();
+        let app = build_app(state);
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (_, org) = post_json_as(
+            &app,
+            Some(&alice),
+            "/orgs",
+            serde_json::json!({ "name": "Acme", "slug": format!("acme_{suffix}") }),
+        )
+        .await;
+        let org_id = org["id"].as_str().unwrap().to_string();
+        let (status, repo) = post_json_as(
+            &app,
+            Some(&alice),
+            "/repos",
+            serde_json::json!({ "path": format!("svc-{suffix}"), "org_id": org_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let repo_id = repo["id"].as_str().unwrap().to_string();
+
+        // mallory holds no binding anywhere in this org tree -- refused on
+        // the write, but (unlike branch-protection) the GET only needs
+        // `read`, which she also lacks on this org-less-to-her repo.
+        let (status, _) = get_json_as(&app, Some(&mallory), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = put_json_as(
+            &app,
+            Some(&mallory),
+            &format!("/repos/{repo_id}/agent-run-path-policy"),
+            serde_json::json!({ "allowed_path_globs": ["**/src/**", "Makefile"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory has no admin standing on this repo");
+
+        // No override yet -- alice (admin via the org's auto-granted Owner
+        // binding) sees the deployment default.
+        let (status, effective) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(effective["source"], "default");
+        assert_eq!(effective["allowed_path_globs"], serde_json::json!(default_globs));
+
+        // alice widens the sandbox for this repo only.
+        let (status, updated) = put_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/agent-run-path-policy"),
+            serde_json::json!({ "allowed_path_globs": ["**/src/**", "**/tests/**", "Makefile"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["source"], "repository");
+        assert_eq!(updated["allowed_path_globs"], serde_json::json!(["**/src/**", "**/tests/**", "Makefile"]));
+
+        let (status, effective_after_put) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(effective_after_put["source"], "repository");
+        assert_eq!(effective_after_put["allowed_path_globs"], serde_json::json!(["**/src/**", "**/tests/**", "Makefile"]));
+
+        // An empty list is rejected -- an override that allows nothing
+        // would be indistinguishable from a misconfiguration, not a
+        // meaningful "allow no paths" policy.
+        let (status, _) =
+            put_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-run-path-policy"), serde_json::json!({ "allowed_path_globs": [] }))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = delete_as(&app, Some(&mallory), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mallory still holds no admin standing on this repo");
+
+        let (status, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (_, effective_after_delete) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-run-path-policy")).await;
+        assert_eq!(effective_after_delete["source"], "default", "clearing the override must revert to the deployment default");
+        assert_eq!(effective_after_delete["allowed_path_globs"], serde_json::json!(default_globs));
     }
 
     /// Backlog item 3 (tasks/impove_05_09.md): the repo-scoped
