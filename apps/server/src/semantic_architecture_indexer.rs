@@ -244,8 +244,8 @@ pub async fn backfill_all_repositories(
                 .fetch_optional(&pool)
                 .await
                 .unwrap_or(None);
-        if let Some(source_sha) = source_sha {
-            if let Ok(count) = index_repository(
+        if let Some(source_sha) = source_sha
+            && let Ok(count) = index_repository(
                 &pool,
                 embedder.as_ref(),
                 vector_index.as_ref(),
@@ -253,9 +253,8 @@ pub async fn backfill_all_repositories(
                 &source_sha,
             )
             .await
-            {
-                total += count;
-            }
+        {
+            total += count;
         }
     }
     total

@@ -186,12 +186,11 @@ pub fn spawn_relay(pool: PgPool, producer: EventProducer, timing: OutboxTimingCo
                 }
             }
 
-            if listener.is_none() {
-                if let Ok(mut next) = sqlx::postgres::PgListener::connect_with(&pool).await {
-                    if next.listen(OUTBOX_NOTIFY_CHANNEL).await.is_ok() {
-                        listener = Some(next);
-                    }
-                }
+            if listener.is_none()
+                && let Ok(mut next) = sqlx::postgres::PgListener::connect_with(&pool).await
+                && next.listen(OUTBOX_NOTIFY_CHANNEL).await.is_ok()
+            {
+                listener = Some(next);
             }
         }
     })

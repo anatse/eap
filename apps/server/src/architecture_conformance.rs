@@ -361,23 +361,23 @@ pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &
     };
     let finding_visible = |finding: &serde_json::Value| -> bool {
         for field in ["from", "to", "element"] {
-            if let Some(name) = finding.get(field).and_then(|v| v.as_str()) {
-                if !element_visible(name) {
-                    return false;
-                }
+            if let Some(name) = finding.get(field).and_then(|v| v.as_str())
+                && !element_visible(name)
+            {
+                return false;
             }
         }
         for field in ["declared_in", "absent_from", "present_in", "no_longer_declared_in"] {
-            if let Some(path) = finding.get(field).and_then(|v| v.as_str()) {
-                if !source_visible(path) {
-                    return false;
-                }
-            }
-        }
-        if let Some(files) = finding.get("files").and_then(|v| v.as_array()) {
-            if files.iter().filter_map(|p| p.as_str()).any(|path| !source_visible(path)) {
+            if let Some(path) = finding.get(field).and_then(|v| v.as_str())
+                && !source_visible(path)
+            {
                 return false;
             }
+        }
+        if let Some(files) = finding.get("files").and_then(|v| v.as_array())
+            && files.iter().filter_map(|p| p.as_str()).any(|path| !source_visible(path))
+        {
+            return false;
         }
         true
     };

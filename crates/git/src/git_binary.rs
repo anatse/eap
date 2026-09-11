@@ -780,12 +780,11 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
         // Idempotent: a duplicate delivery that already landed is success,
         // not a conflict (§4.3) — checked before the CAS attempt below.
-        if let Ok(current) = repo.find_reference(name) {
-            if let Some(current_id) = current.try_id() {
-                if current_id == new.as_str() {
-                    return Ok(());
-                }
-            }
+        if let Ok(current) = repo.find_reference(name)
+            && let Some(current_id) = current.try_id()
+            && current_id == new.as_str()
+        {
+            return Ok(());
         }
 
         let new_oid = gix::ObjectId::from_hex(new.as_str().as_bytes())

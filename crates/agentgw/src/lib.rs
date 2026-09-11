@@ -175,7 +175,7 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
-    observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentTask, AgentTaskPriority,
+    observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentRunPathPolicyRepository, AgentTask, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, AgentWriteTracePolicyRepository, Annotation, BranchProtectionRepository, CheckConclusion,
     CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
     ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
@@ -843,9 +843,26 @@ impl AgentGateway {
         self
     }
 
-    fn apply_agent_run_path_policy(&self, mut decision: RiskDecision) -> RiskDecision {
+    /// `repo-scoped-agent-path-policy` (REQ-AEP-002): the allowed-path-globs
+    /// source for a LOW/MEDIUM decision is now `agent_run_path_policy`'s own
+    /// repo→org→deployment resolution, not unconditionally the deployment-
+    /// wide `agent_run_path_policy_config` -- that config is now only the
+    /// resolver's own fallback when no row exists at any level (its original
+    /// role, before this repo/org override existed). A resolver failure
+    /// (unreachable DB, corrupt row) falls back to the same deployment
+    /// default rather than failing the whole policy evaluation -- the
+    /// override is an operator convenience, not a trust boundary the rest of
+    /// this decision depends on.
+    async fn apply_agent_run_path_policy(&self, mut decision: RiskDecision, repo_id: RepoId) -> RiskDecision {
         if decision.risk_class != metadata::RiskClass::High {
-            decision.allowed_path_globs = self.agent_run_path_policy_config.allowed_path_globs.clone();
+            let default = &self.agent_run_path_policy_config.allowed_path_globs;
+            decision.allowed_path_globs = match metadata::PostgresAgentRunPathPolicyRepository::new(self.db_pool.clone()).resolve_for(repo_id, default).await {
+                Ok(resolved) => resolved.allowed_path_globs,
+                Err(error) => {
+                    tracing::warn!(%error, %repo_id, "failed to resolve repository agent-run path policy, falling back to the deployment default");
+                    default.clone()
+                }
+            };
         }
         decision
     }
@@ -874,10 +891,10 @@ impl AgentGateway {
     /// token) means every tool is reachable, same as every pre-NF-20
     /// token — an attenuation, never a widening.
     fn check_tool_allowed(&self, claims: &Claims, tool: &str) -> Result<(), McpError> {
-        if let Some(allowlist) = &claims.agent_scope.tool_allowlist {
-            if !allowlist.iter().any(|t| t == tool) {
-                return Err(McpError::invalid_request("this token's tool allowlist does not include this tool", None));
-            }
+        if let Some(allowlist) = &claims.agent_scope.tool_allowlist
+            && !allowlist.iter().any(|t| t == tool)
+        {
+            return Err(McpError::invalid_request("this token's tool allowlist does not include this tool", None));
         }
         Ok(())
     }
@@ -915,10 +932,10 @@ impl AgentGateway {
 
         self.check_tool_allowed(claims, tool)?;
 
-        if let (Some(globs), Some(p)) = (&claims.agent_scope.path_globs, path) {
-            if !globs.iter().any(|g| path_glob_matches(p, g)) {
-                return Err(McpError::invalid_request("this token's path scope does not include this path", None));
-            }
+        if let (Some(globs), Some(p)) = (&claims.agent_scope.path_globs, path)
+            && !globs.iter().any(|g| path_glob_matches(p, g))
+        {
+            return Err(McpError::invalid_request("this token's path scope does not include this path", None));
         }
         Ok(())
     }
@@ -959,14 +976,14 @@ impl AgentGateway {
         if self.authorizer.enforce(claims, Resource::Organization(OrgId::new(system_id)), action).await.is_ok() {
             return self.check_tool_allowed(claims, tool);
         }
-        if action == Action::Read {
-            if let Ok(members) = self.system_repositories.list_for_system(OrgId::new(system_id)).await {
-                let spec_repo = members.iter().find(|m| m.role == SystemRepositoryRole::Spec);
-                if let Some(spec_repo) = spec_repo {
-                    if self.authorizer.enforce(claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok() {
-                        return self.check_tool_allowed(claims, tool);
-                    }
-                }
+        if action == Action::Read
+            && let Ok(members) = self.system_repositories.list_for_system(OrgId::new(system_id)).await
+        {
+            let spec_repo = members.iter().find(|m| m.role == SystemRepositoryRole::Spec);
+            if let Some(spec_repo) = spec_repo
+                && self.authorizer.enforce(claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok()
+            {
+                return self.check_tool_allowed(claims, tool);
             }
         }
         Err(McpError::invalid_request(
@@ -1068,18 +1085,18 @@ impl AgentGateway {
     /// branches' real, live tips, importing the source's tip into the
     /// target's own object store first for a cross-fork MR.
     async fn mr_diff_tips(&self, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(common::Oid, common::Oid), McpError> {
-        if mr.status == MergeRequestStatus::Merged {
-            if let Some(merge_commit_oid) = &mr.merge_commit_oid {
-                let commits = self
-                    .git_backend
-                    .commit_log_page(target_repo_id, merge_commit_oid.clone(), 1)
-                    .await
-                    .map_err(|e| McpError::internal_error(format!("failed to look up the merge commit: {e}"), None))?;
-                if let Some(merge_commit) = commits.into_iter().next() {
-                    if let [target_tip, source_tip] = &merge_commit.parents[..] {
-                        return Ok((target_tip.clone(), source_tip.clone()));
-                    }
-                }
+        if mr.status == MergeRequestStatus::Merged
+            && let Some(merge_commit_oid) = &mr.merge_commit_oid
+        {
+            let commits = self
+                .git_backend
+                .commit_log_page(target_repo_id, merge_commit_oid.clone(), 1)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to look up the merge commit: {e}"), None))?;
+            if let Some(merge_commit) = commits.into_iter().next()
+                && let [target_tip, source_tip] = &merge_commit.parents[..]
+            {
+                return Ok((target_tip.clone(), source_tip.clone()));
             }
         }
         let target_tip = self.resolve_branch_tip(target_repo_id, &mr.target_branch).await?;
@@ -1169,17 +1186,16 @@ impl AgentGateway {
         if mr.status != MergeRequestStatus::Open || mr.is_draft {
             return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None });
         }
-        if let Some(base_mr_id) = mr.stacked_on_mr_id {
-            if let Ok(base_mr) = self.merge_requests.get(base_mr_id).await {
-                if base_mr.status != MergeRequestStatus::Merged {
-                    return Ok(MergeabilityInfo {
-                        status: "UNKNOWN",
-                        conflicting_paths: Vec::new(),
-                        gate_reasons: Vec::new(),
-                        blocked_by_base: Some(BlockedByBaseInfo { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
-                    });
-                }
-            }
+        if let Some(base_mr_id) = mr.stacked_on_mr_id
+            && let Ok(base_mr) = self.merge_requests.get(base_mr_id).await
+            && base_mr.status != MergeRequestStatus::Merged
+        {
+            return Ok(MergeabilityInfo {
+                status: "UNKNOWN",
+                conflicting_paths: Vec::new(),
+                gate_reasons: Vec::new(),
+                blocked_by_base: Some(BlockedByBaseInfo { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
+            });
         }
         // Mirrors `evaluate_mergeability_for`'s own order: the gate before
         // the git tree merge, matching `merge_one`'s real behavior -- if
@@ -1487,10 +1503,10 @@ impl AgentGateway {
     /// Pilot Track PT-1: an action may be attributed to one active run only
     /// when that run belongs to the same repository and subject.
     async fn validate_agent_run(&self, repo_id: RepoId, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
-        if let Some(bound_run_id) = bound_run_id {
-            if agent_run_id != Some(bound_run_id) {
-                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
-            }
+        if let Some(bound_run_id) = bound_run_id
+            && agent_run_id != Some(bound_run_id)
+        {
+            return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
         }
         let Some(agent_run_id) = agent_run_id else { return Ok(()) };
         let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
@@ -1516,10 +1532,10 @@ impl AgentGateway {
     /// enforced here unchanged, because that one is a real security gate
     /// rather than a scoping question.
     async fn validate_agent_run_for_system(&self, system_id: Uuid, agent_run_id: Option<Uuid>, subject: &str, bound_run_id: Option<Uuid>) -> Result<(), McpError> {
-        if let Some(bound_run_id) = bound_run_id {
-            if agent_run_id != Some(bound_run_id) {
-                return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
-            }
+        if let Some(bound_run_id) = bound_run_id
+            && agent_run_id != Some(bound_run_id)
+        {
+            return Err(McpError::invalid_request("this Agent Run grant may only be used with its bound agent_run_id", None));
         }
         let Some(agent_run_id) = agent_run_id else { return Ok(()) };
         let run = self.agent_runs.get(agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
@@ -1536,10 +1552,10 @@ impl AgentGateway {
     }
 
     fn validate_bound_run(bound_run_id: Option<Uuid>, requested_run_id: Uuid) -> Result<(), McpError> {
-        if let Some(bound_run_id) = bound_run_id {
-            if bound_run_id != requested_run_id {
-                return Err(McpError::invalid_request("this Agent Run grant may only access its bound run", None));
-            }
+        if let Some(bound_run_id) = bound_run_id
+            && bound_run_id != requested_run_id
+        {
+            return Err(McpError::invalid_request("this Agent Run grant may only access its bound run", None));
         }
         Ok(())
     }
@@ -1576,11 +1592,18 @@ impl AgentGateway {
             .map_err(|error| McpError::internal_error(format!("stored Agent Run policy facts are invalid: {error}"), None))?;
         let baseline: RiskDecision = serde_json::from_value(baseline_json)
             .map_err(|error| McpError::internal_error(format!("stored Agent Run policy decision is invalid: {error}"), None))?;
+        // `repo-scoped-agent-path-policy` (REQ-AEP-002): the repo/org
+        // override resolves against this run's own repository, fetched
+        // once here (not deferred to the escalate/human_gate branch below,
+        // which only fetches it for the status transition) so every branch
+        // -- allow included -- sees the same resolved globs the baseline
+        // decision would have.
+        let repo_id = self.agent_runs.get(agent_run_id).await.map_err(Self::map_agent_run_error)?.repo_id;
         observe_changed_paths(&mut facts, paths);
         facts.contains_deletion |= contains_deletion;
         facts.contains_binary |= contains_binary;
         facts.changes_permission_mode |= changes_permission_mode;
-        let decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&facts));
+        let decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&facts), repo_id).await;
 
         let (initial_verdict, initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
@@ -1677,14 +1700,12 @@ impl AgentGateway {
         if verdict == "allow" {
             Ok(())
         } else {
-            if matches!(verdict, "human_gate" | "escalate") {
-                if let Ok(run) = self.agent_runs.get(agent_run_id).await {
-                    if run.status == AgentRunStatus::Running {
-                        if let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None).await {
-                            tracing::warn!(%error, %agent_run_id, "policy gate was recorded but Agent Run could not enter waiting_human");
-                        }
-                    }
-                }
+            if matches!(verdict, "human_gate" | "escalate")
+                && let Ok(run) = self.agent_runs.get(agent_run_id).await
+                && run.status == AgentRunStatus::Running
+                && let Err(error) = self.agent_runs.transition(agent_run_id, subject, AgentRunStatus::WaitingHuman, Some(&reason), None).await
+            {
+                tracing::warn!(%error, %agent_run_id, "policy gate was recorded but Agent Run could not enter waiting_human");
             }
             Err(McpError::invalid_request(
                 format!("Agent Run policy {verdict}: {reason}"),
@@ -6034,11 +6055,11 @@ impl AgentGateway {
         // org it is the only thing that keeps a freshly created System
         // from being one no one -- including its creator -- can do
         // anything in.
-        if parent_org_id.is_none() {
-            if let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await {
-                tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
-                return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
-            }
+        if parent_org_id.is_none()
+            && let Err(e) = self.role_bindings.create_binding(Uuid::new_v4(), system_id, &claims.subject, Role::Owner, Effect::Allow).await
+        {
+            tracing::error!(error = %e, system_id = %system_id, subject = %claims.subject, "created a System but failed to grant its creator Owner");
+            return Err(McpError::internal_error(format!("created the System but failed to grant ownership: {e}"), None));
         }
         if let Err(e) = self.authorizer.invalidate(&org.path).await {
             tracing::error!(error = %e, org_path = %org.path, "failed to invalidate this node's authorization cache after creating a System");
@@ -7974,7 +7995,7 @@ impl AgentGateway {
             required_check_contexts: matched_rule.map(|rule| rule.required_check_contexts.clone()).unwrap_or_default(),
             ..RiskFacts::default()
         };
-        let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts));
+        let risk_decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&risk_facts), repo_id).await;
         let run_id = Uuid::new_v4();
         let new_run = metadata::NewAgentRun {
             id: run_id, repo_id, system_id: params.system_id,
@@ -8089,20 +8110,20 @@ impl AgentGateway {
         Self::validate_bound_run(claims.agent_scope.agent_run_id, current.id)?;
         let next = AgentRunStatus::parse(&params.status).map_err(Self::map_agent_run_error)?;
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref()).await.map_err(Self::map_agent_run_error)?;
-        if next.is_terminal() {
-            if let Some(grant_id) = run.grant_id {
-                match auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
-                    Ok(()) => self.record_provenance(
-                        repo_id,
-                        &claims.subject,
-                        kind,
-                        "revoke_agent_run_grant",
-                        &grant_id.to_string(),
-                        None,
-                        &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
-                    ).await,
-                    Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
-                }
+        if next.is_terminal()
+            && let Some(grant_id) = run.grant_id
+        {
+            match auth::pat::revoke(&self.db_pool, grant_id, &claims.subject).await {
+                Ok(()) => self.record_provenance(
+                    repo_id,
+                    &claims.subject,
+                    kind,
+                    "revoke_agent_run_grant",
+                    &grant_id.to_string(),
+                    None,
+                    &ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() },
+                ).await,
+                Err(error) => tracing::warn!(%error, %grant_id, "agent run finished but its child grant could not be revoked"),
             }
         }
         Ok(Json(self.agent_run_output(run).await?))
@@ -8509,10 +8530,10 @@ impl AgentGateway {
             Some(rref) if !rref.is_empty() => Some(self.resolve_ref(repo_id, rref).await?),
             _ => None,
         };
-        if let Some(confidence) = params.confidence {
-            if !(0.0..=1.0).contains(&confidence) {
-                return Err(McpError::invalid_request(format!("confidence must be between 0.0 and 1.0, got {confidence}"), None));
-            }
+        if let Some(confidence) = params.confidence
+            && !(0.0..=1.0).contains(&confidence)
+        {
+            return Err(McpError::invalid_request(format!("confidence must be between 0.0 and 1.0, got {confidence}"), None));
         }
 
         // NF-4: `author_kind` derives from the real `TokenKind` this call

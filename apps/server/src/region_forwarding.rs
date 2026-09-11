@@ -80,12 +80,11 @@ fn is_a_write(req: &Request) -> bool {
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return true;
     }
-    if req.uri().path().ends_with("/info/refs") {
-        if let Some(query) = req.uri().query() {
-            if query.split('&').any(|kv| kv == "service=git-receive-pack") {
-                return true;
-            }
-        }
+    if req.uri().path().ends_with("/info/refs")
+        && let Some(query) = req.uri().query()
+        && query.split('&').any(|kv| kv == "service=git-receive-pack")
+    {
+        return true;
     }
     false
 }

@@ -74,10 +74,10 @@ fn generate_and_persist(
     params.distinguished_name.push(rcgen::DnType::CommonName, "Enterprise Git Platform (self-signed dev cert)");
     let cert = params.self_signed(&key_pair).unwrap_or_else(|e| panic!("failed to self-sign the main listener's TLS cert: {e}"));
 
-    if let Some(parent) = cert_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(error = %e, path = %parent.display(), "failed to create the TLS cert's parent directory");
-        }
+    if let Some(parent) = cert_path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(error = %e, path = %parent.display(), "failed to create the TLS cert's parent directory");
     }
     std::fs::write(cert_path, cert.pem())
         .unwrap_or_else(|e| panic!("failed to persist the generated TLS cert to {}: {e}", cert_path.display()));

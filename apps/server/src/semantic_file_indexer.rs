@@ -165,10 +165,10 @@ pub(crate) async fn index(
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
     for change in diff.files {
-        if let ChangeKind::Renamed { from, .. } = &change.kind {
-            if let Err(e) = vector_index.delete_file_embedding(repo_id, from).await {
-                return HandlerOutcome::Retry(format!("failed to remove renamed file embedding: {e}"));
-            }
+        if let ChangeKind::Renamed { from, .. } = &change.kind
+            && let Err(e) = vector_index.delete_file_embedding(repo_id, from).await
+        {
+            return HandlerOutcome::Retry(format!("failed to remove renamed file embedding: {e}"));
         }
         if matches!(change.kind, ChangeKind::Deleted) {
             if let Err(e) = vector_index.delete_file_embedding(repo_id, &change.path).await {

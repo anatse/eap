@@ -205,8 +205,8 @@ pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(
     };
     match auth::pat::revoke(&state.db_pool, id, &claims.subject).await {
         Ok(()) => {
-            if let Some((run_id, repo_id)) = run_binding {
-                if let Err(error) = sqlx::query(
+            if let Some((run_id, repo_id)) = run_binding
+                && let Err(error) = sqlx::query(
                     "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, agent_run_id)
                      VALUES ($1, $2, 'human', 'revoke_agent_run_grant', $3, $4)",
                 )
@@ -216,9 +216,8 @@ pub async fn revoke_pat(State(state): State<AppState>, headers: HeaderMap, Path(
                 .bind(run_id)
                 .execute(&state.db_pool)
                 .await
-                {
-                    tracing::warn!(%error, %id, %run_id, "PAT was revoked but Agent Run grant provenance could not be recorded");
-                }
+            {
+                tracing::warn!(%error, %id, %run_id, "PAT was revoked but Agent Run grant provenance could not be recorded");
             }
             StatusCode::NO_CONTENT.into_response()
         }

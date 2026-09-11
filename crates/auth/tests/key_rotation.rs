@@ -85,11 +85,11 @@ async fn start_keycloak() -> (testcontainers::ContainerAsync<GenericImage>, Stri
     let certs_url = format!("{base_url}/realms/{REALM}/protocol/openid-connect/certs");
     let mut ready = false;
     for _ in 0..60 {
-        if let Ok(resp) = client.get(&certs_url).send().await {
-            if resp.status().is_success() {
-                ready = true;
-                break;
-            }
+        if let Ok(resp) = client.get(&certs_url).send().await
+            && resp.status().is_success()
+        {
+            ready = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

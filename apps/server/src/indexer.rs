@@ -130,10 +130,10 @@ async fn index(deps: &IndexerDeps, payload: &[u8]) -> HandlerOutcome {
     let is_branch = event.r#ref.starts_with("refs/heads/");
 
     if is_deletion(&event.new) {
-        if is_branch {
-            if let Err(e) = deps.commit_index.delete_branch_metadata(repo_id, &event.r#ref).await {
-                return HandlerOutcome::Retry(format!("failed to delete branch_metadata for {}: {e}", event.r#ref));
-            }
+        if is_branch
+            && let Err(e) = deps.commit_index.delete_branch_metadata(repo_id, &event.r#ref).await
+        {
+            return HandlerOutcome::Retry(format!("failed to delete branch_metadata for {}: {e}", event.r#ref));
         }
         return HandlerOutcome::Handled;
     }
@@ -234,10 +234,10 @@ async fn extract_and_resolve_task_references(deps: &IndexerDeps, repo_id: RepoId
                 Err(e) => tracing::warn!(error = %e, reference = %reference_text, "task tracker resolve() failed (best-effort, not retried)"),
             }
 
-            if landed_on_default_branch {
-                if let Err(e) = deps.task_tracker.transition(&reference_text, DEFAULT_TRANSITION_STATE).await {
-                    tracing::warn!(error = %e, reference = %reference_text, "task tracker transition() failed (best-effort, not retried)");
-                }
+            if landed_on_default_branch
+                && let Err(e) = deps.task_tracker.transition(&reference_text, DEFAULT_TRANSITION_STATE).await
+            {
+                tracing::warn!(error = %e, reference = %reference_text, "task tracker transition() failed (best-effort, not retried)");
             }
         }
     }

@@ -258,12 +258,12 @@ pub async fn handler(
     // the lease guards the repository, not the outcome. A missed release (this
     // task panicking, the process dying) is covered by the lease's expiry, not
     // by leaving the repository blocked.
-    if let Some(handle) = &lease {
-        if let Err(e) = lease::release(&state.db_pool, handle).await {
-            // The expiry will clear it; log loudly because until then this
-            // repository rejects pushes.
-            tracing::error!(error = %e, repo_id = %repo_id, "failed to release the repository write lease");
-        }
+    if let Some(handle) = &lease
+        && let Err(e) = lease::release(&state.db_pool, handle).await
+    {
+        // The expiry will clear it; log loudly because until then this
+        // repository rejects pushes.
+        tracing::error!(error = %e, repo_id = %repo_id, "failed to release the repository write lease");
     }
 
     to_axum_response(response)

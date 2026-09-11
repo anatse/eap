@@ -804,11 +804,11 @@ impl Authorizer for CasbinAuthorizer {
         let key = (claims.subject.clone(), org_path.clone(), action.as_str());
         {
             let memo = self.memo.lock().await;
-            if let Some(entry) = memo.get(&key) {
-                if entry.inserted_at.elapsed() < self.memo_ttl {
-                    self.memo_hits.fetch_add(1, Ordering::Relaxed);
-                    return Self::outcome_to_decision(&entry.outcome);
-                }
+            if let Some(entry) = memo.get(&key)
+                && entry.inserted_at.elapsed() < self.memo_ttl
+            {
+                self.memo_hits.fetch_add(1, Ordering::Relaxed);
+                return Self::outcome_to_decision(&entry.outcome);
             }
         }
         self.memo_misses.fetch_add(1, Ordering::Relaxed);

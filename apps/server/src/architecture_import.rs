@@ -167,10 +167,10 @@ async fn import(deps: &ArchitectureImportDeps, payload: &[u8]) -> HandlerOutcome
             // `NOT NULL`), so this step is skipped entirely for one, the
             // same "policy needs an org" precedent `indexer.rs`'s own
             // task-reference extraction already established.
-            if let Some(org_id) = org_id {
-                if let Err(e) = import_environments(deps, repo_id, org_id, new_oid, &model.environments).await {
-                    return HandlerOutcome::Retry(e);
-                }
+            if let Some(org_id) = org_id
+                && let Err(e) = import_environments(deps, repo_id, org_id, new_oid, &model.environments).await
+            {
+                return HandlerOutcome::Retry(e);
             }
             HandlerOutcome::Handled
         }

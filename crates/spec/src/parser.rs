@@ -173,10 +173,10 @@ pub fn scenario_verifications(text: &str) -> Vec<ScenarioVerification> {
                 _ => {}
             }
         }
-        if let Some(context) = context {
-            if !result.iter().any(|contract: &ScenarioVerification| contract.context == context && contract.command == command) {
-                result.push(ScenarioVerification { context, command });
-            }
+        if let Some(context) = context
+            && !result.iter().any(|contract: &ScenarioVerification| contract.context == context && contract.command == command)
+        {
+            result.push(ScenarioVerification { context, command });
         }
     }
     result
@@ -393,11 +393,11 @@ pub(crate) fn parse_document(capability_id: &str, content: &str) -> Result<Parse
             continue;
         }
 
-        if title.is_none() {
-            if let Some(rest) = trimmed.strip_prefix("# ") {
-                title = Some(rest.trim().to_string());
-                continue;
-            }
+        if title.is_none()
+            && let Some(rest) = trimmed.strip_prefix("# ")
+        {
+            title = Some(rest.trim().to_string());
+            continue;
         }
 
         // A whole-line ID comment: identity when it sits in requirement

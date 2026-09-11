@@ -352,10 +352,10 @@ fn projection_status(
     source_sha: Option<&str>,
     parse_error: Option<&str>,
 ) -> &'static str {
-    if let Some(error) = parse_error {
-        if !error.is_empty() {
-            return "error";
-        }
+    if let Some(error) = parse_error
+        && !error.is_empty()
+    {
+        return "error";
     }
     match (current_sha, source_sha) {
         (Some(current), Some(source)) if current == source => "ready",
@@ -683,10 +683,10 @@ async fn authorize_system_read(state: &AppState, headers: &HeaderMap, system_id:
     }
     if let Ok(members) = state.system_repositories.list_for_system(system_id).await {
         let spec_repo = members.iter().find(|m| m.role == SystemRepositoryRole::Spec);
-        if let Some(spec_repo) = spec_repo {
-            if state.authorizer.enforce(&claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok() {
-                return Ok(claims);
-            }
+        if let Some(spec_repo) = spec_repo
+            && state.authorizer.enforce(&claims, Resource::Repository(spec_repo.repo_id), Action::Read).await.is_ok()
+        {
+            return Ok(claims);
         }
     }
     Err((
