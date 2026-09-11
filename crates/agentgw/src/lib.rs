@@ -430,6 +430,19 @@ pub struct ProvenanceMeta {
     trace_policy_source: Option<String>,
 }
 
+/// One tool call's own particulars for
+/// [`AgentGateway::authorize_and_record`] -- grouped into a struct rather
+/// than five more parameters on that method, since `self`/`parts`/`claims`/
+/// `kind` are already four fixed ones every call site needs regardless of
+/// which tool, and `clippy::too_many_arguments` flags anything past seven.
+struct ToolCall<'a> {
+    repo_id: RepoId,
+    action: Action,
+    tool: &'a str,
+    path: Option<&'a str>,
+    resource_ref: &'a str,
+}
+
 /// NF-20: use the repository's existing Git-style glob implementation for
 /// agent path scopes. This keeps scoped PATs consistent with architecture
 /// bindings and CODEOWNERS: `**`, directory patterns and extension patterns
@@ -938,6 +951,43 @@ impl AgentGateway {
             return Err(McpError::invalid_request("this token's path scope does not include this path", None));
         }
         Ok(())
+    }
+
+    /// `agent-call-observability` REQ-AOBS-001: [`Self::authorize_tool`],
+    /// plus a durable `agent_provenance` row for the call either way --
+    /// success or refusal. Before this, `record_provenance` only ever ran
+    /// from the handful of write-tool call sites that built their own
+    /// `ProvenanceMeta` and called it directly (`propose_file_change`,
+    /// `open_merge_request`, `submit_review`, `post_comment`,
+    /// `record_decision`) -- every other repo-scoped tool, read or write,
+    /// left no trace at all, so a human looking at `AgentActivityPage`
+    /// only ever saw that small write-only slice of what an agent actually
+    /// did in a session. No specification-trace metadata is attached here
+    /// (`repository_change_id`/`agent_task_id`/`commit_sha`/
+    /// `merge_request_id` stay `None`) -- those fields are meaningful only
+    /// for the artifact-producing writes that already set them themselves.
+    /// `outcome` stays within `agent_provenance`'s own `CHECK` (`0029`):
+    /// `None` on success (the same convention every existing write-tool
+    /// call site already uses), `Some("error: ...")` on refusal, matching
+    /// the constraint's `outcome LIKE 'error: %'` branch.
+    ///
+    /// The per-call particulars are grouped into [`ToolCall`] rather than
+    /// five separate parameters -- `clippy::too_many_arguments` flags
+    /// anything past seven, and `self`/`parts`/`claims`/`kind` are already
+    /// four fixed ones every call site needs regardless of which tool.
+    async fn authorize_and_record(&self, parts: &http::request::Parts, claims: &Claims, kind: auth::pat::TokenKind, call: ToolCall<'_>) -> Result<(), McpError> {
+        let ToolCall { repo_id, action, tool, path, resource_ref } = call;
+        let meta = ProvenanceMeta { session_id: Self::session_id_header(parts), ..Default::default() };
+        match self.authorize_tool(claims, repo_id, action, tool, path).await {
+            Ok(()) => {
+                self.record_provenance(repo_id, &claims.subject, kind, tool, resource_ref, None, &meta).await;
+                Ok(())
+            }
+            Err(e) => {
+                self.record_provenance(repo_id, &claims.subject, kind, tool, resource_ref, Some(&format!("error: {}", e.message)), &meta).await;
+                Err(e)
+            }
+        }
     }
 
     /// Phase 9/9c-1: System-scoped reads use the System as their resource,
@@ -5265,9 +5315,9 @@ impl AgentGateway {
         Parameters(params): Parameters<ListCapabilitiesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_capabilities", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_capabilities", path: None, resource_ref: "" }).await?;
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -5305,9 +5355,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetRequirementParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetRequirementOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_requirement", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_requirement", path: None, resource_ref: "" }).await?;
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -5360,9 +5410,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetWorkingAgreementParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetWorkingAgreementOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_working_agreement", Some("openspec/config.yaml")).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_working_agreement", path: Some("openspec/config.yaml"), resource_ref: "" }).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         let blob = self.git_backend.read_blob_at_path(repo_id, oid, "openspec/config.yaml").await.map_err(|e| McpError::internal_error(format!("failed to read openspec/config.yaml: {e}"), None))?;
@@ -5655,10 +5705,10 @@ impl AgentGateway {
         Parameters(params): Parameters<AdoptSpecChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "adopt_spec_change", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "adopt_spec_change", path: None, resource_ref: "" }).await?;
 
         let repository_change = self
             .spec
@@ -5708,9 +5758,9 @@ impl AgentGateway {
         Parameters(params): Parameters<EnsureOperationsChangeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<EnsureOperationsChangeOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "ensure_operations_change", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "ensure_operations_change", path: None, resource_ref: "" }).await?;
         let operations = self
             .spec
             .ensure_operations_change(repo_id)
@@ -6000,9 +6050,9 @@ impl AgentGateway {
         Parameters(params): Parameters<EnsureSystemForRepositoryParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<EnsureSystemForRepositoryOutput>, McpError> {
-        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Admin, "ensure_system_for_repository", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Admin, tool: "ensure_system_for_repository", path: None, resource_ref: "" }).await?;
         let parent_org_id = params.parent_org_id.map(OrgId::new);
         if let Some(parent_org_id) = parent_org_id {
             self.authorizer.enforce(&claims, Resource::Organization(parent_org_id), Action::Admin).await.map_err(|e| {
@@ -6130,7 +6180,7 @@ impl AgentGateway {
         Parameters(params): Parameters<AllocateRequirementIdsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AllocateRequirementIdsOutput>, McpError> {
-        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let system_id = OrgId::new(params.system_id);
 
         let org = self
@@ -6159,7 +6209,7 @@ impl AgentGateway {
                 None,
             ));
         };
-        self.authorize_tool(&claims, spec_repo.repo_id, Action::Write, "allocate_requirement_ids", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id: spec_repo.repo_id, action: Action::Write, tool: "allocate_requirement_ids", path: None, resource_ref: &params.prefix }).await?;
 
         let ids = self
             .spec
@@ -6441,9 +6491,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetRepoTreeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetRepoTreeOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_repo_tree", Some(&params.path)).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_repo_tree", path: Some(&params.path), resource_ref: "" }).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.list_tree(repo_id, oid, &params.path).await {
@@ -6464,9 +6514,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetFileContentParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetFileContentOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_file_content", Some(&params.path)).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_file_content", path: Some(&params.path), resource_ref: "" }).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.read_blob_at_path(repo_id, oid, &params.path).await {
@@ -6496,9 +6546,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetBlameParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetBlameOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_blame", Some(&params.path)).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_blame", path: Some(&params.path), resource_ref: "" }).await?;
 
         let oid = self.resolve_ref(repo_id, &params.r#ref).await?;
         match self.git_backend.blame(repo_id, oid, &params.path).await {
@@ -6581,9 +6631,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchCommitsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchCommitsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_commits", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_commits", path: None, resource_ref: "" }).await?;
 
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
@@ -6621,9 +6671,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchFilesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchFilesOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_files", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_files", path: None, resource_ref: "" }).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
@@ -6660,9 +6710,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchMergeRequestsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchMergeRequestsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_merge_requests", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_merge_requests", path: None, resource_ref: "" }).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
@@ -6708,9 +6758,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchSpecificationsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchSpecificationsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_specifications", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_specifications", path: None, resource_ref: "" }).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
@@ -6757,9 +6807,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchArchitectureParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchArchitectureOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_architecture", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_architecture", path: None, resource_ref: "" }).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
@@ -6806,9 +6856,9 @@ impl AgentGateway {
         Parameters(params): Parameters<SemanticSearchDecisionsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<SemanticSearchDecisionsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "semantic_search_decisions", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "semantic_search_decisions", path: None, resource_ref: "" }).await?;
         if params.query.trim().is_empty() {
             return Err(McpError::invalid_request("query must not be empty", None));
         }
@@ -6878,6 +6928,14 @@ impl AgentGateway {
         // `Write` too) — the image allowlist and per-principal quota
         // below are what actually close the hole until a strict-mode
         // authorization flag (a later task) lands.
+        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
+        // wrapped in `authorize_and_record` like its siblings -- this tool
+        // already records its own real, synchronous outcome
+        // ("completed"/"timed out"/"job failed") once the validation Job
+        // actually finishes, later in this same function. Logging the
+        // bare authorization success here too would leave two rows for
+        // one call: an empty-outcome one from this line, and the real
+        // one below -- worse, not more complete, information.
         self.authorize_tool(&claims, repo_id, Action::Write, "validate_proposed_change", None).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
@@ -7510,9 +7568,9 @@ impl AgentGateway {
     /// authorization exactly.
     #[tool(name = "get_merge_request", description = "Fetch one Merge Request's full details by id")]
     async fn get_merge_request(&self, Parameters(params): Parameters<GetMergeRequestParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MergeRequestDetail>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_merge_request", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_merge_request", path: None, resource_ref: "" }).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         let mergeability = self.evaluate_mergeability(&mr).await?;
         let mut detail = MergeRequestDetail::from(mr);
@@ -7688,9 +7746,9 @@ impl AgentGateway {
     /// participation, not a structural change").
     #[tool(name = "list_mr_reviews", description = "List all reviews submitted on a Merge Request")]
     async fn list_mr_reviews(&self, Parameters(params): Parameters<ListMrReviewsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListMrReviewsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_mr_reviews", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_mr_reviews", path: None, resource_ref: "" }).await?;
         self.owned_mr(repo_id, params.mr_id).await?;
         let reviews = self.mr_reviews.list_reviews(params.mr_id).await.map_err(|e| McpError::internal_error(format!("failed to list reviews: {e}"), None))?;
         Ok(Json(ListMrReviewsOutput { reviews: reviews.into_iter().map(MrReviewDetail::from).collect() }))
@@ -7757,9 +7815,9 @@ impl AgentGateway {
     /// target branch has moved on.
     #[tool(name = "get_diff", description = "Compute the real diff between a Merge Request's two tips (target vs. source)")]
     async fn get_diff(&self, Parameters(params): Parameters<GetDiffParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetDiffOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_diff", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_diff", path: None, resource_ref: "" }).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;
         let (target_tip, source_tip) = self.mr_diff_tips(repo_id, &mr, params.mr_id).await?;
         let diff = self
@@ -7778,9 +7836,9 @@ impl AgentGateway {
     /// `GET /repos/{id}/commits/{sha}/comments`'s own real authorization.
     #[tool(name = "list_comments", description = "List commit comments left on a specific commit")]
     async fn list_comments(&self, Parameters(params): Parameters<ListCommentsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListCommentsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_comments", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_comments", path: None, resource_ref: "" }).await?;
         let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         let comments = self.commit_comments.list_comments(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to list comments: {e}"), None))?;
         Ok(Json(ListCommentsOutput { comments: comments.into_iter().map(CommitCommentSummary::from).collect() }))
@@ -7832,9 +7890,9 @@ impl AgentGateway {
     /// failure-summary comments remain outside this MCP tool's contract.
     #[tool(name = "post_check_run", description = "Report (create or update) a check run's status for a commit -- queued, in_progress, or completed with a conclusion")]
     async fn post_check_run(&self, Parameters(params): Parameters<PostCheckRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CheckRunSummary>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "post_check_run", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "post_check_run", path: None, resource_ref: "" }).await?;
         self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
             self.enforce_run_policy(agent_run_id, &claims.subject, "post_check_run", &[], false, false, false).await?;
@@ -7884,9 +7942,9 @@ impl AgentGateway {
         Parameters(params): Parameters<CreateContextPackParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ContextPackOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "create_context_pack", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "create_context_pack", path: None, resource_ref: "" }).await?;
         Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id || run.subject != claims.subject {
@@ -7920,9 +7978,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetContextPackParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ContextPackOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_context_pack", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_context_pack", path: None, resource_ref: "" }).await?;
         let pack = self.context_packs.get(params.pack_id).await.map_err(Self::map_agent_run_error)?;
         if pack.repo_id != repo_id {
             return Err(McpError::invalid_request("context pack is not in this repository", None));
@@ -7953,7 +8011,7 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "create_agent_run", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "create_agent_run", path: None, resource_ref: "" }).await?;
         if params.harness.trim().is_empty() {
             return Err(McpError::invalid_request("harness must not be empty", None));
         }
@@ -8060,9 +8118,9 @@ impl AgentGateway {
         Parameters(params): Parameters<ListAgentRunsParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListAgentRunsOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_runs", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_agent_runs", path: None, resource_ref: "" }).await?;
         let limit = params.limit.unwrap_or(50).clamp(1, 200);
         let runs = self.agent_runs.list_for_repo(repo_id, limit).await.map_err(Self::map_agent_run_error)?;
         let runs = if let Some(bound_run_id) = claims.agent_scope.agent_run_id {
@@ -8083,9 +8141,9 @@ impl AgentGateway {
         Parameters(params): Parameters<GetAgentRunParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "get_agent_run", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_agent_run", path: None, resource_ref: "" }).await?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id {
             return Err(McpError::invalid_request("agent run is not in this repository", None));
@@ -8102,7 +8160,7 @@ impl AgentGateway {
     ) -> Result<Json<AgentRunOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Write, "transition_agent_run", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "transition_agent_run", path: None, resource_ref: &params.status }).await?;
         let current = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if current.repo_id != repo_id || current.subject != claims.subject {
             return Err(McpError::invalid_request("agent run is not owned by this subject in this repository", None));
@@ -8144,6 +8202,12 @@ impl AgentGateway {
             return Err(McpError::invalid_request("only a human credential may approve an Agent Run policy gate", None));
         }
         let repo_id = RepoId::new(params.repo_id);
+        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
+        // wrapped in `authorize_and_record` -- this tool already records
+        // its own `agent_provenance` row (same action name) once the
+        // approval is actually persisted, further down this function.
+        // Logging the bare authorization success here too would leave two
+        // rows for one call under the same action name.
         self.authorize_tool(&claims, repo_id, Action::Write, "approve_agent_run_policy", None).await?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id {
@@ -8231,6 +8295,12 @@ impl AgentGateway {
     ) -> Result<Json<ListAgentActivityOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
+        // `agent-call-observability` REQ-AOBS-001: deliberately NOT
+        // instrumented, unlike its siblings -- this tool reads the very
+        // log this feature writes to. Logging a call to it would insert a
+        // new row for "looked at the log" on every read, inflating the
+        // log with self-referential noise and making its own result
+        // count grow across repeated calls within one session.
         self.authorize_tool(&claims, repo_id, Action::Read, "list_agent_activity", None).await?;
 
         let limit = params.limit.unwrap_or(AGENT_ACTIVITY_DEFAULT_LIMIT).clamp(1, AGENT_ACTIVITY_MAX_LIMIT);
@@ -8276,9 +8346,9 @@ impl AgentGateway {
         Parameters(params): Parameters<IndexRepositoryParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<IndexRepositoryOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "index_repository", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "index_repository", path: None, resource_ref: "" }).await?;
 
         let commit = self.resolve_ref(repo_id, &params.r#ref).await?;
 
@@ -8325,9 +8395,9 @@ impl AgentGateway {
         Parameters(params): Parameters<FindCodeReferencesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<FindCodeReferencesOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "find_code_references", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "find_code_references", path: None, resource_ref: "" }).await?;
 
         let occurrences = self
             .code_intel
@@ -8364,9 +8434,9 @@ impl AgentGateway {
         Parameters(params): Parameters<ExplainCommitParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ExplainCommitOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "explain_commit", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "explain_commit", path: None, resource_ref: "" }).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
         let bundle = self.rationale_graph.rationale_for_commit(repo_id, &sha).await.map_err(|e| McpError::internal_error(format!("failed to resolve rationale: {e}"), None))?;
@@ -8404,9 +8474,9 @@ impl AgentGateway {
         Parameters(params): Parameters<ResolveTaskReferencesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ResolveTaskReferencesOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "resolve_task_references", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "resolve_task_references", path: None, resource_ref: "" }).await?;
 
         let sha = self.resolve_ref(repo_id, &params.commit).await?;
         let refs = self
@@ -8462,9 +8532,9 @@ impl AgentGateway {
         Parameters(params): Parameters<FindTaskReferencesParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<FindTaskReferencesOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "find_task_references", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "find_task_references", path: None, resource_ref: "" }).await?;
 
         if params.reference_text.trim().is_empty() {
             return Err(McpError::invalid_request("reference_text must not be empty", None));
@@ -8608,9 +8678,9 @@ impl AgentGateway {
         description = "Add a plain, ad-hoc task to a repository's agent task queue -- NOT linked to any System change or tasks.md checklist (no field here can set that link). To work through a change's own already-pushed tasks.md as a claimable queue instead, call adopt_spec_change, which creates the properly linked tasks in one call."
     )]
     async fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "create_task", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "create_task", path: None, resource_ref: "" }).await?;
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
@@ -8647,9 +8717,9 @@ impl AgentGateway {
     /// newest first -- what an idle agent polls before picking up work.
     #[tool(name = "list_open_tasks", description = "List a repository's open (unclaimed) agent tasks, newest first")]
     async fn list_open_tasks(&self, Parameters(params): Parameters<ListOpenTasksParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListTasksOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "list_open_tasks", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_open_tasks", path: None, resource_ref: "" }).await?;
 
         let tasks = self.agent_tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.map_err(Self::map_task_error)?;
         Ok(Json(ListTasksOutput { tasks: tasks.into_iter().map(Into::into).collect() }))
@@ -8663,9 +8733,9 @@ impl AgentGateway {
     /// "already claimed" error instead of silently duplicating work.
     #[tool(name = "claim_task", description = "Atomically claim an open task -- fails if it's already claimed or no longer open")]
     async fn claim_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "claim_task", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "claim_task", path: None, resource_ref: "" }).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
@@ -8677,9 +8747,9 @@ impl AgentGateway {
     /// release it (`AgentTaskRepository::release`'s own doc).
     #[tool(name = "release_task", description = "Give up a claimed task, returning it to the open queue for another agent")]
     async fn release_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "release_task", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "release_task", path: None, resource_ref: "" }).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
@@ -8693,9 +8763,9 @@ impl AgentGateway {
     /// review path exactly as it would without a task queue at all.
     #[tool(name = "complete_task", description = "Mark a claimed task done")]
     async fn complete_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_tool(&claims, repo_id, Action::Read, "complete_task", None).await?;
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "complete_task", path: None, resource_ref: "" }).await?;
         self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
