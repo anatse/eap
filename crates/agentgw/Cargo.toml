@@ -12,8 +12,8 @@ auth = { workspace = true }
 # `content: String` alone is UTF-8-only, no way to propose a binary file
 # change) -- the same version every other crate in this workspace that
 # already needs it pins (`crates/auth`, `apps/server`), not a new one.
-base64 = "0.23.0"
-chrono = { version = "0.4.45", features = ["serde"] }
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
 common = { workspace = true }
 # Second slice (2026-08-15): repo tree/blob read tools — the two
 # `GitBackend` methods `apps/server::browse` already exposes over REST,
@@ -22,7 +22,7 @@ common = { workspace = true }
 # never the reverse) and is exactly the "repo tree, precise diff, blame"
 # vision §4.13 names for this crate.
 git = { workspace = true }
-http = "1.5.0"
+http = "1"
 # Seventh slice (2026-08-16, 7B): index_repository/find_code_references.
 # agentgw owns the real orchestration (GitBackend::export_worktree + a
 # real `rust-analyzer scip` subprocess) since `intelligence` itself
@@ -51,7 +51,7 @@ spec = { workspace = true }
 # `apps/server` to mount into its existing `axum::Router` — `agentgw`
 # itself deliberately does not depend on `axum`, only on `http`/
 # `tower-service`, which is all the tower-compat surface needs.
-rmcp = { version = "3.1.2", default-features = false, features = [
+rmcp = { version = "3", default-features = false, features = [
     "server",
     "macros",
     "schemars",
@@ -59,20 +59,20 @@ rmcp = { version = "3.1.2", default-features = false, features = [
     "transport-streamable-http-server",
     "transport-streamable-http-server-session",
 ] }
-schemars = { version = "1.2.2", features = ["uuid1"] }
+schemars = { version = "1", features = ["uuid1"] }
 # Third slice (2026-08-15): `search_commits` -- the same tantivy-backed
 # `CommitSearchIndex::search` `apps/server::search_api` already queries,
 # now over MCP too, with the identical per-hit ACL re-check.
 search = { workspace = true }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sha2 = "0.11.0"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "macros"] }
-tempfile = "3.27.0"
-tokio = { version = "1.53.1", features = ["rt", "sync", "process", "fs", "time"] }
-tracing = "0.1.44"
-uuid = { version = "1.24.0", features = ["serde", "v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "macros"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "process", "fs", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 test-support = { workspace = true }
-tokio = { version = "1.53.1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

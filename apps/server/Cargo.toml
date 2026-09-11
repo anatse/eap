@@ -129,7 +129,7 @@ gix = "0.87"
 # fixtures already pin, for the identical "author a tiny real message by
 # hand via the crate's own generated types" reason.
 protobuf = "=3.7.2"
-scip = "0.9"
+scip = "0.10"
 # Phase 7, 7F: the real end-to-end test for `validate_proposed_change`
 # queries the real cluster's own Node objects directly (to resolve a
 # pod-reachable address for this test's own server) -- same real crates

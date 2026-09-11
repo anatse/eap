@@ -20,14 +20,14 @@ metadata = { workspace = true }
 # committing, then spiked live against a real `rust-analyzer scip` run
 # over this workspace's own `crates/git` before writing any of this
 # crate's own code (see `tasks/phase-7-context.md`).
-scip = "0.9.0"
+scip = "0.10"
 # Pinned to the exact version `scip`'s own Cargo.toml requires
 # (`=3.7.2`) -- `scip::types::Index` is a `protobuf`-crate (not `prost`)
 # generated message, so parsing its wire bytes needs this crate's own
 # `Message::parse_from_bytes`, not `prost::Message::decode`.
 protobuf = "=3.7.2"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
-uuid = { version = "1.24.0", features = ["serde", "v4"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 async-trait = "0.1"
 # Phase 7, 7C (`ARCHITECTURE.md` §4.13's Semantic Index: "Embedder +
@@ -37,14 +37,14 @@ async-trait = "0.1"
 # `cargo run` against `EmbeddingModel::BGESmallENV15`) before writing any
 # of this crate's own code -- a real 384-dim embedding came back, the
 # same "spike before committing" discipline 7B's own SCIP work used.
-fastembed = "5"
+fastembed = "6"
 # The real, official pgvector Rust crate -- `sqlx` feature gives
 # `pgvector::Vector` a real `sqlx::Type`/`Encode`/`Decode` impl for
 # Postgres's own `vector` column type, so embeddings bind/read like any
 # other typed column rather than needing a hand-rolled text codec.
 pgvector = { version = "0.4", features = ["sqlx"] }
-tokio = { version = "1.53.1", features = ["sync"] }
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
 test-support = { workspace = true }
-tokio = { version = "1.53.1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros"] }
