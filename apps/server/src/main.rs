@@ -13510,6 +13510,79 @@ mod tests {
             assert_eq!(cancelled.0["new_status"], serde_json::json!("cancelled"));
         }
 
+        /// `agent-task-orchestration` task 1.2 (REQ-AEP-005). No REST/MCP
+        /// surface exists yet to *declare* a dependency (that is task
+        /// 1.3), so the edge is seeded directly against the trait object
+        /// -- the same pattern already used above this test for default
+        /// reviewers -- while the actual behaviour under test,
+        /// `POST .../complete`'s announcement of newly-unblocked
+        /// dependents, goes entirely through REST.
+        #[tokio::test]
+        async fn completing_a_task_over_rest_announces_its_newly_unblocked_dependents_exactly_once() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _disk_path) = create_test_repo(&state, &unique("twh-unblock")).await;
+
+            let (status, first) = {
+                let app = build_app(state.clone());
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "first" })).await
+            };
+            assert_eq!(status, StatusCode::CREATED, "{first}");
+            let first_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+
+            let (status, second) = {
+                let app = build_app(state.clone());
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "second" })).await
+            };
+            assert_eq!(status, StatusCode::CREATED, "{second}");
+            let second_id: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+
+            let (status, third) = {
+                let app = build_app(state.clone());
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "third, depends on first and second" })).await
+            };
+            assert_eq!(status, StatusCode::CREATED, "{third}");
+            let third_id: Uuid = third["id"].as_str().unwrap().parse().unwrap();
+
+            state.agent_tasks.add_dependency(third_id, first_id, "alice").await.unwrap();
+            state.agent_tasks.add_dependency(third_id, second_id, "alice").await.unwrap();
+
+            let app = build_app(state);
+
+            // `first` alone is not enough: `second` still stands, so no
+            // announcement for `third` yet -- the named trap in tasks.md
+            // 1.2, the transition must fire on the *last* blocker only.
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{first_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{first_id}/complete")).await;
+            assert_eq!(status, StatusCode::OK);
+            let after_first: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1")
+                .bind(third_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(after_first, 0, "third must not be announced while second is still open");
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{second_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{second_id}/complete")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let rows: Vec<(serde_json::Value,)> =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(third_id.to_string()).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows.len(), 1, "third must be announced exactly once, on its last blocker: {rows:?}");
+            assert_eq!(rows[0].0["old_status"], serde_json::json!("blocked"));
+            assert_eq!(rows[0].0["new_status"], serde_json::json!("open"));
+
+            let (status, task) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{third_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(task["status"], serde_json::json!("open"));
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{third_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK, "an unblocked task must be claimable over REST");
+        }
+
         #[tokio::test]
         async fn submitting_an_unknown_review_state_is_rejected() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -21465,6 +21538,64 @@ mod tests {
             assert_eq!(openspec["number"], serde_json::json!("1.1"));
             assert_eq!(openspec["text"], serde_json::json!("Emit the webhook event"));
         }
+    }
+
+    /// `agent-task-orchestration` task 1.2 (REQ-AEP-005), MCP side of
+    /// `completing_a_task_over_rest_announces_its_newly_unblocked_dependents_exactly_once`
+    /// above -- independent wiring (`crates/agentgw`'s own
+    /// `announce_unblocked_dependents`), so it needs its own proof rather
+    /// than trusting that the REST path covers it. No MCP tool exists yet
+    /// to *declare* a dependency (task 1.3), so the edge is seeded
+    /// directly against the trait, matching this test file's own
+    /// established convention for that gap.
+    #[tokio::test]
+    async fn mcp_complete_task_announces_its_newly_unblocked_dependent_exactly_once() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Unblock Org", common::OrgSlug::new(format!("unblock_mcp_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "unblock-mcp-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("unblock-mcp-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "unblock-mcp-agent", "unblock mcp agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+
+        let session_id = mcp_initialize(&app).await;
+        let blocker = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "blocker" })).await;
+        let blocker_id: Uuid = blocker["result"]["structuredContent"]["id"].as_str().unwrap().parse().unwrap();
+
+        let session_id = mcp_initialize(&app).await;
+        let dependent = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "dependent" })).await;
+        let dependent_id: Uuid = dependent["result"]["structuredContent"]["id"].as_str().unwrap().parse().unwrap();
+
+        state.agent_tasks.add_dependency(dependent_id, blocker_id, "unblock-mcp-agent").await.unwrap();
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": blocker_id })).await;
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "complete_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": blocker_id })).await;
+
+        let rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(dependent_id.to_string()).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 1, "the dependent must be announced exactly once over MCP, not once per completed blocker or not at all: {rows:?}");
+        assert_eq!(rows[0].0["old_status"], serde_json::json!("blocked"));
+        assert_eq!(rows[0].0["new_status"], serde_json::json!("open"));
+
+        let session_id = mcp_initialize(&app).await;
+        let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_open_tasks", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
+        let ids: Vec<&str> = listed["result"]["structuredContent"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&dependent_id.to_string().as_str()), "an unblocked task must be claimable over MCP: {listed}");
     }
 
     /// Backlog item 10 (tasks/improve_25-08.md), MCP surface: `create_task`

@@ -206,10 +206,15 @@ pub trait AgentTaskRepository: Send + Sync {
     /// edge succeeds without changing anything.
     async fn add_dependency(&self, blocked: Uuid, blocking: Uuid, created_by: &str) -> Result<AgentTask>;
 
-    /// Drop one edge. `NotFound` if it was never declared. Does not
-    /// unblock the task on its own: `blocked -> open` belongs to task
-    /// 1.2, which owns publishing the event that goes with it.
-    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<()>;
+    /// Drop one edge. `NotFound` if it was never declared. Returns the
+    /// task's state afterward -- if that was its last unfinished
+    /// blocker, this call is design.md's own named escape hatch for
+    /// Развилка 11 (a `cancelled` blocker leaves its dependent `blocked`
+    /// forever, on purpose) and MUST actually unblock, not merely drop
+    /// the edge and leave the escape hatch fake. The caller (REST/MCP)
+    /// compares the returned status to what it fetched before this call
+    /// to decide whether to announce `task_status_changed`.
+    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<AgentTask>;
 
     /// What must finish before this task can start.
     async fn list_blockers(&self, blocked: Uuid) -> Result<Vec<AgentTask>>;
@@ -218,6 +223,19 @@ pub trait AgentTaskRepository: Send + Sync {
     /// what makes a dependency visible from both ends rather than only
     /// from the task that declared it.
     async fn list_blocked_by(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
+
+    /// `agent-task-orchestration` task 1.2 (REQ-AEP-005). Call after
+    /// `blocking` transitions to `done`: every dependent whose *every*
+    /// blocker is now closed moves `blocked -> open`, one atomic
+    /// per-row `UPDATE ... WHERE status = 'blocked'` so a second call
+    /// (e.g. a duplicate event redelivery) finds nothing left to do.
+    /// Returns exactly the tasks that transitioned, so the caller
+    /// announces each with `task_status_changed` exactly once -- never
+    /// once per closed blocker, only once per task that actually opened.
+    ///
+    /// Deliberately not called from `cancel` (design.md, Развилка 11):
+    /// only a `done` blocker unblocks anything, on purpose.
+    async fn unblock_dependents(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
 }
 
 pub struct PostgresAgentTaskRepository {
@@ -319,6 +337,27 @@ async fn unfinished_blocker_count(pool: &PgPool, id: Uuid) -> i64 {
          WHERE d.blocked_task_id = $1 AND b.status NOT IN {BLOCKER_CLOSED_STATUSES}"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(pool).await.unwrap_or(0)
+}
+
+/// The one place `blocked -> open` is written (task 1.2). Both call
+/// sites -- `remove_dependency` acting on one specific task, and
+/// `unblock_dependents` sweeping every dependent of a task that just
+/// finished -- reduce to "try this one task", so there is exactly one
+/// query to get right rather than two copies that could drift. `WHERE
+/// status = 'blocked'` is what makes a repeat call harmless: once a row
+/// has flipped to `open`, a second attempt (a duplicate event redelivery,
+/// or `unblock_dependents` revisiting a task another blocker already
+/// freed) matches nothing and returns `Ok(None)`, not a second open row
+/// and not an error.
+async fn try_open_if_unblocked(pool: &PgPool, blocked: Uuid) -> Result<Option<AgentTask>> {
+    let unblocked = unblocked_predicate();
+    let query = format!(
+        "UPDATE agent_task SET status = 'open', updated_at = now() \
+         WHERE id = $1 AND status = 'blocked' AND {unblocked} \
+         RETURNING {TASK_COLUMNS}"
+    );
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_optional(pool).await.map_err(|e| Error::Other(e.to_string()))?;
+    row.map(row_to_task).transpose()
 }
 
 /// Disambiguates a failed state-changing CAS: does the row not exist at
@@ -635,7 +674,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         Ok(task)
     }
 
-    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<()> {
+    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<AgentTask> {
         let result = sqlx::query("DELETE FROM agent_task_dependency WHERE blocked_task_id = $1 AND blocking_task_id = $2")
             .bind(blocked)
             .bind(blocking)
@@ -645,7 +684,16 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         if result.rows_affected() == 0 {
             return Err(Error::NotFound(format!("dependency of agent task {blocked} on {blocking}")));
         }
-        Ok(())
+        // If that was the last unfinished blocker, this is design.md's
+        // own escape hatch for Развилка 11: a `cancelled` blocker leaves
+        // its dependent `blocked` forever until someone removes the
+        // edge, and that removal has to actually unblock, or the escape
+        // hatch is fake. If other blockers remain, `try_open_if_unblocked`
+        // is a no-op and the task stays `blocked` as it should.
+        match try_open_if_unblocked(&self.pool, blocked).await? {
+            Some(task) => Ok(task),
+            None => self.get(blocked).await,
+        }
     }
 
     async fn list_blockers(&self, blocked: Uuid) -> Result<Vec<AgentTask>> {
@@ -666,6 +714,25 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         );
         let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocking).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn unblock_dependents(&self, blocking: Uuid) -> Result<Vec<AgentTask>> {
+        // Candidates only, deliberately unfiltered by status: the real
+        // gate is `try_open_if_unblocked`'s own `WHERE status =
+        // 'blocked' AND {unblocked}`, re-checked per candidate. A task
+        // another blocker already freed, or one still not `blocked` at
+        // all, simply yields `None` here rather than needing to be
+        // excluded up front.
+        let candidates: Vec<(Uuid,)> =
+            sqlx::query_as("SELECT DISTINCT blocked_task_id FROM agent_task_dependency WHERE blocking_task_id = $1").bind(blocking).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+
+        let mut opened = Vec::new();
+        for (blocked,) in candidates {
+            if let Some(task) = try_open_if_unblocked(&self.pool, blocked).await? {
+                opened.push(task);
+            }
+        }
+        Ok(opened)
     }
 }
 
@@ -1175,7 +1242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_dependency_drops_the_edge_but_not_the_status() {
+    async fn removing_the_last_live_blocker_unblocks_the_task() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
@@ -1183,13 +1250,118 @@ mod tests {
         let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
-        tasks.remove_dependency(dependent.id, blocker.id).await.unwrap();
+        // This is design.md's own named escape hatch for Развилка 11: a
+        // blocker that ends up `cancelled` leaves its dependent
+        // `blocked` forever until someone removes the edge -- and that
+        // removal must actually unblock, or the escape hatch is fake.
+        let after = tasks.remove_dependency(dependent.id, blocker.id).await.unwrap();
+        assert_eq!(after.status, AgentTaskStatus::Open);
         assert!(tasks.list_blockers(dependent.id).await.unwrap().is_empty());
-        // `blocked -> open` is task 1.2's transition, together with the
-        // event that announces it -- this call deliberately does not
-        // reach into it.
-        assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Blocked);
+        tasks.claim(dependent.id, "bob").await.unwrap();
 
         assert!(matches!(tasks.remove_dependency(dependent.id, blocker.id).await.unwrap_err(), Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn removing_one_of_several_blockers_leaves_the_task_blocked() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, first.id, "alice").await.unwrap();
+        tasks.add_dependency(dependent.id, second.id, "alice").await.unwrap();
+
+        // `second` still stands, so dropping the edge to `first` is not
+        // yet enough to open the task.
+        let after = tasks.remove_dependency(dependent.id, first.id).await.unwrap();
+        assert_eq!(after.status, AgentTaskStatus::Blocked);
+        assert_eq!(tasks.list_blockers(dependent.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn completing_the_only_blocker_unblocks_the_dependent() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        tasks.claim(blocker.id, "bob").await.unwrap();
+        tasks.complete(blocker.id, "bob").await.unwrap();
+
+        let opened = tasks.unblock_dependents(blocker.id).await.unwrap();
+        assert_eq!(opened.iter().map(|t| t.id).collect::<Vec<_>>(), vec![dependent.id]);
+        assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Open);
+    }
+
+    #[tokio::test]
+    async fn closing_one_of_two_blockers_does_not_unblock_yet() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, first.id, "alice").await.unwrap();
+        tasks.add_dependency(dependent.id, second.id, "alice").await.unwrap();
+
+        tasks.claim(first.id, "bob").await.unwrap();
+        tasks.complete(first.id, "bob").await.unwrap();
+        // Closing `first` must not announce `dependent` yet: `second`
+        // still stands. This is the named trap in tasks.md 1.2 -- the
+        // transition must fire once per task, on its *last* blocker,
+        // not once per blocker closed.
+        assert!(tasks.unblock_dependents(first.id).await.unwrap().is_empty());
+        assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Blocked);
+
+        tasks.claim(second.id, "bob").await.unwrap();
+        tasks.complete(second.id, "bob").await.unwrap();
+        let opened = tasks.unblock_dependents(second.id).await.unwrap();
+        assert_eq!(opened.iter().map(|t| t.id).collect::<Vec<_>>(), vec![dependent.id]);
+    }
+
+    #[tokio::test]
+    async fn unblocking_the_same_completion_twice_opens_the_task_only_once() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        tasks.claim(blocker.id, "bob").await.unwrap();
+        tasks.complete(blocker.id, "bob").await.unwrap();
+
+        // A duplicate call -- e.g. a redelivered event, or two
+        // concurrent completions of different blockers both sweeping
+        // the same dependent -- must not report a second transition.
+        let first_call = tasks.unblock_dependents(blocker.id).await.unwrap();
+        let second_call = tasks.unblock_dependents(blocker.id).await.unwrap();
+        assert_eq!(first_call.len(), 1);
+        assert!(second_call.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_only_blocker_does_not_unblock_the_dependent() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        // design.md, Развилка 11: `cancelled` is terminal but is not
+        // `done`, and on purpose does not release what it was blocking
+        // -- a silent release would make cancellation an untracked way
+        // to skip work that was depended on. The caller here mirrors
+        // production: `cancel` never calls `unblock_dependents` at all,
+        // but even a direct call finds nothing eligible, since
+        // `BLOCKER_CLOSED_STATUSES` names `done` alone.
+        tasks.cancel(blocker.id).await.unwrap();
+        assert!(tasks.unblock_dependents(blocker.id).await.unwrap().is_empty());
+        assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Blocked);
+        assert!(tasks.claim(dependent.id, "bob").await.is_err());
     }
 }

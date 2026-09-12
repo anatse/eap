@@ -428,9 +428,28 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
     match state.agent_tasks.complete(task_id, &claims.subject).await {
         Ok(task) => {
             publish_task_status_changed(&state, &task, existing.status).await;
+            announce_unblocked_dependents(&state, task.id).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
         Err(e) => error_response(e),
+    }
+}
+
+/// task 1.2 (REQ-AEP-005): after `blocking` closes, whatever it was
+/// holding up that has *no other* unfinished blocker moves `blocked ->
+/// open` (`AgentTaskRepository::unblock_dependents`'s own atomic,
+/// idempotent transition), and each such task is announced exactly
+/// once here -- not once per blocker closed, only once per task that
+/// actually opened. `old_status` is always `Blocked`: that is the only
+/// state `unblock_dependents` ever transitions out of.
+async fn announce_unblocked_dependents(state: &AppState, blocking: Uuid) {
+    match state.agent_tasks.unblock_dependents(blocking).await {
+        Ok(opened) => {
+            for task in &opened {
+                publish_task_status_changed(state, task, AgentTaskStatus::Blocked).await;
+            }
+        }
+        Err(e) => tracing::error!(error = %e, task_id = %blocking, "failed to unblock dependents of a completed task"),
     }
 }
 

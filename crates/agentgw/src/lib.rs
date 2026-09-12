@@ -1491,6 +1491,22 @@ impl AgentGateway {
         self.record_feedback_event(task.repo_id, "task-status-changed", &task.id.to_string(), payload).await;
     }
 
+    /// `agent-task-orchestration` task 1.2 (REQ-AEP-005), MCP side of the
+    /// same wiring `apps/server::agent_tasks::announce_unblocked_dependents`
+    /// does for REST -- independent code, same crate-boundary reason as
+    /// `publish_task_status_changed` above. `old_status` is always
+    /// `Blocked`, the only state `unblock_dependents` transitions out of.
+    async fn announce_unblocked_dependents(&self, blocking: Uuid) {
+        match self.agent_tasks.unblock_dependents(blocking).await {
+            Ok(opened) => {
+                for task in &opened {
+                    self.publish_task_status_changed(task, metadata::AgentTaskStatus::Blocked).await;
+                }
+            }
+            Err(e) => tracing::error!(error = %e, task_id = %blocking, "failed to unblock dependents of a completed task"),
+        }
+    }
+
     /// Resolves the same identifying info `RepoSpecPage.tsx` already
     /// shows from the spec side (REQ-TWH-003) -- change slug plus the
     /// originating requirement line's own section/number/text, not a
@@ -8842,6 +8858,7 @@ impl AgentGateway {
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
         self.publish_task_status_changed(&task, existing.status).await;
+        self.announce_unblocked_dependents(task.id).await;
         Ok(Json(task.into()))
     }
 }
