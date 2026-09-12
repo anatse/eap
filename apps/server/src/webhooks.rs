@@ -158,6 +158,25 @@ pub struct WebhookConfigResponse {
     pub events: Vec<String>,
 }
 
+/// Found live (task-webhooks 1.6's own dogfood verification): before this,
+/// a URL missing its `http(s)://` scheme (e.g. `127.0.0.1:18099`, a
+/// plausible typo -- `Url::parse` reads everything before the first `:`
+/// as the scheme, and a scheme cannot start with a digit) was accepted at
+/// registration time and only ever surfaced later, as an opaque
+/// `request failed: builder error` on every real delivery attempt, dead-
+/// lettered after the maximum retries -- reqwest builds and validates the
+/// request lazily, so nothing before `.send()` catches a malformed URL.
+/// Rejecting it here, at the one place a human can still fix it in one
+/// step, is strictly better than a working admin UI that silently stores
+/// something that can never deliver.
+fn validate_webhook_url(url: &str) -> Result<(), Error> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| Error::InvalidInput(format!("url is not a valid absolute URL: {e}")))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(Error::InvalidInput(format!("url must use http or https, got scheme {:?}", parsed.scheme())));
+    }
+    Ok(())
+}
+
 fn error_response(e: Error) -> axum::response::Response {
     match e {
         Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
@@ -194,6 +213,9 @@ pub async fn create_webhook(
     }
     if req.url.is_empty() || req.secret.is_empty() {
         return error_response(Error::InvalidInput("url and secret must both be non-empty".to_string()));
+    }
+    if let Err(e) = validate_webhook_url(&req.url) {
+        return error_response(e);
     }
     let webhook_events = req.events.clone().unwrap_or_else(|| vec![EVENT_PUSH.to_string()]);
     if let Err(e) = validate_events(&webhook_events) {
@@ -321,6 +343,9 @@ pub async fn patch_webhook(
     }
     if req.url.is_empty() {
         return error_response(Error::InvalidInput("url must not be empty".to_string()));
+    }
+    if let Err(e) = validate_webhook_url(&req.url) {
+        return error_response(e);
     }
     if let Some(events) = &req.events
         && let Err(e) = validate_events(events)
