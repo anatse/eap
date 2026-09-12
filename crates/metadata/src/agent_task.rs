@@ -29,6 +29,14 @@ pub enum AgentTaskStatus {
     InProgress,
     Done,
     Cancelled,
+    /// `agent-task-orchestration` task 1.1 (REQ-AEP-004): the task has at
+    /// least one dependency whose blocking task is not closed yet.
+    /// Claimability is not read off this column -- [`
+    /// AgentTaskRepository::claim`]'s own CAS re-checks the edges -- so a
+    /// row left `open` with live blockers is still refused rather than
+    /// claimed. The column exists because task 1.2's unblocking needs a
+    /// state to transition *from* when it publishes `task_status_changed`.
+    Blocked,
 }
 
 impl AgentTaskStatus {
@@ -38,6 +46,7 @@ impl AgentTaskStatus {
             AgentTaskStatus::InProgress => "in_progress",
             AgentTaskStatus::Done => "done",
             AgentTaskStatus::Cancelled => "cancelled",
+            AgentTaskStatus::Blocked => "blocked",
         }
     }
 
@@ -47,6 +56,7 @@ impl AgentTaskStatus {
             "in_progress" => Ok(AgentTaskStatus::InProgress),
             "done" => Ok(AgentTaskStatus::Done),
             "cancelled" => Ok(AgentTaskStatus::Cancelled),
+            "blocked" => Ok(AgentTaskStatus::Blocked),
             other => Err(Error::Other(format!("unknown agent_task.status {other:?} in a stored row"))),
         }
     }
@@ -182,6 +192,32 @@ pub trait AgentTaskRepository: Send + Sync {
     async fn cancel(&self, id: Uuid) -> Result<AgentTask>;
 
     async fn delete(&self, id: Uuid) -> Result<()>;
+
+    /// Declare that `blocked` cannot start until `blocking` is done
+    /// (REQ-AEP-004). The two tasks may live in different repositories.
+    /// Returns the blocked task as it now stands -- `open` becomes
+    /// `blocked` here when the new blocker is not already done, which is
+    /// the state task 1.2's unblocking transitions back out of.
+    ///
+    /// `Conflict` if the edge would close a cycle: every task on the
+    /// cycle would otherwise be permanently unclaimable, and refusing at
+    /// declaration time is the only moment at which a caller can still
+    /// do something about it. Idempotent -- re-declaring an existing
+    /// edge succeeds without changing anything.
+    async fn add_dependency(&self, blocked: Uuid, blocking: Uuid, created_by: &str) -> Result<AgentTask>;
+
+    /// Drop one edge. `NotFound` if it was never declared. Does not
+    /// unblock the task on its own: `blocked -> open` belongs to task
+    /// 1.2, which owns publishing the event that goes with it.
+    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<()>;
+
+    /// What must finish before this task can start.
+    async fn list_blockers(&self, blocked: Uuid) -> Result<Vec<AgentTask>>;
+
+    /// What this task is holding up -- the reverse direction, which is
+    /// what makes a dependency visible from both ends rather than only
+    /// from the task that declared it.
+    async fn list_blocked_by(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
 }
 
 pub struct PostgresAgentTaskRepository {
@@ -234,6 +270,57 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
 
 const TASK_COLUMNS: &str = "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id";
 
+/// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
+/// reused in the joined reads without `id`/`status`/`created_at` turning
+/// ambiguous between `agent_task` and `agent_task_dependency`.
+fn prefixed_task_columns(alias: &str) -> String {
+    TASK_COLUMNS.split(", ").map(|c| format!("{alias}.{c}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Serializes dependency-edge creation. A cycle is a property of the
+/// whole graph, so no per-row lock can guard it; see
+/// [`AgentTaskRepository::add_dependency`] for why a single global lock
+/// is the honest price here.
+const AGENT_TASK_DEPENDENCY_LOCK: i64 = 0x0104_0DEF_0DEF_0104;
+
+/// The statuses at which a blocking task stops holding its dependents.
+/// One definition, one place: `claim`'s CAS, `blocker_count`'s
+/// diagnostic and (later) task 1.2's unblocking all read it, so they
+/// cannot drift into disagreeing about what "closed" means.
+///
+/// `done` only, deliberately. The proposal says a task becomes claimable
+/// "когда все блокирующие её задачи в статусе `done`", and whether a
+/// `cancelled` blocker should release its dependents too is task 1.2's
+/// own named fork -- widening it here would decide that fork silently,
+/// which is exactly what the working agreement forbids.
+const BLOCKER_CLOSED_STATUSES: &str = "('done')";
+
+/// True when no unfinished blocker remains for the `agent_task` row the
+/// enclosing statement is acting on. Written as a correlated subquery so
+/// it can live *inside* `claim`'s single atomic `UPDATE` rather than in a
+/// separate `SELECT` before it: a check-then-act pair would let an edge
+/// added between the two calls be ignored, handing out a claim on a task
+/// that is blocked by the time the claim lands.
+fn unblocked_predicate() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM agent_task_dependency d \
+         JOIN agent_task b ON b.id = d.blocking_task_id \
+         WHERE d.blocked_task_id = agent_task.id AND b.status NOT IN {BLOCKER_CLOSED_STATUSES})"
+    )
+}
+
+/// How many unfinished blockers a task has. Diagnostic only -- never a
+/// gate, so its inherent raciness is harmless: by the time the caller
+/// reads it, the authoritative CAS has already refused.
+async fn unfinished_blocker_count(pool: &PgPool, id: Uuid) -> i64 {
+    let query = format!(
+        "SELECT count(*) FROM agent_task_dependency d \
+         JOIN agent_task b ON b.id = d.blocking_task_id \
+         WHERE d.blocked_task_id = $1 AND b.status NOT IN {BLOCKER_CLOSED_STATUSES}"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(pool).await.unwrap_or(0)
+}
+
 /// Disambiguates a failed state-changing CAS: does the row not exist at
 /// all, is it in the wrong state, or (for `release`/`complete`) is it
 /// claimed by someone other than `actor`? Mirrors
@@ -245,6 +332,21 @@ async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &st
     match row {
         Ok(Some((status, claimed_by))) if status == "in_progress" && claimed_by.as_deref() != Some(actor) => {
             Error::Conflict(format!("agent task {id} is claimed by someone else"))
+        }
+        // `agent-task-orchestration` task 1.1: a task refused because of
+        // its dependencies must say so. Two rows reach here -- one still
+        // marked `open` whose blockers were added after it (the CAS is
+        // authoritative, the column is not), and one already marked
+        // `blocked` -- and to the caller they are the same situation, so
+        // they get the same answer rather than one useful message and
+        // one "wrong state" that names no state worth acting on.
+        Ok(Some((status, _))) if status == "open" || status == "blocked" => {
+            let blockers = unfinished_blocker_count(pool, id).await;
+            if blockers > 0 {
+                Error::Conflict(format!("agent task {id} cannot {action}: {blockers} blocking task(s) are not done yet"))
+            } else {
+                Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})"))
+            }
         }
         Ok(Some((status, _))) => Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})")),
         Ok(None) => Error::NotFound(format!("agent task {id}")),
@@ -386,8 +488,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
     }
 
     async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        let unblocked = unblocked_predicate();
         let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
-             WHERE id = $1 AND status = 'open' \
+             WHERE id = $1 AND status = 'open' AND {unblocked} \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -441,6 +544,128 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             return Err(Error::NotFound(format!("agent task {id}")));
         }
         Ok(())
+    }
+
+    async fn add_dependency(&self, blocked: Uuid, blocking: Uuid, created_by: &str) -> Result<AgentTask> {
+        if blocked == blocking {
+            return Err(Error::Conflict(format!("agent task {blocked} cannot block itself")));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+
+        // Two callers adding edges concurrently can each see an
+        // acyclic graph and together create a cycle -- the classic
+        // check-then-act hole, and one the correlated subquery trick
+        // used in `claim` cannot close, because the thing being checked
+        // is the graph, not one row. Edge creation is rare (a handful
+        // per adopted change), so serializing all of it behind one
+        // advisory lock costs nothing real and removes the hole
+        // outright, which a narrower per-task lock would not: a cycle
+        // is a property of the whole graph, not of either endpoint.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(AGENT_TASK_DEPENDENCY_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        for id in [blocked, blocking] {
+            let exists: Option<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM agent_task WHERE id = $1").bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            if exists.is_none() {
+                return Err(Error::NotFound(format!("agent task {id}")));
+            }
+        }
+
+        // Does `blocking` already sit downstream of `blocked`? If so,
+        // this edge closes a loop. `reach` walks the graph in the
+        // blocking -> blocked direction from `blocked`, collecting
+        // everything that `blocked` already holds up, transitively.
+        let closes_cycle: bool = sqlx::query_scalar(
+            "WITH RECURSIVE reach(id) AS ( \
+                 SELECT $1::uuid \
+               UNION \
+                 SELECT d.blocked_task_id FROM agent_task_dependency d JOIN reach r ON d.blocking_task_id = r.id \
+             ) \
+             SELECT EXISTS (SELECT 1 FROM reach WHERE id = $2)",
+        )
+        .bind(blocked)
+        .bind(blocking)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        if closes_cycle {
+            return Err(Error::Conflict(format!(
+                "agent task {blocking} is already blocked by {blocked}, directly or transitively -- this dependency would close a cycle and leave both unclaimable"
+            )));
+        }
+
+        sqlx::query("INSERT INTO agent_task_dependency (blocked_task_id, blocking_task_id, created_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+            .bind(blocked)
+            .bind(blocking)
+            .bind(created_by)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+
+        // Only `open` moves. An `in_progress` task is already being
+        // worked on and yanking it back would strand its claimant; a
+        // terminal task is nobody's business to reopen. The edge is
+        // still recorded for all of them -- it just has nothing to say
+        // about a task that is no longer waiting to start.
+        let unblocked = unblocked_predicate();
+        let query = format!(
+            "UPDATE agent_task SET status = 'blocked', updated_at = now() \
+             WHERE id = $1 AND status = 'open' AND NOT {unblocked} \
+             RETURNING {TASK_COLUMNS}"
+        );
+        let updated: Option<Row> =
+            sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+
+        let task = match updated {
+            Some(row) => row_to_task(row)?,
+            None => {
+                let query = format!("SELECT {TASK_COLUMNS} FROM agent_task WHERE id = $1");
+                let row: Row =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+                row_to_task(row)?
+            }
+        };
+
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(task)
+    }
+
+    async fn remove_dependency(&self, blocked: Uuid, blocking: Uuid) -> Result<()> {
+        let result = sqlx::query("DELETE FROM agent_task_dependency WHERE blocked_task_id = $1 AND blocking_task_id = $2")
+            .bind(blocked)
+            .bind(blocking)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("dependency of agent task {blocked} on {blocking}")));
+        }
+        Ok(())
+    }
+
+    async fn list_blockers(&self, blocked: Uuid) -> Result<Vec<AgentTask>> {
+        let query = format!(
+            "SELECT {} FROM agent_task t JOIN agent_task_dependency d ON d.blocking_task_id = t.id \
+             WHERE d.blocked_task_id = $1 ORDER BY t.created_at, t.id",
+            prefixed_task_columns("t")
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocked).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn list_blocked_by(&self, blocking: Uuid) -> Result<Vec<AgentTask>> {
+        let query = format!(
+            "SELECT {} FROM agent_task t JOIN agent_task_dependency d ON d.blocked_task_id = t.id \
+             WHERE d.blocking_task_id = $1 ORDER BY t.created_at, t.id",
+            prefixed_task_columns("t")
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(blocking).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_task).collect()
     }
 }
 
@@ -783,5 +1008,188 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let tasks = PostgresAgentTaskRepository::new(pool);
         assert!(matches!(tasks.delete(Uuid::new_v4()).await.unwrap_err(), Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn a_task_with_an_unfinished_blocker_cannot_be_claimed() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        assert_eq!(dependent.status, AgentTaskStatus::Blocked);
+
+        let err = tasks.claim(dependent.id, "bob").await.unwrap_err();
+        // The refusal names the dependency rather than the state, so a
+        // caller learns what to wait for instead of only that it lost.
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("blocking task(s) are not done")), "{err:?}");
+
+        tasks.claim(blocker.id, "bob").await.unwrap();
+        tasks.complete(blocker.id, "bob").await.unwrap();
+
+        // The blocker is done, but nothing has moved `dependent` out of
+        // `blocked` -- that transition is task 1.2's. The CAS, not the
+        // column, is what decides claimability, so the claim must still
+        // be refused here for the state reason and not the edge reason.
+        let err = tasks.claim(dependent.id, "bob").await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("(blocked)")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_edge_added_after_the_task_went_open_still_refuses_the_claim() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        // Force the row back to `open` while the edge stays live -- the
+        // exact drift the claim CAS exists to survive. Were claimability
+        // read off the status column, this row would be handed out.
+        sqlx::query("UPDATE agent_task SET status = 'open' WHERE id = $1").bind(dependent.id).execute(&pool).await.unwrap();
+
+        let err = tasks.claim(dependent.id, "bob").await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("blocking task(s) are not done")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_blocker_in_another_repository_holds_the_task_just_the_same() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let one = make_repo(&pool).await;
+        let two = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), one, "Upstream", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), two, "Downstream", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        assert_eq!(dependent.status, AgentTaskStatus::Blocked);
+        assert!(tasks.claim(dependent.id, "bob").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dependency_closing_a_cycle_is_refused() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let a = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let b = tasks.create(Uuid::new_v4(), repo_id, "B", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let c = tasks.create(Uuid::new_v4(), repo_id, "C", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        tasks.add_dependency(b.id, a.id, "alice").await.unwrap();
+        tasks.add_dependency(c.id, b.id, "alice").await.unwrap();
+
+        // a -> b -> c already; making a depend on c would close the loop.
+        let err = tasks.add_dependency(a.id, c.id, "alice").await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("close a cycle")), "{err:?}");
+
+        // Refused means refused: the graph is untouched, not partly
+        // written, so `a` is still claimable.
+        assert!(tasks.list_blockers(a.id).await.unwrap().is_empty());
+        tasks.claim(a.id, "bob").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_cannot_block_itself() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        assert!(matches!(tasks.add_dependency(t.id, t.id, "alice").await.unwrap_err(), Error::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn a_dependency_is_visible_from_both_ends() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        let blockers = tasks.list_blockers(dependent.id).await.unwrap();
+        assert_eq!(blockers.iter().map(|t| t.id).collect::<Vec<_>>(), vec![blocker.id]);
+
+        let blocked = tasks.list_blocked_by(blocker.id).await.unwrap();
+        assert_eq!(blocked.iter().map(|t| t.id).collect::<Vec<_>>(), vec![dependent.id]);
+    }
+
+    #[tokio::test]
+    async fn declaring_the_same_dependency_twice_changes_nothing() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        let again = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        assert_eq!(again.status, AgentTaskStatus::Blocked);
+        assert_eq!(tasks.list_blockers(dependent.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dependency_on_an_already_done_blocker_does_not_block() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.claim(blocker.id, "bob").await.unwrap();
+        tasks.complete(blocker.id, "bob").await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        assert_eq!(dependent.status, AgentTaskStatus::Open);
+        tasks.claim(dependent.id, "bob").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_in_progress_task_is_not_yanked_back_by_a_new_dependency() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.claim(dependent.id, "bob").await.unwrap();
+
+        // The edge is recorded, but stranding a claimant mid-work would
+        // be worse than a late dependency: the task stays theirs.
+        let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+        assert_eq!(dependent.status, AgentTaskStatus::InProgress);
+        assert_eq!(tasks.list_blockers(dependent.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dependency_on_a_task_that_does_not_exist_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+
+        assert!(matches!(tasks.add_dependency(t.id, Uuid::new_v4(), "alice").await.unwrap_err(), Error::NotFound(_)));
+        assert!(matches!(tasks.add_dependency(Uuid::new_v4(), t.id, "alice").await.unwrap_err(), Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn removing_a_dependency_drops_the_edge_but_not_the_status() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
+
+        tasks.remove_dependency(dependent.id, blocker.id).await.unwrap();
+        assert!(tasks.list_blockers(dependent.id).await.unwrap().is_empty());
+        // `blocked -> open` is task 1.2's transition, together with the
+        // event that announces it -- this call deliberately does not
+        // reach into it.
+        assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Blocked);
+
+        assert!(matches!(tasks.remove_dependency(dependent.id, blocker.id).await.unwrap_err(), Error::NotFound(_)));
     }
 }
