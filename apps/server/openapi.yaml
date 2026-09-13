@@ -841,6 +841,97 @@ paths:
           description: Authenticated, but lacks `admin` on this repository.
         "404":
           description: No such rule on this repository.
+  /repos/{id}/agent-run-path-policy:
+    get:
+      operationId: getAgentRunPathPolicy
+      summary: The effective path allow-list an Agent Run's LOW/MEDIUM-risk writes are confined to on this repository.
+      description: >
+        Resolved across repository overrides organization overrides
+        deployment, nearest organization ancestor wins, falling back to
+        the deployment-wide default when no row exists at any level
+        (`repo-scoped-agent-path-policy` task 1.1/1.3,
+        `crates/metadata::agent_run_path_policy`'s own doc has the full
+        resolution-order rationale). `read` (not `admin`) on this GET,
+        since seeing the effective policy is useful to anyone who can
+        see the repo at all.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The effective policy and which level it resolved from.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectiveAgentRunPathPolicyResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+    put:
+      operationId: setAgentRunPathPolicy
+      summary: Set a repository-level override for the Agent Run path allow-list.
+      description: >
+        Requires `admin` on the repository -- widening or narrowing the
+        sandbox an Agent Run's writes are confined to is the same class
+        of structural, repo-wide policy change branch protection already
+        gates behind `admin`.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetAgentRunPathPolicyRequest"
+      responses:
+        "200":
+          description: 'The effective policy after the write (always `source` = "repository").'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectiveAgentRunPathPolicyResponse"
+        "400":
+          description: allowed_path_globs is empty or contains a blank entry.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
+    delete:
+      operationId: clearAgentRunPathPolicy
+      summary: Remove this repository's own override, reverting to the nearest organization or deployment default.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `admin` on this repository.
   /repos/{id}/default-reviewers:
     get:
       operationId: listDefaultReviewers
@@ -2377,6 +2468,24 @@ paths:
         "401": { description: Missing or invalid credentials. }
         "403": { description: Authenticated, but lacks read access. }
         "404": { description: Agent run not found. }
+  /repos/{id}/agent-runs/policy-evaluations/pending:
+    get:
+      operationId: listPendingAgentRunPolicyEvaluations
+      summary: Every human_gate/escalate policy evaluation across this repository's Agent Runs still awaiting a human decision.
+      description: >
+        Aggregates across every Agent Run on the repository, unlike
+        getAgentRunPolicyEvaluations above (scoped to one already-known
+        run) -- an approvals inbox. allow/deny-verdict rows and any
+        evaluation already approved are excluded.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Pending evaluations, oldest first, each carrying its parent run's harness/subject/started_at for display context. }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Authenticated, but lacks read access. }
   /systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge:
     post:
       operationId: mergeChangeSet
@@ -7635,6 +7744,34 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/InheritedBranchProtectionResponse"
+    SetAgentRunPathPolicyRequest:
+      type: object
+      required: [allowed_path_globs]
+      properties:
+        allowed_path_globs:
+          type: array
+          items:
+            type: string
+          description: Must be non-empty and contain no blank entries.
+    EffectiveAgentRunPathPolicyResponse:
+      type: object
+      required: [repo_id, allowed_path_globs, source]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        allowed_path_globs:
+          type: array
+          items:
+            type: string
+        source:
+          type: string
+          enum: [repository, organization, deployment, default]
+          description: Which level the effective policy resolved from.
+        source_org_path:
+          type: string
+          nullable: true
+          description: Set only when source is "organization" -- the ltree path of the organization ancestor that set it.
     CreateMirrorRequest:
       type: object
       required: [remote_url]
