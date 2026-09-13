@@ -1322,6 +1322,17 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/tasks/{task_id}/release", post(agent_tasks::release_task))
         .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
+        // `agent-task-orchestration` task 1.3 (REQ-AEP-004): the
+        // dependency graph's REST surface, cross-repository by design.
+        .route(
+            "/repos/{id}/tasks/{task_id}/dependencies",
+            get(agent_tasks::list_task_blockers).post(agent_tasks::add_task_dependency),
+        )
+        .route(
+            "/repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}",
+            axum::routing::delete(agent_tasks::remove_task_dependency),
+        )
+        .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         // `repo-scoped-agent-path-policy` task 1.4 (REQ-AEP-003): the
         // repo-wide approvals inbox, registered before `{run_id}` below so
@@ -2004,6 +2015,14 @@ mod tests {
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/release", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/complete", body: Some("{}") },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/cancel", body: Some("{}") },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/dependencies", body: None },
+        RouteSpec {
+            method: "POST",
+            path: "/repos/{id}/tasks/{task_id}/dependencies",
+            body: Some(r#"{"blocking_task_id":"00000000-0000-0000-0000-000000000000"}"#),
+        },
+        RouteSpec { method: "DELETE", path: "/repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/blocked", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/mirrors", body: Some(r#"{"remote_url":"https://example.invalid/x.git"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/mirrors", body: None },
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
@@ -2102,6 +2121,7 @@ mod tests {
             .replace("{release_id}", &id.to_string())
             .replace("{asset_id}", &id.to_string())
             .replace("{task_id}", &id.to_string())
+            .replace("{blocking_task_id}", &id.to_string())
             .replace("{run_id}", &id.to_string())
             .replace("{workspace_id}", &id.to_string())
             // Not a real Oid shape (a Uuid has dashes, a sha doesn't) --
@@ -13583,6 +13603,145 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "an unblocked task must be claimable over REST");
         }
 
+        /// `agent-task-orchestration` task 1.3 (REQ-AEP-004), the named
+        /// trap in tasks.md 1.3: declaring a dependency needs `Write` on
+        /// **both** repositories, not just the one this URL names --
+        /// `bob` has it on the blocked task's repo but nothing at all on
+        /// the blocking task's, and must be refused exactly as if
+        /// `blocking_task_id` did not exist, never told a task with that
+        /// id is there but off-limits.
+        #[tokio::test]
+        async fn add_task_dependency_requires_write_on_the_blocking_tasks_own_repository_and_never_leaks_its_existence() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+
+            let (org_a, ..) = create_test_repo_in_new_org(&state).await;
+            let repo_a = create_repo_in_org(&state, org_a, &unique("dep-a")).await;
+            let (org_b, ..) = create_test_repo_in_new_org(&state).await;
+            let repo_b = create_repo_in_org(&state, org_b, &unique("dep-b")).await;
+
+            let alice = authenticated_as(&pool, "alice").await;
+            bind_and_invalidate(&state, org_a, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+            bind_and_invalidate(&state, org_b, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+            // `bob`: Write on repo_a only -- enough to call the endpoint,
+            // nothing at all on repo_b.
+            let bob = authenticated_as(&pool, "bob").await;
+            bind_and_invalidate(&state, org_a, "bob", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+
+            let app = build_app(state.clone());
+            let (status, blocked) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks"), serde_json::json!({ "title": "blocked" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{blocked}");
+            let blocked_id = blocked["id"].as_str().unwrap().to_string();
+            let (status, blocking) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks"), serde_json::json!({ "title": "blocking" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{blocking}");
+            let blocking_id = blocking["id"].as_str().unwrap().to_string();
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&bob),
+                &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies"),
+                serde_json::json!({ "blocking_task_id": blocking_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+            // Same status and message *shape* as a genuinely nonexistent
+            // id -- proves the refusal above didn't come from a
+            // distinguishable "forbidden" path.
+            let fake_id = Uuid::new_v4();
+            let (status_fake, body_fake) =
+                post_json_as(&app, Some(&bob), &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies"), serde_json::json!({ "blocking_task_id": fake_id })).await;
+            assert_eq!(status_fake, StatusCode::NOT_FOUND);
+            assert_eq!(body.as_str().unwrap().replace(&blocking_id, "X"), body_fake.as_str().unwrap().replace(&fake_id.to_string(), "X"), "{body} vs {body_fake}");
+
+            // No edge exists -- the refused call must not have partially
+            // applied.
+            let (status, blockers) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(blockers.as_array().unwrap().is_empty(), "{blockers}");
+
+            // `alice`, with standing on both repos, succeeds where `bob` was refused.
+            let (status, after) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies"),
+                serde_json::json!({ "blocking_task_id": blocking_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{after}");
+            assert_eq!(after["status"], serde_json::json!("blocked"));
+        }
+
+        /// `agent-task-orchestration` task 1.3, the happy path end to
+        /// end: declaring a cross-repository edge, reading it from both
+        /// directions (`.../dependencies` and `.../blocked`), and
+        /// removing it as the escape hatch design.md names for a
+        /// `cancelled` blocker (Развилка 11) -- the removal itself
+        /// unblocks the task and announces exactly one
+        /// `task-status-changed` row.
+        #[tokio::test]
+        async fn task_dependency_rest_surface_declares_reads_both_directions_and_removal_unblocks() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_a, _) = create_test_repo(&state, &unique("dep-rest-a")).await;
+            let (repo_b, _) = create_test_repo(&state, &unique("dep-rest-b")).await;
+            let app = build_app(state.clone());
+
+            let (status, blocked) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks"), serde_json::json!({ "title": "blocked" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{blocked}");
+            let blocked_id = blocked["id"].as_str().unwrap().to_string();
+            let (status, blocking) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks"), serde_json::json!({ "title": "blocking" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{blocking}");
+            let blocking_id = blocking["id"].as_str().unwrap().to_string();
+
+            let (status, after_add) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies"),
+                serde_json::json!({ "blocking_task_id": blocking_id }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{after_add}");
+            assert_eq!(after_add["status"], serde_json::json!("blocked"));
+
+            // Visible from the blocked side...
+            let (status, blockers) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(blockers[0]["id"], serde_json::json!(blocking_id), "{blockers}");
+            assert_eq!(blockers[0]["repo_id"], serde_json::json!(repo_b.as_uuid().to_string()));
+
+            // ...and from the blocking side, the reverse direction.
+            let (status, blocked_list) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks/{blocking_id}/blocked")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(blocked_list[0]["id"], serde_json::json!(blocked_id), "{blocked_list}");
+
+            // A claim is refused while the edge stands.
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/claim")).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+
+            // Removing the edge is Развилка 11's own escape hatch --
+            // must actually unblock, in this same call.
+            let (status, after_remove) = delete_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies/{blocking_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{after_remove}");
+            assert_eq!(after_remove["status"], serde_json::json!("open"));
+
+            let rows: Vec<(serde_json::Value,)> =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(&blocked_id).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows.len(), 1, "removing the last blocker must announce the unblock exactly once: {rows:?}");
+            assert_eq!(rows[0].0["old_status"], serde_json::json!("blocked"));
+            assert_eq!(rows[0].0["new_status"], serde_json::json!("open"));
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK, "an unblocked task must be claimable now");
+
+            // A second removal of the same (now-gone) edge is a clean 404.
+            let (status, _) = delete_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks/{blocked_id}/dependencies/{blocking_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
         #[tokio::test]
         async fn submitting_an_unknown_review_state_is_rejected() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -21596,6 +21755,146 @@ mod tests {
         let listed = mcp_call_tool(&app, &session_id, Some(&bearer), "list_open_tasks", serde_json::json!({ "repo_id": repo_id.as_uuid() })).await;
         let ids: Vec<&str> = listed["result"]["structuredContent"]["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
         assert!(ids.contains(&dependent_id.to_string().as_str()), "an unblocked task must be claimable over MCP: {listed}");
+    }
+
+    /// `agent-task-orchestration` task 1.3 (REQ-AEP-004), MCP side of
+    /// `add_task_dependency_requires_write_on_the_blocking_tasks_own_repository_and_never_leaks_its_existence`
+    /// -- independent wiring, its own proof. The agent is bound on
+    /// `org_a` only; the blocking task lives in `org_b`, where it has no
+    /// standing at all.
+    #[tokio::test]
+    async fn mcp_add_task_dependency_requires_standing_on_the_blocking_tasks_own_repository_and_never_leaks_its_existence() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_a = common::OrgId::generate();
+        state.organizations.create_organization(org_a, None, "Dep Org A", common::OrgSlug::new(format!("dep_mcp_a_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_a = RepoId::generate();
+        state.git_backend.create_repo(repo_a).await.unwrap();
+        state.metadata.create_repository(repo_a, common::RepoPath::new(format!("dep-mcp-a-{}", Uuid::new_v4().simple())).unwrap(), Some(org_a.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_a, "dep-mcp-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+
+        let org_b = common::OrgId::generate();
+        state.organizations.create_organization(org_b, None, "Dep Org B", common::OrgSlug::new(format!("dep_mcp_b_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_b = RepoId::generate();
+        state.git_backend.create_repo(repo_b).await.unwrap();
+        state.metadata.create_repository(repo_b, common::RepoPath::new(format!("dep-mcp-b-{}", Uuid::new_v4().simple())).unwrap(), Some(org_b.as_uuid()), "/tmp/unused").await.unwrap();
+        // Deliberately no binding at all for `dep-mcp-agent` on `org_b`.
+
+        let agent_token = auth::pat::create_agent(&pool, "dep-mcp-agent", "dep mcp agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+
+        let session_id = mcp_initialize(&app).await;
+        let blocked = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_a.as_uuid(), "title": "blocked" })).await;
+        let blocked_id: Uuid = blocked["result"]["structuredContent"]["id"].as_str().unwrap().parse().unwrap();
+
+        // Seeded directly against the trait: this agent has no standing
+        // on repo_b to create a task there via MCP, and that is exactly
+        // the point of the fixture.
+        let blocking_id = Uuid::new_v4();
+        state.agent_tasks.create(blocking_id, repo_b, "blocking", "", metadata::AgentTaskPriority::Normal, "someone-else", None, None).await.unwrap();
+
+        let session_id = mcp_initialize(&app).await;
+        let refused = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "add_task_dependency",
+            serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id, "blocking_task_id": blocking_id }),
+        )
+        .await;
+        assert!(
+            refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true),
+            "a caller without standing on the blocking task's own repo must be refused: {refused}"
+        );
+
+        let session_id = mcp_initialize(&app).await;
+        let blockers = mcp_call_tool(&app, &session_id, Some(&bearer), "list_task_blockers", serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id })).await;
+        assert!(blockers["result"]["structuredContent"]["tasks"].as_array().unwrap().is_empty(), "no edge must have been created: {blockers}");
+    }
+
+    /// `agent-task-orchestration` task 1.3, MCP happy path end to end:
+    /// `add_task_dependency`, both read directions
+    /// (`list_task_blockers`/`list_task_blocked`), and
+    /// `remove_task_dependency` unblocking in the same call -- the same
+    /// scenario `task_dependency_rest_surface_declares_reads_both_directions_and_removal_unblocks`
+    /// proves over REST, proven here independently over MCP.
+    #[tokio::test]
+    async fn mcp_task_dependency_tools_declare_read_both_directions_and_removal_unblocks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Dep MCP Org", common::OrgSlug::new(format!("dep_mcp_full_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org_id, "dep-mcp-full-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_a = RepoId::generate();
+        state.git_backend.create_repo(repo_a).await.unwrap();
+        state.metadata.create_repository(repo_a, common::RepoPath::new(format!("dep-mcp-full-a-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let repo_b = RepoId::generate();
+        state.git_backend.create_repo(repo_b).await.unwrap();
+        state.metadata.create_repository(repo_b, common::RepoPath::new(format!("dep-mcp-full-b-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "dep-mcp-full-agent", "dep mcp full agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+
+        let session_id = mcp_initialize(&app).await;
+        let blocked = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_a.as_uuid(), "title": "blocked" })).await;
+        let blocked_id: Uuid = blocked["result"]["structuredContent"]["id"].as_str().unwrap().parse().unwrap();
+        let session_id = mcp_initialize(&app).await;
+        let blocking = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_b.as_uuid(), "title": "blocking" })).await;
+        let blocking_id: Uuid = blocking["result"]["structuredContent"]["id"].as_str().unwrap().parse().unwrap();
+
+        let session_id = mcp_initialize(&app).await;
+        let after_add = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "add_task_dependency",
+            serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id, "blocking_task_id": blocking_id }),
+        )
+        .await;
+        assert_eq!(after_add["result"]["structuredContent"]["status"], serde_json::json!("blocked"), "{after_add}");
+
+        let session_id = mcp_initialize(&app).await;
+        let blockers = mcp_call_tool(&app, &session_id, Some(&bearer), "list_task_blockers", serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id })).await;
+        assert_eq!(blockers["result"]["structuredContent"]["tasks"][0]["id"], serde_json::json!(blocking_id), "{blockers}");
+
+        let session_id = mcp_initialize(&app).await;
+        let blocked_list = mcp_call_tool(&app, &session_id, Some(&bearer), "list_task_blocked", serde_json::json!({ "repo_id": repo_b.as_uuid(), "task_id": blocking_id })).await;
+        assert_eq!(blocked_list["result"]["structuredContent"]["tasks"][0]["id"], serde_json::json!(blocked_id), "{blocked_list}");
+
+        let session_id = mcp_initialize(&app).await;
+        let still_blocked = mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id })).await;
+        assert!(still_blocked["error"].is_object() || still_blocked["result"]["isError"] == serde_json::json!(true), "{still_blocked}");
+
+        let session_id = mcp_initialize(&app).await;
+        let after_remove = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "remove_task_dependency",
+            serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id, "blocking_task_id": blocking_id }),
+        )
+        .await;
+        assert_eq!(after_remove["result"]["structuredContent"]["status"], serde_json::json!("open"), "{after_remove}");
+
+        let rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(blocked_id.to_string()).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 1, "removing the last blocker must announce the unblock exactly once over MCP: {rows:?}");
+        assert_eq!(rows[0].0["old_status"], serde_json::json!("blocked"));
+        assert_eq!(rows[0].0["new_status"], serde_json::json!("open"));
+
+        let session_id = mcp_initialize(&app).await;
+        let claimed = mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_a.as_uuid(), "task_id": blocked_id })).await;
+        assert_eq!(claimed["result"]["structuredContent"]["status"], serde_json::json!("in_progress"), "an unblocked task must be claimable now: {claimed}");
     }
 
     /// Backlog item 10 (tasks/improve_25-08.md), MCP surface: `create_task`
