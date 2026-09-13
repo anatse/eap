@@ -57,6 +57,17 @@ pub const MERGE_REQUEST_OPENED_TOPIC: &str = "merge-request-opened";
 pub const MERGE_REQUEST_UPDATED_TOPIC: &str = "merge-request-updated";
 /// `NF-18`. Keyed by `mr_id`, same reasoning as the two topics above.
 pub const REVIEW_SUBMITTED_TOPIC: &str = "review-submitted";
+/// `agent-task-orchestration` task 3.2 (design.md, Развилка 8): a
+/// dedicated, narrow topic for exactly "this MR just became ready for
+/// review" — not a filter over `MERGE_REQUEST_UPDATED_TOPIC`'s own
+/// `payload.status`, which also carries title/description edits, close,
+/// and merge. A reviewer worker subscribed to the wide topic would have
+/// to know that internal shape and reliably tell `mark_ready` apart from
+/// everything else it publishes; a dedicated topic makes that
+/// distinction the platform's job, once, rather than every subscriber's.
+/// Published from `mark_ready` alongside `MERGE_REQUEST_UPDATED_TOPIC`,
+/// not instead of it.
+pub const REVIEW_REQUESTED_TOPIC: &str = "review-requested";
 /// `NF-18`. Only published when a check run reaches `status = completed`
 /// (`queued`/`in_progress` are not terminal, nothing downstream needs to
 /// react to them yet) — keyed by `repo_id` since a consumer reacting to
@@ -112,6 +123,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     MERGE_REQUEST_OPENED_TOPIC,
     MERGE_REQUEST_UPDATED_TOPIC,
     REVIEW_SUBMITTED_TOPIC,
+    REVIEW_REQUESTED_TOPIC,
     CHECK_RUN_COMPLETED_TOPIC,
     MCP_TOOL_CALL_TOPIC,
     TASK_STATUS_CHANGED_TOPIC,
@@ -202,6 +214,24 @@ pub struct ReviewSubmitted {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_run_id: Option<String>,
+}
+
+/// `agent-task-orchestration` task 3.2, published from
+/// `apps/server::merge_requests::mark_ready` and, independently, from
+/// `crates/agentgw`'s MCP `mark_ready` tool -- same crate-boundary
+/// reason `TaskStatusChanged`'s own doc gives (`agentgw` cannot depend
+/// on this crate). Enough for a reviewer worker to decide whether to
+/// look further without reading the MR first -- title and the two
+/// branch names, not a diff or a context pack (deferred to task 6.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequested {
+    pub mr_id: String,
+    pub repo_id: String,
+    pub title: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author_subject: String,
+    pub occurred_at: String,
 }
 
 /// `NF-18`, published from `apps/server::check_runs::report_check_run`

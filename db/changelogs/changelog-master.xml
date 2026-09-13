@@ -117,4 +117,5 @@
     <include file="0103-task-webhook-events.sql" relativeToChangelogFile="true"/>
     <include file="0104-agent-task-dependency.sql" relativeToChangelogFile="true"/>
     <include file="0106-webhook-delivery-payload.sql" relativeToChangelogFile="true"/>
+    <include file="0107-webhook-config-events-open.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

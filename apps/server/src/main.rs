@@ -9446,9 +9446,46 @@ mod tests {
         let events: Vec<String> = sqlx::query_scalar("SELECT events FROM webhook_config WHERE id = $1").bind(webhook_config_id).fetch_one(&state.db_pool).await.unwrap();
         assert_eq!(events, vec!["push".to_string()]);
 
-        // An invalid event name is rejected by the CHECK, not silently accepted.
-        let bad_events = sqlx::query("UPDATE webhook_config SET events = ARRAY['not_a_real_event'] WHERE id = $1").bind(webhook_config_id).execute(&state.db_pool).await;
-        assert!(bad_events.is_err(), "an unrecognized event name should violate webhook_config_events_valid_chk");
+        // `agent-task-orchestration` task 3.2 (db/changelogs/0107): an
+        // invalid event name is no longer caught by a DB-level CHECK --
+        // that was dropped rather than grown one migration per new event
+        // type, the same call task 3.1 already made for
+        // webhook_delivery's own shape. `validate_events` is now the
+        // *only* place this is checked, so this test has to prove it
+        // still is, at the real API boundary, not assume a DB constraint
+        // that no longer exists.
+        let bad_create = sqlx::query("UPDATE webhook_config SET events = ARRAY['not_a_real_event'] WHERE id = $1").bind(webhook_config_id).execute(&state.db_pool).await;
+        assert!(bad_create.is_ok(), "the database itself no longer restricts events -- that's `validate_events`'s job now");
+        sqlx::query("UPDATE webhook_config SET events = ARRAY['push'] WHERE id = $1").bind(webhook_config_id).execute(&state.db_pool).await.unwrap();
+
+        let (status, body) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "secret": "s", "events": ["not_a_real_event"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "create_webhook must still refuse an unrecognized event name: {body}");
+
+        let (status, body) = patch_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks/{webhook_config_id}"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "events": ["not_a_real_event"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "patch_webhook must still refuse an unrecognized event name: {body}");
+
+        // The new event type this task actually adds is accepted.
+        let (status, body) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "secret": "s", "events": ["review_requested"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["events"], serde_json::json!(["review_requested"]));
 
         // `agent-task-orchestration` task 3.1 (design.md, Развилка 14): a
         // row with no payload/dedup_key is rejected -- both are NOT NULL
@@ -9599,6 +9636,178 @@ mod tests {
         let (_, unsubscribed_deliveries) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{unsubscribed_webhook_id}/deliveries")).await;
         assert_eq!(unsubscribed_deliveries.as_array().unwrap().len(), 0, "an unsubscribed webhook must have no delivery row at all, not a filtered/empty one");
         assert_eq!(unsubscribed_receiver.received_bodies.lock().await.len(), 0, "the unsubscribed receiver must never have been called");
+    }
+
+    /// `agent-task-orchestration` task 3.2 (design.md, Развилка 8): a
+    /// webhook subscribed to `review_requested` actually receives a real
+    /// delivery when `mark_ready` (REST) lifts a draft, over the real
+    /// `webhooks::spawn_consumer` pipeline -- not a filtered
+    /// `merge-request-updated`, a dedicated event.
+    #[tokio::test]
+    async fn webhook_subscribed_to_review_requested_is_delivered_when_mark_ready_lifts_a_draft() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, disk_path) = create_test_repo(&state, &format!("twh-review-requested-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+
+        let secret = "twh-review-requested-secret";
+        let receiver = spawn_webhook_receiver(secret, 0);
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": format!("http://{}/webhook", receiver.addr), "secret": secret, "events": ["review_requested"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{webhook}");
+        let webhook_id = webhook["id"].as_str().unwrap().to_string();
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let issued = auth::pat::create(&state.db_pool, "alice", "review-requested test", None).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let serve_app = build_app(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, serve_app).await.unwrap();
+        });
+        let repo_path_row: (String,) = sqlx::query_as("SELECT path FROM repository WHERE id = $1").bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        let remote_url = format!("http://git:{}@127.0.0.1:{}/{}.git", issued.token, bound_addr.port(), repo_path_row.0);
+        let clone_root = tempfile::tempdir().unwrap();
+        let work = clone_root.path().join("work");
+        run_git(&["clone", &remote_url, work.to_str().unwrap()], ".").await;
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.to_str().unwrap()).await;
+        run_git(&["config", "user.name", "Test"], work.to_str().unwrap()).await;
+        std::fs::write(work.join("f.txt"), b"base\n").unwrap();
+        run_git(&["add", "f.txt"], work.to_str().unwrap()).await;
+        run_git(&["commit", "-m", "base"], work.to_str().unwrap()).await;
+        run_git(&["push", "origin", "main"], work.to_str().unwrap()).await;
+        run_git(&["checkout", "-b", "feature"], work.to_str().unwrap()).await;
+        std::fs::write(work.join("f.txt"), b"feature\n").unwrap();
+        run_git(&["commit", "-am", "feature"], work.to_str().unwrap()).await;
+        run_git(&["push", "origin", "feature"], work.to_str().unwrap()).await;
+        let _ = disk_path;
+
+        // `draft: true` explicitly -- REST's own default is `false`,
+        // unlike the MCP tool's deliberately stricter default; mark_ready
+        // would 409 immediately on an MR that isn't a draft.
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "review requested e2e", "draft": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap().to_string();
+
+        let (status, ready) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+        drop(_outbox_guard);
+
+        // 60s, not 20: a fresh consumer group with `auto.offset.reset:
+        // earliest` re-reads this dev environment's entire accumulated
+        // topic history before reaching this test's own message -- the
+        // same reasoning `redeliver_endpoint_resends_a_dead_lettered_...`
+        // above already gives 30s for, just with more history to page
+        // through by the time this test runs later in the suite's own
+        // topic lifetime.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                assert_eq!(row["event_type"], serde_json::json!("review_requested"));
+                assert_eq!(row["payload"]["mr_id"], serde_json::json!(mr_id));
+                assert_eq!(row["payload"]["source_branch"], serde_json::json!("feature"));
+                assert_eq!(row["payload"]["target_branch"], serde_json::json!("main"));
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("review_requested delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let received = receiver.received_bodies.lock().await;
+        assert!(!received.is_empty(), "the subscribed receiver should have gotten at least one real HTTP request: {received:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&received[0]).unwrap();
+        assert_eq!(payload["mr_id"], serde_json::json!(mr_id));
+        assert_eq!(payload["title"], serde_json::json!("review requested e2e"));
+
+        // A second mark_ready is a Conflict, and must not publish a second event.
+        let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/mark-ready"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'review-requested' AND event_key = $1").bind(&mr_id).fetch_all(&state.db_pool).await.unwrap();
+        assert_eq!(rows.len(), 1, "a refused repeat mark_ready must not publish a second review-requested event: {rows:?}");
+    }
+
+    /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
+    /// MCP side of the same capability -- an agent can call `mark_ready`
+    /// on its own MR, publishing both `merge-request-updated` and
+    /// `review-requested`, independently of the REST path. Whether a
+    /// merge tool exists at all is task 7.2's own dedicated proof
+    /// (not yet done), not duplicated here.
+    #[tokio::test]
+    async fn mcp_mark_ready_tool_lifts_a_draft_and_publishes_review_requested() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Mark Ready Org", common::OrgSlug::new(format!("mark_ready_mcp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org_id, "mark-ready-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("mark-ready-mcp-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "mark-ready-agent", "mark ready agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+
+        let mr_id = state
+            .merge_requests
+            .create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "mcp mark ready test", "", "mark-ready-agent", true, None)
+            .await
+            .unwrap()
+            .id;
+
+        let session_id = mcp_initialize(&app).await;
+        let marked = mcp_call_tool(&app, &session_id, Some(&bearer), "mark_ready", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        let structured = &marked["result"]["structuredContent"];
+        assert_eq!(structured["is_draft"], serde_json::json!(false), "{marked}");
+
+        let rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'merge-request-updated' AND event_key = $1").bind(mr_id.to_string()).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let review_rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'review-requested' AND event_key = $1").bind(mr_id.to_string()).fetch_all(&pool).await.unwrap();
+        assert_eq!(review_rows.len(), 1, "{review_rows:?}");
+        assert_eq!(review_rows[0].0["title"], serde_json::json!("mcp mark ready test"));
+
+        // A repeat call is refused and must not publish a second pair.
+        let session_id = mcp_initialize(&app).await;
+        let repeat = mcp_call_tool(&app, &session_id, Some(&bearer), "mark_ready", serde_json::json!({ "repo_id": repo_id.as_uuid(), "mr_id": mr_id })).await;
+        assert!(repeat["error"].is_object() || repeat["result"]["isError"] == serde_json::json!(true), "{repeat}");
+        let review_rows_after: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'review-requested' AND event_key = $1").bind(mr_id.to_string()).fetch_all(&pool).await.unwrap();
+        assert_eq!(review_rows_after.len(), 1, "a refused repeat call must not publish a second event: {review_rows_after:?}");
     }
 
     /// Polls `drain_once` (global, exactly as the real relay would) until

@@ -4144,6 +4144,31 @@ pub struct OpenMergeRequestOutput {
     pub is_draft: bool,
 }
 
+/// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
+/// split this tool exists for -- an agent may declare its own work
+/// *presented* (`mark_ready`), never *accepted* (`merge`, which this
+/// gateway does not expose at all; see this module's own top-level doc,
+/// "no way to self-merge"). Same trace-carrying shape `open_merge_request`
+/// already requires, since this is likewise the first MCP tool to change
+/// an *existing* MR's own state, not just read one or create a new one.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MarkReadyParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MarkReadyOutput {
+    pub id: Uuid,
+    pub is_draft: bool,
+}
+
 /// NF-22: mirrors `apps/server::merge_requests::MergeRequestResponse`
 /// field-for-field.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -7574,6 +7599,73 @@ impl AgentGateway {
             .await?;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+    }
+
+    /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
+    /// agent-reachable half of the `merge`/`mark_ready` split -- an agent
+    /// may declare its own MR ready for review, never merge it (no such
+    /// tool exists in this gateway at all). The first MCP tool to change
+    /// an *existing* MR's own state (not just create or read one), so it
+    /// follows `open_merge_request`'s own trace-carrying path exactly:
+    /// `validate_agent_run`, `enforce_run_policy`, `validate_artifact_trace`
+    /// -- skipping any of them would let this tool quietly step around the
+    /// same policy contour every other state-changing write already
+    /// answers to.
+    #[tool(name = "mark_ready", description = "Declare your own draft Merge Request ready for review -- the agent-reachable half of mark_ready/merge; there is no merge tool")]
+    async fn mark_ready(&self, Parameters(params): Parameters<MarkReadyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MarkReadyOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Read, "mark_ready", None).await?;
+
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, &claims.subject, "mark_ready", &[], false, false, false).await?;
+        }
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+
+        self.owned_mr(repo_id, params.mr_id).await?;
+
+        // `MergeRequestRepository::mark_ready`'s own `Conflict` on a
+        // repeat call (not open, or already not a draft) is deliberate --
+        // the event below must not publish on a refused call, the same
+        // rule REST's own `mark_ready` already follows.
+        let mr = self.merge_requests.mark_ready(params.mr_id).await.map_err(|e| match e {
+            common::Error::NotFound(msg) => McpError::invalid_request(msg, None),
+            common::Error::Conflict(msg) => McpError::invalid_request(msg, None),
+            e => McpError::internal_error(format!("failed to mark merge request ready: {e}"), None),
+        })?;
+
+        let meta = ProvenanceMeta { session_id: Self::session_id_header(&parts), agent_run_id: params.agent_run_id, ..Default::default() };
+        self.record_provenance(repo_id, &claims.subject, kind, "mark_ready", &mr.id.to_string(), None, &meta).await;
+
+        // Independently, not instead of each other -- the same
+        // "merge-request-updated" a human's own mark_ready already
+        // publishes (`apps/server::merge_requests::publish_mr_updated`),
+        // plus the new, narrow "review-requested" (design.md, Развилка 8).
+        self.record_feedback_event(
+            repo_id,
+            "merge-request-updated",
+            &mr.id.to_string(),
+            serde_json::json!({ "mr_id": mr.id.to_string(), "repo_id": repo_id.as_uuid().to_string(), "status": mr.status.as_str() }),
+        )
+        .await;
+        self.record_feedback_event(
+            repo_id,
+            "review-requested",
+            &mr.id.to_string(),
+            serde_json::json!({
+                "mr_id": mr.id.to_string(),
+                "repo_id": repo_id.as_uuid().to_string(),
+                "title": mr.title,
+                "source_branch": mr.source_branch,
+                "target_branch": mr.target_branch,
+                "author_subject": mr.author_subject,
+                "occurred_at": mr.updated_at.to_rfc3339(),
+            }),
+        )
+        .await;
+
+        Ok(Json(MarkReadyOutput { id: mr.id, is_draft: mr.is_draft }))
     }
 
     /// Opens one repository's merge request: target-branch derivation, the

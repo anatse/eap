@@ -92,24 +92,30 @@ const TRANSFORM_WASM_LIMITS: plugin::WasmLimits = plugin::WasmLimits { fuel: 10_
 // ---------------------------------------------------------------------
 
 /// task-webhooks (REQ-TWH-001): the user-facing event vocabulary
-/// (`webhook_config.events`, `webhook_config_events_valid_chk`) -- kept
-/// distinct from the internal Kafka topic slugs (`events::
-/// REPOSITORY_UPDATED_TOPIC`/`events::TASK_STATUS_CHANGED_TOPIC`) since a
-/// caller subscribes to a *kind* of thing ("push"), not a wire-level
-/// topic name. [`deliver`] is the one place that maps a topic back to
-/// which of these two kinds it is.
+/// (`webhook_config.events`) -- kept distinct from the internal Kafka
+/// topic slugs (`events::REPOSITORY_UPDATED_TOPIC`/`events::
+/// TASK_STATUS_CHANGED_TOPIC`) since a caller subscribes to a *kind* of
+/// thing ("push"), not a wire-level topic name. [`deliver`] is the one
+/// place that maps a topic back to which of these kinds it is.
 const EVENT_PUSH: &str = "push";
 const EVENT_TASK_STATUS_CHANGED: &str = "task_status_changed";
-/// The only two event types a webhook can subscribe to today. Kept as a
-/// plain allowlist, not an enum with a `FromStr`/`Display` derive
-/// machine -- two known values, checked in one place, is not worth the
-/// derive ceremony.
-const KNOWN_EVENTS: &[&str] = &[EVENT_PUSH, EVENT_TASK_STATUS_CHANGED];
+/// `agent-task-orchestration` task 3.2. "MR ready for review" in the
+/// vocabulary this list already speaks, not `mark_ready` (the tool/route
+/// name) -- consistent with `task_status_changed` naming a fact, not the
+/// endpoint that causes it.
+const EVENT_REVIEW_REQUESTED: &str = "review_requested";
+/// The event types a webhook can subscribe to. The one real source of
+/// truth `validate_events` checks against -- `webhook_config.events` has
+/// no DB-level CHECK anymore (`agent-task-orchestration` task 3.2,
+/// db/changelogs/0107: dropped rather than grown one migration per new
+/// event type, the same call task 3.1 already made for
+/// `webhook_delivery`'s own shape). A future event type is a one-line
+/// addition here, nothing else.
+const KNOWN_EVENTS: &[&str] = &[EVENT_PUSH, EVENT_TASK_STATUS_CHANGED, EVENT_REVIEW_REQUESTED];
 
 /// task-webhooks (REQ-TWH-001): rejects an empty subscription or an
 /// unrecognized event name with a real 400, rather than letting a typo
-/// reach `webhook_config_events_valid_chk` and surface as an opaque
-/// database error.
+/// reach the delivery pipeline and silently match nothing.
 fn validate_events(events: &[String]) -> Result<(), Error> {
     if events.is_empty() {
         return Err(Error::InvalidInput("events must not be empty".to_string()));
@@ -663,8 +669,8 @@ pub fn spawn_consumer(
         .create()
         .unwrap_or_else(|e| panic!("failed to create the webhook notifier consumer: {e}"));
     consumer
-        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::TASK_STATUS_CHANGED_TOPIC])
-        .expect("failed to subscribe to the repository-updated and task-status-changed topics");
+        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::TASK_STATUS_CHANGED_TOPIC, events::REVIEW_REQUESTED_TOPIC])
+        .expect("failed to subscribe to the repository-updated, task-status-changed and review-requested topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
@@ -705,6 +711,10 @@ async fn deliver(
             Ok((repo_uuid, key)) => (EVENT_TASK_STATUS_CHANGED, repo_uuid, key),
             Err(e) => return HandlerOutcome::Poison(e),
         },
+        events::REVIEW_REQUESTED_TOPIC => match review_requested_dedup_key(payload) {
+            Ok((repo_uuid, key)) => (EVENT_REVIEW_REQUESTED, repo_uuid, key),
+            Err(e) => return HandlerOutcome::Poison(e),
+        },
         other => return HandlerOutcome::Poison(format!("webhook consumer received an unexpected topic: {other}")),
     };
     deliver_generic(db_pool, secret_store, wasm_host, http, event_type, repo_uuid, &dedup_key, payload, attempt).await
@@ -735,6 +745,25 @@ fn task_status_dedup_key(payload: &[u8]) -> Result<(Uuid, String), String> {
     let new_status = event.get("new_status").and_then(|v| v.as_str()).ok_or_else(|| format!("TaskStatusChanged.new_status missing: {event}"))?;
     let occurred_at = event.get("occurred_at").and_then(|v| v.as_str()).ok_or_else(|| format!("TaskStatusChanged.occurred_at missing: {event}"))?;
     Ok((repo_uuid, format!("{task_id}:{old_status}:{new_status}:{occurred_at}")))
+}
+
+/// A review request's natural key -- `mr_id:occurred_at`. `mr_id` alone
+/// would already be unique in practice (`MergeRequestRepository::
+/// mark_ready` refuses a repeat call, so one MR can only ever produce
+/// one real occurrence), but pairing it with `occurred_at` keeps the
+/// same shape `task_status_dedup_key` uses rather than leaning on that
+/// one-shot behavior as an implicit invariant this function would
+/// otherwise silently depend on.
+fn review_requested_dedup_key(payload: &[u8]) -> Result<(Uuid, String), String> {
+    let event: serde_json::Value = serde_json::from_slice(payload).map_err(|e| format!("malformed ReviewRequested payload: {e}"))?;
+    let repo_uuid = event
+        .get("repo_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| format!("ReviewRequested.repo_id missing or not a UUID: {event}"))?;
+    let mr_id = event.get("mr_id").and_then(|v| v.as_str()).ok_or_else(|| format!("ReviewRequested.mr_id missing: {event}"))?;
+    let occurred_at = event.get("occurred_at").and_then(|v| v.as_str()).ok_or_else(|| format!("ReviewRequested.occurred_at missing: {event}"))?;
+    Ok((repo_uuid, format!("{mr_id}:{occurred_at}")))
 }
 
 /// One handler invocation, for any event type: look up every webhook

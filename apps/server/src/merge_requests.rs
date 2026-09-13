@@ -394,6 +394,26 @@ async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
     }
 }
 
+/// `agent-task-orchestration` task 3.2 (design.md, Развилка 8): published
+/// alongside [`publish_mr_updated`] from `mark_ready` only -- not
+/// `close`/`merge`/title-description edits, which also go through
+/// `MERGE_REQUEST_UPDATED_TOPIC` but never carry this one.
+async fn publish_review_requested(state: &AppState, mr: &MergeRequest) {
+    let payload = events::ReviewRequested {
+        mr_id: mr.id.to_string(),
+        repo_id: mr.target_repo_id.to_string(),
+        title: mr.title.clone(),
+        source_branch: mr.source_branch.clone(),
+        target_branch: mr.target_branch.clone(),
+        author_subject: mr.author_subject.clone(),
+        occurred_at: mr.updated_at.to_rfc3339(),
+    };
+    let value = serde_json::to_value(&payload).expect("ReviewRequested always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::REVIEW_REQUESTED_TOPIC, &mr.id.to_string(), &value).await {
+        tracing::error!(error = %e, mr_id = %mr.id, "merge request marked ready but failed to record its review-requested outbox event");
+    }
+}
+
 pub async fn create_merge_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1048,6 +1068,7 @@ pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path(
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request marked ready (no longer a draft)");
             publish_mr_updated(&state, &mr).await;
+            publish_review_requested(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
         Err(e) => error_response(e),
