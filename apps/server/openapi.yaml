@@ -8451,19 +8451,30 @@ components:
           description: Whether a transform plugin is configured — the module bytes themselves are never read back out.
     WebhookDeliveryResponse:
       type: object
-      required: [id, repo, ref_name, old_oid, new_oid, status, attempt_count, created_at]
+      required: [id, event_type, payload, status, attempt_count, created_at]
+      description: >-
+        Found stale while rewriting this schema for agent-task-orchestration
+        task 3.1 -- it never gained `event_type` or the task_status_changed
+        fields task-webhooks added, only the original push-shaped columns.
+        Rewritten to match the real response for both, and now for any
+        future event type: a uniform (event_type, payload) shape, not one
+        field set per event type.
       properties:
         id:
           type: string
           format: uuid
-        repo:
+        event_type:
           type: string
-        ref_name:
-          type: string
-        old_oid:
-          type: string
-        new_oid:
-          type: string
+          description: '`"push"`, `"task_status_changed"`, or a future event type -- shapes `payload`.'
+        payload:
+          type: object
+          description: >-
+            The actual delivered event, verbatim, for any event type. A
+            `task_status_changed` row recorded before this migration
+            carries only `task_id`/`old_status`/`new_status`/`occurred_at`
+            and `_reconstructed: true` -- no `title`, `repo_id`,
+            `claimed_by`, `skill_tags`, or `openspec`; POST .../redeliver
+            refuses those specifically.
         status:
           type: string
           enum: [pending, delivered, dead_lettered]

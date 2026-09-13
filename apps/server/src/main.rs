@@ -8935,6 +8935,121 @@ mod tests {
         assert!(signature_checks.lock().await.iter().all(|valid| *valid), "every request, including the redelivery, should carry a valid HMAC signature");
     }
 
+    /// `agent-task-orchestration` task 3.1 (design.md, Развилка 14): the
+    /// whole behavioral point of storing a real payload for every event
+    /// type -- redelivery now works for a *new* `task_status_changed`
+    /// delivery, which the pre-task-3.1 code refused unconditionally.
+    /// Proves the positive case end to end, over the real
+    /// `webhooks::spawn_consumer` pipeline; the paired test below proves
+    /// the one real, named exception that remains.
+    #[tokio::test]
+    async fn redeliver_endpoint_works_for_a_fresh_task_status_changed_delivery() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("twh-redeliver-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+
+        let secret = "twh-redeliver-secret";
+        let receiver = spawn_webhook_receiver(secret, 0);
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": format!("http://{}/webhook", receiver.addr), "secret": secret, "events": ["task_status_changed"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{webhook}");
+        let webhook_id = webhook["id"].as_str().unwrap().to_string();
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "redeliver e2e task" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["id"].as_str().unwrap();
+        let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+        drop(_outbox_guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let delivery_id = loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                break row["id"].as_str().unwrap().to_string();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("task_status_changed delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+
+        let calls_before = receiver.received_bodies.lock().await.len();
+        let (status, redelivered) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "redelivering a fresh task_status_changed delivery must now succeed: {redelivered}");
+        let calls_after = receiver.received_bodies.lock().await.len();
+        assert!(calls_after > calls_before, "redeliver should have made a real new HTTP request to the receiver");
+    }
+
+    /// The one real, named exception task 3.1's own migration keeps: a
+    /// `task_status_changed` row backfilled from the pre-migration
+    /// columns (marked `_reconstructed: true`, since only four
+    /// identifying fields were ever stored, not the original event)
+    /// still refuses redelivery -- sending an incomplete payload would
+    /// reproduce exactly the problem the original restriction existed to
+    /// avoid. Seeded directly, since there is no way to *produce* such a
+    /// row through this version of the code -- it only ever existed as
+    /// output of the migration's own one-time backfill.
+    #[tokio::test]
+    async fn redeliver_endpoint_refuses_a_reconstructed_legacy_delivery() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _disk_path) = create_test_repo(&state, &format!("twh-reconstructed-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": "http://127.0.0.1:1/webhook", "secret": "s", "events": ["task_status_changed"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{webhook}");
+        let webhook_id = webhook["id"].as_str().unwrap().to_string();
+        let webhook_uuid = Uuid::parse_str(&webhook_id).unwrap();
+
+        let delivery_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO webhook_delivery (webhook_config_id, event_type, payload, dedup_key, status) \
+             VALUES ($1, 'task_status_changed', $2, 'legacy-key', 'delivered') RETURNING id",
+        )
+        .bind(webhook_uuid)
+        .bind(serde_json::json!({ "task_id": Uuid::new_v4(), "old_status": "open", "new_status": "in_progress", "occurred_at": chrono::Utc::now().to_rfc3339(), "_reconstructed": true }))
+        .fetch_one(&state.db_pool)
+        .await
+        .unwrap();
+
+        let (status, body) =
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.as_str().unwrap_or_default().contains("predates full payload storage"),
+            "the refusal must name why, not just fail: {body}"
+        );
+    }
+
     /// NF-13's third gap: editing a webhook's URL. `PATCH
     /// /repos/{id}/webhooks/{webhook_id}` should update just the URL and
     /// leave everything else (id, created_at, has_transform) alone.
@@ -9309,7 +9424,7 @@ mod tests {
     /// file -- a real insert against a real database, not a reading of the
     /// SQL.
     #[tokio::test]
-    async fn webhook_delivery_task_status_shape_and_events_column_are_enforced_by_real_constraints() {
+    async fn webhook_delivery_dedup_and_events_column_are_enforced_by_real_constraints() {
         let repo_root = tempfile::tempdir().unwrap();
         let state = test_state_real_db(repo_root.path()).await;
         let alice = authenticated_as(&state.db_pool, "alice").await;
@@ -9326,7 +9441,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let webhook_config_id = Uuid::parse_str(webhook["id"].as_str().unwrap()).unwrap();
-        let repo_uuid = Uuid::parse_str(repo_id).unwrap();
 
         // events defaults to {push} for a webhook created before this column mattered.
         let events: Vec<String> = sqlx::query_scalar("SELECT events FROM webhook_config WHERE id = $1").bind(webhook_config_id).fetch_one(&state.db_pool).await.unwrap();
@@ -9336,66 +9450,48 @@ mod tests {
         let bad_events = sqlx::query("UPDATE webhook_config SET events = ARRAY['not_a_real_event'] WHERE id = $1").bind(webhook_config_id).execute(&state.db_pool).await;
         assert!(bad_events.is_err(), "an unrecognized event name should violate webhook_config_events_valid_chk");
 
-        let task_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject) VALUES ($1, $2, 'schema shape test task', 'alice')")
-            .bind(task_id)
-            .bind(repo_uuid)
+        // `agent-task-orchestration` task 3.1 (design.md, Развилка 14): a
+        // row with no payload/dedup_key is rejected -- both are NOT NULL
+        // now, replacing the old per-shape column CHECK.
+        let no_payload = sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, dedup_key) VALUES ($1, 'push', 'x')")
+            .bind(webhook_config_id)
+            .execute(&state.db_pool)
+            .await;
+        assert!(no_payload.is_err(), "a row with no payload should violate its NOT NULL constraint");
+        let no_dedup_key = sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, payload) VALUES ($1, 'push', '{}'::jsonb)")
+            .bind(webhook_config_id)
+            .execute(&state.db_pool)
+            .await;
+        assert!(no_dedup_key.is_err(), "a row with no dedup_key should violate its NOT NULL constraint");
+
+        // A valid row is accepted.
+        sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, payload, dedup_key) VALUES ($1, 'task_status_changed', '{\"old_status\":\"open\"}'::jsonb, 'k1')")
+            .bind(webhook_config_id)
             .execute(&state.db_pool)
             .await
             .unwrap();
 
-        let occurred_at = chrono::Utc::now();
+        // The same (webhook, event_type, dedup_key) can't be inserted twice.
+        let dup = sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, payload, dedup_key) VALUES ($1, 'task_status_changed', '{}'::jsonb, 'k1')")
+            .bind(webhook_config_id)
+            .execute(&state.db_pool)
+            .await;
+        assert!(dup.is_err(), "an identical (webhook, event_type, dedup_key) should violate webhook_delivery_dedup_uq");
 
-        // A valid task_status_changed row is accepted.
-        sqlx::query(
-            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
-             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
-        )
-        .bind(webhook_config_id)
-        .bind(task_id)
-        .bind(occurred_at)
-        .execute(&state.db_pool)
-        .await
-        .unwrap();
+        // A different dedup_key, same event_type, is a genuinely new
+        // delivery, not a collision.
+        sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, payload, dedup_key) VALUES ($1, 'task_status_changed', '{}'::jsonb, 'k2')")
+            .bind(webhook_config_id)
+            .execute(&state.db_pool)
+            .await
+            .unwrap();
 
-        // A mixed shape (task_status_changed carrying push-shaped columns instead) is rejected.
-        let mixed = sqlx::query(
-            "INSERT INTO webhook_delivery (webhook_config_id, event_type, repo, ref_name, old_oid, new_oid) \
-             VALUES ($1, 'task_status_changed', 'r', 'refs/heads/main', 'a', 'b')",
-        )
-        .bind(webhook_config_id)
-        .execute(&state.db_pool)
-        .await;
-        assert!(mixed.is_err(), "a task_status_changed row carrying push-shaped columns should violate webhook_delivery_event_shape_chk");
-
-        // The same (webhook, task, transition, moment) can't be inserted twice.
-        let dup = sqlx::query(
-            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
-             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
-        )
-        .bind(webhook_config_id)
-        .bind(task_id)
-        .bind(occurred_at)
-        .execute(&state.db_pool)
-        .await;
-        assert!(dup.is_err(), "an identical (webhook, task, transition, occurred_at) should violate webhook_delivery_task_status_uq");
-
-        // The same transition happening again later (a fresh occurred_at) is
-        // a genuinely new delivery, not a collision -- a task can be
-        // released and re-claimed, and each cycle deserves its own row.
-        sqlx::query(
-            "INSERT INTO webhook_delivery (webhook_config_id, event_type, agent_task_id, old_status, new_status, occurred_at) \
-             VALUES ($1, 'task_status_changed', $2, 'open', 'in_progress', $3)",
-        )
-        .bind(webhook_config_id)
-        .bind(task_id)
-        .bind(occurred_at + chrono::Duration::seconds(1))
-        .execute(&state.db_pool)
-        .await
-        .unwrap();
-
-        // A push row (the pre-existing shape) is unaffected by the new check.
-        sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, repo, ref_name, old_oid, new_oid) VALUES ($1, 'r', 'refs/heads/main', 'a', 'c')")
+        // The dedup key is scoped per event_type, not global: the same
+        // literal key string under a different event_type is a separate
+        // row, not a collision -- the whole point of moving the natural
+        // key from fixed columns to a per-type string was that different
+        // event types don't have to agree on what "the same key" means.
+        sqlx::query("INSERT INTO webhook_delivery (webhook_config_id, event_type, payload, dedup_key) VALUES ($1, 'push', '{}'::jsonb, 'k1')")
             .bind(webhook_config_id)
             .execute(&state.db_pool)
             .await
@@ -9474,8 +9570,8 @@ mod tests {
                 && row["status"] == "delivered"
             {
                 assert_eq!(row["event_type"], serde_json::json!("task_status_changed"));
-                assert_eq!(row["old_status"], serde_json::json!("open"));
-                assert_eq!(row["new_status"], serde_json::json!("in_progress"));
+                assert_eq!(row["payload"]["old_status"], serde_json::json!("open"));
+                assert_eq!(row["payload"]["new_status"], serde_json::json!("in_progress"));
                 break;
             }
             if tokio::time::Instant::now() >= deadline {

@@ -645,21 +645,32 @@ export type WebhookEventType = "push" | "task_status_changed";
 /// /repos/{id}/webhooks/{webhook_id}/deliveries`). `response_status`/
 /// `response_body` are NF-13 additions -- `null` on a row from before
 /// that migration, or if every attempt so far failed to even connect.
-export interface WebhookDeliveryInfo {
-  id: string;
-  /// task-webhooks: `"push"` or `"task_status_changed"` -- which of the
-  /// two column groups below is actually populated for this row.
-  event_type: WebhookEventType;
+/// agent-task-orchestration task 3.1 (design.md, Развилка 14): the
+/// actual delivered event, verbatim, shaped by `event_type`. A
+/// `task_status_changed` row recorded before this migration carries
+/// only `task_id`/`old_status`/`new_status`/`occurred_at` and
+/// `_reconstructed: true` -- no `title`, `repo_id`, `claimed_by`,
+/// `skill_tags`, or `openspec`; the server refuses to redeliver those.
+export type WebhookDeliveryPayload = Record<string, unknown> & {
+  // push
   repo?: string;
-  ref_name?: string;
-  old_oid?: string;
-  new_oid?: string;
-  /// task-webhooks (REQ-TWH-002): present only for an `event_type ===
-  /// "task_status_changed"` row.
-  agent_task_id?: string;
+  ref?: string;
+  old?: string;
+  new?: string;
+  // task_status_changed
+  task_id?: string;
   old_status?: string;
   new_status?: string;
   occurred_at?: string;
+  _reconstructed?: boolean;
+};
+
+export interface WebhookDeliveryInfo {
+  id: string;
+  /// task-webhooks: `"push"`, `"task_status_changed"`, or a future event
+  /// type -- shapes `payload` below.
+  event_type: WebhookEventType;
+  payload: WebhookDeliveryPayload;
   status: "pending" | "delivered" | "dead_lettered";
   attempt_count: number;
   last_error?: string;
