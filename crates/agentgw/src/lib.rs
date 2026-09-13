@@ -1111,6 +1111,42 @@ impl AgentGateway {
         Ok(task)
     }
 
+    /// `agent-task-orchestration` task 1.3 (REQ-AEP-004), MCP side of
+    /// `apps/server::agent_tasks::authorize_cross_repo_task_write` --
+    /// independent code, same crate-boundary reason as every other
+    /// duplicated helper in this file. A dependency edge is
+    /// cross-repository by design, so the blocking task's own repository
+    /// gets its own `Action::Read` check (the same action every other
+    /// task-queue MCP tool authorizes with -- `claim_task`/`complete_task`
+    /// above never require `Write` either; the queue's real safety is the
+    /// atomic CAS and the claimant check, not RBAC). Any failure (the
+    /// task doesn't exist, or the caller lacks standing on its repo)
+    /// collapses to the same error `owned_task` already gives, so a
+    /// caller cannot tell "forbidden" from "doesn't exist".
+    async fn authorize_cross_repo_task(&self, claims: &Claims, task_id: Uuid) -> Result<RepoId, McpError> {
+        let task = self.agent_tasks.get(task_id).await.map_err(|_| McpError::invalid_request(format!("agent task {task_id}"), None))?;
+        self.authorizer
+            .enforce(claims, Resource::Repository(task.repo_id), Action::Read)
+            .await
+            .map_err(|_| McpError::invalid_request(format!("agent task {task_id}"), None))?;
+        Ok(task.repo_id)
+    }
+
+    /// Drops any task from `tasks` whose own repository the caller
+    /// cannot `Read` -- mirrors REST's own `filter_readable`. A task
+    /// already in the authorized `repo_id` is kept without a second
+    /// round trip.
+    async fn filter_readable_tasks(&self, claims: &Claims, repo_id: RepoId, tasks: Vec<AgentTask>) -> Vec<DependencyTaskOutput> {
+        let mut out = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let readable = t.repo_id == repo_id || self.authorizer.enforce(claims, Resource::Repository(t.repo_id), Action::Read).await.is_ok();
+            if readable {
+                out.push(DependencyTaskOutput { id: t.id, repo_id: t.repo_id.as_uuid(), title: t.title.clone(), status: t.status.as_str().to_string() });
+            }
+        }
+        out
+    }
+
     /// `common::Error` has no dedicated `NotFound`/`Conflict`-shaped MCP
     /// variant (see this crate's own existing tools, e.g. `owned_mr`
     /// above) -- both map to `invalid_request`, the convention every
@@ -5275,6 +5311,34 @@ pub struct TaskIdParams {
     pub task_id: Uuid,
 }
 
+/// `agent-task-orchestration` task 1.3 (REQ-AEP-004). `blocking_task_id`
+/// may live in a different repository -- design.md, Развилка 3 decided
+/// the dependency graph is cross-repository from the start, unlike
+/// `CreateTaskParams::merge_request_id`'s deliberately same-repo link.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TaskDependencyParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    pub blocking_task_id: Uuid,
+}
+
+/// A blocker or dependent task -- deliberately narrower than
+/// [`AgentTaskOutput`], just enough to identify and triage, not a full
+/// mirror.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DependencyTaskOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    /// One of `open`, `in_progress`, `done`, `cancelled`, `blocked`.
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListDependencyTasksOutput {
+    pub tasks: Vec<DependencyTaskOutput>,
+}
+
 /// Whether `validate_proposed_change` may run `image`. Changed by operator
 /// request (2026-09-07) from NF-1's original fail-closed default: an empty
 /// `allowlist` means "no restriction" rather than "refuse every call until
@@ -8860,6 +8924,72 @@ impl AgentGateway {
         self.publish_task_status_changed(&task, existing.status).await;
         self.announce_unblocked_dependents(task.id).await;
         Ok(Json(task.into()))
+    }
+
+    /// `agent-task-orchestration` task 1.3 (REQ-AEP-004). Declares that
+    /// `task_id` cannot be claimed until `blocking_task_id` is `done`.
+    /// The blocking task may live in a different repository --
+    /// `authorize_cross_repo_task` checks it independently of the
+    /// `repo_id` this call was authorized against.
+    #[tool(name = "add_task_dependency", description = "Declare that this task cannot start until another task is done -- the blocking task may be in a different repository")]
+    async fn add_task_dependency(&self, Parameters(params): Parameters<TaskDependencyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "add_task_dependency", path: None, resource_ref: "" }).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+        self.authorize_cross_repo_task(&claims, params.blocking_task_id).await?;
+
+        let task = self.agent_tasks.add_dependency(params.task_id, params.blocking_task_id, &claims.subject).await.map_err(Self::map_task_error)?;
+        Ok(Json(task.into()))
+    }
+
+    /// Drops one dependency edge. If that was the last unfinished
+    /// blocker, `remove_dependency` unblocks `task_id` in the same call
+    /// -- design.md's own named escape hatch for Развилка 11 (a
+    /// `cancelled` blocker leaves its dependent `blocked` forever until
+    /// someone removes the edge), so this announces the transition when
+    /// it happens rather than only reporting the new state silently.
+    #[tool(name = "remove_task_dependency", description = "Drop one dependency edge -- if that was the last unfinished blocker, this unblocks the task")]
+    async fn remove_task_dependency(&self, Parameters(params): Parameters<TaskDependencyParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "remove_task_dependency", path: None, resource_ref: "" }).await?;
+        let existing = self.owned_task(repo_id, params.task_id).await?;
+        self.authorize_cross_repo_task(&claims, params.blocking_task_id).await?;
+
+        let task = self.agent_tasks.remove_dependency(params.task_id, params.blocking_task_id).await.map_err(Self::map_task_error)?;
+        if existing.status == metadata::AgentTaskStatus::Blocked && task.status == metadata::AgentTaskStatus::Open {
+            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked).await;
+        }
+        Ok(Json(task.into()))
+    }
+
+    /// What must finish before `task_id` can start. A blocker in a
+    /// repository the caller cannot read is silently omitted, not shown
+    /// redacted.
+    #[tool(name = "list_task_blockers", description = "List what must finish before this task can start")]
+    async fn list_task_blockers(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListDependencyTasksOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_task_blockers", path: None, resource_ref: "" }).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+
+        let blockers = self.agent_tasks.list_blockers(params.task_id).await.map_err(Self::map_task_error)?;
+        Ok(Json(ListDependencyTasksOutput { tasks: self.filter_readable_tasks(&claims, repo_id, blockers).await }))
+    }
+
+    /// What `task_id` is holding up -- the reverse direction, so a
+    /// dependency is visible from both ends, not only from the task
+    /// that declared it (task 1.3's own DoD).
+    #[tool(name = "list_task_blocked", description = "List what this task is holding up -- the reverse of list_task_blockers")]
+    async fn list_task_blocked(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListDependencyTasksOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_task_blocked", path: None, resource_ref: "" }).await?;
+        self.owned_task(repo_id, params.task_id).await?;
+
+        let blocked = self.agent_tasks.list_blocked_by(params.task_id).await.map_err(Self::map_task_error)?;
+        Ok(Json(ListDependencyTasksOutput { tasks: self.filter_readable_tasks(&claims, repo_id, blocked).await }))
     }
 }
 

@@ -490,3 +490,151 @@ pub async fn delete_task(State(state): State<AppState>, headers: HeaderMap, Path
         Err(e) => error_response(e),
     }
 }
+
+/// task 1.3 (REQ-AEP-004). A dependency edge is cross-repository by
+/// design (design.md, Развилка 3), unlike `create_task`'s
+/// `merge_request_id` link above, which is deliberately same-repo only
+/// -- so the blocking task's *own* repository gets its own, independent
+/// `Action::Write` check, not just the one named in this URL. Any
+/// failure along that path (`blocking_task_id` doesn't exist, or the
+/// caller lacks `Write` on its repository) collapses to the same 404
+/// `get_owned` already gives for a task the caller has no standing on:
+/// this codebase's own rule that a resource a caller cannot act on must
+/// not be distinguishable from one that doesn't exist.
+#[allow(clippy::result_large_err)]
+async fn authorize_cross_repo_task_write(state: &AppState, claims: &auth::Claims, task_id: Uuid) -> Result<RepoId, Response> {
+    let task = match state.agent_tasks.get(task_id).await {
+        Ok(t) => t,
+        Err(_) => return Err(error_response(Error::NotFound(format!("agent task {task_id}")))),
+    };
+    match state.authorizer.enforce(claims, Resource::Repository(task.repo_id), Action::Write).await {
+        Ok(_) => Ok(task.repo_id),
+        Err(_) => Err(error_response(Error::NotFound(format!("agent task {task_id}")))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddDependencyRequest {
+    pub blocking_task_id: Uuid,
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/dependencies` -- `write` on both
+/// this repo and `blocking_task_id`'s own. Declares that `task_id`
+/// cannot be claimed until `blocking_task_id` is `done` (REQ-AEP-004).
+pub async fn add_task_dependency(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, task_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<AddDependencyRequest>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    if let Err(response) = authorize_cross_repo_task_write(&state, &claims, req.blocking_task_id).await {
+        return response;
+    }
+    match state.agent_tasks.add_dependency(task_id, req.blocking_task_id, &claims.subject).await {
+        Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `DELETE /repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}`
+/// -- same cross-repository authorization shape as the `POST` above.
+/// Design.md's own named escape hatch for a `cancelled` blocker
+/// (Развилка 11): if this was the last unfinished blocker,
+/// `remove_dependency` unblocks `task_id` in the same call.
+pub async fn remove_task_dependency(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id, blocking_task_id)): Path<(Uuid, Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    if let Err(response) = authorize_cross_repo_task_write(&state, &claims, blocking_task_id).await {
+        return response;
+    }
+    match state.agent_tasks.remove_dependency(task_id, blocking_task_id).await {
+        Ok(task) => {
+            // Removing the edge may have been the last unfinished
+            // blocker -- `remove_dependency` already performed that
+            // transition atomically; this only announces it, same as
+            // every other transition in this module.
+            if existing.status == AgentTaskStatus::Blocked && task.status == AgentTaskStatus::Open {
+                publish_task_status_changed(&state, &task, AgentTaskStatus::Blocked).await;
+            }
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DependencyTaskResponse {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    pub status: &'static str,
+}
+
+/// Drops any task from `tasks` whose own repository the caller cannot
+/// `Read` -- a blocker or dependent may live in a repository other than
+/// the one this request was authorized against (REQ-AEP-004's
+/// cross-repository edges). Filtered out silently, not shown redacted:
+/// the same "invisible, not partially visible" rule
+/// `authorize_cross_repo_task_write` applies to writes. A task already
+/// in the authorized `repo_id` is kept without a second round trip.
+async fn filter_readable(state: &AppState, claims: &auth::Claims, repo_id: RepoId, tasks: Vec<AgentTask>) -> Vec<DependencyTaskResponse> {
+    let mut out = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        let readable = t.repo_id == repo_id || state.authorizer.enforce(claims, Resource::Repository(t.repo_id), Action::Read).await.is_ok();
+        if readable {
+            out.push(DependencyTaskResponse { id: t.id, repo_id: t.repo_id.as_uuid(), title: t.title.clone(), status: t.status.as_str() });
+        }
+    }
+    out
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/blockers` -- `read`. What must
+/// finish before `task_id` can start.
+pub async fn list_task_blockers(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.list_blockers(task_id).await {
+        Ok(blockers) => Json(filter_readable(&state, &claims, repo_id, blockers).await).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/blocked` -- `read`. What `task_id`
+/// is holding up -- the reverse direction, so a dependency is visible
+/// from both ends (task 1.3's own DoD), not only from the task that
+/// declared it.
+pub async fn list_task_blocked(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match state.agent_tasks.list_blocked_by(task_id).await {
+        Ok(blocked) => Json(filter_readable(&state, &claims, repo_id, blocked).await).into_response(),
+        Err(e) => error_response(e),
+    }
+}

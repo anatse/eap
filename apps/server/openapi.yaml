@@ -1893,6 +1893,164 @@ paths:
           description: No such task on this repository.
         "409":
           description: Already done or cancelled.
+  /repos/{id}/tasks/{task_id}/dependencies:
+    get:
+      operationId: listTaskBlockers
+      summary: List what must finish before this task can start (agent-task-orchestration task 1.3).
+      description: A blocker may live in a different repository (REQ-AEP-004) — one the caller cannot read is silently omitted, not shown redacted.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The (visible) blockers of this task.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DependencyTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such task on this repository.
+    post:
+      operationId: addTaskDependency
+      summary: Declare that this task cannot start until another is done (agent-task-orchestration task 1.3).
+      description: Cross-repository by design — the blocking task's own repository requires its own, independent write permission, not just the one this URL names. A blocking task the caller cannot write to responds identically to one that does not exist.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [blocking_task_id]
+              properties:
+                blocking_task_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: The now-dependent task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such task, either the dependent or the blocking one (or the caller lacks write on the blocking task's repository).
+        "409":
+          description: The edge would close a cycle, or the blocking task would block itself.
+  /repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}:
+    delete:
+      operationId: removeTaskDependency
+      summary: Drop one dependency edge (agent-task-orchestration task 1.3).
+      description: If this was the last unfinished blocker, the task unblocks in the same call — the named escape hatch for a `cancelled` blocker that otherwise leaves a dependent blocked forever.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: blocking_task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The task's state after removing the edge.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks write on this repository.
+        "404":
+          description: No such edge, or the caller lacks write on the blocking task's repository.
+  /repos/{id}/tasks/{task_id}/blocked:
+    get:
+      operationId: listTaskBlocked
+      summary: List what this task is holding up (agent-task-orchestration task 1.3).
+      description: The reverse direction of the dependency graph, so an edge is visible from both ends, not only from the task that declared it.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The (visible) tasks this one is blocking.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DependencyTaskResponse"
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks read on this repository.
+        "404":
+          description: No such task on this repository.
   /repos/{id}/mirrors:
     get:
       operationId: listMirrors
@@ -6257,7 +6415,14 @@ components:
           type: string
         status:
           type: string
-          enum: [open, in_progress, done, cancelled]
+          # `blocked` (agent-task-orchestration task 1.1, REQ-AEP-004): the
+          # task has at least one dependency whose blocking task is not
+          # closed yet. Was missing here from task 1.1's own change --
+          # caught by nothing, since the route-declaration test only
+          # checks that a path exists, not that its schema's enum values
+          # match the real domain -- found and fixed while touching this
+          # file for task 1.3.
+          enum: [open, in_progress, done, cancelled, blocked]
         priority:
           type: string
           enum: [low, normal, high, urgent]
@@ -6296,6 +6461,22 @@ components:
           format: uuid
           nullable: true
           description: Set when this task is a reviewer follow-up tied to one specific merge request (backlog item 10).
+    DependencyTaskResponse:
+      type: object
+      required: [id, repo_id, title, status]
+      description: A blocker or dependent task, agent-task-orchestration task 1.3. Deliberately narrower than AgentTaskResponse -- just enough to identify and triage the task, not a full mirror.
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        status:
+          type: string
+          enum: [open, in_progress, done, cancelled, blocked]
     SpecChangeAdoptionResponse:
       type: object
       required: [repo_id, repository_change_id, repository_change_status, tasks]
