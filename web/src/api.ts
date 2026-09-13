@@ -436,11 +436,19 @@ export interface Rationale {
 export interface CommitComment {
   id: string;
   repo_id: string;
-  sha: string;
+  /// Set for a comment anchored to a commit; absent for one posted on a
+  /// merge request as a whole (`mr_id` is set instead) -- exactly one of
+  /// the two is ever set.
+  sha?: string;
+  mr_id?: string;
   author_subject: string;
   body: string;
   file_path?: string;
   line?: number;
+  /// `"comment" | "improvement" | "issue"`, always optional.
+  category?: string;
+  /// `"minor" | "major" | "blocking"` -- set exactly when `category` is `"issue"`.
+  severity?: string;
   created_at: string;
 }
 
@@ -1135,6 +1143,9 @@ export interface AgentTaskInfo {
   /// information `RepoSpecPage.tsx` already shows from the spec side,
   /// resolved server-side.
   openspec?: AgentTaskOpenSpecLinkage;
+  /// agent-task-orchestration task 2.1: free-text labels a harness
+  /// interprets on its own. Always present, `[]` when untagged.
+  skill_tags: string[];
 }
 
 export interface AgentTaskOpenSpecLinkage {
@@ -1162,14 +1173,24 @@ export async function createTask(
   description: string,
   priority: AgentTaskInfo["priority"],
   mergeRequestId?: string,
+  // agent-task-orchestration task 2.1: omitted (not `[]`) leaves the
+  // server's own `#[serde(default)]` empty array untouched -- no UI
+  // surface authors tags yet (out of task 2.1's own DoD, which is
+  // about the tag reaching a webhook receiver, not a creation form),
+  // but the API accepts them for a caller that has them in hand.
+  skillTags?: string[],
 ): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority, merge_request_id: mergeRequestId });
+  const res = await apiMutate(`/repos/${repoId}/tasks`, "POST", { title, description, priority, merge_request_id: mergeRequestId, skill_tags: skillTags });
   await expectOk(res, "POST task");
   return (await res.json()) as AgentTaskInfo;
 }
 
-export async function updateTask(repoId: string, taskId: string, fields: { title?: string; description?: string; priority?: AgentTaskInfo["priority"] }): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "PATCH", fields);
+export async function updateTask(
+  repoId: string,
+  taskId: string,
+  fields: { title?: string; description?: string; priority?: AgentTaskInfo["priority"]; skillTags?: string[] },
+): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}`, "PATCH", { title: fields.title, description: fields.description, priority: fields.priority, skill_tags: fields.skillTags });
   await expectOk(res, "PATCH task");
   return (await res.json()) as AgentTaskInfo;
 }
