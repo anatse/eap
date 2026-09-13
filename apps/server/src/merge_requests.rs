@@ -1827,6 +1827,7 @@ pub async fn create_mr_comment(
     {
         Ok(comment) => {
             tracing::info!(actor = %claims.subject, repo_id = %target_repo_id, mr_id = %mr_id, "merge request comment created");
+            crate::commit_comments::publish_comment_posted(&state, target_repo_id, &comment).await;
             (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
         }
         Err(e) => error_response(e),

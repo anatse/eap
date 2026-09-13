@@ -29,6 +29,8 @@
 //! target (`sha` here, `mr_id` there) differs.
 
 use crate::authn;
+use crate::events;
+use crate::outbox;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -157,6 +159,32 @@ impl From<CommitComment> for CommitCommentResponse {
     }
 }
 
+/// `agent-task-orchestration` task 3.3. Shared by both REST creation
+/// paths -- `create_comment` below (commit-anchored) and
+/// `merge_requests::create_mr_comment` (MR-anchored) -- since both post
+/// through the identical `CommitComment` row shape; `pub(crate)` so the
+/// latter, in a different module, can call it too rather than
+/// duplicating the field mapping.
+pub(crate) async fn publish_comment_posted(state: &AppState, repo_id: RepoId, comment: &CommitComment) {
+    let payload = events::CommentPosted {
+        comment_id: comment.id.to_string(),
+        repo_id: repo_id.as_uuid().to_string(),
+        sha: comment.sha.as_ref().map(|s| s.as_str().to_string()),
+        mr_id: comment.mr_id.map(|id| id.to_string()),
+        author_subject: comment.author_subject.clone(),
+        body: comment.body.clone(),
+        file_path: comment.file_path.clone(),
+        line: comment.line,
+        category: comment.category.map(|c| c.as_str().to_string()),
+        severity: comment.severity.map(|s| s.as_str().to_string()),
+        occurred_at: comment.created_at.to_rfc3339(),
+    };
+    let value = serde_json::to_value(&payload).expect("CommentPosted always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::COMMENT_POSTED_TOPIC, &comment.id.to_string(), &value).await {
+        tracing::error!(error = %e, comment_id = %comment.id, "comment created but failed to record its outbox event");
+    }
+}
+
 pub async fn create_comment(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -203,6 +231,7 @@ pub async fn create_comment(
     {
         Ok(comment) => {
             tracing::info!(actor = %claims.subject, repo_id = %repo_id, sha = %sha, "commit comment created");
+            publish_comment_posted(&state, repo_id, &comment).await;
             (
                 StatusCode::CREATED,
                 Json(CommitCommentResponse::from(comment)),

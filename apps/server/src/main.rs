@@ -9761,6 +9761,89 @@ mod tests {
         assert_eq!(rows.len(), 1, "a refused repeat mark_ready must not publish a second review-requested event: {rows:?}");
     }
 
+    /// `agent-task-orchestration` task 3.3: a real end-to-end proof that
+    /// posting a commit comment reaches a subscribed webhook, mirroring
+    /// `webhook_subscribed_to_review_requested_is_delivered_when_mark_ready_lifts_a_draft`'s
+    /// own shape. `create_comment` never validates its `sha` against a
+    /// real git object (`commit_comment_and_task_reference_api`'s own
+    /// tests already rely on this), so this test skips the git clone/
+    /// push ceremony that test needs and posts straight against a fake
+    /// sha.
+    #[tokio::test]
+    async fn webhook_subscribed_to_comment_posted_is_delivered_when_a_comment_is_posted() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let alice = authenticated_as(&state.db_pool, "alice").await;
+        let (repo_id, _) = create_test_repo(&state, &format!("twh-comment-posted-{}", Uuid::new_v4().simple())).await;
+        let app = build_app(state.clone());
+
+        let secret = "twh-comment-posted-secret";
+        let receiver = spawn_webhook_receiver(secret, 0);
+        let (status, webhook) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/webhooks"),
+            serde_json::json!({ "url": format!("http://{}/webhook", receiver.addr), "secret": secret, "events": ["comment_posted"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{webhook}");
+        let webhook_id = webhook["id"].as_str().unwrap().to_string();
+
+        webhooks::spawn_consumer(
+            &cfg_kafka_brokers(),
+            state.db_pool.clone(),
+            state.secret_store.clone(),
+            state.wasm_host.clone(),
+            reqwest::Client::new(),
+            &format!("webhook-notifier-test-{}", Uuid::new_v4()),
+        );
+
+        let sha = "b".repeat(40);
+        let (status, comment) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/commits/{sha}/comments"),
+            serde_json::json!({ "body": "this will panic on empty input", "category": "issue", "severity": "blocking" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{comment}");
+        let comment_id = comment["id"].as_str().unwrap().to_string();
+
+        let _outbox_guard = OUTBOX_DRAIN_LOCK.lock().await;
+        drain_until_repo_sent(&state.db_pool, &state.event_producer, repo_id.as_uuid()).await;
+        drop(_outbox_guard);
+
+        // 60s: same reasoning `webhook_subscribed_to_review_requested_...`
+        // above gives -- a fresh consumer group with `auto.offset.reset:
+        // earliest` re-reads this dev environment's entire accumulated
+        // topic history first.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let (_, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/webhooks/{webhook_id}/deliveries")).await;
+            if let Some(row) = body.as_array().and_then(|rows| rows.first())
+                && row["status"] == "delivered"
+            {
+                assert_eq!(row["event_type"], serde_json::json!("comment_posted"));
+                assert_eq!(row["payload"]["comment_id"], serde_json::json!(comment_id));
+                assert_eq!(row["payload"]["sha"], serde_json::json!(sha));
+                assert_eq!(row["payload"]["mr_id"], serde_json::Value::Null);
+                assert_eq!(row["payload"]["category"], serde_json::json!("issue"));
+                assert_eq!(row["payload"]["severity"], serde_json::json!("blocking"));
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("comment_posted delivery never reached 'delivered': {body}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let received = receiver.received_bodies.lock().await;
+        assert!(!received.is_empty(), "the subscribed receiver should have gotten at least one real HTTP request: {received:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&received[0]).unwrap();
+        assert_eq!(payload["comment_id"], serde_json::json!(comment_id));
+        assert_eq!(payload["body"], serde_json::json!("this will panic on empty input"));
+    }
+
     /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
     /// MCP side of the same capability -- an agent can call `mark_ready`
     /// on its own MR, publishing both `merge-request-updated` and
@@ -24837,6 +24920,101 @@ rules:
         .await;
         let bad_pairing_is_error = bad_pairing["error"].is_object() || bad_pairing["result"]["isError"] == serde_json::json!(true);
         assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
+    }
+
+    /// `agent-task-orchestration` task 3.3's own DoD, in exactly these
+    /// words: a comment posted through REST and one posted through MCP
+    /// must give an indistinguishable delivery form. Checked directly
+    /// against the two `comment-posted` outbox rows -- cheaper than
+    /// running the full Kafka-to-webhook-receiver round trip twice,
+    /// which `webhook_subscribed_to_comment_posted_is_delivered_when_a_comment_is_posted`
+    /// above already proves once for the REST path.
+    #[tokio::test]
+    async fn comment_posted_event_has_the_same_shape_whether_posted_over_rest_or_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Comment Shape Org", common::OrgSlug::new(format!("comment_shape_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "shape-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("comment-shape-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+
+        let agent_token = auth::pat::create_agent(&pool, "shape-agent", "shape agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        // REST authenticates a PAT via Basic (`authn::authenticate`'s own
+        // `Bearer` branch is for a Keycloak JWT, not a PAT) -- same
+        // underlying agent token as `bearer` above, so both calls really
+        // are "the same identity, two protocols."
+        let rest_auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+        let app = build_app(state);
+
+        let session_id = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "propose_file_change",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "new_branch": "shape-proposal",
+                "files": [{"path": "x.txt", "content": "hello\n"}], "message": "add x.txt",
+                "author_name": "Shape Agent", "author_email": "shape-agent@example.com",
+            }),
+        )
+        .await;
+        let commit_sha = proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {proposed}")).to_string();
+
+        let (status, rest_comment) = post_json_as(
+            &app,
+            Some(&rest_auth),
+            &format!("/repos/{repo_id}/commits/{commit_sha}/comments"),
+            serde_json::json!({ "body": "rest comment", "category": "issue", "severity": "blocking" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{rest_comment}");
+        let rest_comment_id = rest_comment["id"].as_str().unwrap().to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        let mcp_comment = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_comment",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "mcp comment", "category": "issue", "severity": "blocking" }),
+        )
+        .await;
+        let mcp_comment_id = mcp_comment["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("expected a comment id, got {mcp_comment}")).to_string();
+
+        let (rest_payload,): (serde_json::Value,) =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'comment-posted' AND event_key = $1").bind(&rest_comment_id).fetch_one(&pool).await.unwrap();
+        let (mcp_payload,): (serde_json::Value,) =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'comment-posted' AND event_key = $1").bind(&mcp_comment_id).fetch_one(&pool).await.unwrap();
+
+        let mut rest_keys: Vec<&String> = rest_payload.as_object().unwrap().keys().collect();
+        let mut mcp_keys: Vec<&String> = mcp_payload.as_object().unwrap().keys().collect();
+        rest_keys.sort();
+        mcp_keys.sort();
+        assert_eq!(rest_keys, mcp_keys, "REST and MCP comment_posted payloads must carry the same set of keys: REST={rest_payload} MCP={mcp_payload}");
+
+        assert_eq!(rest_payload["category"], serde_json::json!("issue"), "{rest_payload}");
+        assert_eq!(rest_payload["severity"], serde_json::json!("blocking"));
+        assert_eq!(rest_payload["mr_id"], serde_json::Value::Null);
+        assert_eq!(mcp_payload["category"], serde_json::json!("issue"), "{mcp_payload}");
+        assert_eq!(mcp_payload["severity"], serde_json::json!("blocking"));
+        assert_eq!(mcp_payload["mr_id"], serde_json::Value::Null);
     }
 
     /// NF-4 (`tasks/new_features_plan.md`): `agent_provenance` never

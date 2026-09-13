@@ -103,6 +103,19 @@ pub const TASK_STATUS_CHANGED_TOPIC: &str = "task-status-changed";
 /// same reasoning as every other per-repository topic above.
 pub const REPOSITORY_DELETED_TOPIC: &str = "repository-deleted";
 
+/// `agent-task-orchestration` task 3.3. Published from `apps/server::
+/// commit_comments::create_comment` (a commit-anchored comment) and
+/// `apps/server::merge_requests::create_mr_comment` (an MR-anchored
+/// one) alike -- both post through the same `commit_comment` row shape,
+/// so one publisher covers both REST call sites -- and, independently,
+/// from `crates/agentgw`'s MCP `post_comment` tool, same crate-boundary
+/// reason `TaskStatusChanged`'s own doc gives. Keyed by the comment's
+/// own id: unlike `push`/`task-status-changed`/`review-requested`,
+/// which have no single natural row to key on and so compose a
+/// dedup key from several fields, a comment already has one real,
+/// unique primary key per occurrence.
+pub const COMMENT_POSTED_TOPIC: &str = "comment-posted";
+
 /// P1-13: the single source of truth for "every domain event topic that
 /// exists" — used both by [`EventProducer::new`] (topic provisioning) and
 /// by `audit::spawn_consumer` (subscription list), so the two can't
@@ -128,6 +141,7 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     MCP_TOOL_CALL_TOPIC,
     TASK_STATUS_CHANGED_TOPIC,
     REPOSITORY_DELETED_TOPIC,
+    COMMENT_POSTED_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,6 +245,37 @@ pub struct ReviewRequested {
     pub source_branch: String,
     pub target_branch: String,
     pub author_subject: String,
+    pub occurred_at: String,
+}
+
+/// `agent-task-orchestration` task 3.3 (see [`COMMENT_POSTED_TOPIC`]'s
+/// own doc for why both REST call sites and the MCP tool alike publish
+/// this exact shape). `sha`/`mr_id` mirror `CommitComment`'s own
+/// exactly-one-of-two invariant; `category`/`severity` are carried so a
+/// subscriber (task 5.1's own claimable "respond to review" task,
+/// triggered by `category = "issue"`) never has to fetch the comment
+/// back just to read its own classification.
+///
+/// Deliberately **no** `skip_serializing_if` on the optional fields —
+/// this task's own DoD asks for a REST-posted and an MCP-posted comment
+/// to give "неотличимую по форме доставку" (indistinguishable delivery
+/// shape); the MCP side builds its payload by hand
+/// (`crates/agentgw`'s crate-boundary rule), and matching "sometimes
+/// omit a null key" behavior across two independently hand-maintained
+/// serializers is a needless way to fail that DoD later. Every key is
+/// always present; `null` when unset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommentPosted {
+    pub comment_id: String,
+    pub repo_id: String,
+    pub sha: Option<String>,
+    pub mr_id: Option<String>,
+    pub author_subject: String,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
     pub occurred_at: String,
 }
 

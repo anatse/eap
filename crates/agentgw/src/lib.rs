@@ -8209,6 +8209,29 @@ impl AgentGateway {
 
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "post_comment", &comment.id.to_string(), None, &meta).await;
+
+        // `agent-task-orchestration` task 3.3: built independently from
+        // `apps/server::events::CommentPosted`'s own construction, same
+        // crate-boundary reason `publish_task_status_changed`'s own doc
+        // gives -- every key present, `null` when unset, matching that
+        // struct's own field-for-field shape exactly (its own doc
+        // explains why: this task's DoD requires REST and MCP delivery
+        // to be indistinguishable).
+        let payload = serde_json::json!({
+            "comment_id": comment.id.to_string(),
+            "repo_id": repo_id.as_uuid().to_string(),
+            "sha": comment.sha.as_ref().map(|s| s.as_str().to_string()),
+            "mr_id": comment.mr_id.map(|id| id.to_string()),
+            "author_subject": comment.author_subject.clone(),
+            "body": comment.body.clone(),
+            "file_path": comment.file_path.clone(),
+            "line": comment.line,
+            "category": comment.category.map(|c| c.as_str().to_string()),
+            "severity": comment.severity.map(|s| s.as_str().to_string()),
+            "occurred_at": comment.created_at.to_rfc3339(),
+        });
+        self.record_feedback_event(repo_id, "comment-posted", &comment.id.to_string(), payload).await;
+
         Ok(Json(CommitCommentSummary::from(comment)))
     }
 

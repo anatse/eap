@@ -104,6 +104,8 @@ const EVENT_TASK_STATUS_CHANGED: &str = "task_status_changed";
 /// name) -- consistent with `task_status_changed` naming a fact, not the
 /// endpoint that causes it.
 const EVENT_REVIEW_REQUESTED: &str = "review_requested";
+/// `agent-task-orchestration` task 3.3.
+const EVENT_COMMENT_POSTED: &str = "comment_posted";
 /// The event types a webhook can subscribe to. The one real source of
 /// truth `validate_events` checks against -- `webhook_config.events` has
 /// no DB-level CHECK anymore (`agent-task-orchestration` task 3.2,
@@ -111,7 +113,7 @@ const EVENT_REVIEW_REQUESTED: &str = "review_requested";
 /// event type, the same call task 3.1 already made for
 /// `webhook_delivery`'s own shape). A future event type is a one-line
 /// addition here, nothing else.
-const KNOWN_EVENTS: &[&str] = &[EVENT_PUSH, EVENT_TASK_STATUS_CHANGED, EVENT_REVIEW_REQUESTED];
+const KNOWN_EVENTS: &[&str] = &[EVENT_PUSH, EVENT_TASK_STATUS_CHANGED, EVENT_REVIEW_REQUESTED, EVENT_COMMENT_POSTED];
 
 /// task-webhooks (REQ-TWH-001): rejects an empty subscription or an
 /// unrecognized event name with a real 400, rather than letting a typo
@@ -669,8 +671,13 @@ pub fn spawn_consumer(
         .create()
         .unwrap_or_else(|e| panic!("failed to create the webhook notifier consumer: {e}"));
     consumer
-        .subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::TASK_STATUS_CHANGED_TOPIC, events::REVIEW_REQUESTED_TOPIC])
-        .expect("failed to subscribe to the repository-updated, task-status-changed and review-requested topics");
+        .subscribe(&[
+            events::REPOSITORY_UPDATED_TOPIC,
+            events::TASK_STATUS_CHANGED_TOPIC,
+            events::REVIEW_REQUESTED_TOPIC,
+            events::COMMENT_POSTED_TOPIC,
+        ])
+        .expect("failed to subscribe to the repository-updated, task-status-changed, review-requested and comment-posted topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
@@ -713,6 +720,10 @@ async fn deliver(
         },
         events::REVIEW_REQUESTED_TOPIC => match review_requested_dedup_key(payload) {
             Ok((repo_uuid, key)) => (EVENT_REVIEW_REQUESTED, repo_uuid, key),
+            Err(e) => return HandlerOutcome::Poison(e),
+        },
+        events::COMMENT_POSTED_TOPIC => match comment_posted_dedup_key(payload) {
+            Ok((repo_uuid, key)) => (EVENT_COMMENT_POSTED, repo_uuid, key),
             Err(e) => return HandlerOutcome::Poison(e),
         },
         other => return HandlerOutcome::Poison(format!("webhook consumer received an unexpected topic: {other}")),
@@ -764,6 +775,21 @@ fn review_requested_dedup_key(payload: &[u8]) -> Result<(Uuid, String), String> 
     let mr_id = event.get("mr_id").and_then(|v| v.as_str()).ok_or_else(|| format!("ReviewRequested.mr_id missing: {event}"))?;
     let occurred_at = event.get("occurred_at").and_then(|v| v.as_str()).ok_or_else(|| format!("ReviewRequested.occurred_at missing: {event}"))?;
     Ok((repo_uuid, format!("{mr_id}:{occurred_at}")))
+}
+
+/// `agent-task-orchestration` task 3.3. Unlike the natural keys above,
+/// a comment already carries one real, unique primary key per
+/// occurrence -- `comment_id` alone is the dedup key, no composing
+/// needed.
+fn comment_posted_dedup_key(payload: &[u8]) -> Result<(Uuid, String), String> {
+    let event: serde_json::Value = serde_json::from_slice(payload).map_err(|e| format!("malformed CommentPosted payload: {e}"))?;
+    let repo_uuid = event
+        .get("repo_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| format!("CommentPosted.repo_id missing or not a UUID: {event}"))?;
+    let comment_id = event.get("comment_id").and_then(|v| v.as_str()).ok_or_else(|| format!("CommentPosted.comment_id missing: {event}"))?;
+    Ok((repo_uuid, comment_id.to_string()))
 }
 
 /// One handler invocation, for any event type: look up every webhook
