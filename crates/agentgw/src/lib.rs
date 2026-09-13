@@ -177,7 +177,7 @@ use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use metadata::{
     observe_changed_paths, AgentRun, AgentRunRepository, AgentRunStatus, AgentRunPathPolicyRepository, AgentTask, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, AgentWriteTracePolicyRepository, Annotation, BranchProtectionRepository, CheckConclusion,
-    CheckRun, CheckRunRepository, CheckStatus, CommitComment, CommitCommentRepository,
+    CheckRun, CheckRunRepository, CheckStatus, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository,
     ContextPackRepository, McpAuditPublisher, MergeRequest, MergeRequestRepository,
     MergeRequestStatus, MetadataRepository, MrReview, MrReviewRepository, NewAnnotation,
     Effect, OrgKind, OrganizationRepository, Role, RoleBindingRepository, RiskDecision, RiskFacts,
@@ -4486,7 +4486,11 @@ pub struct ListCommentsParams {
 
 /// NF-22: mirrors `apps/server::commit_comments::CommitCommentResponse`
 /// field-for-field, minus `repo_id`/`sha` (already known from the
-/// request).
+/// request). `agent-task-orchestration` task 4.1 adds `category`/
+/// `severity` — this tool stays scoped to commit-anchored comments
+/// (`sha` in `ListCommentsParams`/`PostCommentParams` below); the MR-
+/// anchored shape has no MCP tool yet, since nothing in this task's own
+/// DoD calls for one.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct CommitCommentSummary {
     pub id: Uuid,
@@ -4494,12 +4498,23 @@ pub struct CommitCommentSummary {
     pub body: String,
     pub file_path: Option<String>,
     pub line: Option<i32>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<CommitComment> for CommitCommentSummary {
     fn from(c: CommitComment) -> Self {
-        Self { id: c.id, author_subject: c.author_subject, body: c.body, file_path: c.file_path, line: c.line, created_at: c.created_at }
+        Self {
+            id: c.id,
+            author_subject: c.author_subject,
+            body: c.body,
+            file_path: c.file_path,
+            line: c.line,
+            category: c.category.map(|cat| cat.as_str().to_string()),
+            severity: c.severity.map(|sev| sev.as_str().to_string()),
+            created_at: c.created_at,
+        }
     }
 }
 
@@ -4522,10 +4537,48 @@ pub struct PostCommentParams {
     pub file_path: Option<String>,
     #[serde(default)]
     pub line: Option<i32>,
+    /// `comment` / `improvement` / `issue` -- always optional.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `minor` / `major` / `blocking` -- required exactly when
+    /// `category` is `issue`, forbidden otherwise, the same rule
+    /// `apps/server::commit_comments::parse_classification` enforces
+    /// over REST.
+    #[serde(default)]
+    pub severity: Option<String>,
     #[serde(default)]
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+}
+
+/// Mirrors `apps/server::commit_comments::parse_classification` exactly
+/// (the crate-boundary rule -- `crates/agentgw` is a library, `apps/
+/// server` a binary that depends on it, never the reverse -- means REST
+/// and MCP each own their own copy of this validation rather than
+/// sharing one, the same shape `enforce_run_policy`'s own outbox
+/// publication duplication already lives with elsewhere in this crate).
+fn parse_comment_classification(category: Option<&str>, severity: Option<&str>) -> Result<(Option<CommentCategory>, Option<CommentSeverity>), McpError> {
+    let category = category
+        .map(|s| match s {
+            "comment" => Ok(CommentCategory::Comment),
+            "improvement" => Ok(CommentCategory::Improvement),
+            "issue" => Ok(CommentCategory::Issue),
+            other => Err(McpError::invalid_request(format!("unknown category {other:?} (expected comment, improvement, or issue)"), None)),
+        })
+        .transpose()?;
+    let severity = severity
+        .map(|s| match s {
+            "minor" => Ok(CommentSeverity::Minor),
+            "major" => Ok(CommentSeverity::Major),
+            "blocking" => Ok(CommentSeverity::Blocking),
+            other => Err(McpError::invalid_request(format!("unknown severity {other:?} (expected minor, major, or blocking)"), None)),
+        })
+        .transpose()?;
+    if (category == Some(CommentCategory::Issue)) != severity.is_some() {
+        return Err(McpError::invalid_request("severity is required when category is issue, and must be omitted otherwise", None));
+    }
+    Ok((category, severity))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -8054,10 +8107,11 @@ impl AgentGateway {
         if params.file_path.is_some() != params.line.is_some() {
             return Err(McpError::invalid_request("file_path and line must both be set (an inline comment) or both omitted (a general comment)", None));
         }
+        let (category, severity) = parse_comment_classification(params.category.as_deref(), params.severity.as_deref())?;
         let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
         let comment = self
             .commit_comments
-            .create_comment(Uuid::new_v4(), repo_id, &sha, &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line)
+            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?;
 

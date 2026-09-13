@@ -1708,7 +1708,11 @@ pub async fn get_mr_commits(State(state): State<AppState>, headers: HeaderMap, P
 /// `GET /repos/{id}/merge-requests/{mr_id}/comments` — every inline or
 /// general comment left anywhere across this MR's own commit range
 /// (`target..source`, the same range `get_mr_commits` walks), not just
-/// the ones anchored at the *current* source tip.
+/// the ones anchored at the *current* source tip, **plus** every comment
+/// posted on the MR itself (`agent-task-orchestration` task 4.1's
+/// `mr_id`-anchored shape, `create_mr_comment` below) — one merged,
+/// chronological thread rather than two separate lists a caller would
+/// have to interleave itself.
 ///
 /// Found live: `commit_comments.create_comment` anchors a comment at
 /// whatever `source_oid` was current the moment it was posted
@@ -1752,8 +1756,58 @@ pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, 
             Err(e) => return error_response(e),
         }
     }
+    match state.commit_comments.list_comments_for_mr(mr_id).await {
+        Ok(mr_comments) => comments.extend(mr_comments),
+        Err(e) => return error_response(e),
+    }
     comments.sort_by_key(|c| c.created_at);
 
     let comments: Vec<crate::commit_comments::CommitCommentResponse> = comments.into_iter().map(crate::commit_comments::CommitCommentResponse::from).collect();
     Json(comments).into_response()
+}
+
+/// `POST /repos/{id}/merge-requests/{mr_id}/comments` — a comment on the
+/// merge request as a whole, not anchored to any particular commit
+/// (`agent-task-orchestration` task 4.1). Sibling of `commit_comments::
+/// create_comment`, sharing its request/response shapes exactly; only
+/// the target differs (`CommentTarget::MergeRequest` here, `Commit`
+/// there). `file_path`/`line` make no sense without a commit to anchor
+/// them to, so this endpoint refuses both rather than silently ignoring
+/// them.
+pub async fn create_mr_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<crate::commit_comments::CreateCommentRequest>,
+) -> impl IntoResponse {
+    let target_repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, target_repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(e) = get_owned(&state, target_repo_id, mr_id).await {
+        return error_response(e);
+    }
+    if req.body.is_empty() {
+        return error_response(Error::InvalidInput("body must not be empty".to_string()));
+    }
+    if req.file_path.is_some() || req.line.is_some() {
+        return error_response(Error::InvalidInput("file_path and line are not meaningful on a merge-request-level comment".to_string()));
+    }
+    let (category, severity) = match crate::commit_comments::parse_classification(req.category.as_deref(), req.severity.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(e) => return error_response(e),
+    };
+
+    match state
+        .commit_comments
+        .create_comment(Uuid::new_v4(), target_repo_id, metadata::CommentTarget::MergeRequest(mr_id), &claims.subject, &req.body, None, None, category, severity)
+        .await
+    {
+        Ok(comment) => {
+            tracing::info!(actor = %claims.subject, repo_id = %target_repo_id, mr_id = %mr_id, "merge request comment created");
+            (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
+        }
+        Err(e) => error_response(e),
+    }
 }

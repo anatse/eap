@@ -1496,8 +1496,12 @@ fn build_app(state: AppState) -> Router {
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
         // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
         .route("/repos/{id}/merge-requests/{mr_id}/commits", get(merge_requests::get_mr_commits))
-        // UI-4f: every comment across the MR's own commit range, not just the current tip (`merge_requests::get_mr_comments`).
-        .route("/repos/{id}/merge-requests/{mr_id}/comments", get(merge_requests::get_mr_comments))
+        // UI-4f: every comment across the MR's own commit range, not just the current tip
+        // (`merge_requests::get_mr_comments`), plus (task 4.1) posting a comment on the MR itself.
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/comments",
+            get(merge_requests::get_mr_comments).post(merge_requests::create_mr_comment),
+        )
         // P2-8: inbound Check Run API (`check_runs.rs`).
         .route(
             "/repos/{id}/commits/{sha}/check-runs",
@@ -2069,6 +2073,7 @@ mod tests {
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
+        RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: Some(r#"{"body":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/commits/{sha}/check-runs", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/commits/{sha}/code-index", body: Some("x") },
         RouteSpec {
@@ -14204,6 +14209,112 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 
+        /// `agent-task-orchestration` task 4.1: a comment can anchor to
+        /// the merge request itself, not just one of its commits. Proves
+        /// the new `POST` round-trips a classified (`category`+
+        /// `severity`) MR-level comment, that it shows up merged with a
+        /// commit-anchored one through the existing `GET` (chronological,
+        /// `sha: null`/`mr_id` set for the MR one), and that `file_path`/
+        /// `line` are refused on this shape (they have nothing to anchor
+        /// to without a commit).
+        #[tokio::test]
+        async fn a_comment_can_anchor_to_the_merge_request_itself_with_a_category_and_severity() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, disk_path) = create_test_repo(&state, &unique("mr-level-comment-repo")).await;
+
+            let work_dir = tempfile::tempdir().unwrap();
+            let dir = work_dir.path().to_str().unwrap();
+            run_git(&["init", "-q", "--initial-branch=main"], dir).await;
+            run_git(&["config", "user.email", "test@example.com"], dir).await;
+            run_git(&["config", "user.name", "Test"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "base"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "main"], dir).await;
+
+            run_git(&["checkout", "-q", "-b", "feature"], dir).await;
+            std::fs::write(work_dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+            run_git(&["add", "-A"], dir).await;
+            run_git(&["commit", "-q", "-m", "feature commit"], dir).await;
+            run_git(&["push", "-q", disk_path.to_str().unwrap(), "feature"], dir).await;
+            let sha1 = rev_parse(dir, "feature").await;
+
+            let app = build_app(state);
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests"),
+                serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "x" }),
+            )
+            .await;
+            let mr_id = created["id"].as_str().unwrap();
+
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/commits/{sha1}/comments"),
+                serde_json::json!({ "body": "one commit-level remark" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let (status, mr_comment) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"),
+                serde_json::json!({ "body": "this whole approach needs rethinking", "category": "issue", "severity": "blocking" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{mr_comment}");
+            assert_eq!(mr_comment["body"], "this whole approach needs rethinking");
+            assert_eq!(mr_comment["category"], "issue");
+            assert_eq!(mr_comment["severity"], "blocking");
+            assert!(mr_comment["sha"].is_null(), "an MR-level comment carries no sha: {mr_comment}");
+            assert_eq!(mr_comment["mr_id"], mr_id);
+
+            // file_path/line make no sense without a commit to anchor to.
+            let (status, rejected) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"),
+                serde_json::json!({ "body": "x", "file_path": "f.txt", "line": 1 }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+
+            // category=issue without severity, and severity without category=issue, are both rejected.
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"),
+                serde_json::json!({ "body": "x", "category": "issue" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"),
+                serde_json::json!({ "body": "x", "severity": "minor" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            // Both comments show up merged, oldest first.
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments")).await;
+            assert_eq!(status, StatusCode::OK, "{listed}");
+            let listed = listed.as_array().unwrap();
+            assert_eq!(listed.len(), 2, "{listed:?}");
+            assert_eq!(listed[0]["body"], "one commit-level remark", "the commit comment was posted first: {listed:?}");
+            assert_eq!(listed[1]["body"], "this whole approach needs rethinking");
+
+            // Unauthenticated -> 401.
+            let (status, _) = post_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/comments"), serde_json::json!({ "body": "x" })).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
         #[tokio::test]
         async fn codeowners_works_across_a_real_fork_too() {
             let repo_root = tempfile::tempdir().unwrap();
@@ -15555,6 +15666,51 @@ mod tests {
             assert_eq!(listed.len(), 2, "{listed:?}");
             assert_eq!(listed[0]["body"], "looks good", "oldest first: {listed:?}");
             assert_eq!(listed[1]["body"], "typo here");
+        }
+
+        /// `agent-task-orchestration` task 4.1: `category`/`severity`
+        /// round-trip on a commit comment exactly like on an MR-level
+        /// one, and the same "severity iff issue" rule is enforced as a
+        /// named 400, not an opaque constraint violation.
+        #[tokio::test]
+        async fn a_commit_comment_carries_a_category_and_severity_required_only_together_with_issue() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let dev = authenticated_as(&state.db_pool, "commenter").await;
+            let (repo_id, _) = create_test_repo(&state, "commenttest-classification").await;
+            let app = build_app(state);
+            let sha = a_sha();
+
+            let (status, issue) = post_json_as(
+                &app,
+                Some(&dev),
+                &format!("/repos/{repo_id}/commits/{sha}/comments"),
+                serde_json::json!({ "body": "this will panic on empty input", "category": "issue", "severity": "blocking" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{issue}");
+            assert_eq!(issue["category"], "issue");
+            assert_eq!(issue["severity"], "blocking");
+
+            let (status, plain) = post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/commits/{sha}/comments"), serde_json::json!({ "body": "nice", "category": "comment" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+            assert_eq!(plain["category"], "comment");
+            assert!(plain["severity"].is_null());
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&dev),
+                &format!("/repos/{repo_id}/commits/{sha}/comments"),
+                serde_json::json!({ "body": "x", "category": "issue" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "issue without severity must be rejected: {body}");
+
+            let (status, body) = post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/commits/{sha}/comments"), serde_json::json!({ "body": "x", "severity": "minor" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "severity without category=issue must be rejected: {body}");
+
+            let (status, body) = post_json_as(&app, Some(&dev), &format!("/repos/{repo_id}/commits/{sha}/comments"), serde_json::json!({ "body": "x", "category": "urgent" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown category must be rejected: {body}");
         }
 
         #[tokio::test]
@@ -24351,6 +24507,31 @@ rules:
         let empty_body = mcp_call_tool(&app, &session_id, Some(&bearer), "post_comment", serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "   " })).await;
         let empty_body_is_error = empty_body["error"].is_object() || empty_body["result"]["isError"] == serde_json::json!(true);
         assert!(empty_body_is_error, "a blank body must be rejected, got {empty_body}");
+
+        // `agent-task-orchestration` task 4.1: category/severity round-trip over MCP too.
+        let session_id = mcp_initialize(&app).await;
+        let classified = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_comment",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "this needs a null check", "category": "issue", "severity": "major" }),
+        )
+        .await;
+        assert_eq!(classified["result"]["structuredContent"]["category"], serde_json::json!("issue"), "got {classified}");
+        assert_eq!(classified["result"]["structuredContent"]["severity"], serde_json::json!("major"));
+
+        let session_id = mcp_initialize(&app).await;
+        let bad_pairing = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "post_comment",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "sha": commit_sha, "body": "x", "category": "issue" }),
+        )
+        .await;
+        let bad_pairing_is_error = bad_pairing["error"].is_object() || bad_pairing["result"]["isError"] == serde_json::json!(true);
+        assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
     }
 
     /// NF-4 (`tasks/new_features_plan.md`): `agent_provenance` never

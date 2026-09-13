@@ -117,4 +117,5 @@
     <include file="0103-task-webhook-events.sql" relativeToChangelogFile="true"/>
     <include file="0104-agent-task-dependency.sql" relativeToChangelogFile="true"/>
     <include file="0105-agent-task-skill-tags.sql" relativeToChangelogFile="true"/>
+    <include file="0108-commit-comment-mr-and-classification.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

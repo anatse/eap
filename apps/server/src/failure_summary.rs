@@ -25,7 +25,7 @@
 
 use crate::state::AppState;
 use common::{Oid, RepoId};
-use metadata::CheckRun;
+use metadata::{CheckRun, CommentTarget};
 use uuid::Uuid;
 
 /// The synthetic `commit_comment.author_subject` for every auto-posted
@@ -77,7 +77,7 @@ pub fn draft_failure_summary(check: &CheckRun) -> String {
 /// propagated to the caller, per this module's own doc.
 pub async fn post_failure_summary(state: &AppState, repo_id: RepoId, sha: &Oid, check: &CheckRun) {
     let body = draft_failure_summary(check);
-    if let Err(e) = state.commit_comments.create_comment(Uuid::new_v4(), repo_id, sha, &author_subject(check), &body, None, None).await {
+    if let Err(e) = state.commit_comments.create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(sha), &author_subject(check), &body, None, None, None, None).await {
         tracing::warn!(error = %e, repo_id = %repo_id, sha = %sha, context = %check.context, "failed to auto-post a failure summary comment");
     }
 }
