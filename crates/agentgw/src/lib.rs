@@ -1158,6 +1158,36 @@ impl AgentGateway {
         }
     }
 
+    /// `agent-task-orchestration` task 2.1, MCP side of
+    /// `apps/server::agent_tasks::validate_skill_tags` -- independent
+    /// code, same crate-boundary reason as `map_task_error` above and
+    /// every other duplicated helper in this file. Form only, never
+    /// content (proposal п.3: no skill registry to validate a name
+    /// against).
+    fn validate_skill_tags(tags: &[String]) -> Result<(), McpError> {
+        const MAX_SKILL_TAGS: usize = 20;
+        const MAX_SKILL_TAG_LEN: usize = 64;
+        if tags.len() > MAX_SKILL_TAGS {
+            return Err(McpError::invalid_request(format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len()), None));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(tags.len());
+        for tag in tags {
+            if tag.trim().is_empty() {
+                return Err(McpError::invalid_request("skill_tags must not contain an empty (or whitespace-only) entry", None));
+            }
+            if tag.chars().count() > MAX_SKILL_TAG_LEN {
+                return Err(McpError::invalid_request(format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters"), None));
+            }
+            if tag.contains('\n') || tag.contains('\r') {
+                return Err(McpError::invalid_request(format!("skill tag {tag:?} must not contain a newline"), None));
+            }
+            if !seen.insert(tag.as_str()) {
+                return Err(McpError::invalid_request(format!("skill tag {tag:?} is duplicated"), None));
+            }
+        }
+        Ok(())
+    }
+
     /// A branch's real current tip, by exact `refs/heads/{branch}` name
     /// — the same lookup `apps/server::merge_requests::resolve_branch_tip`
     /// makes (that function is `apps/server`-private; this crate can't
@@ -1521,6 +1551,7 @@ impl AgentGateway {
             "old_status": old_status.as_str(),
             "new_status": task.status.as_str(),
             "claimed_by": task.claimed_by,
+            "skill_tags": task.skill_tags,
             "occurred_at": task.updated_at.to_rfc3339(),
             "openspec": openspec,
         });
@@ -5228,7 +5259,7 @@ pub struct AgentTaskOutput {
     pub repo_id: Uuid,
     pub title: String,
     pub description: String,
-    /// One of `open`, `in_progress`, `done`, `cancelled`.
+    /// One of `open`, `in_progress`, `blocked`, `done`, `cancelled`.
     pub status: String,
     /// One of `low`, `normal`, `high`, `urgent`.
     pub priority: String,
@@ -5243,6 +5274,9 @@ pub struct AgentTaskOutput {
     /// Backlog item 10 (tasks/improve_25-08.md): set when this task is a
     /// reviewer follow-up tied to one specific merge request.
     pub merge_request_id: Option<Uuid>,
+    /// task 2.1: free-text labels a harness interprets on its own. `[]`
+    /// when untagged, always present.
+    pub skill_tags: Vec<String>,
 }
 
 impl From<AgentTask> for AgentTaskOutput {
@@ -5262,6 +5296,7 @@ impl From<AgentTask> for AgentTaskOutput {
             spec_change_task_id: t.spec_change_task_id,
             repository_change_id: t.repository_change_id,
             merge_request_id: t.merge_request_id,
+            skill_tags: t.skill_tags,
         }
     }
 }
@@ -5293,6 +5328,13 @@ pub struct CreateTaskParams {
     /// tasks come from `adopt_spec_change`, not here.
     #[serde(default)]
     pub repository_change_id: Option<Uuid>,
+    /// `agent-task-orchestration` task 2.1: free-text labels a harness
+    /// interprets on its own (e.g. load a same-named skill, if it has
+    /// one). The platform validates only the form (non-empty, no
+    /// newline, a length cap, no exact duplicate) via
+    /// `validate_skill_tags`, never the content.
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
@@ -8854,10 +8896,11 @@ impl AgentGateway {
                 None => return Err(McpError::invalid_request("repository_change_id is not a change in this repository", None)),
             }
         }
+        Self::validate_skill_tags(&params.skill_tags)?;
 
         let task = self
             .agent_tasks
-            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id)
+            .create(Uuid::new_v4(), repo_id, &params.title, &params.description, priority, &claims.subject, params.merge_request_id, params.repository_change_id, &params.skill_tags)
             .await
             .map_err(Self::map_task_error)?;
         Ok(Json(task.into()))

@@ -13603,6 +13603,113 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "an unblocked task must be claimable over REST");
         }
 
+        /// `agent-task-orchestration` task 2.1: `skill_tags` round-trips
+        /// through create, is visible in a plain GET, and travels in the
+        /// `task_status_changed` payload -- the whole reason the tag
+        /// exists (self-selection by a worker reading the webhook, before
+        /// it ever reads the task itself). A task without tags is
+        /// unaffected -- the DoD's own "задача без тегов доставляется
+        /// как раньше".
+        #[tokio::test]
+        async fn skill_tags_round_trip_and_travel_in_the_task_status_changed_payload() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("skill-tags")).await;
+            let app = build_app(state);
+
+            let (status, tagged) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "tagged", "skill_tags": ["grill-me", "rust-clippy"] }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{tagged}");
+            assert_eq!(tagged["skill_tags"], serde_json::json!(["grill-me", "rust-clippy"]), "{tagged}");
+            let tagged_id = tagged["id"].as_str().unwrap().to_string();
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{tagged_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fetched["skill_tags"], serde_json::json!(["grill-me", "rust-clippy"]), "{fetched}");
+
+            let (status, plain) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+            assert_eq!(plain["skill_tags"], serde_json::json!([]), "an untagged task's field must be an empty array, not absent or null: {plain}");
+            let plain_id = plain["id"].as_str().unwrap().to_string();
+
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{tagged_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post_empty_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{plain_id}/claim")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let tagged_events: Vec<(serde_json::Value,)> =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(&tagged_id).fetch_all(&pool).await.unwrap();
+            assert_eq!(tagged_events.len(), 1);
+            assert_eq!(
+                tagged_events[0].0["skill_tags"],
+                serde_json::json!(["grill-me", "rust-clippy"]),
+                "the tag must be in the payload a worker self-selects on, before it ever reads the task: {tagged_events:?}"
+            );
+
+            let plain_events: Vec<(serde_json::Value,)> =
+                sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(&plain_id).fetch_all(&pool).await.unwrap();
+            assert_eq!(plain_events.len(), 1);
+            assert_eq!(plain_events[0].0["skill_tags"], serde_json::json!([]), "{plain_events:?}");
+
+            // PATCH: omitted leaves tags untouched; an explicit empty array clears them.
+            let (status, after_title_patch) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{tagged_id}"), serde_json::json!({ "title": "retagged? no" })).await;
+            assert_eq!(status, StatusCode::OK, "{after_title_patch}");
+            assert_eq!(after_title_patch["skill_tags"], serde_json::json!(["grill-me", "rust-clippy"]), "{after_title_patch}");
+
+            let (status, cleared) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{tagged_id}"), serde_json::json!({ "skill_tags": [] })).await;
+            assert_eq!(status, StatusCode::OK, "{cleared}");
+            assert_eq!(cleared["skill_tags"], serde_json::json!([]), "{cleared}");
+        }
+
+        /// task 2.1: form is validated, content never is -- an empty
+        /// entry, a too-long entry, and a duplicate are all real
+        /// structural problems; a nonsense-but-well-formed skill name is
+        /// not this platform's business to judge (proposal п.3, no
+        /// registry to check it against).
+        #[tokio::test]
+        async fn skill_tags_form_is_validated_but_content_is_not() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("skill-tags-form")).await;
+            let app = build_app(state);
+
+            let (status, body) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "x", "skill_tags": [""] })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "x", "skill_tags": ["a".repeat(65)] }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "x", "skill_tags": ["a", "a"] })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            // Any well-formed nonsense is accepted without complaint -- the
+            // platform has no registry to check a skill name against.
+            let (status, body) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "x", "skill_tags": ["this-skill-does-not-exist-anywhere"] }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+
         /// `agent-task-orchestration` task 1.3 (REQ-AEP-004), the named
         /// trap in tasks.md 1.3: declaring a dependency needs `Write` on
         /// **both** repositories, not just the one this URL names --
@@ -21757,6 +21864,57 @@ mod tests {
         assert!(ids.contains(&dependent_id.to_string().as_str()), "an unblocked task must be claimable over MCP: {listed}");
     }
 
+    /// `agent-task-orchestration` task 2.1, MCP side of
+    /// `skill_tags_round_trip_and_travel_in_the_task_status_changed_payload`
+    /// -- independent wiring (`crates/agentgw`'s own `create_task` tool
+    /// and `publish_task_status_changed`), its own proof. Also proves
+    /// `validate_skill_tags`'s own MCP-side copy refuses malformed form
+    /// the same way REST's does.
+    #[tokio::test]
+    async fn mcp_create_task_tool_accepts_skill_tags_and_they_travel_in_the_event_payload() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Skill Tags Org", common::OrgSlug::new(format!("skill_tags_mcp_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org_id, "skill-tags-agent", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("skill-tags-mcp-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+
+        let agent_token = auth::pat::create_agent(&pool, "skill-tags-agent", "skill tags agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state.clone());
+
+        let session_id = mcp_initialize(&app).await;
+        let created = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "create_task",
+            serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "tagged", "skill_tags": ["grill-me"] }),
+        )
+        .await;
+        let structured = &created["result"]["structuredContent"];
+        assert_eq!(structured["skill_tags"], serde_json::json!(["grill-me"]), "{created}");
+        let task_id = structured["id"].as_str().unwrap().to_string();
+
+        let session_id = mcp_initialize(&app).await;
+        mcp_call_tool(&app, &session_id, Some(&bearer), "claim_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "task_id": task_id })).await;
+
+        let rows: Vec<(serde_json::Value,)> =
+            sqlx::query_as("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1").bind(&task_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0["skill_tags"], serde_json::json!(["grill-me"]), "{rows:?}");
+
+        let session_id = mcp_initialize(&app).await;
+        let refused = mcp_call_tool(&app, &session_id, Some(&bearer), "create_task", serde_json::json!({ "repo_id": repo_id.as_uuid(), "title": "bad", "skill_tags": ["", "dup", "dup"] })).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "malformed tags must be refused over MCP too: {refused}");
+    }
+
     /// `agent-task-orchestration` task 1.3 (REQ-AEP-004), MCP side of
     /// `add_task_dependency_requires_write_on_the_blocking_tasks_own_repository_and_never_leaks_its_existence`
     /// -- independent wiring, its own proof. The agent is bound on
@@ -21796,7 +21954,7 @@ mod tests {
         // on repo_b to create a task there via MCP, and that is exactly
         // the point of the fixture.
         let blocking_id = Uuid::new_v4();
-        state.agent_tasks.create(blocking_id, repo_b, "blocking", "", metadata::AgentTaskPriority::Normal, "someone-else", None, None).await.unwrap();
+        state.agent_tasks.create(blocking_id, repo_b, "blocking", "", metadata::AgentTaskPriority::Normal, "someone-else", None, None, &[]).await.unwrap();
 
         let session_id = mcp_initialize(&app).await;
         let refused = mcp_call_tool(
@@ -21987,7 +22145,7 @@ mod tests {
             .create_repository(repo_id, common::RepoPath::new(format!("mcp-task-race-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
             .await
             .unwrap();
-        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "Contested task", "", metadata::AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let bearer_a = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-a", "a", None).await.unwrap().token);
         let bearer_b = format!("Bearer {}", auth::pat::create_agent(&pool, "agent-b", "b", None).await.unwrap().token);

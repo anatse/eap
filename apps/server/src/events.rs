@@ -258,6 +258,14 @@ pub struct TaskStatusChanged {
     pub new_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
+    /// `agent-task-orchestration` task 2.1: lets a receiving worker
+    /// self-select on a skill it has before reading the task at all --
+    /// the whole reason the tag lives *in the event*, not only on the
+    /// task row. `[]`, not omitted, for an untagged task -- proposal
+    /// п.2/п.3 both depend on the field always being present, since a
+    /// worker's own dispatch logic reads it unconditionally.
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
     pub occurred_at: String,
     /// Present only when the task was adopted from an OpenSpec change --
     /// the same identifying information `RepoSpecPage.tsx` already shows
