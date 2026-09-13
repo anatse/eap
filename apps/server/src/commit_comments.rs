@@ -18,6 +18,15 @@
 //! `crates/metadata::commit_comment`'s own doc places this rule here,
 //! at the API layer, not as a database constraint doing double duty as
 //! business logic.
+//!
+//! `agent-task-orchestration` task 4.1 adds the merge-request-anchored
+//! counterpart: `POST /repos/{id}/merge-requests/{mr_id}/comments`
+//! (`merge_requests::create_mr_comment`, that module's own territory —
+//! it already owns every other `.../{mr_id}/...` route and the existing
+//! `GET` on this exact path) plus `category`/`severity` on either shape.
+//! `CreateCommentRequest`/`CommitCommentResponse` are shared by both
+//! creation paths so the two give byte-identical field shapes; only the
+//! target (`sha` here, `mr_id` there) differs.
 
 use crate::authn;
 use crate::state::AppState;
@@ -30,9 +39,43 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
-use metadata::CommitComment;
+use metadata::{CommentCategory, CommentSeverity, CommentTarget, CommitComment};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+fn parse_category(s: &str) -> Result<CommentCategory, Error> {
+    match s {
+        "comment" => Ok(CommentCategory::Comment),
+        "improvement" => Ok(CommentCategory::Improvement),
+        "issue" => Ok(CommentCategory::Issue),
+        other => Err(Error::InvalidInput(format!("unknown category {other:?} (expected comment, improvement, or issue)"))),
+    }
+}
+
+fn parse_severity(s: &str) -> Result<CommentSeverity, Error> {
+    match s {
+        "minor" => Ok(CommentSeverity::Minor),
+        "major" => Ok(CommentSeverity::Major),
+        "blocking" => Ok(CommentSeverity::Blocking),
+        other => Err(Error::InvalidInput(format!("unknown severity {other:?} (expected minor, major, or blocking)"))),
+    }
+}
+
+/// Parses and cross-validates `category`/`severity` from a request body:
+/// severity is required when (and only when) category is `issue` — the
+/// same rule `commit_comment_severity_only_for_issue_chk` enforces in the
+/// database, checked here first so a caller gets a named 400 instead of
+/// an opaque constraint violation.
+pub(crate) fn parse_classification(category: Option<&str>, severity: Option<&str>) -> Result<(Option<CommentCategory>, Option<CommentSeverity>), Error> {
+    let category = category.map(parse_category).transpose()?;
+    let severity = severity.map(parse_severity).transpose()?;
+    if (category == Some(CommentCategory::Issue)) != severity.is_some() {
+        return Err(Error::InvalidInput(
+            "severity is required when category is issue, and must be omitted otherwise".to_string(),
+        ));
+    }
+    Ok((category, severity))
+}
 
 fn error_response(e: Error) -> axum::response::Response {
     match e {
@@ -70,17 +113,29 @@ pub struct CreateCommentRequest {
     pub file_path: Option<String>,
     #[serde(default)]
     pub line: Option<i32>,
+    /// `comment` / `improvement` / `issue` — always optional.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `minor` / `major` / `blocking` — required exactly when `category`
+    /// is `issue`, forbidden otherwise (`parse_classification`).
+    #[serde(default)]
+    pub severity: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CommitCommentResponse {
     pub id: Uuid,
     pub repo_id: Uuid,
-    pub sha: String,
+    /// `None` for a comment posted on a merge request as a whole
+    /// (`mr_id` is `Some` then) — exactly one of the two is ever set.
+    pub sha: Option<String>,
+    pub mr_id: Option<Uuid>,
     pub author_subject: String,
     pub body: String,
     pub file_path: Option<String>,
     pub line: Option<i32>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -89,11 +144,14 @@ impl From<CommitComment> for CommitCommentResponse {
         Self {
             id: c.id,
             repo_id: c.repo_id.as_uuid(),
-            sha: c.sha.as_str().to_string(),
+            sha: c.sha.map(|s| s.as_str().to_string()),
+            mr_id: c.mr_id,
             author_subject: c.author_subject,
             body: c.body,
             file_path: c.file_path,
             line: c.line,
+            category: c.category.map(|cat| cat.as_str().to_string()),
+            severity: c.severity.map(|sev| sev.as_str().to_string()),
             created_at: c.created_at,
         }
     }
@@ -123,17 +181,23 @@ pub async fn create_comment(
             "file_path and line must both be set (an inline comment) or both omitted (a general comment)".to_string(),
         ));
     }
+    let (category, severity) = match parse_classification(req.category.as_deref(), req.severity.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(e) => return error_response(e),
+    };
 
     match state
         .commit_comments
         .create_comment(
             Uuid::new_v4(),
             repo_id,
-            &sha,
+            CommentTarget::Commit(&sha),
             &claims.subject,
             &req.body,
             req.file_path.as_deref(),
             req.line,
+            category,
+            severity,
         )
         .await
     {

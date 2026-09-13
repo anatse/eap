@@ -5026,7 +5026,10 @@ paths:
         same target..source commit range `.../commits` (UI-4d) exposes
         and unions commit_comments.list_comments across every commit in
         it — every prior tip is a real ancestor of the current one (a
-        linear push history, never a rebase), so this always finds it.
+        linear push history, never a rebase), so this always finds it —
+        plus every comment posted directly on the merge request itself
+        (see `POST` on this same path), merged into one chronological
+        list.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -5056,6 +5059,52 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+    post:
+      operationId: createMergeRequestComment
+      summary: Add a comment on the merge request itself, not anchored to any commit.
+      description: >
+        Requires `write` on the repository, the same authority a push
+        needs — matching `createCommitComment`'s own reasoning.
+        `file_path`/`line` are refused here: they anchor a comment to a
+        line in a specific commit's diff, which a merge-request-level
+        comment has no counterpart for.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCommitCommentRequest"
+      responses:
+        "201":
+          description: Comment created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitCommentResponse"
+        "400":
+          description: Empty body, file_path/line set, or an invalid category/severity pairing.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `write` on this repository.
         "404":
           description: No such merge request on this repository.
   /repos/{id}/commits/{sha}/check-runs:
@@ -8254,12 +8303,20 @@ components:
           type: string
         file_path:
           type: string
-          description: Set together with `line` for an inline comment; omit both for a general one.
+          description: Set together with `line` for an inline comment; omit both for a general one. Not accepted on a merge-request-level comment.
         line:
           type: integer
+        category:
+          type: string
+          enum: [comment, improvement, issue]
+          description: Always optional.
+        severity:
+          type: string
+          enum: [minor, major, blocking]
+          description: Required when `category` is `issue`, forbidden otherwise.
     CommitCommentResponse:
       type: object
-      required: [id, repo_id, sha, author_subject, body, created_at]
+      required: [id, repo_id, author_subject, body, created_at]
       properties:
         id:
           type: string
@@ -8269,6 +8326,12 @@ components:
           format: uuid
         sha:
           type: string
+          nullable: true
+          description: Set for a comment anchored to a commit; null for one posted on a merge request (`mr_id` set instead) — exactly one of the two is ever set.
+        mr_id:
+          type: string
+          format: uuid
+          nullable: true
         author_subject:
           type: string
         body:
@@ -8279,6 +8342,14 @@ components:
         line:
           type: integer
           nullable: true
+        category:
+          type: string
+          nullable: true
+          enum: [comment, improvement, issue]
+        severity:
+          type: string
+          nullable: true
+          enum: [minor, major, blocking]
         created_at:
           type: string
           format: date-time
