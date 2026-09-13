@@ -6389,6 +6389,11 @@ components:
           format: uuid
           nullable: true
           description: Ties this task to a merge request in this same repository (backlog item 10) — a reviewer's concrete follow-up, not just a comment. evaluateMergeGate refuses to merge while this task (or any other tied to it) is still open.
+        skill_tags:
+          type: array
+          items:
+            type: string
+          description: Free-text labels a harness interprets on its own (agent-task-orchestration task 2.1) — the platform validates only the form (non-empty, no newline, a length cap, no exact duplicate), never the content. Omit for an untagged task.
     PatchTaskRequest:
       type: object
       properties:
@@ -6399,9 +6404,14 @@ components:
         priority:
           type: string
           enum: [low, normal, high, urgent]
+        skill_tags:
+          type: array
+          items:
+            type: string
+          description: Omitted leaves existing tags untouched; an empty array explicitly clears them.
     AgentTaskResponse:
       type: object
-      required: [id, repo_id, title, description, status, priority, author_subject, created_at, updated_at]
+      required: [id, repo_id, title, description, status, priority, author_subject, created_at, updated_at, skill_tags]
       properties:
         id:
           type: string
@@ -6461,6 +6471,11 @@ components:
           format: uuid
           nullable: true
           description: Set when this task is a reviewer follow-up tied to one specific merge request (backlog item 10).
+        skill_tags:
+          type: array
+          items:
+            type: string
+          description: Free-text labels a harness interprets on its own (agent-task-orchestration task 2.1). Empty, not omitted, for an untagged task.
     DependencyTaskResponse:
       type: object
       required: [id, repo_id, title, status]

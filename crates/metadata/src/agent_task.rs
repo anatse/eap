@@ -116,6 +116,13 @@ pub struct AgentTask {
     /// not just a comment. `merge_requests::evaluate_merge_gate_for`
     /// refuses to merge while any non-terminal task here still names it.
     pub merge_request_id: Option<Uuid>,
+    /// `agent-task-orchestration` task 2.1: free-text labels a harness
+    /// interprets on its own (load a same-named skill, if it has one) --
+    /// the platform stores and returns the tag, never loads, versions,
+    /// or validates what it names. Always present, `[]` when untagged;
+    /// not `Option<Vec<String>>`, since "no tags" and "empty list" are
+    /// the same state here, unlike `merge_request_id`'s real absence.
+    pub skill_tags: Vec<String>,
 }
 
 #[async_trait]
@@ -137,6 +144,9 @@ pub trait AgentTaskRepository: Send + Sync {
         // `0101` CHECK and `validate_artifact_trace`'s kind branch allow
         // exactly that.
         repository_change_id: Option<Uuid>,
+        // task 2.1: form-validated by the caller (REST/MCP), not here --
+        // content is never validated at any layer (decided in interview).
+        skill_tags: &[String],
     ) -> Result<AgentTask>;
 
     /// Idempotently adopts every source task of one repository change into
@@ -170,7 +180,16 @@ pub trait AgentTaskRepository: Send + Sync {
     /// being editable once claimed" invariant worth enforcing here: an
     /// agent mid-task might legitimately need its own description
     /// corrected).
-    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>, priority: Option<AgentTaskPriority>) -> Result<AgentTask>;
+    async fn update_fields(
+        &self,
+        id: Uuid,
+        title: Option<&str>,
+        description: Option<&str>,
+        priority: Option<AgentTaskPriority>,
+        // task 2.1: `None` leaves existing tags untouched, matching every
+        // other field here; `Some(&[])` is the explicit way to clear them.
+        skill_tags: Option<&[String]>,
+    ) -> Result<AgentTask>;
 
     /// `open -> in_progress`. Atomic CAS: `Conflict` if not `open`
     /// (including "someone else already claimed it" as its own,
@@ -264,6 +283,7 @@ type Row = (
     Option<Uuid>,
     Option<Uuid>,
     Option<Uuid>,
+    Vec<String>,
 );
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
@@ -283,10 +303,12 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         spec_change_task_id: row.12,
         repository_change_id: row.13,
         merge_request_id: row.14,
+        skill_tags: row.15,
     })
 }
 
-const TASK_COLUMNS: &str = "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id";
+const TASK_COLUMNS: &str =
+    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
@@ -405,9 +427,10 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         author_subject: &str,
         merge_request_id: Option<Uuid>,
         repository_change_id: Option<Uuid>,
+        skill_tags: &[String],
     ) -> Result<AgentTask> {
-        let query = format!("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, merge_request_id, repository_change_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        let query = format!("INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, merge_request_id, repository_change_id, skill_tags) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              RETURNING {TASK_COLUMNS}");
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
@@ -418,6 +441,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .bind(author_subject)
             .bind(merge_request_id)
             .bind(repository_change_id)
+            .bind(skill_tags)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -510,9 +534,16 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         rows.into_iter().map(row_to_task).collect()
     }
 
-    async fn update_fields(&self, id: Uuid, title: Option<&str>, description: Option<&str>, priority: Option<AgentTaskPriority>) -> Result<AgentTask> {
+    async fn update_fields(
+        &self,
+        id: Uuid,
+        title: Option<&str>,
+        description: Option<&str>,
+        priority: Option<AgentTaskPriority>,
+        skill_tags: Option<&[String]>,
+    ) -> Result<AgentTask> {
         let query = format!("UPDATE agent_task SET title = COALESCE($2, title), description = COALESCE($3, description), \
-             priority = COALESCE($4, priority), updated_at = now() \
+             priority = COALESCE($4, priority), skill_tags = COALESCE($5, skill_tags), updated_at = now() \
              WHERE id = $1 \
              RETURNING {TASK_COLUMNS}");
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -520,6 +551,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .bind(title)
             .bind(description)
             .bind(priority.map(|p| p.as_str()))
+            .bind(skill_tags)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -874,7 +906,7 @@ mod tests {
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
 
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Fix the flaky test", "It fails on retry #3", AgentTaskPriority::High, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Fix the flaky test", "It fails on retry #3", AgentTaskPriority::High, "alice", None, None, &[]).await.unwrap();
         assert_eq!(t.status, AgentTaskStatus::Open);
         assert_eq!(t.priority, AgentTaskPriority::High);
         assert!(t.claimed_by.is_none());
@@ -889,7 +921,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let claimed = tasks.claim(t.id, "agent-a").await.unwrap();
         assert_eq!(claimed.status, AgentTaskStatus::InProgress);
@@ -908,7 +940,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(t.id, "agent-a").await.unwrap();
         tasks.complete(t.id, "agent-a").await.unwrap();
 
@@ -924,7 +956,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(t.id, "agent-a").await.unwrap();
 
         let err = tasks.release(t.id, "agent-b").await.unwrap_err();
@@ -945,7 +977,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(t.id, "agent-a").await.unwrap();
 
         let err = tasks.complete(t.id, "agent-b").await.unwrap_err();
@@ -961,7 +993,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let err = tasks.complete(t.id, "agent-a").await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)));
@@ -973,14 +1005,14 @@ mod tests {
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
 
-        let t1 = tasks.create(Uuid::new_v4(), repo_id, "Task 1", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t1 = tasks.create(Uuid::new_v4(), repo_id, "Task 1", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         let cancelled = tasks.cancel(t1.id).await.unwrap();
         assert_eq!(cancelled.status, AgentTaskStatus::Cancelled);
 
         let err = tasks.cancel(t1.id).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)));
 
-        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Task 2", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Task 2", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(t2.id, "agent-a").await.unwrap();
         let cancelled2 = tasks.cancel(t2.id).await.unwrap();
         assert_eq!(cancelled2.status, AgentTaskStatus::Cancelled);
@@ -992,8 +1024,8 @@ mod tests {
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
 
-        let t1 = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Low, "alice", None, None).await.unwrap();
-        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Low, "alice", None, None).await.unwrap();
+        let t1 = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Low, "alice", None, None, &[]).await.unwrap();
+        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Low, "alice", None, None, &[]).await.unwrap();
         tasks.claim(t2.id, "agent-a").await.unwrap();
 
         let open = tasks.list_for_repo(repo_id, Some(AgentTaskStatus::Open)).await.unwrap();
@@ -1012,7 +1044,7 @@ mod tests {
         let mr_id = make_merge_request(&pool, repo_id).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
 
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Fix off-by-one", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Fix off-by-one", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None, &[]).await.unwrap();
         assert_eq!(t.merge_request_id, Some(mr_id));
 
         let fetched = tasks.get(t.id).await.unwrap();
@@ -1027,11 +1059,11 @@ mod tests {
         let other_mr_id = make_merge_request(&pool, repo_id).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
 
-        let t1 = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None).await.unwrap();
-        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None).await.unwrap();
+        let t1 = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None, &[]).await.unwrap();
+        let t2 = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", Some(mr_id), None, &[]).await.unwrap();
         tasks.cancel(t2.id).await.unwrap();
         // Unlinked -- must never show up under either MR.
-        tasks.create(Uuid::new_v4(), repo_id, "Unlinked", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        tasks.create(Uuid::new_v4(), repo_id, "Unlinked", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let linked = tasks.list_for_merge_request(mr_id).await.unwrap();
         assert_eq!(linked.len(), 2);
@@ -1048,13 +1080,13 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Title", "Desc", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Title", "Desc", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
-        let updated = tasks.update_fields(t.id, Some("New title"), None, None).await.unwrap();
+        let updated = tasks.update_fields(t.id, Some("New title"), None, None, None).await.unwrap();
         assert_eq!(updated.title, "New title");
         assert_eq!(updated.description, "Desc");
 
-        let updated2 = tasks.update_fields(t.id, None, None, Some(AgentTaskPriority::Urgent)).await.unwrap();
+        let updated2 = tasks.update_fields(t.id, None, None, Some(AgentTaskPriority::Urgent), None).await.unwrap();
         assert_eq!(updated2.priority, AgentTaskPriority::Urgent);
         assert_eq!(updated2.title, "New title");
     }
@@ -1064,7 +1096,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         tasks.delete(t.id).await.unwrap();
         assert!(matches!(tasks.get(t.id).await.unwrap_err(), Error::NotFound(_)));
@@ -1082,8 +1114,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
         assert_eq!(dependent.status, AgentTaskStatus::Blocked);
@@ -1109,8 +1141,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
         // Force the row back to `open` while the edge stays live -- the
@@ -1128,8 +1160,8 @@ mod tests {
         let one = make_repo(&pool).await;
         let two = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), one, "Upstream", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), two, "Downstream", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), one, "Upstream", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), two, "Downstream", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
         assert_eq!(dependent.status, AgentTaskStatus::Blocked);
@@ -1141,9 +1173,9 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let a = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let b = tasks.create(Uuid::new_v4(), repo_id, "B", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let c = tasks.create(Uuid::new_v4(), repo_id, "C", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let a = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let b = tasks.create(Uuid::new_v4(), repo_id, "B", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let c = tasks.create(Uuid::new_v4(), repo_id, "C", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         tasks.add_dependency(b.id, a.id, "alice").await.unwrap();
         tasks.add_dependency(c.id, b.id, "alice").await.unwrap();
@@ -1163,7 +1195,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         assert!(matches!(tasks.add_dependency(t.id, t.id, "alice").await.unwrap_err(), Error::Conflict(_)));
     }
@@ -1173,8 +1205,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
         let blockers = tasks.list_blockers(dependent.id).await.unwrap();
@@ -1189,8 +1221,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
         let again = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
@@ -1204,10 +1236,10 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(blocker.id, "bob").await.unwrap();
         tasks.complete(blocker.id, "bob").await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         let dependent = tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
         assert_eq!(dependent.status, AgentTaskStatus::Open);
@@ -1219,8 +1251,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.claim(dependent.id, "bob").await.unwrap();
 
         // The edge is recorded, but stranding a claimant mid-work would
@@ -1235,7 +1267,7 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let t = tasks.create(Uuid::new_v4(), repo_id, "A", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
 
         assert!(matches!(tasks.add_dependency(t.id, Uuid::new_v4(), "alice").await.unwrap_err(), Error::NotFound(_)));
         assert!(matches!(tasks.add_dependency(Uuid::new_v4(), t.id, "alice").await.unwrap_err(), Error::NotFound(_)));
@@ -1246,8 +1278,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
         // This is design.md's own named escape hatch for Развилка 11: a
@@ -1267,9 +1299,9 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, first.id, "alice").await.unwrap();
         tasks.add_dependency(dependent.id, second.id, "alice").await.unwrap();
 
@@ -1285,8 +1317,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
         tasks.claim(blocker.id, "bob").await.unwrap();
@@ -1302,9 +1334,9 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let first = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let second = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Third", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, first.id, "alice").await.unwrap();
         tasks.add_dependency(dependent.id, second.id, "alice").await.unwrap();
 
@@ -1328,8 +1360,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
         tasks.claim(blocker.id, "bob").await.unwrap();
         tasks.complete(blocker.id, "bob").await.unwrap();
@@ -1348,8 +1380,8 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let tasks = PostgresAgentTaskRepository::new(pool);
-        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
-        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None).await.unwrap();
+        let blocker = tasks.create(Uuid::new_v4(), repo_id, "First", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let dependent = tasks.create(Uuid::new_v4(), repo_id, "Second", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
         tasks.add_dependency(dependent.id, blocker.id, "alice").await.unwrap();
 
         // design.md, Развилка 11: `cancelled` is terminal but is not
@@ -1363,5 +1395,100 @@ mod tests {
         assert!(tasks.unblock_dependents(blocker.id).await.unwrap().is_empty());
         assert_eq!(tasks.get(dependent.id).await.unwrap().status, AgentTaskStatus::Blocked);
         assert!(tasks.claim(dependent.id, "bob").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn skill_tags_round_trip_through_create_and_get() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let tags = vec!["grill-me".to_string(), "rust-clippy".to_string()];
+
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap();
+        assert_eq!(t.skill_tags, tags);
+
+        let fetched = tasks.get(t.id).await.unwrap();
+        assert_eq!(fetched.skill_tags, tags);
+    }
+
+    #[tokio::test]
+    async fn a_task_created_without_skill_tags_has_an_empty_vec_not_null() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        assert_eq!(t.skill_tags, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn update_fields_leaves_skill_tags_untouched_when_none_but_replaces_them_when_some() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Task", "", AgentTaskPriority::Normal, "alice", None, None, &["grill-me".to_string()]).await.unwrap();
+
+        // `None` -- e.g. a PATCH that only touches the title -- must not
+        // silently wipe tags nobody asked to change.
+        let after_title_only = tasks.update_fields(t.id, Some("New title"), None, None, None).await.unwrap();
+        assert_eq!(after_title_only.skill_tags, vec!["grill-me".to_string()]);
+
+        // `Some(&[])` is the explicit way to clear them.
+        let cleared = tasks.update_fields(t.id, None, None, None, Some(&[])).await.unwrap();
+        assert_eq!(cleared.skill_tags, Vec::<String>::new());
+
+        let replaced = tasks.update_fields(t.id, None, None, None, Some(&["rust-clippy".to_string()])).await.unwrap();
+        assert_eq!(replaced.skill_tags, vec!["rust-clippy".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_task_has_no_skill_tags() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let system_id = Uuid::new_v4();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        let source_task = Uuid::new_v4();
+
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("skill-tags-test-{system_id}"))
+            .bind(format!("skill_tags_test_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(implementation_repo.as_uuid())
+            .bind(system_id)
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'skill-tags-change', $4)")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(implementation_repo.as_uuid())
+            .bind("a".repeat(40))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Delivery', '1.1', 'Do the thing', false, 0)")
+            .bind(source_task)
+            .bind(spec_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(implementation_repo.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let tasks = PostgresAgentTaskRepository::new(pool);
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "skill-tags-change", "alice").await.unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].skill_tags, Vec::<String>::new());
     }
 }

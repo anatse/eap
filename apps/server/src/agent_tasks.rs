@@ -82,6 +82,7 @@ async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_sta
         old_status: old_status.as_str().to_string(),
         new_status: task.status.as_str().to_string(),
         claimed_by: task.claimed_by.clone(),
+        skill_tags: task.skill_tags.clone(),
         occurred_at: task.updated_at.to_rfc3339(),
         openspec,
     };
@@ -142,6 +143,9 @@ pub struct AgentTaskResponse {
     /// reviewer follow-up tied to one specific merge request, not just an
     /// ordinary queue entry.
     pub merge_request_id: Option<Uuid>,
+    /// task 2.1: free-text labels a harness interprets on its own.
+    /// `[]` when untagged, always present (not `Option`).
+    pub skill_tags: Vec<String>,
     /// task-webhooks (REQ-TWH-004): the same identifying information
     /// `RepoSpecPage.tsx` already shows from the spec side, resolved
     /// server-side so the task list itself can show it without a
@@ -179,6 +183,7 @@ impl From<AgentTask> for AgentTaskResponse {
             spec_change_task_id: t.spec_change_task_id,
             repository_change_id: t.repository_change_id,
             merge_request_id: t.merge_request_id,
+            skill_tags: t.skill_tags,
             openspec: None,
         }
     }
@@ -227,6 +232,37 @@ fn parse_priority(s: &str) -> Result<AgentTaskPriority, Response> {
     AgentTaskPriority::parse(s).map_err(|_| (StatusCode::BAD_REQUEST, format!("priority must be one of low/normal/high/urgent, got {s:?}")).into_response())
 }
 
+/// task 2.1: form only, never content -- proposal п.3 explicitly leaves
+/// what a tag *means* uninterpreted by the platform (no skill registry,
+/// no marketplace lookup, nothing to validate a name against). What's
+/// checked here is only whether a value could plausibly be a label at
+/// all: non-empty, no newline, a sane length cap, no exact duplicate.
+const MAX_SKILL_TAGS: usize = 20;
+const MAX_SKILL_TAG_LEN: usize = 64;
+
+#[allow(clippy::result_large_err)]
+fn validate_skill_tags(tags: &[String]) -> Result<(), Response> {
+    if tags.len() > MAX_SKILL_TAGS {
+        return Err((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(tags.len());
+    for tag in tags {
+        if tag.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "skill_tags must not contain an empty (or whitespace-only) entry").into_response());
+        }
+        if tag.chars().count() > MAX_SKILL_TAG_LEN {
+            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters")).into_response());
+        }
+        if tag.contains('\n') || tag.contains('\r') {
+            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} must not contain a newline")).into_response());
+        }
+        if !seen.insert(tag.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} is duplicated")).into_response());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateTaskRequest {
     pub title: String,
@@ -241,6 +277,11 @@ pub struct CreateTaskRequest {
     /// is still open.
     #[serde(default)]
     pub merge_request_id: Option<Uuid>,
+    /// task 2.1: free-text labels a harness interprets on its own (load
+    /// a same-named skill, if it has one). The platform validates only
+    /// the form (`validate_skill_tags`), never the content.
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
 }
 
 fn default_priority() -> String {
@@ -263,6 +304,9 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(p) => p,
         Err(response) => return response,
     };
+    if let Err(response) = validate_skill_tags(&req.skill_tags) {
+        return response;
+    }
     if let Some(mr_id) = req.merge_request_id {
         // Same scoping check `merge_requests.rs::get_owned` uses -- a task
         // must not be linkable to an MR the caller only reached by guessing
@@ -274,7 +318,7 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         }
     }
 
-    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id, None).await {
+    match state.agent_tasks.create(Uuid::new_v4(), repo_id, &req.title, &req.description, priority, &claims.subject, req.merge_request_id, None, &req.skill_tags).await {
         Ok(task) => (StatusCode::CREATED, Json(AgentTaskResponse::from(task))).into_response(),
         Err(e) => error_response(e),
     }
@@ -347,6 +391,10 @@ pub struct PatchTaskRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub priority: Option<String>,
+    /// task 2.1: `None` leaves existing tags untouched; `Some([])`
+    /// explicitly clears them.
+    #[serde(default)]
+    pub skill_tags: Option<Vec<String>>,
 }
 
 /// `PATCH /repos/{id}/tasks/{task_id}` -- `write`, mirroring
@@ -364,7 +412,12 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
         Some(Err(response)) => return response,
         None => None,
     };
-    match state.agent_tasks.update_fields(task_id, req.title.as_deref(), req.description.as_deref(), priority).await {
+    if let Some(tags) = &req.skill_tags
+        && let Err(response) = validate_skill_tags(tags)
+    {
+        return response;
+    }
+    match state.agent_tasks.update_fields(task_id, req.title.as_deref(), req.description.as_deref(), priority, req.skill_tags.as_deref()).await {
         Ok(task) => Json(AgentTaskResponse::from(task)).into_response(),
         Err(e) => error_response(e),
     }
