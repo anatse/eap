@@ -1104,7 +1104,11 @@ export interface AgentTaskInfo {
   repo_id: string;
   title: string;
   description: string;
-  status: "open" | "in_progress" | "done" | "cancelled";
+  /// `blocked` (agent-task-orchestration task 1.1, REQ-AEP-004): at
+  /// least one dependency's blocking task is not done yet. Claimability
+  /// is decided server-side by the dependency check itself, not by this
+  /// field -- it exists so the UI can show why a task waits.
+  status: "open" | "in_progress" | "done" | "cancelled" | "blocked";
   priority: "low" | "normal" | "high" | "urgent";
   claimed_by?: string;
   claimed_at?: string;
@@ -1173,6 +1177,53 @@ export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, 
 export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
 export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
 export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
+
+/// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
+/// dependent task -- deliberately narrower than `AgentTaskInfo`, just
+/// enough to identify and show why a task waits. A blocker in a
+/// repository this caller cannot read is simply absent from the list
+/// the server returns (never a redacted placeholder), so an empty
+/// `blockers` array for a `blocked` task is a real, visible gap worth
+/// saying so in the UI rather than treating as "no blockers".
+export interface DependencyTaskInfo {
+  id: string;
+  repo_id: string;
+  title: string;
+  status: AgentTaskInfo["status"];
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/dependencies` -- what must finish
+/// before this task can start.
+export async function listTaskBlockers(repoId: string, taskId: string): Promise<DependencyTaskInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/dependencies`), "GET task blockers");
+  return (await res.json()) as DependencyTaskInfo[];
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/blocked` -- the reverse direction:
+/// what this task is holding up.
+export async function listTaskBlocked(repoId: string, taskId: string): Promise<DependencyTaskInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/blocked`), "GET tasks blocked by this one");
+  return (await res.json()) as DependencyTaskInfo[];
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/dependencies` -- `blockingTaskId`
+/// may live in a different repository (REQ-AEP-004 is cross-repository
+/// by design); the server checks write access on its repo independently.
+export async function addTaskDependency(repoId: string, taskId: string, blockingTaskId: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/dependencies`, "POST", { blocking_task_id: blockingTaskId });
+  await expectOk(res, "POST task dependency");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// `DELETE /repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}`
+/// -- if this was the last unfinished blocker, the task unblocks in the
+/// same call (design.md's own named escape hatch for a `cancelled`
+/// blocker, which never unblocks its dependents on its own).
+export async function removeTaskDependency(repoId: string, taskId: string, blockingTaskId: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/dependencies/${blockingTaskId}`, "DELETE");
+  await expectOk(res, "DELETE task dependency");
+  return (await res.json()) as AgentTaskInfo;
+}
 
 /// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
 /// exists at `ref`. `null` on a 404, same "absence is a normal case"

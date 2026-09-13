@@ -11,6 +11,7 @@ import {
   Layers,
   ListTodo,
   Loader2,
+  Lock,
   MessageSquare,
   Network,
   Play,
@@ -952,6 +953,13 @@ function TaskStatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
       return <CircleDashed className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
     case "in_progress":
       return <Loader2 className="mt-0.5 size-4 shrink-0 text-blue-600" />;
+    case "blocked":
+      // agent-task-orchestration task 1.1 (REQ-AEP-004), same rendering
+      // as `RepoTasksPage.tsx`'s own `StatusIcon` -- this switch is the
+      // second, easy-to-miss place task 1.4's own named trap warns
+      // about (only `RepoTasksPage.tsx` is named there, but the same
+      // exhaustive switch exists here, over an MR's own linked tasks).
+      return <Lock className="mt-0.5 size-4 shrink-0 text-amber-600" />;
     case "done":
       return <CircleCheck className="mt-0.5 size-4 shrink-0 text-green-600" />;
     case "cancelled":

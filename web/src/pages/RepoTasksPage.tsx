@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
+import { Activity, AlertCircle, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import {
   type AgentTaskInfo,
+  type DependencyTaskInfo,
   cancelTask,
   claimTask,
   completeTask,
   createTask,
   deleteTask,
+  listTaskBlockers,
   listTasks,
   releaseTask,
   updateTask,
@@ -20,13 +22,14 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
-const STATUS_FILTERS = ["all", "open", "in_progress", "done", "cancelled"] as const;
+const STATUS_FILTERS = ["all", "open", "in_progress", "blocked", "done", "cancelled"] as const;
 type StatusFilter = (typeof STATUS_FILTERS)[number];
 
 const PRIORITY_VARIANT: Record<AgentTaskInfo["priority"], "outline" | "secondary" | "default" | "destructive"> = {
@@ -66,6 +69,8 @@ export function RepoTasksPage() {
         return t("repo_tasks_page.status_open");
       case "in_progress":
         return t("repo_tasks_page.status_in_progress");
+      case "blocked":
+        return t("repo_tasks_page.status_blocked");
       case "done":
         return t("repo_tasks_page.status_done");
       case "cancelled":
@@ -227,6 +232,7 @@ export function RepoTasksPage() {
                         </Badge>
                       </Link>
                     )}
+                    {task.status === "blocked" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
@@ -290,11 +296,78 @@ function StatusIcon({ status }: { status: AgentTaskInfo["status"] }) {
       return <CircleDashed className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
     case "in_progress":
       return <Loader2 className="mt-0.5 size-4 shrink-0 text-blue-600" />;
+    case "blocked":
+      // agent-task-orchestration task 1.1 (REQ-AEP-004): distinct from
+      // `open`'s empty circle -- this task cannot be claimed yet, not
+      // merely hasn't been claimed.
+      return <Lock className="mt-0.5 size-4 shrink-0 text-amber-600" />;
     case "done":
       return <CircleCheck className="mt-0.5 size-4 shrink-0 text-green-600" />;
     case "cancelled":
       return <CircleX className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
   }
+}
+
+/// task 1.4 (REQ-AEP-004)'s own "чем именно задача заблокирована": a
+/// `blocked` task's own row shows *that* it's blocked (`StatusIcon`
+/// above); this badge is what shows *what for*, fetched lazily on open
+/// rather than eagerly for every row in the list -- a task list can
+/// have many blocked tasks, and nobody reads all their blockers at
+/// once. A blocker in a repository this caller cannot read is simply
+/// absent from what the server returns (REQ-AEP-004's own "видно с
+/// обеих сторон... чужой репозиторий не читается в обход ACL"), so an
+/// empty result here is a real, visible gap, not silently treated as
+/// "no blockers" -- distinguished by its own message.
+function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [blockers, setBlockers] = useState<DependencyTaskInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || blockers !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await listTaskBlockers(repoId, taskId);
+        if (!cancelled) setBlockers(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, blockers, error, repoId, taskId]);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Badge variant="outline" className="cursor-pointer gap-1 border-amber-300 text-amber-700 dark:border-amber-800 dark:text-amber-500">
+          <Lock className="size-3" />
+          {t("repo_tasks_page.blocked_badge")}
+        </Badge>
+      </PopoverTrigger>
+      <PopoverContent className="w-72">
+        <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.blocked_by_title")}</p>
+        {error && <p className="text-xs text-destructive">{t("repo_tasks_page.blockers_load_error")}</p>}
+        {!error && blockers === null && <p className="text-xs text-muted-foreground">{t("repo_tasks_page.blockers_loading")}</p>}
+        {!error && blockers !== null && blockers.length === 0 && <p className="text-xs text-muted-foreground">{t("repo_tasks_page.blockers_none_visible")}</p>}
+        {!error && blockers && blockers.length > 0 && (
+          <ul className="flex flex-col gap-1.5">
+            {blockers.map((b) => (
+              <li key={b.id} className="flex items-center justify-between gap-2 text-xs">
+                <span className="min-w-0 truncate">{b.title}</span>
+                <Badge variant="secondary" className="shrink-0 capitalize">
+                  {b.status}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 function PriorityOptions() {
