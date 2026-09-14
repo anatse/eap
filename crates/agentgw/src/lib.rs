@@ -4993,7 +4993,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
-    "submit_review", "get_diff", "list_comments", "post_check_run", "create_task", "list_open_tasks",
+    "submit_review", "get_diff", "list_comments", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
     "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack",
 ];
@@ -5021,6 +5021,13 @@ mod agent_run_scope_tests {
         assert_eq!(child.repo_ids, Some(vec![repo_id]));
         assert_eq!(child.path_globs, caller.path_globs);
         assert_eq!(child.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    #[test]
+    fn run_grant_allows_mark_ready_for_review_lifecycle() {
+        let caller = AgentScope { repo_ids: None, path_globs: None, tool_allowlist: Some(vec!["mark_ready".to_string()]), agent_run_id: None };
+        let child = pilot_agent_run_scope(RepoId::new(Uuid::new_v4()), &caller);
+        assert_eq!(child.tool_allowlist, Some(vec!["mark_ready".to_string()]));
     }
 
     #[test]

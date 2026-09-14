@@ -2,10 +2,13 @@
 //!
 //! This is the vector counterpart of `code_search_indexer`: it consumes the
 //! same repository update event and indexes the net text-file state at the
-//! pushed tip. The vector row records the blob oid, so an agent can retrieve
-//! exactly the content it searched rather than confusing a current file with
-//! an older embedding. Binary, generated, vendored and oversized files are
-//! excluded with the same safety boundary as full-text code search.
+//! current default-branch tip. Non-default ref updates are acknowledged
+//! without embedding because the public semantic-file contract is over a
+//! repository's current files, not every temporary feature branch. The vector
+//! row records the blob oid, so an agent can retrieve exactly the content it
+//! searched rather than confusing a current file with an older embedding.
+//! Binary, generated, vendored and oversized files are excluded with the same
+//! safety boundary as full-text code search.
 
 use crate::backfill_status::SweepProgress;
 use crate::dlq::{run_with_dlq, HandlerOutcome};
@@ -21,6 +24,11 @@ use uuid::Uuid;
 const MAX_RETRIES: u32 = 5;
 const DLQ_TOPIC: &str = "semantic-file-indexer.dlq";
 const GROUP_ID: &str = "semantic-file-indexer";
+// A single repository update can require a full-tree walk and many ONNX
+// embedding batches. The default Kafka poll interval is five minutes, which
+// is shorter than that legitimate handler can take and causes the consumer
+// to lose its membership before it can commit the offset.
+const MAX_POLL_INTERVAL_MS: &str = "1800000";
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 const VENDORED_SEGMENTS: &[&str] = &["node_modules", "vendor", "target", "dist", "build", ".git"];
@@ -43,6 +51,14 @@ fn embedding_text(path: &str, content: &str) -> String {
     format!("passage: file {path}\n{content}")
 }
 
+fn is_default_branch_ref(ref_name: &str, default_branch: &str) -> bool {
+    ref_name == format!("refs/heads/{default_branch}")
+}
+
+fn is_missing_repository_error(error: &str) -> bool {
+    error.contains("does not appear to be a git repository")
+}
+
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
@@ -50,11 +66,7 @@ pub fn spawn_consumer(
     embedder: Arc<dyn Embedder>,
     vector_index: Arc<PgVectorIndex>,
 ) -> tokio::task::JoinHandle<()> {
-    let consumer: StreamConsumer = rdkafka::ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", GROUP_ID)
-        .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "false")
+    let consumer: StreamConsumer = consumer_config(brokers)
         .create()
         .unwrap_or_else(|e| panic!("failed to create the semantic-file-indexer consumer: {e}"));
     consumer
@@ -77,6 +89,17 @@ pub fn spawn_consumer(
         })
         .await;
     })
+}
+
+fn consumer_config(brokers: &str) -> rdkafka::ClientConfig {
+    let mut config = rdkafka::ClientConfig::new();
+    config
+        .set("bootstrap.servers", brokers)
+        .set("group.id", GROUP_ID)
+        .set("auto.offset.reset", "latest")
+        .set("enable.auto.commit", "false")
+        .set("max.poll.interval.ms", MAX_POLL_INTERVAL_MS);
+    config
 }
 
 fn parse_repo(value: &str) -> std::result::Result<RepoId, HandlerOutcome> {
@@ -144,19 +167,39 @@ pub(crate) async fn index(
         Ok(id) => id,
         Err(outcome) => return outcome,
     };
+    let default_branch = match git_backend.resolve_head(repo_id).await {
+        Ok(Some(branch)) => branch,
+        // A repository without a default branch has no current file corpus
+        // to index. A transient Git error must remain retryable instead.
+        Ok(None) => return HandlerOutcome::Handled,
+        Err(error) => {
+            let message = error.to_string();
+            if is_missing_repository_error(&message) {
+                // The event log can outlive a repository's local Git storage
+                // (for example after repository deletion). Retrying such an
+                // event only burns five attempts before dead-lettering a
+                // permanently unprocessable update.
+                tracing::warn!(%repo_id, error = %message, "skipping semantic update for missing repository storage");
+                return HandlerOutcome::Handled;
+            }
+            return HandlerOutcome::Retry(format!("failed to resolve default branch for {repo_id}: {message}"));
+        }
+    };
+    if !is_default_branch_ref(&event.r#ref, &default_branch) {
+        return HandlerOutcome::Handled;
+    }
     let Ok(new_oid) = Oid::new(event.new.clone()) else {
         return HandlerOutcome::Poison(format!("RepositoryUpdated.new is not a real oid: {}", event.new));
     };
-    let old_oid = if is_deletion(&event.old) {
-        match Oid::new(git::EMPTY_TREE_OID.to_string()) {
-            Ok(oid) => oid,
-            Err(e) => return HandlerOutcome::Poison(format!("EMPTY_TREE_OID is invalid: {e}")),
-        }
-    } else {
-        match Oid::new(event.old.clone()) {
-            Ok(oid) => oid,
-            Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
-        }
+    if is_deletion(&event.old) {
+        return match backfill_repository(git_backend, embedder, vector_index, repo_id, new_oid).await {
+            Ok(_) => HandlerOutcome::Handled,
+            Err(error) => HandlerOutcome::Retry(format!("failed to index default branch tree: {error}")),
+        };
+    }
+    let old_oid = match Oid::new(event.old.clone()) {
+        Ok(oid) => oid,
+        Err(e) => return HandlerOutcome::Poison(format!("RepositoryUpdated.old is not a real oid: {e}")),
     };
     let diff = match git_backend.diff_tree(repo_id, old_oid, new_oid.clone()).await {
         Ok(diff) => diff,
@@ -315,6 +358,26 @@ async fn backfill_repository(
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_default_branch_is_embedded() {
+        assert!(is_default_branch_ref("refs/heads/master", "master"));
+        assert!(!is_default_branch_ref("refs/heads/feature/large-rewrite", "master"));
+        assert!(!is_default_branch_ref("refs/tags/v1.0.0", "master"));
+    }
+
+    #[test]
+    fn missing_repository_storage_is_terminal_for_a_live_update() {
+        assert!(is_missing_repository_error("gix failed to open repo: does not appear to be a git repository"));
+        assert!(!is_missing_repository_error("permission denied while opening repository"));
+    }
+
+    #[test]
+    fn consumer_allows_long_running_embedding_handlers_to_commit() {
+        let config = consumer_config("127.0.0.1:9092");
+
+        assert_eq!(config.get("max.poll.interval.ms"), Some(MAX_POLL_INTERVAL_MS));
+    }
 
     #[test]
     fn excludes_binary_generated_vendored_and_oversized_files() {

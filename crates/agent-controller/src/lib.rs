@@ -1,0 +1,742 @@
+//! Dispatch policy for the optional managed-agent controller.
+
+use serde::{Deserialize, Serialize};
+
+/// Minimum isolation that a task may require from a managed worker.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IsolationClass {
+    Standard,
+    Kata,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    pub id: String,
+    pub version: u32,
+    pub ready: bool,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    pub isolation: IsolationClass,
+    pub image_digest: String,
+    pub service_account: String,
+    pub cpu_limit: String,
+    pub memory_limit: String,
+    pub deadline_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRequirements {
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub optional_capabilities: Vec<String>,
+    pub minimum_isolation: IsolationClass,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantInputs {
+    pub requested_tools: Vec<String>,
+    pub task_allowed_tools: Vec<String>,
+    pub policy_allowed_tools: Vec<String>,
+    pub requested_deadline_seconds: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RunGrant {
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub tools: Vec<String>,
+    pub deadline_seconds: u64,
+    pub isolation: IsolationClass,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ManagedRunIntent {
+    pub operation_key: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub profile_id: String,
+    pub profile_version: u32,
+    pub grant: RunGrant,
+}
+
+impl ManagedRunIntent {
+    pub fn new(
+        operation_key: impl Into<String>,
+        task_id: impl Into<String>,
+        repo_id: impl Into<String>,
+        grant: RunGrant,
+    ) -> Self {
+        Self {
+            operation_key: operation_key.into(),
+            task_id: task_id.into(),
+            repo_id: repo_id.into(),
+            profile_id: grant.profile_id.clone(),
+            profile_version: grant.profile_version,
+            grant,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GrantError {
+    EmptyToolIntersection,
+    InvalidDeadline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileSelection {
+    pub profile: AgentProfile,
+    pub excluded: Vec<String>,
+    pub unmatched_optional_capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileCatalog {
+    pub profiles: Vec<AgentProfile>,
+}
+
+impl ProfileCatalog {
+    pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(payload)
+    }
+
+    pub fn select(
+        &self,
+        requirements: &TaskRequirements,
+    ) -> Result<ProfileSelection, ProfileError> {
+        select_profile(self.profiles.clone(), requirements)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedJobSpec {
+    pub name: String,
+    pub operation_key: String,
+    pub image_digest: String,
+    pub service_account: String,
+    pub runtime_class: Option<String>,
+    pub cpu_limit: String,
+    pub memory_limit: String,
+    pub deadline_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobPhase {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedJob {
+    pub name: String,
+    pub operation_key: String,
+    pub phase: JobPhase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReconcileAction {
+    Create(ManagedJobSpec),
+    Adopt(ObservedJob),
+    Wait(String),
+    Block(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProfileError {
+    NoReadyProfile { excluded: Vec<String> },
+    InvalidImageDigest,
+    InvalidDeadline,
+}
+
+/// Selects deterministically and records why every rejected profile was not
+/// eligible. Capabilities are matching hints only; they never grant tools or
+/// credentials.
+pub fn select_profile(
+    mut profiles: Vec<AgentProfile>,
+    requirements: &TaskRequirements,
+) -> Result<ProfileSelection, ProfileError> {
+    profiles.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then(right.version.cmp(&left.version))
+    });
+    let mut excluded = Vec::new();
+    for profile in profiles {
+        let reason = if !profile.ready {
+            Some("not_ready")
+        } else if profile.isolation < requirements.minimum_isolation {
+            Some("insufficient_isolation")
+        } else if requirements.required_capabilities.iter().any(|required| {
+            !profile
+                .capabilities
+                .iter()
+                .any(|capability| capability == required)
+        }) {
+            Some("missing_capability")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            excluded.push(format!("{}@{}:{reason}", profile.id, profile.version));
+        } else {
+            let unmatched_optional_capabilities = requirements
+                .optional_capabilities
+                .iter()
+                .filter(|hint| {
+                    !profile
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == *hint)
+                })
+                .cloned()
+                .collect();
+            return Ok(ProfileSelection {
+                profile,
+                excluded,
+                unmatched_optional_capabilities,
+            });
+        }
+    }
+    Err(ProfileError::NoReadyProfile { excluded })
+}
+
+/// Constructs a grant by intersection only. A task or profile can narrow
+/// access, but no input can widen the profile/policy boundary.
+pub fn build_run_grant(
+    profile: &AgentProfile,
+    inputs: &GrantInputs,
+) -> Result<RunGrant, GrantError> {
+    if inputs.requested_deadline_seconds == 0 || profile.deadline_seconds == 0 {
+        return Err(GrantError::InvalidDeadline);
+    }
+    let tools = inputs
+        .requested_tools
+        .iter()
+        .filter(|tool| {
+            profile.allowed_tools.iter().any(|allowed| allowed == *tool)
+                && inputs
+                    .task_allowed_tools
+                    .iter()
+                    .any(|allowed| allowed == *tool)
+                && inputs
+                    .policy_allowed_tools
+                    .iter()
+                    .any(|allowed| allowed == *tool)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if tools.is_empty() && !inputs.requested_tools.is_empty() {
+        return Err(GrantError::EmptyToolIntersection);
+    }
+    Ok(RunGrant {
+        profile_id: profile.id.clone(),
+        profile_version: profile.version,
+        tools,
+        deadline_seconds: inputs
+            .requested_deadline_seconds
+            .min(profile.deadline_seconds),
+        isolation: profile.isolation,
+    })
+}
+
+pub fn build_job_spec(
+    operation_key: &str,
+    selection: &ProfileSelection,
+) -> Result<ManagedJobSpec, ProfileError> {
+    let profile = &selection.profile;
+    if !profile.image_digest.contains("@sha256:") {
+        return Err(ProfileError::InvalidImageDigest);
+    }
+    if profile.deadline_seconds == 0 {
+        return Err(ProfileError::InvalidDeadline);
+    }
+    Ok(ManagedJobSpec {
+        name: format!("agent-{}", operation_key.replace([':', '/'], "-")),
+        operation_key: operation_key.to_owned(),
+        image_digest: profile.image_digest.clone(),
+        service_account: profile.service_account.clone(),
+        runtime_class: (profile.isolation == IsolationClass::Kata).then(|| "kata-qemu".into()),
+        cpu_limit: profile.cpu_limit.clone(),
+        memory_limit: profile.memory_limit.clone(),
+        deadline_seconds: profile.deadline_seconds,
+    })
+}
+
+/// Reconciles one durable intent against the observed Job set. Matching is by
+/// the immutable operation key, never by a generated name or event offset.
+/// More than one active match is a hard blocker: the controller must not pick
+/// one arbitrarily and hide a duplicate execution.
+pub fn reconcile_job(
+    operation_key: &str,
+    intent_exists: bool,
+    spec: ManagedJobSpec,
+    observed: &[ObservedJob],
+) -> ReconcileAction {
+    let matches: Vec<_> = observed
+        .iter()
+        .filter(|job| job.operation_key == operation_key)
+        .cloned()
+        .collect();
+    if matches.len() > 1 {
+        return ReconcileAction::Block(format!(
+            "multiple jobs share operation key {operation_key}"
+        ));
+    }
+    if let Some(job) = matches.into_iter().next() {
+        return match job.phase {
+            JobPhase::Pending | JobPhase::Running => ReconcileAction::Adopt(job),
+            JobPhase::Succeeded | JobPhase::Failed => ReconcileAction::Wait(job.name),
+            JobPhase::Unknown => {
+                ReconcileAction::Block(format!("job {} has unknown phase", job.name))
+            }
+        };
+    }
+    if intent_exists {
+        ReconcileAction::Create(spec)
+    } else {
+        ReconcileAction::Block("job intent is missing".into())
+    }
+}
+
+/// Where a claimable task is executed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DispatchMode {
+    /// An already-running external worker claims the task.
+    External,
+    /// The controller starts and owns the managed execution.
+    Managed,
+    /// The controller may start managed execution while external workers
+    /// remain valid consumers of the same task queue.
+    Mixed,
+}
+
+/// The controller's operator-facing switch and dispatch mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControllerConfig {
+    pub enabled: bool,
+    pub mode: DispatchMode,
+}
+
+/// The subset of `task_status_changed` consumed by the controller. The
+/// controller receives the event after the platform has committed the task
+/// transition; it never owns or mutates the queue.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct TaskStatusEvent {
+    pub task_id: String,
+    pub repo_id: String,
+    pub old_status: String,
+    pub new_status: String,
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
+}
+
+impl TaskStatusEvent {
+    /// Decodes the platform event payload without accepting an absent task
+    /// identity or lifecycle state.
+    pub fn from_json(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(payload)
+    }
+}
+
+/// A dispatch plan for one committed task event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchPlan {
+    pub task_id: String,
+    pub repo_id: String,
+    /// Stable identity for the managed execution attempt. It is deliberately
+    /// independent of event offsets so redelivery and controller restarts
+    /// address the same durable intent.
+    pub operation_key: String,
+    pub decision: DispatchDecision,
+    pub skill_tags: Vec<String>,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: DispatchMode::External,
+        }
+    }
+}
+
+impl ControllerConfig {
+    /// Parses the environment representation used by the future controller
+    /// process. Unknown values fail closed instead of silently selecting a
+    /// different execution path.
+    pub fn from_env_values(enabled: &str, mode: &str) -> Result<Self, ConfigError> {
+        let enabled = match enabled.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            value => return Err(ConfigError::InvalidEnabled(value.to_owned())),
+        };
+        let mode = mode
+            .parse()
+            .map_err(|_| ConfigError::InvalidMode(mode.to_owned()))?;
+        Ok(Self { enabled, mode })
+    }
+
+    /// Computes the only side effects permitted for a task-status event.
+    pub fn decision(self) -> DispatchDecision {
+        if !self.enabled {
+            return DispatchDecision::Disabled;
+        }
+        match self.mode {
+            DispatchMode::External => DispatchDecision::ExternalWorker,
+            DispatchMode::Managed => DispatchDecision::ManagedWorker,
+            DispatchMode::Mixed => DispatchDecision::ExternalOrManaged,
+        }
+    }
+
+    /// Converts one domain event into a plan. Only a transition into `open`
+    /// is claimable; duplicate or unrelated lifecycle events are ignored.
+    pub fn plan_for(self, event: TaskStatusEvent) -> Option<DispatchPlan> {
+        if !self.enabled || event.new_status != "open" || event.old_status == "open" {
+            return None;
+        }
+        Some(DispatchPlan {
+            operation_key: format!("managed:{}:{}", event.repo_id, event.task_id),
+            task_id: event.task_id,
+            repo_id: event.repo_id,
+            decision: self.decision(),
+            skill_tags: event.skill_tags,
+        })
+    }
+}
+
+impl std::str::FromStr for DispatchMode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "external" => Ok(Self::External),
+            "managed" => Ok(Self::Managed),
+            "mixed" => Ok(Self::Mixed),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Side-effect boundary returned by the pure controller policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchDecision {
+    Disabled,
+    ExternalWorker,
+    ManagedWorker,
+    ExternalOrManaged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigError {
+    InvalidEnabled(String),
+    InvalidMode(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_controller_has_no_dispatch_side_effect() {
+        assert_eq!(
+            ControllerConfig::default().decision(),
+            DispatchDecision::Disabled
+        );
+    }
+
+    #[test]
+    fn each_mode_selects_its_declared_dispatch_boundary() {
+        assert_eq!(
+            ControllerConfig {
+                enabled: true,
+                mode: DispatchMode::External
+            }
+            .decision(),
+            DispatchDecision::ExternalWorker
+        );
+        assert_eq!(
+            ControllerConfig {
+                enabled: true,
+                mode: DispatchMode::Managed
+            }
+            .decision(),
+            DispatchDecision::ManagedWorker
+        );
+        assert_eq!(
+            ControllerConfig {
+                enabled: true,
+                mode: DispatchMode::Mixed
+            }
+            .decision(),
+            DispatchDecision::ExternalOrManaged
+        );
+    }
+
+    #[test]
+    fn configuration_rejects_unknown_values() {
+        assert!(matches!(
+            ControllerConfig::from_env_values("maybe", "external"),
+            Err(ConfigError::InvalidEnabled(_))
+        ));
+        assert!(matches!(
+            ControllerConfig::from_env_values("true", "local"),
+            Err(ConfigError::InvalidMode(_))
+        ));
+    }
+
+    #[test]
+    fn mode_serializes_as_operator_facing_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&DispatchMode::Mixed).unwrap(),
+            "\"mixed\""
+        );
+    }
+
+    #[test]
+    fn only_a_transition_into_open_is_dispatchable() {
+        let config = ControllerConfig {
+            enabled: true,
+            mode: DispatchMode::Mixed,
+        };
+        let event = |old_status: &str, new_status: &str| TaskStatusEvent {
+            task_id: "task-1".into(),
+            repo_id: "repo-1".into(),
+            old_status: old_status.into(),
+            new_status: new_status.into(),
+            skill_tags: vec!["review".into()],
+        };
+        assert!(config.plan_for(event("blocked", "open")).is_some());
+        assert!(config.plan_for(event("open", "open")).is_none());
+        assert!(config.plan_for(event("in_progress", "done")).is_none());
+    }
+
+    #[test]
+    fn disabled_controller_keeps_event_non_dispatchable() {
+        let event = TaskStatusEvent {
+            task_id: "task-1".into(),
+            repo_id: "repo-1".into(),
+            old_status: "blocked".into(),
+            new_status: "open".into(),
+            skill_tags: Vec::new(),
+        };
+        assert!(ControllerConfig::default().plan_for(event).is_none());
+    }
+
+    #[test]
+    fn event_decoder_preserves_tags_and_rejects_malformed_json() {
+        let payload = br#"{"task_id":"task-1","repo_id":"repo-1","old_status":"blocked","new_status":"open","skill_tags":["review"]}"#;
+        let event = TaskStatusEvent::from_json(payload).unwrap();
+        assert_eq!(event.skill_tags, vec!["review"]);
+        assert!(TaskStatusEvent::from_json(b"not-json").is_err());
+    }
+
+    fn profile(id: &str, version: u32, ready: bool, isolation: IsolationClass) -> AgentProfile {
+        AgentProfile {
+            id: id.into(),
+            version,
+            ready,
+            capabilities: vec!["rust".into()],
+            allowed_tools: vec!["read_repo".into(), "write_repo".into()],
+            isolation,
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            cpu_limit: "2".into(),
+            memory_limit: "2Gi".into(),
+            deadline_seconds: 900,
+        }
+    }
+
+    #[test]
+    fn profile_selection_is_deterministic_and_fail_closed() {
+        let requirements = TaskRequirements {
+            required_capabilities: vec!["rust".into()],
+            optional_capabilities: Vec::new(),
+            minimum_isolation: IsolationClass::Kata,
+        };
+        let selected = select_profile(
+            vec![
+                profile("a-standard", 1, true, IsolationClass::Standard),
+                profile("z-kata", 2, true, IsolationClass::Kata),
+            ],
+            &requirements,
+        )
+        .unwrap();
+        assert_eq!(selected.profile.id, "z-kata");
+        assert_eq!(
+            selected.excluded,
+            vec!["a-standard@1:insufficient_isolation"]
+        );
+
+        let error = select_profile(
+            vec![profile("standard", 1, true, IsolationClass::Standard)],
+            &requirements,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ProfileError::NoReadyProfile { .. }));
+    }
+
+    #[test]
+    fn unknown_optional_capability_is_visible_but_not_a_deny() {
+        let requirements = TaskRequirements {
+            required_capabilities: vec!["rust".into()],
+            optional_capabilities: vec!["semantic-search".into()],
+            minimum_isolation: IsolationClass::Standard,
+        };
+        let selection = select_profile(
+            vec![profile("agent", 1, true, IsolationClass::Standard)],
+            &requirements,
+        )
+        .unwrap();
+        assert_eq!(
+            selection.unmatched_optional_capabilities,
+            vec!["semantic-search"]
+        );
+    }
+
+    #[test]
+    fn job_spec_requires_digest_and_preserves_isolation() {
+        let selection = ProfileSelection {
+            profile: profile("kata", 1, true, IsolationClass::Kata),
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        let spec = build_job_spec("managed:repo:task", &selection).unwrap();
+        assert_eq!(spec.runtime_class.as_deref(), Some("kata-qemu"));
+        assert_eq!(spec.name, "agent-managed-repo-task");
+
+        let mut invalid = selection.profile;
+        invalid.image_digest = "registry.example/agent:latest".into();
+        assert_eq!(
+            build_job_spec(
+                "op",
+                &ProfileSelection {
+                    profile: invalid,
+                    excluded: Vec::new(),
+                    unmatched_optional_capabilities: Vec::new(),
+                }
+            ),
+            Err(ProfileError::InvalidImageDigest)
+        );
+    }
+
+    #[test]
+    fn reconciliation_adopts_existing_job_and_blocks_duplicates() {
+        let selection = ProfileSelection {
+            profile: profile("kata", 1, true, IsolationClass::Kata),
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        let spec = build_job_spec("managed:repo:task", &selection).unwrap();
+        let existing = ObservedJob {
+            name: spec.name.clone(),
+            operation_key: spec.operation_key.clone(),
+            phase: JobPhase::Running,
+        };
+        assert!(matches!(
+            reconcile_job(
+                &spec.operation_key,
+                true,
+                spec.clone(),
+                std::slice::from_ref(&existing)
+            ),
+            ReconcileAction::Adopt(_)
+        ));
+
+        let duplicate = ObservedJob {
+            name: "agent-duplicate".into(),
+            operation_key: spec.operation_key.clone(),
+            phase: JobPhase::Running,
+        };
+        let operation_key = spec.operation_key.clone();
+        assert!(matches!(
+            reconcile_job(&operation_key, true, spec, &[existing, duplicate]),
+            ReconcileAction::Block(_)
+        ));
+    }
+
+    #[test]
+    fn reconciliation_never_creates_without_durable_intent() {
+        let selection = ProfileSelection {
+            profile: profile("kata", 1, true, IsolationClass::Kata),
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        let spec = build_job_spec("managed:repo:task", &selection).unwrap();
+        let operation_key = spec.operation_key.clone();
+        assert_eq!(
+            reconcile_job(&operation_key, false, spec, &[]),
+            ReconcileAction::Block("job intent is missing".into())
+        );
+    }
+
+    #[test]
+    fn profile_catalog_rejects_unknown_configuration_fields() {
+        let payload = br#"{"profiles":[],"fallback":"runc"}"#;
+        assert!(ProfileCatalog::from_json(payload).is_err());
+        let payload = br#"{"profiles":[{"id":"p","version":1,"ready":true,"capabilities":[],"isolation":"kata","image_digest":"x@sha256:y","service_account":"sa","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":10}]}"#;
+        let catalog = ProfileCatalog::from_json(payload).unwrap();
+        assert_eq!(catalog.profiles[0].isolation, IsolationClass::Kata);
+    }
+
+    #[test]
+    fn run_grant_is_only_the_three_way_intersection() {
+        let profile = AgentProfile {
+            capabilities: vec!["read_repo".into(), "write_repo".into()],
+            allowed_tools: vec!["read_repo".into(), "write_repo".into()],
+            ..profile("agent", 3, true, IsolationClass::Standard)
+        };
+        let grant = build_run_grant(
+            &profile,
+            &GrantInputs {
+                requested_tools: vec!["read_repo".into(), "write_repo".into(), "shell".into()],
+                task_allowed_tools: vec!["read_repo".into(), "shell".into()],
+                policy_allowed_tools: vec!["read_repo".into(), "write_repo".into()],
+                requested_deadline_seconds: 3_600,
+            },
+        )
+        .unwrap();
+        assert_eq!(grant.tools, vec!["read_repo"]);
+        assert_eq!(grant.deadline_seconds, 900);
+    }
+
+    #[test]
+    fn grant_rejects_requested_access_with_no_intersection() {
+        let profile = profile("agent", 1, true, IsolationClass::Standard);
+        let error = build_run_grant(
+            &profile,
+            &GrantInputs {
+                requested_tools: vec!["shell".into()],
+                task_allowed_tools: vec!["shell".into()],
+                policy_allowed_tools: vec!["shell".into()],
+                requested_deadline_seconds: 60,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, GrantError::EmptyToolIntersection);
+    }
+
+    #[test]
+    fn managed_run_intent_carries_profile_version_without_secrets() {
+        let grant = RunGrant {
+            profile_id: "agent".into(),
+            profile_version: 7,
+            tools: vec!["read_repo".into()],
+            deadline_seconds: 60,
+            isolation: IsolationClass::Standard,
+        };
+        let intent = ManagedRunIntent::new("managed:repo:task", "task", "repo", grant);
+        let encoded = serde_json::to_value(&intent).unwrap();
+        assert_eq!(encoded["profile_version"], 7);
+        assert!(encoded.get("token").is_none());
+        assert!(encoded.get("secret").is_none());
+    }
+}
