@@ -357,6 +357,13 @@
       "creating": "Создание…"
     }
   },
+  "comment_classification": {
+    "blocking": "Блокирует",
+    "major": "Существенно",
+    "minor": "Незначительно",
+    "improvement": "Улучшение",
+    "comment": "Комментарий"
+  },
   "repo_access_page": {
     "direct_on_this_repo": "Напрямую на этом репозитории",
     "direct_on": "Напрямую на {{org}}",
