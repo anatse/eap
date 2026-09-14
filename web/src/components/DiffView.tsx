@@ -5,6 +5,7 @@ import { createComment, getMrComments, listComments, type CheckRunInfo, type Com
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffFileTree } from "@/components/DiffFileTree";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
@@ -335,8 +336,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
                     </div>
                   ))}
                   {threadComments.map((c) => (
-                    <div key={c.id} className="mb-2 rounded-md border p-2 text-xs">
-                      <p className="mb-1 font-medium">{resolveDisplayName(usersBySub, c.author_subject)}</p>
+                    <div key={c.id} className={`mb-2 rounded-md border p-2 text-xs ${c.severity === "blocking" ? "border-destructive/40 bg-destructive/5" : ""}`}>
+                      <p className="mb-1 flex flex-wrap items-center gap-1.5 font-medium">
+                        {resolveDisplayName(usersBySub, c.author_subject)}
+                        <CommentClassificationBadge category={c.category} severity={c.severity} />
+                      </p>
                       <p className="whitespace-pre-wrap">{c.body}</p>
                     </div>
                   ))}
