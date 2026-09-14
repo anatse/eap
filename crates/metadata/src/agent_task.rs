@@ -149,6 +149,12 @@ pub trait AgentTaskRepository: Send + Sync {
         skill_tags: &[String],
     ) -> Result<AgentTask>;
 
+    /// Create the single active task that represents all currently-open
+    /// review feedback for one merge request. The partial unique index is
+    /// the concurrency boundary shared by REST and MCP callers: a repeated
+    /// review or comment returns `None` instead of creating a second task.
+    async fn create_review_follow_up(&self, repo_id: RepoId, merge_request_id: Uuid, author_subject: &str) -> Result<Option<AgentTask>>;
+
     /// Idempotently adopts every source task of one repository change into
     /// the repo-scoped queue. The unique pair in the database means a
     /// repeated adoption or a concurrent retry cannot duplicate work.
@@ -446,6 +452,28 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
         row_to_task(row)
+    }
+
+    async fn create_review_follow_up(&self, repo_id: RepoId, merge_request_id: Uuid, author_subject: &str) -> Result<Option<AgentTask>> {
+        let title = format!("Ответить на отзыв по MR {merge_request_id}");
+        let description = format!("Обработать запрос изменений или замечание категории issue по merge request {merge_request_id}.");
+        let query = format!(
+            "INSERT INTO agent_task (id, repo_id, title, description, priority, author_subject, merge_request_id, task_kind) \
+             VALUES ($1, $2, $3, $4, 'normal', $5, $6, 'review_follow_up') \
+             ON CONFLICT DO NOTHING \
+             RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(Uuid::new_v4())
+            .bind(repo_id.as_uuid())
+            .bind(title)
+            .bind(description)
+            .bind(author_subject)
+            .bind(merge_request_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(format!("failed to create review follow-up task: {e}")))?;
+        row.map(row_to_task).transpose()
     }
 
     async fn adopt(
@@ -1073,6 +1101,33 @@ mod tests {
 
         let empty = tasks.list_for_merge_request(other_mr_id).await.unwrap();
         assert!(empty.is_empty(), "a different MR with no linked tasks must not see this MR's tasks");
+    }
+
+    #[tokio::test]
+    async fn review_follow_up_is_deduplicated_atomically_and_recreated_after_close() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_merge_request(&pool, repo_id).await;
+        let tasks = PostgresAgentTaskRepository::new(pool);
+
+        let (left, right) = tokio::join!(
+            tasks.create_review_follow_up(repo_id, mr_id, "mr-author"),
+            tasks.create_review_follow_up(repo_id, mr_id, "mr-author"),
+        );
+        let left = left.unwrap();
+        let right = right.unwrap();
+        let first = left.clone().or(right.clone()).expect("one racing caller creates the follow-up");
+        assert!(left.is_none() || right.is_none());
+        assert_eq!(first.author_subject, "mr-author");
+        assert_eq!(first.merge_request_id, Some(mr_id));
+        assert_eq!(first.status, AgentTaskStatus::Open);
+
+        tasks.claim(first.id, "worker").await.unwrap();
+        assert!(tasks.create_review_follow_up(repo_id, mr_id, "mr-author").await.unwrap().is_none());
+        tasks.complete(first.id, "worker").await.unwrap();
+
+        let next = tasks.create_review_follow_up(repo_id, mr_id, "mr-author").await.unwrap().expect("closed feedback permits a new occasion");
+        assert_ne!(next.id, first.id);
     }
 
     #[tokio::test]
