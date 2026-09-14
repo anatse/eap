@@ -10,6 +10,7 @@ import {
   completeTask,
   createTask,
   deleteTask,
+  listTaskBlocked,
   listTaskBlockers,
   listTasks,
   releaseTask,
@@ -233,6 +234,7 @@ export function RepoTasksPage() {
                       </Link>
                     )}
                     {task.status === "blocked" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
+                    <BlockingBadge repoId={repoId} taskId={task.id} />
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
@@ -365,6 +367,63 @@ function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) 
             ))}
           </ul>
         )}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/// The reverse dependency view: a task may be the blocker even while it is
+/// not itself `blocked`, so this is rendered for every row. The lookup starts
+/// when the row mounts, but the badge itself is rendered only after the API
+/// confirms at least one dependent. An empty result must not look like a real
+/// "Blocks" relationship -- that was the defect this component originally
+/// introduced.
+function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [blockedTasks, setBlockedTasks] = useState<DependencyTaskInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (blockedTasks !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await listTaskBlocked(repoId, taskId);
+        if (!cancelled) setBlockedTasks(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [blockedTasks, error, repoId, taskId]);
+
+  // Do not put a misleading "Blocks" badge on ordinary tasks while the
+  // reverse lookup is loading, failed, or returned no visible dependents.
+  if (blockedTasks === null || blockedTasks.length === 0 || error !== null) return null;
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Badge variant="outline" className="cursor-pointer gap-1">
+          <Lock className="size-3" />
+          {t("repo_tasks_page.blocking_badge")}
+        </Badge>
+      </PopoverTrigger>
+      <PopoverContent className="w-72">
+        <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.blocking_title")}</p>
+        <ul className="flex flex-col gap-1.5">
+          {blockedTasks.map((blocked) => (
+            <li key={blocked.id} className="flex items-center justify-between gap-2 text-xs">
+              <span className="min-w-0 truncate">{blocked.title}</span>
+              <Badge variant="secondary" className="shrink-0 capitalize">
+                {blocked.status}
+              </Badge>
+            </li>
+          ))}
+        </ul>
       </PopoverContent>
     </Popover>
   );
