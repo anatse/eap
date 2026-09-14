@@ -53,6 +53,7 @@ import {
   type MrReviewInfo,
 } from "@/api";
 import { CheckRunsPanel } from "@/components/CheckRunsPanel";
+import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
@@ -742,17 +743,17 @@ function ActivityRow({ repoId, event, onConvertToTask }: { repoId: string; event
 
   if (event.kind === "comment") {
     return (
-      <li className="flex items-start gap-2 text-sm">
+      <li className={`flex items-start gap-2 rounded-md p-1.5 text-sm ${event.comment.severity === "blocking" ? "border border-destructive/40 bg-destructive/5" : ""}`}>
         <MessageSquare className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
-          <p className="mb-0.5">
+          <p className="mb-0.5 flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-medium">{resolveDisplayName(usersBySub, event.comment.author_subject)}</span>
             {event.comment.file_path && (
               <span className="text-xs text-muted-foreground">
-                {" "}
                 {t("mr_detail_page.commented_on")} <span className="font-mono">{event.comment.file_path}:{event.comment.line}</span>
               </span>
             )}
+            <CommentClassificationBadge category={event.comment.category} severity={event.comment.severity} />
           </p>
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
         </div>
