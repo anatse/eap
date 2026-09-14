@@ -1539,7 +1539,7 @@ impl AgentGateway {
     /// TaskStatusChanged`'s own construction (same field shape, no shared
     /// code) for the identical crate-boundary reason that doc already
     /// gives: this crate cannot depend on `apps/server`.
-    async fn publish_task_status_changed(&self, task: &metadata::AgentTask, old_status: metadata::AgentTaskStatus) {
+    async fn publish_task_status_changed(&self, task: &metadata::AgentTask, old_status: &str) {
         let openspec = match task.spec_change_task_id {
             Some(sct_id) => self.resolve_openspec_linkage(sct_id).await,
             None => None,
@@ -1548,7 +1548,7 @@ impl AgentGateway {
             "task_id": task.id.to_string(),
             "repo_id": task.repo_id.as_uuid().to_string(),
             "title": task.title,
-            "old_status": old_status.as_str(),
+            "old_status": old_status,
             "new_status": task.status.as_str(),
             "claimed_by": task.claimed_by,
             "skill_tags": task.skill_tags,
@@ -1556,6 +1556,22 @@ impl AgentGateway {
             "openspec": openspec,
         });
         self.record_feedback_event(task.repo_id, "task-status-changed", &task.id.to_string(), payload).await;
+    }
+
+    /// Creates the single active follow-up task for feedback on one MR.
+    /// Deduplication is performed atomically by the metadata repository so
+    /// REST and MCP feedback races have the same result.
+    async fn create_review_follow_up_task(&self, mr: &MergeRequest) -> Result<(), McpError> {
+        match self
+            .agent_tasks
+            .create_review_follow_up(mr.target_repo_id, mr.id, &mr.author_subject)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create review follow-up task: {e}"), None))?
+        {
+            Some(task) => self.publish_task_status_changed(&task, "created").await,
+            None => {}
+        }
+        Ok(())
     }
 
     /// `agent-task-orchestration` task 1.2 (REQ-AEP-005), MCP side of the
@@ -1567,7 +1583,7 @@ impl AgentGateway {
         match self.agent_tasks.unblock_dependents(blocking).await {
             Ok(opened) => {
                 for task in &opened {
-                    self.publish_task_status_changed(task, metadata::AgentTaskStatus::Blocked).await;
+                    self.publish_task_status_changed(task, metadata::AgentTaskStatus::Blocked.as_str()).await;
                 }
             }
             Err(e) => tracing::error!(error = %e, task_id = %blocking, "failed to unblock dependents of a completed task"),
@@ -4513,9 +4529,8 @@ pub struct ListCommentsParams {
 /// field-for-field, minus `repo_id`/`sha` (already known from the
 /// request). `agent-task-orchestration` task 4.1 adds `category`/
 /// `severity` — this tool stays scoped to commit-anchored comments
-/// (`sha` in `ListCommentsParams`/`PostCommentParams` below); the MR-
-/// anchored shape has no MCP tool yet, since nothing in this task's own
-/// DoD calls for one.
+/// (`sha` in `ListCommentsParams` below). `post_comment` accepts either a
+/// commit anchor or an MR anchor, matching the two REST creation paths.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct CommitCommentSummary {
     pub id: Uuid,
@@ -4551,7 +4566,11 @@ pub struct ListCommentsOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostCommentParams {
     pub repo_id: Uuid,
-    pub sha: String,
+    /// Exactly one of `sha` and `mr_id` must be set.
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
     pub body: String,
     /// `file_path` and `line` must both be set (an inline comment, the
     /// same shape a Merge Request diff line comment uses) or both
@@ -8134,6 +8153,9 @@ impl AgentGateway {
             "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
         });
         self.record_feedback_event(repo_id, "review-submitted", &review.id.to_string(), payload).await;
+        if review.state.as_str() == "changes_requested" {
+            self.create_review_follow_up_task(&mr).await?;
+        }
 
         Ok(Json(MrReviewDetail::from(review)))
     }
@@ -8187,7 +8209,7 @@ impl AgentGateway {
     /// shows.
     #[tool(
         name = "post_comment",
-        description = "Post a general or inline (file_path+line) comment on a commit -- the same comments a Merge Request diff shows. Pairs with submit_review's overall verdict to make a full review: post per-line feedback here, then call submit_review for the approved/changes_requested verdict."
+        description = "Post a general or inline comment on a commit, or a general comment on a Merge Request. Pairs with submit_review's overall verdict to make a full review."
     )]
     async fn post_comment(&self, Parameters(params): Parameters<PostCommentParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CommitCommentSummary>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
@@ -8199,13 +8221,32 @@ impl AgentGateway {
         if params.file_path.is_some() != params.line.is_some() {
             return Err(McpError::invalid_request("file_path and line must both be set (an inline comment) or both omitted (a general comment)", None));
         }
+        if params.sha.is_some() == params.mr_id.is_some() {
+            return Err(McpError::invalid_request("exactly one of sha and mr_id must be set", None));
+        }
+        if params.mr_id.is_some() && (params.file_path.is_some() || params.line.is_some()) {
+            return Err(McpError::invalid_request("file_path and line are not meaningful on a merge-request-level comment", None));
+        }
+        let mr = match params.mr_id {
+            Some(mr_id) => Some(self.owned_mr(repo_id, mr_id).await?),
+            None => None,
+        };
         let (category, severity) = parse_comment_classification(params.category.as_deref(), params.severity.as_deref())?;
-        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
-        let comment = self
-            .commit_comments
-            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?;
+        let comment = match (params.sha.as_deref(), params.mr_id) {
+            (Some(raw_sha), None) => {
+                let sha = common::Oid::new(raw_sha.to_string()).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+                self.commit_comments
+                    .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
+            }
+            (None, Some(mr_id)) => self
+                .commit_comments
+                .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, params.body.trim(), None, None, category, severity)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?,
+            _ => unreachable!("sha/mr_id one-of-two was validated above"),
+        };
 
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "post_comment", &comment.id.to_string(), None, &meta).await;
@@ -8231,6 +8272,12 @@ impl AgentGateway {
             "occurred_at": comment.created_at.to_rfc3339(),
         });
         self.record_feedback_event(repo_id, "comment-posted", &comment.id.to_string(), payload).await;
+
+        if comment.category.as_ref().is_some_and(|value| value.as_str() == "issue")
+            && let Some(mr) = mr.as_ref()
+        {
+            self.create_review_follow_up_task(mr).await?;
+        }
 
         Ok(Json(CommitCommentSummary::from(comment)))
     }
@@ -9101,7 +9148,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         Ok(Json(task.into()))
     }
 
@@ -9116,7 +9163,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         Ok(Json(task.into()))
     }
 
@@ -9133,7 +9180,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         self.announce_unblocked_dependents(task.id).await;
         Ok(Json(task.into()))
     }
@@ -9171,7 +9218,7 @@ impl AgentGateway {
 
         let task = self.agent_tasks.remove_dependency(params.task_id, params.blocking_task_id).await.map_err(Self::map_task_error)?;
         if existing.status == metadata::AgentTaskStatus::Blocked && task.status == metadata::AgentTaskStatus::Open {
-            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked).await;
+            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked.as_str()).await;
         }
         Ok(Json(task.into()))
     }

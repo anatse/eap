@@ -1357,6 +1357,9 @@ pub async fn submit_review(
             if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::REVIEW_SUBMITTED_TOPIC, &review.id.to_string(), &value).await {
                 tracing::error!(error = %e, mr_id = %mr_id, review_id = %review.id, "review submitted but failed to record its outbox event");
             }
+            if review.state.as_str() == "changes_requested" {
+                crate::agent_tasks::create_review_follow_up_task(&state, repo_id, mr_id, &mr.author_subject).await;
+            }
             (StatusCode::OK, Json(MrReviewResponse::from(review))).into_response()
         }
         Err(e) => error_response(e),
@@ -1806,9 +1809,10 @@ pub async fn create_mr_comment(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, target_repo_id, mr_id).await {
-        return error_response(e);
-    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
     if req.body.is_empty() {
         return error_response(Error::InvalidInput("body must not be empty".to_string()));
     }
@@ -1828,6 +1832,9 @@ pub async fn create_mr_comment(
         Ok(comment) => {
             tracing::info!(actor = %claims.subject, repo_id = %target_repo_id, mr_id = %mr_id, "merge request comment created");
             crate::commit_comments::publish_comment_posted(&state, target_repo_id, &comment).await;
+            if comment.category.as_ref().is_some_and(|category| category.as_str() == "issue") {
+                crate::agent_tasks::create_review_follow_up_task(&state, target_repo_id, mr_id, &mr.author_subject).await;
+            }
             (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
         }
         Err(e) => error_response(e),
