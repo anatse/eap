@@ -185,6 +185,8 @@
     "status_blocked": "blocked",
     "blocked_badge": "Blocked",
     "blocked_by_title": "What this task is waiting for",
+    "blocking_badge": "Blocks",
+    "blocking_title": "Tasks waiting for this one",
     "blockers_loading": "Loading blockers…",
     "blockers_load_error": "Could not load blockers.",
     "blockers_none_visible": "Blocked, but no blocker is visible to you -- it may be in a repository you cannot read.",
