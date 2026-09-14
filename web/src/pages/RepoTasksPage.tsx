@@ -234,7 +234,7 @@ export function RepoTasksPage() {
                       </Link>
                     )}
                     {task.status === "blocked" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
-                    <BlockingBadge repoId={repoId} taskId={task.id} taskStatus={task.status} />
+                    <BlockingBadge repoId={repoId} taskId={task.id} />
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
@@ -373,18 +373,17 @@ function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) 
 }
 
 /// The reverse dependency view: a task may be the blocker even while it is
-/// not itself `blocked`, so this is rendered for every active row. The badge
-/// is rendered only while at least one dependent remains blocked. A completed
-/// blocker may still have a historical dependency edge, but it no longer
-/// blocks work and must not be labelled as if it did.
-function BlockingBadge({ repoId, taskId, taskStatus }: { repoId: string; taskId: string; taskStatus: AgentTaskInfo["status"] }) {
+/// not itself `blocked`, so this is rendered for every row. The badge is
+/// rendered only after the API confirms at least one dependent, so ordinary
+/// tasks do not look like blockers while the lookup is loading or empty.
+function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [blockedTasks, setBlockedTasks] = useState<DependencyTaskInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (taskStatus === "done" || taskStatus === "cancelled" || blockedTasks !== null || error !== null) return;
+    if (blockedTasks !== null || error !== null) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -397,13 +396,9 @@ function BlockingBadge({ repoId, taskId, taskStatus }: { repoId: string; taskId:
     return () => {
       cancelled = true;
     };
-  }, [blockedTasks, error, repoId, taskId, taskStatus]);
+  }, [blockedTasks, error, repoId, taskId]);
 
-  // Do not put a misleading "Blocks" badge on ordinary tasks while the
-  // reverse lookup is loading, failed, or returned no currently blocked
-  // dependents. A done/cancelled task can retain historical graph edges.
-  const activeBlockedTasks = blockedTasks?.filter((blocked) => blocked.status === "blocked") ?? null;
-  if (taskStatus === "done" || taskStatus === "cancelled" || activeBlockedTasks === null || activeBlockedTasks.length === 0 || error !== null) return null;
+  if (blockedTasks === null || blockedTasks.length === 0 || error !== null) return null;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -416,7 +411,7 @@ function BlockingBadge({ repoId, taskId, taskStatus }: { repoId: string; taskId:
       <PopoverContent className="w-72">
         <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.blocking_title")}</p>
         <ul className="flex flex-col gap-1.5">
-          {activeBlockedTasks.map((blocked) => (
+          {blockedTasks.map((blocked) => (
             <li key={blocked.id} className="flex items-center justify-between gap-2 text-xs">
               <span className="min-w-0 truncate">{blocked.title}</span>
               <Badge variant="secondary" className="shrink-0 capitalize">
