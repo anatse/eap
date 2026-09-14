@@ -53,16 +53,21 @@ export function WebhookDeliveriesPanel({ repoId, webhookId }: { repoId: string; 
           {deliveries.map((d) => (
             <li key={d.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                {d.event_type === "task_status_changed" ? `${d.old_status} → ${d.new_status}` : `${d.ref_name} ${shortOid(d.old_oid)}…${shortOid(d.new_oid)}`}
+                {d.event_type === "task_status_changed"
+                  ? `${d.payload.old_status} → ${d.payload.new_status}`
+                  : `${d.payload.ref} ${shortOid(d.payload.old)}…${shortOid(d.payload.new)}`}
               </span>
               <DeliveryStatusBadge delivery={d} />
               <span className="text-xs text-muted-foreground">{d.attempt_count} attempt(s)</span>
               <span className="text-xs text-muted-foreground">{new Date(d.delivered_at ?? d.created_at).toLocaleString()}</span>
-              {/* task-webhooks: a task_status_changed row's original payload
-                  isn't stored (only its transition key), so the server
-                  refuses to redeliver it -- hide the button rather than
-                  offer an action that always 400s. */}
-              {d.event_type === "push" && (
+              {/* agent-task-orchestration task 3.1: redelivery works for
+                  any event type now that the real payload is stored --
+                  except a row whose payload predates that (backfilled,
+                  marked `_reconstructed`), which the server still
+                  refuses for the same reason it always refused every
+                  task_status_changed row: a partial payload is worse
+                  than an honest 400. */}
+              {!d.payload._reconstructed && (
                 <Button variant="ghost" size="sm" title="Redeliver" disabled={redelivering === d.id} onClick={() => void redeliver(d.id)}>
                   <RotateCw className="size-3.5" />
                 </Button>

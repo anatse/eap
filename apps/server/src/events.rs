@@ -57,6 +57,17 @@ pub const MERGE_REQUEST_OPENED_TOPIC: &str = "merge-request-opened";
 pub const MERGE_REQUEST_UPDATED_TOPIC: &str = "merge-request-updated";
 /// `NF-18`. Keyed by `mr_id`, same reasoning as the two topics above.
 pub const REVIEW_SUBMITTED_TOPIC: &str = "review-submitted";
+/// `agent-task-orchestration` task 3.2 (design.md, Развилка 8): a
+/// dedicated, narrow topic for exactly "this MR just became ready for
+/// review" — not a filter over `MERGE_REQUEST_UPDATED_TOPIC`'s own
+/// `payload.status`, which also carries title/description edits, close,
+/// and merge. A reviewer worker subscribed to the wide topic would have
+/// to know that internal shape and reliably tell `mark_ready` apart from
+/// everything else it publishes; a dedicated topic makes that
+/// distinction the platform's job, once, rather than every subscriber's.
+/// Published from `mark_ready` alongside `MERGE_REQUEST_UPDATED_TOPIC`,
+/// not instead of it.
+pub const REVIEW_REQUESTED_TOPIC: &str = "review-requested";
 /// `NF-18`. Only published when a check run reaches `status = completed`
 /// (`queued`/`in_progress` are not terminal, nothing downstream needs to
 /// react to them yet) — keyed by `repo_id` since a consumer reacting to
@@ -92,6 +103,19 @@ pub const TASK_STATUS_CHANGED_TOPIC: &str = "task-status-changed";
 /// same reasoning as every other per-repository topic above.
 pub const REPOSITORY_DELETED_TOPIC: &str = "repository-deleted";
 
+/// `agent-task-orchestration` task 3.3. Published from `apps/server::
+/// commit_comments::create_comment` (a commit-anchored comment) and
+/// `apps/server::merge_requests::create_mr_comment` (an MR-anchored
+/// one) alike -- both post through the same `commit_comment` row shape,
+/// so one publisher covers both REST call sites -- and, independently,
+/// from `crates/agentgw`'s MCP `post_comment` tool, same crate-boundary
+/// reason `TaskStatusChanged`'s own doc gives. Keyed by the comment's
+/// own id: unlike `push`/`task-status-changed`/`review-requested`,
+/// which have no single natural row to key on and so compose a
+/// dedup key from several fields, a comment already has one real,
+/// unique primary key per occurrence.
+pub const COMMENT_POSTED_TOPIC: &str = "comment-posted";
+
 /// P1-13: the single source of truth for "every domain event topic that
 /// exists" — used both by [`EventProducer::new`] (topic provisioning) and
 /// by `audit::spawn_consumer` (subscription list), so the two can't
@@ -112,10 +136,12 @@ pub const ALL_DOMAIN_EVENT_TOPICS: &[&str] = &[
     MERGE_REQUEST_OPENED_TOPIC,
     MERGE_REQUEST_UPDATED_TOPIC,
     REVIEW_SUBMITTED_TOPIC,
+    REVIEW_REQUESTED_TOPIC,
     CHECK_RUN_COMPLETED_TOPIC,
     MCP_TOOL_CALL_TOPIC,
     TASK_STATUS_CHANGED_TOPIC,
     REPOSITORY_DELETED_TOPIC,
+    COMMENT_POSTED_TOPIC,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +228,55 @@ pub struct ReviewSubmitted {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_run_id: Option<String>,
+}
+
+/// `agent-task-orchestration` task 3.2, published from
+/// `apps/server::merge_requests::mark_ready` and, independently, from
+/// `crates/agentgw`'s MCP `mark_ready` tool -- same crate-boundary
+/// reason `TaskStatusChanged`'s own doc gives (`agentgw` cannot depend
+/// on this crate). Enough for a reviewer worker to decide whether to
+/// look further without reading the MR first -- title and the two
+/// branch names, not a diff or a context pack (deferred to task 6.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequested {
+    pub mr_id: String,
+    pub repo_id: String,
+    pub title: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author_subject: String,
+    pub occurred_at: String,
+}
+
+/// `agent-task-orchestration` task 3.3 (see [`COMMENT_POSTED_TOPIC`]'s
+/// own doc for why both REST call sites and the MCP tool alike publish
+/// this exact shape). `sha`/`mr_id` mirror `CommitComment`'s own
+/// exactly-one-of-two invariant; `category`/`severity` are carried so a
+/// subscriber (task 5.1's own claimable "respond to review" task,
+/// triggered by `category = "issue"`) never has to fetch the comment
+/// back just to read its own classification.
+///
+/// Deliberately **no** `skip_serializing_if` on the optional fields —
+/// this task's own DoD asks for a REST-posted and an MCP-posted comment
+/// to give "неотличимую по форме доставку" (indistinguishable delivery
+/// shape); the MCP side builds its payload by hand
+/// (`crates/agentgw`'s crate-boundary rule), and matching "sometimes
+/// omit a null key" behavior across two independently hand-maintained
+/// serializers is a needless way to fail that DoD later. Every key is
+/// always present; `null` when unset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommentPosted {
+    pub comment_id: String,
+    pub repo_id: String,
+    pub sha: Option<String>,
+    pub mr_id: Option<String>,
+    pub author_subject: String,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
+    pub occurred_at: String,
 }
 
 /// `NF-18`, published from `apps/server::check_runs::report_check_run`
