@@ -11236,7 +11236,12 @@ mod tests {
             assert_eq!(changes[0]["slug"], "add-release-notes");
             assert_eq!(changes[0]["delta_count"], 1);
             assert_eq!(changes[0]["task_count"], 2);
-            assert_eq!(changes[0]["completed_task_count"], 1);
+            // Not 1: a2823a9f made `completed_task_count` derive from live
+            // `agent_task.status` rather than the frozen tasks.md checkbox
+            // (`spec_change_task.done`) -- this test never adopts either
+            // task, so neither can be `done` under the corrected semantics
+            // even though tasks.md's own checkbox marks task 1.2 checked.
+            assert_eq!(changes[0]["completed_task_count"], 0);
             assert_eq!(changes[1]["slug"], "retire-legacy-feed");
             assert!(changes[1]["archived_at"].as_str().is_some(), "archive date must be projected: {body}");
 
@@ -11247,8 +11252,12 @@ mod tests {
             assert_eq!(body["created_from_sha"], sha);
             assert_eq!(body["deltas"][0]["operation"], "ADDED");
             assert_eq!(body["deltas"][0]["requirement_key"], "REQ-REL-002");
+            // Both false, not `[false, true]` from tasks.md's own checkbox:
+            // same a2823a9f fix as completed_task_count above -- `done`
+            // here reflects live `agent_task.status`, and neither task
+            // was ever adopted in this test.
             assert_eq!(body["tasks"][0]["done"], false);
-            assert_eq!(body["tasks"][1]["done"], true);
+            assert_eq!(body["tasks"][1]["done"], false);
 
             let (status, body) = get_json_as(&app, Some(&alice), &format!("/systems/{system_id}/spec/changes/retire-legacy-feed")).await;
             assert_eq!(status, StatusCode::OK, "{body}");
