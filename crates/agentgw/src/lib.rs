@@ -4989,7 +4989,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
-    "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
@@ -9464,4 +9464,23 @@ pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableH
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
     )
+}
+
+#[cfg(test)]
+mod merge_tool_surface_tests {
+    use super::{pilot_agent_run_scope, AgentGateway};
+    use auth::pat::AgentScope;
+    use common::RepoId;
+
+    #[test]
+    fn allows_mark_ready_but_never_exposes_a_merge_tool() {
+        let registered = AgentGateway::registered_tool_names();
+        assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
+        assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
+
+        let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
+        let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
+        assert!(allowed.iter().any(|tool| tool == "mark_ready"));
+        assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
+    }
 }
