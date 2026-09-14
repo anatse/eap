@@ -230,13 +230,46 @@ pub struct ReviewSubmitted {
     pub agent_run_id: Option<String>,
 }
 
-/// `agent-task-orchestration` task 3.2, published from
+/// The OpenSpec inputs a reviewer worker needs in order to materialize
+/// its own Context Pack. The pack itself is intentionally absent: `run_id`
+/// is a strict ownership boundary and the worker must create its own run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequestedContext {
+    pub system_id: String,
+    pub spec_change_id: String,
+    pub repository_change_id: String,
+    pub change_slug: String,
+    pub change_title: Option<String>,
+    pub requirements: Vec<ReviewRequestedRequirement>,
+    pub tasks: Vec<ReviewRequestedTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequestedRequirement {
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub operation: String,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRequestedTask {
+    pub id: String,
+    pub section: Option<String>,
+    pub number: Option<String>,
+    pub text: String,
+    pub done: bool,
+}
+
+/// `agent-task-orchestration` task 3.2/6.1, published from
 /// `apps/server::merge_requests::mark_ready` and, independently, from
 /// `crates/agentgw`'s MCP `mark_ready` tool -- same crate-boundary
 /// reason `TaskStatusChanged`'s own doc gives (`agentgw` cannot depend
-/// on this crate). Enough for a reviewer worker to decide whether to
-/// look further without reading the MR first -- title and the two
-/// branch names, not a diff or a context pack (deferred to task 6.1).
+/// on this crate). The context is explicit `null` for an MR with no
+/// adopted OpenSpec linkage; otherwise it contains the current repository's
+/// delta requirements and tasks so the reviewer does not need to guess
+/// which change it is reviewing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewRequested {
     pub mr_id: String,
@@ -246,6 +279,7 @@ pub struct ReviewRequested {
     pub target_branch: String,
     pub author_subject: String,
     pub occurred_at: String,
+    pub context: Option<ReviewRequestedContext>,
 }
 
 /// `agent-task-orchestration` task 3.3 (see [`COMMENT_POSTED_TOPIC`]'s

@@ -7715,6 +7715,65 @@ impl AgentGateway {
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
 
+    /// Reads the current repository's OpenSpec change inputs for the
+    /// `review-requested` event. The context is built from the same
+    /// projection as REST; a missing provenance link is returned as JSON
+    /// `null`, never as an invented or partial pack.
+    async fn review_requested_context(&self, mr_id: Uuid, repo_id: RepoId) -> Option<serde_json::Value> {
+        type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
+        let Some((system_id, spec_change_id, repository_change_id, change_slug, change_title)): Option<ChangeRow> = sqlx::query_as(
+            "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title              FROM agent_provenance ap              JOIN repository_change rc ON rc.id = ap.repository_change_id              JOIN spec_change sc ON sc.id = rc.spec_change_id              WHERE ap.merge_request_id = $1 AND rc.repo_id = $2              ORDER BY ap.created_at DESC LIMIT 1",
+        )
+        .bind(mr_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .ok()
+        .flatten() else {
+            return None;
+        };
+
+        type RequirementRow = (String, String, String, String, String);
+        let requirements: Vec<RequirementRow> = sqlx::query_as(
+            "SELECT capability_key, requirement_key, operation, name, text              FROM spec_change_delta WHERE spec_change_id = $1 ORDER BY position",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .ok()?;
+
+        type TaskRow = (Uuid, Option<String>, Option<String>, String, bool);
+        let tasks: Vec<TaskRow> = sqlx::query_as(
+            "SELECT t.id, t.section, t.number, t.text, COALESCE(at_done.all_done, false)              FROM spec_change_task t              LEFT JOIN (                  SELECT spec_change_task_id, bool_and(status = 'done') AS all_done                  FROM agent_task WHERE spec_change_task_id IS NOT NULL                  GROUP BY spec_change_task_id              ) at_done ON at_done.spec_change_task_id = t.id              WHERE t.spec_change_id = $1 ORDER BY t.position",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .ok()?;
+
+        Some(serde_json::json!({
+            "system_id": system_id.to_string(),
+            "spec_change_id": spec_change_id.to_string(),
+            "repository_change_id": repository_change_id.to_string(),
+            "change_slug": change_slug,
+            "change_title": change_title,
+            "requirements": requirements.into_iter().map(|(capability_key, requirement_key, operation, name, text)| serde_json::json!({
+                "capability_key": capability_key,
+                "requirement_key": requirement_key,
+                "operation": operation,
+                "name": name,
+                "text": text,
+            })).collect::<Vec<_>>(),
+            "tasks": tasks.into_iter().map(|(id, section, number, text, done)| serde_json::json!({
+                "id": id.to_string(),
+                "section": section,
+                "number": number,
+                "text": text,
+                "done": done,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
     /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
     /// agent-reachable half of the `merge`/`mark_ready` split -- an agent
     /// may declare its own MR ready for review, never merge it (no such
@@ -7775,6 +7834,7 @@ impl AgentGateway {
                 "target_branch": mr.target_branch,
                 "author_subject": mr.author_subject,
                 "occurred_at": mr.updated_at.to_rfc3339(),
+                "context": self.review_requested_context(mr.id, repo_id).await,
             }),
         )
         .await;
