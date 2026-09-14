@@ -39,7 +39,8 @@ help:
 	@echo "  clean         cargo clean + web build artifacts"
 
 check:
-	$(CARGO) check --workspace --all-targets
+	$(CARGO) check --workspace --all-targets --all-features
+	$(CARGO) clippy -- -Dwarnings
 
 fmt:
 	$(CARGO) fmt --all
