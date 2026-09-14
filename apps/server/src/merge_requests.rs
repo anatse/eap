@@ -398,6 +398,66 @@ async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
 /// alongside [`publish_mr_updated`] from `mark_ready` only -- not
 /// `close`/`merge`/title-description edits, which also go through
 /// `MERGE_REQUEST_UPDATED_TOPIC` but never carry this one.
+async fn review_requested_context(state: &AppState, mr: &MergeRequest) -> Option<events::ReviewRequestedContext> {
+    type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
+    let Some((system_id, spec_change_id, repository_change_id, change_slug, change_title)): Option<ChangeRow> = sqlx::query_as(
+        "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title          FROM agent_provenance ap          JOIN repository_change rc ON rc.id = ap.repository_change_id          JOIN spec_change sc ON sc.id = rc.spec_change_id          WHERE ap.merge_request_id = $1 AND rc.repo_id = $2          ORDER BY ap.created_at DESC LIMIT 1",
+    )
+    .bind(mr.id)
+    .bind(mr.target_repo_id.as_uuid())
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten() else {
+        return None;
+    };
+
+    type RequirementRow = (String, String, String, String, String);
+    let requirements: Vec<RequirementRow> = match sqlx::query_as(
+        "SELECT capability_key, requirement_key, operation, name, text          FROM spec_change_delta WHERE spec_change_id = $1 ORDER BY position",
+    )
+    .bind(spec_change_id)
+    .fetch_all(&state.db_pool)
+    .await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(%error, mr_id = %mr.id, "failed to read review-requested change requirements");
+            return None;
+        }
+    };
+
+    type TaskRow = (Uuid, Option<String>, Option<String>, String, bool);
+    let tasks: Vec<TaskRow> = match sqlx::query_as(
+        "SELECT t.id, t.section, t.number, t.text, COALESCE(at_done.all_done, false)          FROM spec_change_task t          LEFT JOIN (              SELECT spec_change_task_id, bool_and(status = 'done') AS all_done              FROM agent_task WHERE spec_change_task_id IS NOT NULL              GROUP BY spec_change_task_id          ) at_done ON at_done.spec_change_task_id = t.id          WHERE t.spec_change_id = $1 ORDER BY t.position",
+    )
+    .bind(spec_change_id)
+    .fetch_all(&state.db_pool)
+    .await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(%error, mr_id = %mr.id, "failed to read review-requested change tasks");
+            return None;
+        }
+    };
+
+    Some(events::ReviewRequestedContext {
+        system_id: system_id.to_string(),
+        spec_change_id: spec_change_id.to_string(),
+        repository_change_id: repository_change_id.to_string(),
+        change_slug,
+        change_title,
+        requirements: requirements.into_iter().map(|(capability_key, requirement_key, operation, name, text)| events::ReviewRequestedRequirement {
+            capability_key, requirement_key, operation, name, text,
+        }).collect(),
+        tasks: tasks.into_iter().map(|(id, section, number, text, done)| events::ReviewRequestedTask {
+            id: id.to_string(), section, number, text, done,
+        }).collect(),
+    })
+}
+
+/// `agent-task-orchestration` task 3.2/6.1: the outbox payload carries
+/// enough OpenSpec context for the reviewer to create its own Agent Run and
+/// Context Pack. The pack is never pre-created under another run.
 async fn publish_review_requested(state: &AppState, mr: &MergeRequest) {
     let payload = events::ReviewRequested {
         mr_id: mr.id.to_string(),
@@ -407,6 +467,7 @@ async fn publish_review_requested(state: &AppState, mr: &MergeRequest) {
         target_branch: mr.target_branch.clone(),
         author_subject: mr.author_subject.clone(),
         occurred_at: mr.updated_at.to_rfc3339(),
+        context: review_requested_context(state, mr).await,
     };
     let value = serde_json::to_value(&payload).expect("ReviewRequested always serializes to a valid JSON value");
     if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::REVIEW_REQUESTED_TOPIC, &mr.id.to_string(), &value).await {
@@ -1357,6 +1418,9 @@ pub async fn submit_review(
             if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::REVIEW_SUBMITTED_TOPIC, &review.id.to_string(), &value).await {
                 tracing::error!(error = %e, mr_id = %mr_id, review_id = %review.id, "review submitted but failed to record its outbox event");
             }
+            if review.state.as_str() == "changes_requested" {
+                crate::agent_tasks::create_review_follow_up_task(&state, repo_id, mr_id, &mr.author_subject).await;
+            }
             (StatusCode::OK, Json(MrReviewResponse::from(review))).into_response()
         }
         Err(e) => error_response(e),
@@ -1806,9 +1870,10 @@ pub async fn create_mr_comment(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if let Err(e) = get_owned(&state, target_repo_id, mr_id).await {
-        return error_response(e);
-    }
+    let mr = match get_owned(&state, target_repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(e) => return error_response(e),
+    };
     if req.body.is_empty() {
         return error_response(Error::InvalidInput("body must not be empty".to_string()));
     }
@@ -1828,6 +1893,9 @@ pub async fn create_mr_comment(
         Ok(comment) => {
             tracing::info!(actor = %claims.subject, repo_id = %target_repo_id, mr_id = %mr_id, "merge request comment created");
             crate::commit_comments::publish_comment_posted(&state, target_repo_id, &comment).await;
+            if comment.category.as_ref().is_some_and(|category| category.as_str() == "issue") {
+                crate::agent_tasks::create_review_follow_up_task(&state, target_repo_id, mr_id, &mr.author_subject).await;
+            }
             (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
         }
         Err(e) => error_response(e),

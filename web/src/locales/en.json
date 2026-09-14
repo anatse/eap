@@ -359,6 +359,13 @@
       "creating": "Creating…"
     }
   },
+  "comment_classification": {
+    "blocking": "Blocking",
+    "major": "Major",
+    "minor": "Minor",
+    "improvement": "Improvement",
+    "comment": "Comment"
+  },
   "repo_access_page": {
     "direct_on_this_repo": "Direct on this repository",
     "direct_on": "Direct on {{org}}",

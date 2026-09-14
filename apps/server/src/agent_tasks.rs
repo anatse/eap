@@ -70,7 +70,7 @@ async fn get_owned(state: &AppState, repo_id: RepoId, task_id: Uuid) -> Result<A
 /// outbox after a real transition has already committed -- best-effort,
 /// same convention every other outbox publisher in this codebase follows
 /// (the transition itself must not fail just because this write does).
-async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_status: AgentTaskStatus) {
+async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_status: &str) {
     let openspec = match task.spec_change_task_id {
         Some(sct_id) => resolve_openspec_linkage(&state.db_pool, sct_id).await,
         None => None,
@@ -79,7 +79,7 @@ async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_sta
         task_id: task.id.to_string(),
         repo_id: task.repo_id.as_uuid().to_string(),
         title: task.title.clone(),
-        old_status: old_status.as_str().to_string(),
+        old_status: old_status.to_string(),
         new_status: task.status.as_str().to_string(),
         claimed_by: task.claimed_by.clone(),
         skill_tags: task.skill_tags.clone(),
@@ -102,6 +102,17 @@ async fn publish_task_status_changed(state: &AppState, task: &AgentTask, old_sta
         .await
     {
         tracing::error!(error = %e, task_id = %task.id, "failed to record task_status_changed event in the outbox");
+    }
+}
+
+/// Creates and announces the one active follow-up task for MR feedback.
+/// The repository method owns the cross-REST/MCP deduplication race; this
+/// module owns the task-status event needed by webhook workers.
+pub async fn create_review_follow_up_task(state: &AppState, repo_id: RepoId, mr_id: Uuid, author_subject: &str) {
+    match state.agent_tasks.create_review_follow_up(repo_id, mr_id, author_subject).await {
+        Ok(Some(task)) => publish_task_status_changed(state, &task, "created").await,
+        Ok(None) => {}
+        Err(e) => tracing::error!(error = %e, %repo_id, %mr_id, "failed to create review follow-up task"),
     }
 }
 
@@ -438,7 +449,7 @@ pub async fn claim_task(State(state): State<AppState>, headers: HeaderMap, Path(
     };
     match state.agent_tasks.claim(task_id, &claims.subject).await {
         Ok(task) => {
-            publish_task_status_changed(&state, &task, existing.status).await;
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
         Err(e) => error_response(e),
@@ -459,7 +470,7 @@ pub async fn release_task(State(state): State<AppState>, headers: HeaderMap, Pat
     };
     match state.agent_tasks.release(task_id, &claims.subject).await {
         Ok(task) => {
-            publish_task_status_changed(&state, &task, existing.status).await;
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
         Err(e) => error_response(e),
@@ -480,7 +491,7 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
     };
     match state.agent_tasks.complete(task_id, &claims.subject).await {
         Ok(task) => {
-            publish_task_status_changed(&state, &task, existing.status).await;
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             announce_unblocked_dependents(&state, task.id).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
@@ -499,7 +510,7 @@ async fn announce_unblocked_dependents(state: &AppState, blocking: Uuid) {
     match state.agent_tasks.unblock_dependents(blocking).await {
         Ok(opened) => {
             for task in &opened {
-                publish_task_status_changed(state, task, AgentTaskStatus::Blocked).await;
+                publish_task_status_changed(state, task, AgentTaskStatus::Blocked.as_str()).await;
             }
         }
         Err(e) => tracing::error!(error = %e, task_id = %blocking, "failed to unblock dependents of a completed task"),
@@ -523,7 +534,7 @@ pub async fn cancel_task(State(state): State<AppState>, headers: HeaderMap, Path
     };
     match state.agent_tasks.cancel(task_id).await {
         Ok(task) => {
-            publish_task_status_changed(&state, &task, existing.status).await;
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
         Err(e) => error_response(e),
@@ -622,7 +633,7 @@ pub async fn remove_task_dependency(State(state): State<AppState>, headers: Head
             // transition atomically; this only announces it, same as
             // every other transition in this module.
             if existing.status == AgentTaskStatus::Blocked && task.status == AgentTaskStatus::Open {
-                publish_task_status_changed(&state, &task, AgentTaskStatus::Blocked).await;
+                publish_task_status_changed(&state, &task, AgentTaskStatus::Blocked.as_str()).await;
             }
             Json(AgentTaskResponse::from(task)).into_response()
         }

@@ -1539,7 +1539,7 @@ impl AgentGateway {
     /// TaskStatusChanged`'s own construction (same field shape, no shared
     /// code) for the identical crate-boundary reason that doc already
     /// gives: this crate cannot depend on `apps/server`.
-    async fn publish_task_status_changed(&self, task: &metadata::AgentTask, old_status: metadata::AgentTaskStatus) {
+    async fn publish_task_status_changed(&self, task: &metadata::AgentTask, old_status: &str) {
         let openspec = match task.spec_change_task_id {
             Some(sct_id) => self.resolve_openspec_linkage(sct_id).await,
             None => None,
@@ -1548,7 +1548,7 @@ impl AgentGateway {
             "task_id": task.id.to_string(),
             "repo_id": task.repo_id.as_uuid().to_string(),
             "title": task.title,
-            "old_status": old_status.as_str(),
+            "old_status": old_status,
             "new_status": task.status.as_str(),
             "claimed_by": task.claimed_by,
             "skill_tags": task.skill_tags,
@@ -1556,6 +1556,22 @@ impl AgentGateway {
             "openspec": openspec,
         });
         self.record_feedback_event(task.repo_id, "task-status-changed", &task.id.to_string(), payload).await;
+    }
+
+    /// Creates the single active follow-up task for feedback on one MR.
+    /// Deduplication is performed atomically by the metadata repository so
+    /// REST and MCP feedback races have the same result.
+    async fn create_review_follow_up_task(&self, mr: &MergeRequest) -> Result<(), McpError> {
+        match self
+            .agent_tasks
+            .create_review_follow_up(mr.target_repo_id, mr.id, &mr.author_subject)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create review follow-up task: {e}"), None))?
+        {
+            Some(task) => self.publish_task_status_changed(&task, "created").await,
+            None => {}
+        }
+        Ok(())
     }
 
     /// `agent-task-orchestration` task 1.2 (REQ-AEP-005), MCP side of the
@@ -1567,7 +1583,7 @@ impl AgentGateway {
         match self.agent_tasks.unblock_dependents(blocking).await {
             Ok(opened) => {
                 for task in &opened {
-                    self.publish_task_status_changed(task, metadata::AgentTaskStatus::Blocked).await;
+                    self.publish_task_status_changed(task, metadata::AgentTaskStatus::Blocked.as_str()).await;
                 }
             }
             Err(e) => tracing::error!(error = %e, task_id = %blocking, "failed to unblock dependents of a completed task"),
@@ -4513,9 +4529,8 @@ pub struct ListCommentsParams {
 /// field-for-field, minus `repo_id`/`sha` (already known from the
 /// request). `agent-task-orchestration` task 4.1 adds `category`/
 /// `severity` — this tool stays scoped to commit-anchored comments
-/// (`sha` in `ListCommentsParams`/`PostCommentParams` below); the MR-
-/// anchored shape has no MCP tool yet, since nothing in this task's own
-/// DoD calls for one.
+/// (`sha` in `ListCommentsParams` below). `post_comment` accepts either a
+/// commit anchor or an MR anchor, matching the two REST creation paths.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct CommitCommentSummary {
     pub id: Uuid,
@@ -4551,7 +4566,11 @@ pub struct ListCommentsOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostCommentParams {
     pub repo_id: Uuid,
-    pub sha: String,
+    /// Exactly one of `sha` and `mr_id` must be set.
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
     pub body: String,
     /// `file_path` and `line` must both be set (an inline comment, the
     /// same shape a Merge Request diff line comment uses) or both
@@ -4970,7 +4989,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
-    "propose_file_change", "commit_workspace_changes", "open_merge_request", "list_agent_activity",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
     "index_repository", "find_code_references", "explain_commit", "record_decision",
     "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
     "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
@@ -7703,6 +7722,65 @@ impl AgentGateway {
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
     }
 
+    /// Reads the current repository's OpenSpec change inputs for the
+    /// `review-requested` event. The context is built from the same
+    /// projection as REST; a missing provenance link is returned as JSON
+    /// `null`, never as an invented or partial pack.
+    async fn review_requested_context(&self, mr_id: Uuid, repo_id: RepoId) -> Option<serde_json::Value> {
+        type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
+        let Some((system_id, spec_change_id, repository_change_id, change_slug, change_title)): Option<ChangeRow> = sqlx::query_as(
+            "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title              FROM agent_provenance ap              JOIN repository_change rc ON rc.id = ap.repository_change_id              JOIN spec_change sc ON sc.id = rc.spec_change_id              WHERE ap.merge_request_id = $1 AND rc.repo_id = $2              ORDER BY ap.created_at DESC LIMIT 1",
+        )
+        .bind(mr_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.db_pool)
+        .await
+        .ok()
+        .flatten() else {
+            return None;
+        };
+
+        type RequirementRow = (String, String, String, String, String);
+        let requirements: Vec<RequirementRow> = sqlx::query_as(
+            "SELECT capability_key, requirement_key, operation, name, text              FROM spec_change_delta WHERE spec_change_id = $1 ORDER BY position",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .ok()?;
+
+        type TaskRow = (Uuid, Option<String>, Option<String>, String, bool);
+        let tasks: Vec<TaskRow> = sqlx::query_as(
+            "SELECT t.id, t.section, t.number, t.text, COALESCE(at_done.all_done, false)              FROM spec_change_task t              LEFT JOIN (                  SELECT spec_change_task_id, bool_and(status = 'done') AS all_done                  FROM agent_task WHERE spec_change_task_id IS NOT NULL                  GROUP BY spec_change_task_id              ) at_done ON at_done.spec_change_task_id = t.id              WHERE t.spec_change_id = $1 ORDER BY t.position",
+        )
+        .bind(spec_change_id)
+        .fetch_all(&self.db_pool)
+        .await
+        .ok()?;
+
+        Some(serde_json::json!({
+            "system_id": system_id.to_string(),
+            "spec_change_id": spec_change_id.to_string(),
+            "repository_change_id": repository_change_id.to_string(),
+            "change_slug": change_slug,
+            "change_title": change_title,
+            "requirements": requirements.into_iter().map(|(capability_key, requirement_key, operation, name, text)| serde_json::json!({
+                "capability_key": capability_key,
+                "requirement_key": requirement_key,
+                "operation": operation,
+                "name": name,
+                "text": text,
+            })).collect::<Vec<_>>(),
+            "tasks": tasks.into_iter().map(|(id, section, number, text, done)| serde_json::json!({
+                "id": id.to_string(),
+                "section": section,
+                "number": number,
+                "text": text,
+                "done": done,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
     /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
     /// agent-reachable half of the `merge`/`mark_ready` split -- an agent
     /// may declare its own MR ready for review, never merge it (no such
@@ -7763,6 +7841,7 @@ impl AgentGateway {
                 "target_branch": mr.target_branch,
                 "author_subject": mr.author_subject,
                 "occurred_at": mr.updated_at.to_rfc3339(),
+                "context": self.review_requested_context(mr.id, repo_id).await,
             }),
         )
         .await;
@@ -8141,6 +8220,9 @@ impl AgentGateway {
             "agent_run_id": params.agent_run_id.map(|id| id.to_string()),
         });
         self.record_feedback_event(repo_id, "review-submitted", &review.id.to_string(), payload).await;
+        if review.state.as_str() == "changes_requested" {
+            self.create_review_follow_up_task(&mr).await?;
+        }
 
         Ok(Json(MrReviewDetail::from(review)))
     }
@@ -8194,7 +8276,7 @@ impl AgentGateway {
     /// shows.
     #[tool(
         name = "post_comment",
-        description = "Post a general or inline (file_path+line) comment on a commit -- the same comments a Merge Request diff shows. Pairs with submit_review's overall verdict to make a full review: post per-line feedback here, then call submit_review for the approved/changes_requested verdict."
+        description = "Post a general or inline comment on a commit, or a general comment on a Merge Request. Pairs with submit_review's overall verdict to make a full review."
     )]
     async fn post_comment(&self, Parameters(params): Parameters<PostCommentParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CommitCommentSummary>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
@@ -8206,13 +8288,32 @@ impl AgentGateway {
         if params.file_path.is_some() != params.line.is_some() {
             return Err(McpError::invalid_request("file_path and line must both be set (an inline comment) or both omitted (a general comment)", None));
         }
+        if params.sha.is_some() == params.mr_id.is_some() {
+            return Err(McpError::invalid_request("exactly one of sha and mr_id must be set", None));
+        }
+        if params.mr_id.is_some() && (params.file_path.is_some() || params.line.is_some()) {
+            return Err(McpError::invalid_request("file_path and line are not meaningful on a merge-request-level comment", None));
+        }
+        let mr = match params.mr_id {
+            Some(mr_id) => Some(self.owned_mr(repo_id, mr_id).await?),
+            None => None,
+        };
         let (category, severity) = parse_comment_classification(params.category.as_deref(), params.severity.as_deref())?;
-        let sha = common::Oid::new(params.sha).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
-        let comment = self
-            .commit_comments
-            .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?;
+        let comment = match (params.sha.as_deref(), params.mr_id) {
+            (Some(raw_sha), None) => {
+                let sha = common::Oid::new(raw_sha.to_string()).map_err(|e| McpError::invalid_request(format!("invalid sha: {e}"), None))?;
+                self.commit_comments
+                    .create_comment(Uuid::new_v4(), repo_id, CommentTarget::Commit(&sha), &claims.subject, params.body.trim(), params.file_path.as_deref(), params.line, category, severity)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?
+            }
+            (None, Some(mr_id)) => self
+                .commit_comments
+                .create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), &claims.subject, params.body.trim(), None, None, category, severity)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to post comment: {e}"), None))?,
+            _ => unreachable!("sha/mr_id one-of-two was validated above"),
+        };
 
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), ..Default::default() };
         self.record_provenance(repo_id, &claims.subject, kind, "post_comment", &comment.id.to_string(), None, &meta).await;
@@ -8238,6 +8339,12 @@ impl AgentGateway {
             "occurred_at": comment.created_at.to_rfc3339(),
         });
         self.record_feedback_event(repo_id, "comment-posted", &comment.id.to_string(), payload).await;
+
+        if comment.category.as_ref().is_some_and(|value| value.as_str() == "issue")
+            && let Some(mr) = mr.as_ref()
+        {
+            self.create_review_follow_up_task(mr).await?;
+        }
 
         Ok(Json(CommitCommentSummary::from(comment)))
     }
@@ -9108,7 +9215,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.claim(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         Ok(Json(task.into()))
     }
 
@@ -9123,7 +9230,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.release(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         Ok(Json(task.into()))
     }
 
@@ -9140,7 +9247,7 @@ impl AgentGateway {
         let existing = self.owned_task(repo_id, params.task_id).await?;
 
         let task = self.agent_tasks.complete(params.task_id, &claims.subject).await.map_err(Self::map_task_error)?;
-        self.publish_task_status_changed(&task, existing.status).await;
+        self.publish_task_status_changed(&task, existing.status.as_str()).await;
         self.announce_unblocked_dependents(task.id).await;
         Ok(Json(task.into()))
     }
@@ -9178,7 +9285,7 @@ impl AgentGateway {
 
         let task = self.agent_tasks.remove_dependency(params.task_id, params.blocking_task_id).await.map_err(Self::map_task_error)?;
         if existing.status == metadata::AgentTaskStatus::Blocked && task.status == metadata::AgentTaskStatus::Open {
-            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked).await;
+            self.publish_task_status_changed(&task, metadata::AgentTaskStatus::Blocked.as_str()).await;
         }
         Ok(Json(task.into()))
     }
@@ -9364,4 +9471,23 @@ pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableH
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
     )
+}
+
+#[cfg(test)]
+mod merge_tool_surface_tests {
+    use super::{pilot_agent_run_scope, AgentGateway};
+    use auth::pat::AgentScope;
+    use common::RepoId;
+
+    #[test]
+    fn allows_mark_ready_but_never_exposes_a_merge_tool() {
+        let registered = AgentGateway::registered_tool_names();
+        assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
+        assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
+
+        let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
+        let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
+        assert!(allowed.iter().any(|tool| tool == "mark_ready"));
+        assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
+    }
 }
