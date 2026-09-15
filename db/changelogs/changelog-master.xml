@@ -122,4 +122,7 @@
     <include file="0108-commit-comment-mr-and-classification.sql" relativeToChangelogFile="true"/>
     <include file="0109-agent-task-review-follow-up.sql" relativeToChangelogFile="true"/>
     <include file="0110-agent-checkpoint.sql" relativeToChangelogFile="true"/>
+    <include file="0111-agent-checkpoint-retention.sql" relativeToChangelogFile="true"/>
+    <include file="0112-agent-run-fence.sql" relativeToChangelogFile="true"/>
+    <include file="0113-agent-task-budget.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
