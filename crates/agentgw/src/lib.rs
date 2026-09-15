@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 126495)
-Total output lines: 9746
-
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
 //!
@@ -202,6 +199,54 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Build metadata for the backend process serving the request.
+///
+/// The version can be overridden by the deployment with `APP_BUILD_VERSION`.
+/// `APP_BUILD_GIT_SHA` and `APP_BUILD_TIMESTAMP` are intentionally runtime
+/// values: the same binary can be promoted between environments without
+/// losing the identity of the artifact that is actually running.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct BackendBuildInfo {
+    pub service: String,
+    pub version: String,
+    pub git_sha: String,
+    pub built_at: String,
+    pub schema_head: String,
+}
+
+fn configured_build_value(name: &str, fallback: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Returns the identity of the backend binary and the database schema it
+/// expects. This is shared by the REST diagnostics route and the MCP tool so
+/// the two surfaces cannot report different running versions.
+pub fn backend_build_info() -> BackendBuildInfo {
+    BackendBuildInfo {
+        service: "server".to_string(),
+        version: configured_build_value("APP_BUILD_VERSION", env!("CARGO_PKG_VERSION")),
+        git_sha: configured_build_value("APP_BUILD_GIT_SHA", "unknown"),
+        built_at: configured_build_value("APP_BUILD_TIMESTAMP", "unknown"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0114"),
+    }
+}
+
+#[cfg(test)]
+mod backend_build_info_tests {
+    use super::backend_build_info;
+
+    #[test]
+    fn exposes_stable_backend_identity_fields() {
+        let info = backend_build_info();
+        assert_eq!(info.service, "server");
+        assert!(!info.version.is_empty());
+        assert!(!info.schema_head.is_empty());
+    }
+}
 
 /// Phase 9g: the shared impact-analysis service used by both REST and MCP.
 /// It deliberately lives next to the agent gateway's typed surface so the
@@ -771,6 +816,20 @@ pub struct AgentGateway {
 }
 
 impl AgentGateway {
+    /// Returns the build identity of the backend process serving this MCP
+    /// session. Authentication and the token tool allowlist are checked even
+    /// though this is a read-only diagnostic call.
+    #[tool(name = "get_backend_build_info", description = "Get the running backend build and database schema metadata")]
+    async fn get_backend_build_info(
+        &self,
+        Parameters(GetBackendBuildInfoParams {}): Parameters<GetBackendBuildInfoParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<BackendBuildInfo>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "get_backend_build_info")?;
+        Ok(Json(backend_build_info()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db_pool: PgPool,
@@ -2557,10 +2616,26 @@ impl AgentGateway {
         let pods: Api<Pod> = Api::namespaced(client, Self::VALIDATION_NAMESPACE);
         let logs = match pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await {
             Ok(list) => match list.items.first().and_then(|p| p.metadata.name.clone()) {
-                Some(pod_name) => pods
-                    .logs(&pod_name, &LogParams { previous: false, ..Default::default() })
-                    .await
-                    .unwrap_or_else(|e| format!("(failed to fetch logs: {e})")),
+                Some(pod_name) => {
+                    let mut chunks = Vec::new();
+                    for container in ["checkout", "validate"] {
+                        let result = pods
+                            .logs(
+                                &pod_name,
+                                &LogParams {
+                                    container: Some(container.to_string()),
+                                    previous: false,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        chunks.push(match result {
+                            Ok(output) => format!("[{container}]\n{output}"),
+                            Err(error) => format!("[{container}] (failed to fetch logs: {error})"),
+                        });
+                    }
+                    chunks.join("\n")
+                }
                 None => "(no pod found for this job)".to_string(),
             },
             Err(e) => format!("(failed to list pods for this job: {e})"),
@@ -2640,7 +2715,7 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
     let clone_url = shell_quote(authenticated_clone_url);
     let sha = shell_quote(sha);
     format!(
-        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
+        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git config --global --add safe.directory /tmp/workspace; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
     )
 }
 
@@ -2800,6 +2875,9 @@ mod in_flight_guard_tests {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
 pub struct ListRepositoriesParams {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct GetBackendBuildInfoParams {}
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct RepositorySummary {
@@ -5032,7 +5110,651 @@ pub struct CreateContextPackParams {
     /// Retained anchor for run linkage and repository-scope compatibility.
     pub repo_id: Uuid,
     pub run_id: Uuid,
-    #[serd…6495 tokens truncated… "refuse every call until
+    #[serde(default)] pub r#ref: String,
+    /// Explicit System/change scope; both values are required together.
+    #[serde(default)] pub system_id: Option<Uuid>,
+    #[serde(default)] pub spec_change_id: Option<Uuid>,
+    /// Explicit workspace scope, mutually exclusive with System/change fields.
+    #[serde(default)] pub workspace_id: Option<Uuid>,
+    /// Search evidence stays explicitly non-authoritative.
+    #[serde(default)] pub retrieval_results: Vec<ContextRetrievalInput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetContextPackParams {
+    pub repo_id: Uuid,
+    pub pack_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateCheckpointParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+    pub task_id: Uuid,
+    pub schema_version: i32,
+    pub manifest: serde_json::Value,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub context_pack_id: Option<Uuid>,
+    #[serde(default)]
+    pub artifacts: Vec<CheckpointArtifactParams>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CheckpointArtifactParams {
+    pub path: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default = "default_checkpoint_mode")]
+    pub file_mode: i32,
+    #[serde(default)]
+    pub is_deleted: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetCheckpointParams {
+    pub repo_id: Uuid,
+    pub checkpoint_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListCheckpointsParams {
+    pub repo_id: Uuid,
+    pub run_id: Uuid,
+}
+
+fn default_checkpoint_mode() -> i32 { 0o100644 }
+
+fn valid_checkpoint_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn checkpoint_digest(bytes: impl AsRef<[u8]>) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn checkpoint_run_access(pool: &PgPool, bound_run_id: Option<Uuid>, checkpoint_run_id: Uuid) -> Result<(), McpError> {
+    let Some(bound_run_id) = bound_run_id else { return Ok(()); };
+    let reachable: Option<Uuid> = sqlx::query_scalar(
+        "WITH RECURSIVE lineage AS (
+             SELECT id, parent_run_id FROM agent_run WHERE id = $1
+             UNION ALL
+             SELECT parent.id, parent.parent_run_id
+             FROM agent_run parent JOIN lineage child ON child.parent_run_id = parent.id
+         ) SELECT id FROM lineage WHERE id = $2 LIMIT 1",
+    )
+    .bind(bound_run_id)
+    .bind(checkpoint_run_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| McpError::internal_error(format!("failed to verify checkpoint run lineage: {error}"), None))?;
+    if reachable == Some(checkpoint_run_id) { Ok(()) } else { Err(McpError::invalid_request("checkpoint is outside this Agent Run lineage", None)) }
+}
+
+#[cfg(test)]
+mod checkpoint_validation_tests {
+    use super::{checkpoint_digest, valid_checkpoint_path};
+
+    #[test]
+    fn checkpoint_paths_reject_traversal_and_platform_separators() {
+        assert!(valid_checkpoint_path("src/main.rs"));
+        assert!(!valid_checkpoint_path("../secrets"));
+        assert!(!valid_checkpoint_path("src/../../secrets"));
+        assert!(!valid_checkpoint_path("\\windows\\system32"));
+        assert!(!valid_checkpoint_path("/absolute"));
+        assert!(!valid_checkpoint_path("src//main.rs"));
+    }
+
+    #[test]
+    fn checkpoint_digest_is_stable_sha256_hex() {
+        assert_eq!(checkpoint_digest(b"checkpoint"), "47320987f9a49d5b00119b960f247a956773f57543982b8bfcb6da5bb3afd9ef");
+    }
+}
+
+/// The child grant is intentionally narrower than the caller's PAT: it is
+/// bound to one repository and cannot create another run or mint credentials.
+pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
+
+const AGENT_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
+    "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks",
+    "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
+    "get_context_pack",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
+    "index_repository", "find_code_references", "explain_commit", "record_decision",
+    "semantic_search_commits", "validate_proposed_change", "resolve_task_references",
+    "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
+    "submit_review", "get_diff", "list_comments", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
+    "claim_task", "release_task", "complete_task",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "list_checkpoints",
+];
+
+pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let tool_allowlist = match &caller.tool_allowlist {
+        Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
+        None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
+    };
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
+}
+
+/// A continuation worker receives only the tools needed to inspect its
+/// immutable pack, restore/checkpoint work, and propose the next change. It
+/// cannot mint runs, adopt changes, or alter access policy.
+pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    const CONTINUATION_TOOLS: &[&str] = &[
+        "list_repositories", "get_repo_tree", "get_file_content", "get_diff",
+        "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
+        "get_agent_run", "transition_agent_run", "create_checkpoint",
+        "propose_file_change", "open_merge_request", "validate_proposed_change",
+        "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
+    ];
+    let base = pilot_agent_run_scope(repo_id, caller);
+    let tool_allowlist = base.tool_allowlist.map(|tools| {
+        tools.into_iter().filter(|tool| CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)).collect()
+    });
+    auth::pat::AgentScope { tool_allowlist, ..base }
+}
+
+#[cfg(test)]
+mod agent_run_scope_tests {
+    use super::{pilot_agent_run_scope, pilot_continuation_scope};
+    use auth::pat::AgentScope;
+    use common::RepoId;
+    use uuid::Uuid;
+
+    #[test]
+    fn child_grant_is_bound_to_one_repo_and_intersects_tools() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let caller = AgentScope { repo_ids: None, path_globs: Some(vec!["src/**".to_string()]), tool_allowlist: Some(vec!["get_file_content".to_string(), "create_agent_run".to_string()]), agent_run_id: None };
+        let child = pilot_agent_run_scope(repo_id, &caller);
+        assert_eq!(child.repo_ids, Some(vec![repo_id]));
+        assert_eq!(child.path_globs, caller.path_globs);
+        assert_eq!(child.tool_allowlist, Some(vec!["get_file_content".to_string()]));
+    }
+
+    #[test]
+    fn run_grant_allows_mark_ready_for_review_lifecycle() {
+        let caller = AgentScope { repo_ids: None, path_globs: None, tool_allowlist: Some(vec!["mark_ready".to_string()]), agent_run_id: None };
+        let child = pilot_agent_run_scope(RepoId::new(Uuid::new_v4()), &caller);
+        assert_eq!(child.tool_allowlist, Some(vec!["mark_ready".to_string()]));
+    }
+
+    #[test]
+    fn an_unrestricted_caller_gets_only_the_safe_run_tool_set() {
+        let child = pilot_agent_run_scope(RepoId::new(Uuid::new_v4()), &AgentScope::default());
+        let tools = child.tool_allowlist.unwrap();
+        assert!(tools.contains(&"propose_file_change".to_string()));
+        assert!(tools.contains(&"commit_workspace_changes".to_string()));
+        assert!(!tools.contains(&"create_agent_run".to_string()));
+    }
+
+    #[test]
+    fn continuation_scope_is_narrower_than_a_regular_run_scope() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let continuation = pilot_continuation_scope(repo_id, &AgentScope::default());
+        let tools = continuation.tool_allowlist.unwrap();
+        assert!(tools.contains(&"propose_file_change".to_string()));
+        assert!(tools.contains(&"get_context_pack".to_string()));
+        assert!(!tools.contains(&"create_task".to_string()));
+        assert!(!tools.contains(&"adopt_spec_change".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod feedback_check_tests {
+    use super::feedback_check_state;
+    use chrono::{Duration, Utc};
+    use common::{Oid, RepoId};
+    use metadata::{CheckConclusion, CheckRun, CheckStatus};
+    use uuid::Uuid;
+
+    fn check(status: CheckStatus, conclusion: Option<CheckConclusion>, updated_at: chrono::DateTime<Utc>) -> CheckRun {
+        CheckRun {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::generate(),
+            sha: Oid::new("a".repeat(40)).unwrap(),
+            context: "ci/test".to_string(),
+            status,
+            conclusion,
+            details: serde_json::json!({}),
+            target_url: None,
+            annotations: vec![],
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn failed_check_takes_precedence_over_pending_and_stale() {
+        let now = Utc::now();
+        let checks = vec![
+            check(CheckStatus::Queued, None, now - Duration::hours(1)),
+            check(CheckStatus::InProgress, None, now - Duration::minutes(2)),
+            check(CheckStatus::Completed, Some(CheckConclusion::Failure), now),
+        ];
+        let (state, blockers) = feedback_check_state(&checks, now);
+        assert_eq!(state, "failing");
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].contains("ci/test"));
+    }
+
+    #[test]
+    fn fresh_pending_and_all_successful_checks_are_distinguished() {
+        let now = Utc::now();
+        let (pending, pending_blockers) = feedback_check_state(
+            &[check(CheckStatus::InProgress, None, now - Duration::minutes(1))],
+            now,
+        );
+        assert_eq!(pending, "pending");
+        assert_eq!(pending_blockers.len(), 1);
+
+        let (passing, passing_blockers) = feedback_check_state(
+            &[check(CheckStatus::Completed, Some(CheckConclusion::Success), now)],
+            now,
+        );
+        assert_eq!(passing, "passing");
+        assert!(passing_blockers.is_empty());
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct IndexRepositoryParams {
+    pub repo_id: Uuid,
+    /// Branch/tag short name or a raw commit sha to index. Empty means
+    /// the repository's own default branch.
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct IndexRepositoryOutput {
+    pub commit: String,
+    pub occurrences_indexed: usize,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindCodeReferencesParams {
+    pub repo_id: Uuid,
+    /// A real SCIP symbol string (exact match) or a plain name (matched
+    /// case-insensitively against a defining occurrence's display name)
+    /// — e.g. `"GitBackend"` or `"create_repo"`.
+    pub query: String,
+    /// `true` narrows to definition sites only; `false` (the default)
+    /// returns every occurrence, which is the practical shape of "find
+    /// references" (or, for a function symbol, "find call sites" — true
+    /// caller-*function* resolution is real, deferred scope, see this
+    /// crate's own module doc).
+    #[serde(default)]
+    pub only_definitions: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CodeOccurrenceSummary {
+    pub symbol: String,
+    pub display_name: Option<String>,
+    pub relative_path: String,
+    pub is_definition: bool,
+    pub start_line: i32,
+    pub start_char: i32,
+    pub end_line: i32,
+    pub end_char: i32,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FindCodeReferencesOutput {
+    pub occurrences: Vec<CodeOccurrenceSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExplainCommitParams {
+    pub repo_id: Uuid,
+    /// A branch/tag short name, a full ref, or a raw commit sha —
+    /// resolved the same way every other ref-accepting tool here does.
+    /// Empty means this repository's own default branch's current tip.
+    #[serde(default)]
+    pub commit: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DecisionRecordSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub author_subject: String,
+    pub commit_sha: Option<String>,
+    pub mr_id: Option<Uuid>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<intelligence::DecisionRecord> for DecisionRecordSummary {
+    fn from(d: intelligence::DecisionRecord) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            body: d.body,
+            author_subject: d.author_subject,
+            commit_sha: d.commit_sha.map(|s| s.to_string()),
+            mr_id: d.mr_id,
+            created_at: d.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MergeRequestSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub description: String,
+    pub author_subject: String,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
+impl From<metadata::MergeRequest> for MergeRequestSummary {
+    fn from(mr: metadata::MergeRequest) -> Self {
+        Self { id: mr.id, title: mr.title, description: mr.description, author_subject: mr.author_subject, source_branch: mr.source_branch, target_branch: mr.target_branch }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MrReviewSummary {
+    pub reviewer_subject: String,
+    pub state: String,
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<metadata::MrReview> for MrReviewSummary {
+    fn from(r: metadata::MrReview) -> Self {
+        Self { reviewer_subject: r.reviewer_subject, state: r.state.as_str().to_string(), submitted_at: r.submitted_at }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TaskReferenceSummary {
+    pub reference_text: String,
+    pub tracker_name: String,
+    pub resolved_title: Option<String>,
+}
+
+impl From<metadata::TaskReference> for TaskReferenceSummary {
+    fn from(t: metadata::TaskReference) -> Self {
+        Self { reference_text: t.reference_text, tracker_name: t.tracker_name, resolved_title: t.resolved_title }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ExplainCommitOutput {
+    pub commit_sha: String,
+    /// `None` when the commit exists in git but hasn't been indexed into
+    /// `commit_index` (P2-6's own read-model) yet -- the rest of the
+    /// bundle (decision records, task references) still resolves either
+    /// way, since none of it actually depends on `commit_index`.
+    pub commit_message: Option<String>,
+    pub commit_author: Option<String>,
+    pub decision_records: Vec<DecisionRecordSummary>,
+    /// Only ever `Some` when `commit` is itself a real merge commit — see
+    /// this crate's own module doc for why.
+    pub merge_request: Option<MergeRequestSummary>,
+    pub mr_reviews: Vec<MrReviewSummary>,
+    pub mr_decision_records: Vec<DecisionRecordSummary>,
+    pub task_references: Vec<TaskReferenceSummary>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResolveTaskReferencesParams {
+    pub repo_id: Uuid,
+    /// A branch/tag short name, a full ref, or a raw commit sha —
+    /// resolved the same way every other ref-accepting tool here does.
+    /// Empty means this repository's own default branch's current tip.
+    #[serde(default)]
+    pub commit: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ResolvedTaskReference {
+    pub reference_text: String,
+    pub tracker_name: String,
+    /// Cached at index time (`indexer::extract_and_resolve_task_references`'s
+    /// own best-effort `TaskTrackerConnector::resolve()` call) -- may be
+    /// stale, or `None` if that call hasn't succeeded yet.
+    pub cached_title: Option<String>,
+    /// Fetched fresh, in this same call -- the actual point of this tool
+    /// over `explain_commit`'s own (cache-only) `task_references`. `None`
+    /// when the tracker is unreachable/erroring (best-effort, same
+    /// "a tracker outage delays a title, never blocks" contract this
+    /// platform already applies at index time) or genuinely has no such
+    /// issue -- both real, ordinary outcomes, not this tool call failing.
+    pub live_title: Option<String>,
+    /// Resolved from the matching pattern's own `url_template` (UI-8a),
+    /// same as `GET /repos/{id}/commits/{sha}/task-references` (UI-8b's
+    /// own REST route) returns -- `None` under the identical real
+    /// conditions that route already documents (no org, no
+    /// `url_template` configured, or no pattern left for this tracker).
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ResolveTaskReferencesOutput {
+    pub commit_sha: String,
+    pub references: Vec<ResolvedTaskReference>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindTaskReferencesParams {
+    pub repo_id: Uuid,
+    /// The exact task-reference text to search for -- the same fully
+    /// extracted, normalized text `extract_references` records (e.g. an
+    /// already-known task-tracker key), not a substring or regex.
+    pub reference_text: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TaskReferenceMatch {
+    pub sha: String,
+    pub tracker_name: String,
+    /// Cached at index time -- `None` if resolution hasn't succeeded yet.
+    /// Unlike `resolve_task_references`, this tool never makes a live
+    /// tracker call itself: it can return many matches across a whole
+    /// repo's history, and a live fetch per match has a genuinely
+    /// different performance/reliability profile than one commit's worth
+    /// (the same reasoning that already split `resolve_task_references`
+    /// out of `explain_commit` as its own opt-in tool applies here too).
+    pub resolved_title: Option<String>,
+    pub url: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct FindTaskReferencesOutput {
+    pub reference_text: String,
+    /// Oldest first -- the same order `TaskReferenceRepository::
+    /// list_references_by_text` returns, so the first match is genuinely
+    /// "when this task was first touched."
+    pub matches: Vec<TaskReferenceMatch>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordDecisionParams {
+    pub repo_id: Uuid,
+    #[serde(default)]
+    pub agent_run_id: Option<Uuid>,
+    pub title: String,
+    pub body: String,
+    /// A branch/tag short name, a full ref, or a raw commit sha this
+    /// decision explains. At least one of `commit`/`mr_id` must be given
+    /// — mirrors `decision_record`'s own `CHECK` constraint.
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub mr_id: Option<Uuid>,
+    /// NF-4: see [`ValidateProposedChangeParams::model_id`]'s own doc.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+    /// NF-4: the calling agent's own self-reported confidence in this
+    /// decision record, `0.0..=1.0` -- unlike `author_kind` (derived
+    /// from the token, never caller-asserted), this is a genuine
+    /// self-assessment with no other source, so it's caller-supplied by
+    /// design. Validated at the call site, not just by the DB's own
+    /// `CHECK`, so a bad value gets a real MCP error, not a bare
+    /// constraint-violation message.
+    #[serde(default)]
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RecordDecisionOutput {
+    pub id: Uuid,
+}
+
+/// Backlog item 9: a flat, repo-scoped task queue -- see
+/// `metadata::agent_task`'s own module doc for the full state-machine
+/// contract (`open -> in_progress -> {done, cancelled}`, plus
+/// `in_progress -> open`). Shared by every tool below that returns or
+/// accepts a task; `priority`/`status` are plain strings (not a
+/// schemars-mapped Rust enum) so the JSON schema a client sees spells
+/// out the allowed values in its own doc text rather than an opaque
+/// `$ref`, matching how [`RecordDecisionParams::confidence`] validates
+/// its own range at the call site instead of leaning on the type system.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentTaskOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    pub description: String,
+    /// One of `open`, `in_progress`, `blocked`, `done`, `cancelled`.
+    pub status: String,
+    /// One of `low`, `normal`, `high`, `urgent`.
+    pub priority: String,
+    /// The subject that currently holds this task's claim, if any.
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub author_subject: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub spec_change_task_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
+    /// Backlog item 10 (tasks/improve_25-08.md): set when this task is a
+    /// reviewer follow-up tied to one specific merge request.
+    pub merge_request_id: Option<Uuid>,
+    /// task 2.1: free-text labels a harness interprets on its own. `[]`
+    /// when untagged, always present.
+    pub skill_tags: Vec<String>,
+}
+
+impl From<AgentTask> for AgentTaskOutput {
+    fn from(t: AgentTask) -> Self {
+        AgentTaskOutput {
+            id: t.id,
+            repo_id: t.repo_id.as_uuid(),
+            title: t.title,
+            description: t.description,
+            status: t.status.as_str().to_string(),
+            priority: t.priority.as_str().to_string(),
+            claimed_by: t.claimed_by,
+            claimed_at: t.claimed_at,
+            completed_at: t.completed_at,
+            author_subject: t.author_subject,
+            created_at: t.created_at,
+            spec_change_task_id: t.spec_change_task_id,
+            repository_change_id: t.repository_change_id,
+            merge_request_id: t.merge_request_id,
+            skill_tags: t.skill_tags,
+        }
+    }
+}
+
+fn default_task_priority() -> String {
+    AgentTaskPriority::Normal.as_str().to_string()
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateTaskParams {
+    pub repo_id: Uuid,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// One of `low`, `normal`, `high`, `urgent`. Defaults to `normal`.
+    #[serde(default = "default_task_priority")]
+    pub priority: String,
+    /// Backlog item 10 (tasks/improve_25-08.md): ties this task to a
+    /// merge request in the same repo. Mirrors REST's `create_task`
+    /// linking, checked with the same `owned_mr` scoping every other MR
+    /// lookup here uses (any status accepted -- linking a task to an
+    /// already-merged/closed MR is harmless bookkeeping, not an error).
+    #[serde(default)]
+    pub merge_request_id: Option<Uuid>,
+    /// `agent-writes-carry-their-trace`: the repository's standing
+    /// `operations` change (from `ensure_operations_change`), when this
+    /// task is one ad-hoc item of work that will carry the write trace.
+    /// Must be that repository's operations change; adopted spec-change
+    /// tasks come from `adopt_spec_change`, not here.
+    #[serde(default)]
+    pub repository_change_id: Option<Uuid>,
+    /// `agent-task-orchestration` task 2.1: free-text labels a harness
+    /// interprets on its own (e.g. load a same-named skill, if it has
+    /// one). The platform validates only the form (non-empty, no
+    /// newline, a length cap, no exact duplicate) via
+    /// `validate_skill_tags`, never the content.
+    #[serde(default)]
+    pub skill_tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ListOpenTasksParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListTasksOutput {
+    pub tasks: Vec<AgentTaskOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TaskIdParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+}
+
+/// `agent-task-orchestration` task 1.3 (REQ-AEP-004). `blocking_task_id`
+/// may live in a different repository -- design.md, Развилка 3 decided
+/// the dependency graph is cross-repository from the start, unlike
+/// `CreateTaskParams::merge_request_id`'s deliberately same-repo link.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TaskDependencyParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    pub blocking_task_id: Uuid,
+}
+
+/// A blocker or dependent task -- deliberately narrower than
+/// [`AgentTaskOutput`], just enough to identify and triage, not a full
+/// mirror.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DependencyTaskOutput {
+    pub id: Uuid,
+    pub repo_id: Uuid,
+    pub title: String,
+    /// One of `open`, `in_progress`, `done`, `cancelled`, `blocked`.
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListDependencyTasksOutput {
+    pub tasks: Vec<DependencyTaskOutput>,
+}
+
+/// Whether `validate_proposed_change` may run `image`. Changed by operator
+/// request (2026-09-07) from NF-1's original fail-closed default: an empty
+/// `allowlist` means "no restriction" rather than "refuse every call until
 /// an operator opts in" -- an unconfigured allowlist no longer silently
 /// makes the tool a no-op. A *non-empty* allowlist still enforces exactly
 /// what it names, exclusively. A free function, not a method: the decision
