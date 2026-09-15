@@ -121,4 +121,5 @@
     <include file="0107-webhook-config-events-open.sql" relativeToChangelogFile="true"/>
     <include file="0108-commit-comment-mr-and-classification.sql" relativeToChangelogFile="true"/>
     <include file="0109-agent-task-review-follow-up.sql" relativeToChangelogFile="true"/>
+    <include file="0110-agent-checkpoint.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
