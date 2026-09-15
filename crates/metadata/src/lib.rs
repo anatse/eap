@@ -30,6 +30,7 @@ pub mod branch_protection;
 pub mod working_agreement;
 pub mod check_run;
 pub mod context_pack;
+pub mod checkpoint;
 pub mod commit_comment;
 pub mod commit_index;
 pub mod external_issue;
@@ -75,6 +76,7 @@ pub use working_agreement::{
 };
 pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
 pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
+pub use checkpoint::{Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
 pub use commit_comment::{CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, PostgresCommitCommentRepository};
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
