@@ -216,6 +216,9 @@ cmd_up() {
     # ("./data/ssh_host_key") is relative to wherever this script itself
     # was invoked from, not to $DEMO_DIR, and would otherwise leave a
     # stray host-key file outside the demo stand's own scoped data dir.
+    # The prebuilt ONNX Runtime uses OpenMP for some operators; fastembed's
+    # intra-op setting does not cap those workers. Keep the process-wide OpenMP
+    # pool bounded so background inference cannot consume every CPU.
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
       APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
       APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest}" \
@@ -225,6 +228,8 @@ cmd_up() {
       APP_EMBEDDING_INTRA_THREADS="${APP_EMBEDDING_INTRA_THREADS:-4}" \
       APP_EMBEDDING_BATCH_SIZE="${APP_EMBEDDING_BATCH_SIZE:-1}" \
       APP_INDEX_BACKFILL_CONCURRENCY="${APP_INDEX_BACKFILL_CONCURRENCY:-1}" \
+      OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" \
+      OMP_DYNAMIC="${OMP_DYNAMIC:-FALSE}" \
       MALLOC_CONF="${MALLOC_CONF:-background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:16}" \
       APP_TLS_ENABLED="$TLS_ENABLED" \
       APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \

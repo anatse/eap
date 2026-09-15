@@ -4274,12 +4274,14 @@ dependencies = [
  "common",
  "fastembed",
  "metadata",
+ "ort",
  "pgvector",
  "protobuf",
  "scip",
  "sqlx",
  "test-support",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
