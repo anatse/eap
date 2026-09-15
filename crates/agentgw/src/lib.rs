@@ -2715,7 +2715,7 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
     let clone_url = shell_quote(authenticated_clone_url);
     let sha = shell_quote(sha);
     format!(
-        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git config --global --add safe.directory /tmp/workspace; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
+        "set -eu; export GIT_CONFIG_GLOBAL=/tmp/gitconfig; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git config --global --add safe.directory /tmp/workspace; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
     )
 }
 
