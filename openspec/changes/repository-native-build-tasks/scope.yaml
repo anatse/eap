@@ -1,0 +1,5 @@
+name: repository-native-build-tasks
+summary: Репозиторный граф задач сборки с внутренними и внешними runner-ами
+capabilities:
+  - repository-build-tasks
+  - agent-execution-policy
