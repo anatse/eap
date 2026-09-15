@@ -2462,12 +2462,13 @@ impl AgentGateway {
         // writable by a non-root UID (mode 0755, root-owned, on
         // virtually every base image), but `/tmp` is conventionally
         // world-writable (mode 1777) everywhere.
-        let script = validation_checkout_script(&authenticated_clone_url, sha, command);
+        let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
+        let command_script = validation_command_script(command);
 
         let mut container_spec = serde_json::json!({
             "name": "validate",
             "image": image,
-            "command": ["sh", "-c", script],
+            "command": ["sh", "-c", command_script],
             "securityContext": {
                 "allowPrivilegeEscalation": false,
                 "readOnlyRootFilesystem": false,
@@ -2493,8 +2494,21 @@ impl AgentGateway {
             // doesn't need to exist in `/etc/passwd` for `sh`/`git`/an
             // arbitrary build command to run under it.
             "securityContext": { "runAsNonRoot": true, "runAsUser": 1000, "seccompProfile": { "type": "RuntimeDefault" } },
+            "initContainers": [{
+                "name": "checkout",
+                "image": "docker.io/alpine/git:latest",
+                "command": ["sh", "-c", checkout_script],
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "readOnlyRootFilesystem": false,
+                    "capabilities": { "drop": ["ALL"] },
+                },
+                "volumeMounts": [{ "name": "workspace", "mountPath": "/tmp/workspace" }],
+            }],
             "containers": [container_spec.take()],
+            "volumes": [{ "name": "workspace", "emptyDir": {} }],
         });
+        pod_spec["containers"][0]["volumeMounts"] = serde_json::json!([{ "name": "workspace", "mountPath": "/tmp/workspace" }]);
         let runtime_class = Self::runtime_class_for_sandbox_profile(sandbox_profile, self.kata_runtime_class.as_deref())
             .map_err(|error| McpError::internal_error(error, None))?;
         if let Some(runtime_class) = runtime_class {
@@ -2622,13 +2636,16 @@ fn shell_join(command: &[String]) -> String {
 /// command, and the fetch is deliberately limited to the requested immutable
 /// SHA plus its parent so commands such as `git diff --check HEAD^ HEAD` work
 /// without fetching the repository's full ref set.
-fn validation_checkout_script(authenticated_clone_url: &str, sha: &str, command: &[String]) -> String {
+fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> String {
     let clone_url = shell_quote(authenticated_clone_url);
     let sha = shell_quote(sha);
     format!(
-        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}; {}",
-        shell_join(command)
+        "set -eu; mkdir -p /tmp/workspace; cd /tmp/workspace; git init --quiet; git remote add origin {clone_url}; git -c http.sslVerify=false fetch --quiet --depth=2 origin {sha}; git checkout --quiet --detach FETCH_HEAD; test \"$(git rev-parse HEAD)\" = {sha}"
     )
+}
+
+fn validation_command_script(command: &[String]) -> String {
+    format!("set -eu; cd /tmp/workspace; {}", shell_join(command))
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
@@ -2711,7 +2728,7 @@ mod validation_outcome_to_check_tests {
     fn checkout_fetches_only_the_requested_sha_with_parent_and_uses_fetch_head() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let command = vec!["git".to_string(), "diff".to_string(), "--check".to_string(), "HEAD^".to_string(), "HEAD".to_string()];
-        let script = validation_checkout_script("https://git:token@example.test/repo.git", sha, &command);
+        let script = validation_checkout_script("https://git:token@example.test/repo.git", sha);
 
         assert!(script.contains("git init --quiet"));
         assert!(script.contains(&format!("git -c http.sslVerify=false fetch --quiet --depth=2 origin '{sha}'")));
@@ -2719,6 +2736,9 @@ mod validation_outcome_to_check_tests {
         assert!(script.contains(&format!("test \"$(git rev-parse HEAD)\" = '{sha}'")));
         assert!(!script.contains("git clone"));
         assert!(!script.contains("--all"));
+        let command_script = validation_command_script(&command);
+        assert!(command_script.contains("cd /tmp/workspace"));
+        assert!(command_script.contains("'git' 'diff' '--check' 'HEAD^' 'HEAD'"));
     }
 
     #[test]
