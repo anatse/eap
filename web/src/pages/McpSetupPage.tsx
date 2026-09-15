@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
+import { Download } from "lucide-react";
 import { config } from "@/config";
 import { CopyButton } from "@/components/CopyButton";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getWorkingAgreement, listRepos, workingAgreementProvenanceLabel, type RepoSummary, type WorkingAgreementInfo } from "@/api";
 
 // Backlog item 14 (tasks/improve_25-08.md): the platform's MCP endpoint
@@ -14,20 +17,12 @@ import { getWorkingAgreement, listRepos, workingAgreementProvenanceLabel, type R
 // my coding agent at this platform" into a page that exists, rather
 // than tribal knowledge.
 //
-// The MCP URL is derived from `config.apiBaseUrl`, the same runtime
-// config every other page's own API calls already resolve through
-// (`config.ts`'s own doc: `/config.json` can override it per real
-// deployment) -- never hardcoded, so this page tells the truth on any
-// installation, not just this dev stand. `apiBaseUrl` can be a relative
-// same-origin proxy path (the HTTPS dev stand's own `/api`) or an
-// absolute URL (a real deployment's own API host); an external client
-// (a CLI running on the operator's own machine, not the browser) needs
-// an absolute URL either way, so a relative base is resolved against
-// `window.location.origin` here.
+// The public MCP address is the same-origin gateway. The backend's :8080
+// listener is an implementation detail; using it directly bypasses the
+// gateway and breaks when the deployment exposes only the web entrypoint.
 function resolveMcpUrl(): string {
-  const base = config.apiBaseUrl;
-  const absoluteBase = base.startsWith("/") ? `${window.location.origin}${base}` : base;
-  return `${absoluteBase}/mcp`;
+  const base = config.apiBaseUrl.startsWith("/") ? config.apiBaseUrl : "/api";
+  return `${window.location.origin}${base}/mcp`;
 }
 
 function CodeBlock({ code }: { code: string }) {
@@ -45,6 +40,157 @@ function Section({ title, body, code }: { title: string; body: string; code: str
       <h2 className="mb-2 text-sm font-medium">{title}</h2>
       <p className="mb-3 text-sm text-muted-foreground">{body}</p>
       <CodeBlock code={code} />
+    </Card>
+  );
+}
+
+const MCP_BRIDGE_SCRIPT = `#!/usr/bin/env python3
+"""Generic stdio-to-Streamable-HTTP MCP bridge for external harnesses."""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+
+MCP_URL = os.environ.get("EGP_MCP_URL", "")
+BEARER_TOKEN = os.environ.get("EGP_MCP_BEARER_TOKEN", "")
+INSECURE_TLS = os.environ.get("EGP_MCP_INSECURE_TLS", "false").lower() == "true"
+SESSION_ID: str | None = None
+INITIALIZE_MESSAGE: dict | None = None
+
+
+def write_message(message: dict) -> None:
+    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\\n")
+    sys.stdout.flush()
+
+
+def error_response(message: dict, code: int, text: str) -> dict:
+    return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": code, "message": text}}
+
+
+def remote_call_once(message: dict) -> dict:
+    global SESSION_ID
+    headers = {
+        "Host": "127.0.0.1",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {BEARER_TOKEN}",
+    }
+    if SESSION_ID:
+        headers["mcp-session-id"] = SESSION_ID
+    request = urllib.request.Request(
+        MCP_URL,
+        data=json.dumps(message, separators=(",", ":")).encode(),
+        headers=headers,
+        method="POST",
+    )
+    tls_context = ssl._create_unverified_context() if INSECURE_TLS else None
+    try:
+        with urllib.request.urlopen(request, context=tls_context, timeout=120) as response:
+            SESSION_ID = response.headers.get("mcp-session-id") or SESSION_ID
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"remote MCP request failed: {exc}") from exc
+    data_events = [line[6:] for line in raw.splitlines() if line.startswith("data: ") and line[6:]]
+    payload = data_events[-1] if data_events else raw.strip()
+    if not payload:
+        if "id" not in message:
+            return {}
+        raise RuntimeError("remote MCP returned an empty response")
+    result = json.loads(payload)
+    if not isinstance(result, dict):
+        raise RuntimeError("remote MCP returned a non-object JSON response")
+    return result
+
+
+def remote_call(message: dict) -> dict:
+    global INITIALIZE_MESSAGE, SESSION_ID
+    if not MCP_URL or not BEARER_TOKEN:
+        raise RuntimeError("EGP_MCP_URL and EGP_MCP_BEARER_TOKEN are required")
+    if message.get("method") == "initialize":
+        INITIALIZE_MESSAGE = message.copy()
+    try:
+        return remote_call_once(message)
+    except urllib.error.HTTPError as exc:
+        can_recover = (
+            exc.code == 404
+            and SESSION_ID is not None
+            and INITIALIZE_MESSAGE is not None
+            and message.get("method") != "initialize"
+        )
+        if not can_recover:
+            raise RuntimeError(f"remote MCP request failed: {exc}") from exc
+        SESSION_ID = None
+        remote_call_once(INITIALIZE_MESSAGE)
+        remote_call_once({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        try:
+            return remote_call_once(message)
+        except urllib.error.HTTPError as retry_exc:
+            raise RuntimeError(f"remote MCP request failed after session recovery: {retry_exc}") from retry_exc
+
+
+def main() -> int:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        message = {}
+        try:
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                raise ValueError("MCP message must be an object")
+            if "id" not in message:
+                try:
+                    remote_call(message)
+                except Exception as exc:
+                    print(f"MCP bridge notification failed: {exc}", file=sys.stderr)
+                continue
+            write_message(remote_call(message))
+        except Exception as exc:
+            write_message(error_response(message, -32603, str(exc)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+
+function BridgeScriptSection() {
+  const { t } = useTranslation();
+
+  function downloadScript() {
+    const blob = new Blob([MCP_BRIDGE_SCRIPT], { type: "text/x-python" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "mcp_stdio_bridge.py";
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <Card className="mb-6 p-4">
+      <details>
+        <summary className="cursor-pointer text-sm font-medium">{t("mcp_setup_page.bridge_script_title")}</summary>
+        <p className="mt-2 mb-3 text-sm text-muted-foreground">{t("mcp_setup_page.bridge_script_body")}</p>
+        <div className="mb-2 flex gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={downloadScript}>
+            <Download />
+            {t("mcp_setup_page.bridge_script_download")}
+          </Button>
+          <div className="relative">
+            <CopyButton text={MCP_BRIDGE_SCRIPT} className="static h-7 w-auto px-2.5" />
+            <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs">{t("mcp_setup_page.bridge_script_copy")}</span>
+          </div>
+        </div>
+        <CodeBlock code={MCP_BRIDGE_SCRIPT} />
+      </details>
     </Card>
   );
 }
@@ -159,6 +305,33 @@ function WorkingAgreementSection() {
   );
 }
 
+function FaqSection() {
+  const { t } = useTranslation();
+  const questions = [
+    ["faq_404_q", "faq_404_a"],
+    ["faq_endpoint_q", "faq_endpoint_a"],
+    ["faq_tls_q", "faq_tls_a"],
+    ["faq_token_q", "faq_token_a"],
+    ["faq_restart_q", "faq_restart_a"],
+    ["faq_tools_q", "faq_tools_a"],
+  ] as const;
+
+  return (
+    <Card className="p-4">
+      <h2 className="mb-1 text-sm font-medium">{t("mcp_setup_page.faq_title")}</h2>
+      <p className="mb-4 text-sm text-muted-foreground">{t("mcp_setup_page.faq_intro")}</p>
+      <div className="flex flex-col divide-y">
+        {questions.map(([question, answer]) => (
+          <details key={question} className="py-3 first:pt-0 last:pb-0">
+            <summary className="cursor-pointer text-sm font-medium">{t(`mcp_setup_page.${question}`)}</summary>
+            <p className="mt-2 text-sm text-muted-foreground">{t(`mcp_setup_page.${answer}`)}</p>
+          </details>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 export function McpSetupPage() {
   const { t } = useTranslation();
   const mcpUrl = resolveMcpUrl();
@@ -181,6 +354,16 @@ export function McpSetupPage() {
     `  -H "Content-Type: application/json" \\\n` +
     `  -H "Accept: application/json, text/event-stream" \\\n` +
     `  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"my-client","version":"1"}}}'`;
+  const codexConfigSnippet = [
+    "[mcp_servers.enterprise_git_platform]",
+    'command = "python3"',
+    'args = ["/path/to/mcp_stdio_bridge.py"]',
+    "",
+    "[mcp_servers.enterprise_git_platform.env]",
+    `EGP_MCP_URL = "${mcpUrl}"`,
+    `EGP_MCP_BEARER_TOKEN = "${placeholderToken}"`,
+    'EGP_MCP_INSECURE_TLS = "true"',
+  ].join("\n");
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-8">
@@ -191,6 +374,13 @@ export function McpSetupPage() {
             "Connect a coding agent -- Claude Code, Claude Desktop, Cursor, or any other MCP client -- to this platform over the real Model Context Protocol, the same interface an autonomous Agent Run uses.",
         })}
       </p>
+
+      <Tabs defaultValue="setup">
+        <TabsList className="mb-6">
+          <TabsTrigger value="setup">{t("mcp_setup_page.setup_tab")}</TabsTrigger>
+          <TabsTrigger value="faq">{t("mcp_setup_page.faq_tab")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="setup">
 
       <Card className="mb-6 p-4">
         <h2 className="mb-2 text-sm font-medium">{t("mcp_setup_page.step1_title", { defaultValue: "1. Create a token" })}</h2>
@@ -208,9 +398,10 @@ export function McpSetupPage() {
       <Card className="mb-6 p-4">
         <h2 className="mb-2 text-sm font-medium">{t("mcp_setup_page.step2_title", { defaultValue: "2. The endpoint" })}</h2>
         <p className="mb-3 text-sm text-muted-foreground">
-          {t("mcp_setup_page.step2_body", { defaultValue: "One Streamable HTTP endpoint, the same one every client below talks to:" })}
+          {t("mcp_setup_page.step2_body", { defaultValue: "Use the public Streamable HTTP gateway below. Do not replace it with the backend's internal :8080 address:" })}
         </p>
         <CodeBlock code={mcpUrl} />
+        <p className="mt-3 text-xs text-muted-foreground">{t("mcp_setup_page.gateway_note")}</p>
       </Card>
 
       <WorkingAgreementSection />
@@ -231,6 +422,20 @@ export function McpSetupPage() {
         code={cursorSnippet}
       />
 
+      <Section
+        title="Codex CLI"
+        body={t("mcp_setup_page.codex_body", { defaultValue: "Codex uses the local bridge because the development certificate is self-signed. Point the bridge at the public gateway; it recovers the MCP session after a backend restart:" })}
+        code={codexConfigSnippet}
+      />
+
+      <Section
+        title="Codex config.toml"
+        body={t("mcp_setup_page.codex_config_body", { defaultValue: "Equivalent explicit configuration for ~/.codex/config.toml. Keep the token in the environment instead of writing it to this file:" })}
+        code={codexConfigSnippet}
+      />
+
+      <BridgeScriptSection />
+
       <Card className="mb-6 p-4">
         <h2 className="mb-2 text-sm font-medium">{t("mcp_setup_page.other_title", { defaultValue: "Any other client" })}</h2>
         <p className="mb-3 text-sm text-muted-foreground">
@@ -241,6 +446,12 @@ export function McpSetupPage() {
         </p>
         <CodeBlock code={curlSnippet} />
       </Card>
+
+        </TabsContent>
+        <TabsContent value="faq">
+          <FaqSection />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
