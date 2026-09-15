@@ -2732,7 +2732,7 @@ fn validation_command_script(command: &[String]) -> String {
     } else {
         shell_join(command)
     };
-    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; cd /tmp/workspace; {rendered_command}")
+    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; export GIT_CONFIG_GLOBAL=/tmp/gitconfig; if command -v git >/dev/null 2>&1; then git config --global --add safe.directory /tmp/workspace; fi; cd /tmp/workspace; {rendered_command}")
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
