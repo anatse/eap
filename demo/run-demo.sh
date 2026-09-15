@@ -221,7 +221,7 @@ cmd_up() {
     # pool bounded so background inference cannot consume every CPU.
     APP_REPO_ROOT="$DEMO_DIR/data/repos" \
       APP_SSH_HOST_KEY_PATH="$DEMO_DIR/data/ssh_host_key" \
-      APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest}" \
+      APP_VALIDATION_IMAGE_ALLOWLIST="${APP_VALIDATION_IMAGE_ALLOWLIST:-docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim}" \
       APP_MCP_RATE_LIMIT_BURST="${APP_MCP_RATE_LIMIT_BURST:-100}" \
       APP_MCP_RATE_LIMIT_REFILL_PER_SEC="${APP_MCP_RATE_LIMIT_REFILL_PER_SEC:-1}" \
       APP_TOKIO_WORKER_THREADS="${APP_TOKIO_WORKER_THREADS:-16}" \
