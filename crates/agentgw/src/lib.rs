@@ -2528,6 +2528,7 @@ impl AgentGateway {
             "name": "validate",
             "image": image,
             "command": ["sh", "-c", command_script],
+            "env": [{ "name": "PATH", "value": "/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }],
             "securityContext": {
                 "allowPrivilegeEscalation": false,
                 "readOnlyRootFilesystem": false,
@@ -2720,7 +2721,7 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 }
 
 fn validation_command_script(command: &[String]) -> String {
-    format!("set -eu; cd /tmp/workspace; {}", shell_join(command))
+    format!("set -eu; export PATH=/usr/local/cargo/bin:$PATH; cd /tmp/workspace; {}", shell_join(command))
 }
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
@@ -9844,4 +9845,3 @@ mod merge_tool_surface_tests {
         assert!(allowed.iter().any(|tool| tool == "mark_ready"));
         assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
     }
-}
