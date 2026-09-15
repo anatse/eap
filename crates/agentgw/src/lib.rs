@@ -2485,7 +2485,6 @@ impl AgentGateway {
         sha: &str,
         image: &str,
         command: &[String],
-        timeout_secs: u64,
         sandbox_profile: &str,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let client = kube::Client::try_default()
@@ -2580,7 +2579,6 @@ impl AgentGateway {
             "metadata": { "name": job_name, "namespace": Self::VALIDATION_NAMESPACE },
             "spec": {
                 "backoffLimit": 0,
-                "activeDeadlineSeconds": timeout_secs,
                 "ttlSecondsAfterFinished": 600,
                 "template": { "spec": pod_spec },
             },
@@ -2592,11 +2590,7 @@ impl AgentGateway {
             return Err(McpError::internal_error(format!("failed to create the validation Job: {e}"), None));
         }
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         let outcome = loop {
-            if tokio::time::Instant::now() >= deadline {
-                break "timed out";
-            }
             let current = match jobs.get(&job_name).await {
                 Ok(j) => j,
                 Err(e) => {
@@ -3931,8 +3925,6 @@ pub struct SemanticSearchDecisionsOutput {
     pub hits: Vec<SemanticDecisionRecordHitOutput>,
 }
 
-const VALIDATE_DEFAULT_TIMEOUT_SECS: u64 = 300;
-const VALIDATE_MAX_TIMEOUT_SECS: u64 = 1800;
 // Matches `k8s/ci-job-template.yaml`'s own already-designed real
 // resource values -- reused here rather than re-guessed.
 const VALIDATE_CPU_REQUEST: &str = "1";
@@ -3958,8 +3950,9 @@ pub struct ValidateProposedChangeParams {
     /// The real command to run after checkout, e.g.
     /// `["cargo", "build"]`.
     pub command: Vec<String>,
-    /// Bounded to [`VALIDATE_MAX_TIMEOUT_SECS`]; defaults to
-    /// [`VALIDATE_DEFAULT_TIMEOUT_SECS`].
+    /// Deprecated compatibility field. Kubernetes owns the Job lifetime;
+    /// validation waits until the Job reaches a terminal state and does not
+    /// turn this caller-provided value into an active deadline.
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
     /// NF-4: optional, caller-supplied provenance metadata recorded onto
@@ -7537,7 +7530,7 @@ impl AgentGateway {
         sha: common::Oid,
         image: &str,
         command: &[String],
-        timeout_seconds: Option<u64>,
+        _timeout_seconds: Option<u64>,
         subject: &str,
         kind: auth::pat::TokenKind,
         action: &str,
@@ -7568,8 +7561,6 @@ impl AgentGateway {
         // every exit path, including an early `?` below.
         let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
             .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
-        let timeout_secs = timeout_seconds.unwrap_or(VALIDATE_DEFAULT_TIMEOUT_SECS).clamp(1, VALIDATE_MAX_TIMEOUT_SECS);
-
         let clone_url = self.git_clone_url(repo_id).await?;
 
         // A fresh, minutes-lived credential for this one job -- never
@@ -7585,13 +7576,13 @@ impl AgentGateway {
             &self.db_pool,
             subject,
             "validate_proposed_change (ephemeral)",
-            Some(chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 120)),
+            None,
             auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
         )
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
 
-        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, timeout_secs, &sandbox_profile).await;
+        let result = self.run_validation_job(&clone_url, &job_pat.token, sha.as_str(), image, command, &sandbox_profile).await;
 
         if let Err(e) = auth::pat::revoke(&self.db_pool, job_pat.id, subject).await {
             tracing::warn!(error = %e, pat_id = %job_pat.id, "failed to revoke the ephemeral validation credential (it will still expire on its own)");
